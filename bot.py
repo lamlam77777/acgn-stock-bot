@@ -2999,15 +2999,32 @@ def _fmt_uptime(seconds: float) -> str:
     return " ".join(parts)
 
 
-@bot.tree.command(name="status", description="查看 Bot 連線狀態、記憶體、背景排程健康度與資料庫統計（限 Bot 擁有者）")
-@app_commands.allowed_installs(guilds=True, users=True)
-@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-async def cmd_status(interaction: discord.Interaction) -> None:
-    if not await bot.is_bot_owner(interaction.user.id):
-        await interaction.response.send_message(
-            "⛔ 此指令僅限 Bot 擁有者使用。", ephemeral=True
-        )
-        return
+def _build_round_countdown_text(now: float) -> str:
+    round_id = bot.store.get_meta("current_round_id") or "尚未記錄"
+    raw_begin = bot.store.get_meta("round_begin_ts")
+    raw_end = bot.store.get_meta("round_end_ts")
+    begin_ts = int(raw_begin) if (raw_begin and raw_begin.isdigit()) else None
+    end_ts = int(raw_end) if (raw_end and raw_end.isdigit()) else None
+
+    lines = [f"• 當前賽季 ID：`{round_id}`"]
+    if begin_ts and end_ts:
+        lines.append(f"• 賽季期間：<t:{begin_ts}:f> ～ <t:{end_ts}:f>")
+        remaining = end_ts - now
+        if remaining > 0:
+            total = max(1.0, float(end_ts - begin_ts))
+            pct = max(0.0, min(100.0, ((now - begin_ts) / total) * 100.0))
+            filled = round(pct / 10.0)
+            bar = "🟩" * filled + "⬜" * (10 - filled)
+            lines.append(f"• 距離賽季結束：**`{_fmt_uptime(remaining)}`**（<t:{end_ts}:R>）")
+            lines.append(f"• 賽季進度：{bar} `{pct:.1f}%`")
+        else:
+            lines.append("• 距離賽季結束：**已達官方結束時間**（等待新賽季建立中）")
+    else:
+        lines.append("• 賽季時間：尚未同步官方賽季紀錄")
+    return "\n".join(lines)
+
+
+def build_status_embed() -> discord.Embed:
     now = time.time()
     uptime_txt = _fmt_uptime(now - bot.started_at)
     start_unix = int(bot.started_at)
@@ -3016,7 +3033,6 @@ async def cmd_status(interaction: discord.Interaction) -> None:
     mem_txt = f"`{mem_mb:.1f} MB`" if mem_mb is not None else "`N/A`"
 
     cfg = bot.get_current_intervals()
-    round_id = bot.store.get_meta("current_round_id") or "尚未記錄"
 
     # 讀取資料庫各表筆數與檔案大小
     db_counts = {}
@@ -3048,7 +3064,7 @@ async def cmd_status(interaction: discord.Interaction) -> None:
     rs_running = bot.is_round_scheduler_running()
     rs_icon = "🟢" if rs_running else "🔴"
     rs_detail = (
-        f"下次：<t:{int(bot._round_next_wake_ts)}:f>｜{bot._round_next_event_label}"
+        f"下次：<t:{int(bot._round_next_wake_ts)}:f>（<t:{int(bot._round_next_wake_ts)}:R>）｜{bot._round_next_event_label}"
         if bot._round_next_wake_ts
         else bot._round_next_event_label
     )
@@ -3085,17 +3101,16 @@ async def cmd_status(interaction: discord.Interaction) -> None:
         value=f"`{uptime_txt}`（啟動於 <t:{start_unix}:f>）",
         inline=False,
     )
+    embed.add_field(
+        name="⏳ 當前賽季實時倒數",
+        value=_build_round_countdown_text(now),
+        inline=False,
+    )
     embed.add_field(name="背景排程狀態", value=tasks_text, inline=False)
     embed.add_field(
         name="快取與資料庫統計",
         value=(
-            f"• 當前賽季 ID：`{round_id}`"
-            + (
-                f"（<t:{int(rb)}:d> ～ <t:{int(re_ts)}:f>，<t:{int(re_ts)}:R>結束）\n"
-                if (rb := bot.store.get_meta("round_begin_ts")) and (re_ts := bot.store.get_meta("round_end_ts"))
-                else "\n"
-            )
-            + f"• 預載公司選單：`{len(bot.company_catalog)}` 家｜金管會名單：`{len(bot.fsc_member_ids)}` 位｜DDP/HTTP 快取：`{len(bot.api._cache)}` 筆\n"
+            f"• 預載公司選單：`{len(bot.company_catalog)}` 家｜金管會名單：`{len(bot.fsc_member_ids)}` 位｜DDP/HTTP 快取：`{len(bot.api._cache)}` 筆\n"
             f"• 帳號綁定：`{db_counts['user_bindings']}`｜玩家名冊：`{db_counts['saved_users']}`\n"
             f"• 訂閱數：定時 `{db_counts['scheduled_subs']}`｜股價 `{db_counts['price_alerts']}`｜"
             f"指定價 `{db_counts['target_price_alerts']}`｜買賣單 `{db_counts['order_alerts']}`｜成交 `{db_counts['trade_alerts']}`｜新創 `{db_counts['foundation_alerts']}`\n"
@@ -3108,7 +3123,33 @@ async def cmd_status(interaction: discord.Interaction) -> None:
         ),
         inline=False,
     )
-    await interaction.response.send_message(embed=embed)
+    return embed
+
+
+class StatusRefreshView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=600)
+
+    @discord.ui.button(label="🔄 重新整理倒數與狀態", style=discord.ButtonStyle.secondary)
+    async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await bot.is_bot_owner(interaction.user.id):
+            await interaction.response.send_message(
+                "⛔ 僅限 Bot 擁有者可重新整理狀態。", ephemeral=True
+            )
+            return
+        await interaction.response.edit_message(embed=build_status_embed(), view=self)
+
+
+@bot.tree.command(name="status", description="查看 Bot 連線狀態、記憶體、背景排程健康度與資料庫統計（限 Bot 擁有者）")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+async def cmd_status(interaction: discord.Interaction) -> None:
+    if not await bot.is_bot_owner(interaction.user.id):
+        await interaction.response.send_message(
+            "⛔ 此指令僅限 Bot 擁有者使用。", ephemeral=True
+        )
+        return
+    await interaction.response.send_message(embed=build_status_embed(), view=StatusRefreshView())
 
 
 SEASON_REPORT_TABS = {
