@@ -60,7 +60,8 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("acgn-stock-bot")
 
-ROUND_NOTIFY_CHANNEL_ID = int(os.getenv("ROUND_NOTIFY_CHANNEL_ID", "536477054158503939"))
+_raw_round_notify_ch = os.getenv("ROUND_NOTIFY_CHANNEL_ID", "").strip()
+ROUND_NOTIFY_CHANNEL_ID: int | None = int(_raw_round_notify_ch) if _raw_round_notify_ch.isdigit() else None
 SCHEDULE_CHECK_SECONDS = max(15, int(os.getenv("SCHEDULE_CHECK_SECONDS", "30")))
 ROUND_WATCH_MINUTES = max(5, int(os.getenv("ROUND_WATCH_MINUTES", "10")))
 CATALOG_REFRESH_MINUTES = max(5, int(os.getenv("CATALOG_REFRESH_MINUTES", "15")))
@@ -1299,6 +1300,9 @@ class ACGNStockBot(discord.Client):
         embed.title = f"🏛️ [每月自動更新] 歷史博物館 {latest['title']} — 🏆 總市值前 3"
         view = MuseumTop3View(latest, companies, active_tab="totalValue")
 
+        if not ROUND_NOTIFY_CHANNEL_ID:
+            log.info("未設定 ROUND_NOTIFY_CHANNEL_ID，略過發送歷史博物館自動更新公告")
+            return
         channel = self.get_channel(ROUND_NOTIFY_CHANNEL_ID) or await self.fetch_channel(ROUND_NOTIFY_CHANNEL_ID)
         if isinstance(channel, discord.abc.Messageable):
             await channel.send(
@@ -1395,6 +1399,9 @@ class ACGNStockBot(discord.Client):
             )
             embed.set_footer(text="請於新賽季公司上市後重新訂閱所需通知。")
 
+            if not ROUND_NOTIFY_CHANNEL_ID:
+                log.info("未設定 ROUND_NOTIFY_CHANNEL_ID，略過發送換賽季公告")
+                return
             channel = self.get_channel(ROUND_NOTIFY_CHANNEL_ID) or await self.fetch_channel(ROUND_NOTIFY_CHANNEL_ID)
             if isinstance(channel, discord.abc.Messageable):
                 await channel.send(embed=embed)

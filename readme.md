@@ -4,59 +4,63 @@
 
 ## 核心特色
 
-- **互動式公司儀表板（`/stock`）**：整合參考價、成交價、本益比、即時買賣單與前十大股東排行，支援按鈕切換分頁與下拉選單一鍵查看股東持股。
-- **帳號綁定與分紅試算**：透過 `/bind` 綁定 ACGN 帳號後，查詢 `/stock` 會自動帶入個人持股與 VIP 等級估算單股分紅，並可用 `/dividends` 一次統計所有持股公司的本季預估總分紅。
-- **DDP WebSocket 即時推播**：使用單一持久 WebSocket 長連線即時監聽股價變動、目標價觸發、新掛買賣單、實際成交紀錄與新創計畫，所有通知皆自動 `@mention` 訂閱者，同時遵守官方連線頻率限制。
-- **商業季報與歷史博物館**：`/season_report` 支援五大排行榜（營利、熱門、市值、資本額、大富翁）即時切換與前後翻頁；`/museum_top3` 可查詢歷史各賽季前三名。
-- **身分徽章與自動化維運**：自動標示系統（`⚙️ [系統]`）、金管會（`🏛️ [金管會]`）等特殊身分徽章；換賽季（Round）時自動清理舊賽季訂閱並發送公告，且內建 GitHub Actions 自動部署流程。
+* **互動式公司儀表板（`/stock`）**：整合參考價、成交價、本益比、即時買賣單與前十大股東排行，支援按鈕切換分頁與下拉選單一鍵查看股東持股。
+
+* **帳號綁定與分紅試算**：透過 `/bind` 綁定 ACGN 帳號後，查詢 `/stock` 會自動帶入個人持股與 VIP 等級估算單股分紅，並可用 `/dividends` 一次統計所有持股公司的本季預估總分紅。
+
+* **DDP WebSocket 即時推播**：使用單一持久 WebSocket 長連線即時監聽股價變動、目標價觸發、新掛買賣單、實際成交紀錄與新創計畫，所有通知皆自動 `@mention` 訂閱者，同時遵守官方連線頻率限制。
+
+* **商業季報與歷史博物館**：`/season_report` 支援五大排行榜（營利、熱門、市值、資本額、大富翁）即時切換與前後翻頁；`/museum_top3` 可查詢歷史各賽季前三名。
+
+* **身分徽章與自動化維運**：自動標示系統（`⚙️ [系統]`）、金管會（`🏛️ [金管會]`）等特殊身分徽章；換賽季（Round）時自動清理舊賽季訂閱並發送公告，且內建 GitHub Actions 自動部署流程。
 
 ## 指令一覽
 
 ### 市場、帳號與持股查詢
 
-| 指令 | 說明 |
-| :--- | :--- |
-| `/stock` | 整合查詢公司股價、本益比、即時買賣單與前十大股東（按鈕一鍵切換） |
-| `/bind` | 綁定你的 ACGN 帳號，查詢 `/stock` 時自動帶入持股數、VIP 等級與分紅估算 |
-| `/unbind` | 解除目前 Discord 帳號與 ACGN 帳號的綁定 |
-| `/me` | 快速查看自己已綁定 ACGN 帳號的財富、餘額、消費券與持股 |
-| `/dividends` | 一次統計所有持股公司的本季預估總分紅（含各公司個人 VIP 加權） |
-| `/holdings` | 從選單選取玩家，查詢上季度財富、帳號餘額、剩餘消費券與持股清單 |
-| `/foundations` | 查看目前所有進行中的新創計畫清單 |
+| 指令 | 說明 | 
+| ----- | ----- | 
+| `/stock` | 整合查詢公司股價、本益比、即時買賣單與前十大股東（按鈕一鍵切換） | 
+| `/bind` | 綁定你的 ACGN 帳號，查詢 `/stock` 時自動帶入持股數、VIP 等級與分紅估算 | 
+| `/unbind` | 解除目前 Discord 帳號與 ACGN 帳號的綁定 | 
+| `/me` | 快速查看自己已綁定 ACGN 帳號的財富、餘額、消費券與持股 | 
+| `/dividends` | 一次統計所有持股公司的本季預估總分紅（含各公司個人 VIP 加權） | 
+| `/holdings` | 從選單選取玩家，查詢上季度財富、帳號餘額、剩餘消費券與持股清單 | 
+| `/foundations` | 查看目前所有進行中的新創計畫清單 | 
 
 ### 商業季報與歷史博物館
 
-| 指令 | 說明 |
-| :--- | :--- |
-| `/season_report` | 查看最新一期商業季度報告（營利、熱門、市值、資本額、大富翁五榜切換與分頁） |
-| `/museum_top3` | 查看 ACGN 股市歷史博物館各賽季歷史前 3 名（總市值／股價／營利／資本額） |
+| 指令 | 說明 | 
+| ----- | ----- | 
+| `/season_report` | 查看最新一期商業季度報告（營利、熱門、市值、資本額、大富翁五榜切換與分頁） | 
+| `/museum_top3` | 查看 ACGN 股市歷史博物館各賽季歷史前 3 名（總市值／股價／營利／資本額） | 
 
 ### 即時推播與訂閱管理
 
-| 指令 | 說明 |
-| :--- | :--- |
-| `/sub_schedule` / `/unsub_schedule` | 訂閱或取消公司定時推播通知（支援 1～1440 分鐘週期） |
-| `/sub_price` / `/unsub_price` | 訂閱或取消公司股價更新即時通知 |
-| `/sub_target` / `/unsub_target` | 訂閱或取消指定價位達標通知（可選高於／低於、一次性或重複觸發） |
-| `/sub_orders` / `/unsub_orders` | 訂閱或取消公司新掛出的買單／賣單即時通知 |
-| `/sub_trades` / `/unsub_trades` | 訂閱或取消公司即時成交紀錄追蹤（可設最低成交金額門檻） |
-| `/sub_foundation` / `/unsub_foundation` | 訂閱或取消新創計畫發起通知 |
-| `/subscriptions` | 列出本頻道所有訂閱，並附互動選單可直接取消自己的訂閱 |
-| `/unsubscribe` | 開啟互動多選選單，一次勾選取消你在本頻道的各項訂閱 |
+| 指令 | 說明 | 
+| ----- | ----- | 
+| `/sub_schedule` / `/unsub_schedule` | 訂閱或取消公司定時推播通知（支援 1～1440 分鐘週期） | 
+| `/sub_price` / `/unsub_price` | 訂閱或取消公司股價更新即時通知 | 
+| `/sub_target` / `/unsub_target` | 訂閱或取消指定價位達標通知（可選高於／低於、一次性或重複觸發） | 
+| `/sub_orders` / `/unsub_orders` | 訂閱或取消公司新掛出的買單／賣單即時通知 | 
+| `/sub_trades` / `/unsub_trades` | 訂閱或取消公司即時成交紀錄追蹤（可設最低成交金額門檻） | 
+| `/sub_foundation` / `/unsub_foundation` | 訂閱或取消新創計畫發起通知 | 
+| `/subscriptions` | 列出本頻道所有訂閱，並附互動選單可直接取消自己的訂閱 | 
+| `/unsubscribe` | 開啟互動多選選單，一次勾選取消你在本頻道的各項訂閱 | 
 
 ### 玩家名冊與系統管理
 
-| 指令 | 說明 |
-| :--- | :--- |
-| `/user_add` | 從選單選取玩家並釘選置頂（可自訂別稱，亦支援直接貼上 User ID） |
-| `/user_remove` | 從下拉選單名冊移除玩家 |
-| `/sync_rank_users` | 從最新一季財富排行榜批次匯入玩家至下拉選單 |
-| `/set_intervals` | 查看或即時調整背景排程週期（免重啟，設定自動保存） |
-| `/status` | 查看 Bot 連線狀態、記憶體、背景排程健康度與資料庫統計 |
+| 指令 | 說明 | 
+| ----- | ----- | 
+| `/user_add` | 從選單選取玩家並釘選置頂（可自訂別稱，亦支援直接貼上 User ID） | 
+| `/user_remove` | 從下拉選單名冊移除玩家 | 
+| `/sync_rank_users` | 從最新一季財富排行榜批次匯入玩家至下拉選單 | 
+| `/set_intervals` | 查看或即時調整背景排程週期（免重啟，設定自動保存，限 Bot 擁有者） | 
+| `/status` | 查看 Bot 連線狀態、記憶體、背景排程健康度與資料庫統計（限 Bot 擁有者） | 
 
 ## 專案結構
 
-```text
+```
 .
 ├── bot.py                      # Discord Bot 主程式、斜線指令、互動視圖與背景排程
 ├── ddp_client.py               # Meteor DDP 客戶端、WebSocket 即時監聽與博物館資料抓取
@@ -65,55 +69,65 @@
 ├── TERMS.md                    # 服務條款
 ├── PRIVACY.md                  # 隱私權政策
 └── .github/workflows/deploy.yml # GitHub Actions 自動語法檢查與 SSH 部署工作流程
+
 ```
 
 ## 快速安裝與啟動
 
 ### 1. 環境需求
-- Python 3.10 以上
-- 一個已在 [Discord Developer Portal](https://discord.com/developers/applications) 建立的 Bot 並取得 Token
+
+* Python 3.10 以上
+
+* 一個已在 [Discord Developer Portal](https://discord.com/developers/applications) 建立的 Bot 並取得 Token
 
 ### 2. 安裝相依套件
 
-```bash
+```
 git clone https://github.com/lamlam77777/acgn-stock-bot.git
 cd acgn-stock-bot
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
+
 ```
 
 ### 3. 設定環境變數
 
 在專案根目錄建立 `.env` 檔案（請勿將 `.env` 上傳至公開儲存庫）：
 
-```env
+```
 # 必填：Discord Bot Token
 DISCORD_BOT_TOKEN=你的_DISCORD_BOT_TOKEN
 
 # 選填：SQLite 資料庫路徑（預設為 acgn_bot.db）
 DB_PATH=acgn_bot.db
 
-# 選填：換賽季與歷史博物館更新通知頻道 ID
+# 選填：換賽季清理公告與歷史博物館更新通知頻道 ID（留空則不發送公告）
 ROUND_NOTIFY_CHANNEL_ID=
 
-# 選填：背景排程週期設定
+# 選填：額外指定的 Bot 擁有者 Discord User ID（多位可用逗號分隔；留空會自動讀取 Discord App 擁有者）
+BOT_OWNER_ID=
+
+# 選填：背景排程週期預設值（透過 /set_intervals 調整後會以資料庫設定為主）
+SCHEDULE_CHECK_SECONDS=30
+ROUND_WATCH_MINUTES=10
 CATALOG_REFRESH_MINUTES=15
-RANK_SYNC_HOURS=12
-ROUND_WATCH_MINUTES=30
-SCHEDULE_CHECK_SECONDS=60
+RANK_SYNC_HOURS=6
+
 ```
 
 ### 4. 啟動 Bot
 
-```bash
+```
 python bot.py
+
 ```
 
 ## 相關文件
 
-- [服務條款（Terms of Service）](https://lamlam77777.github.io/acgn-stock-bot/terms)
-- [隱私權政策（Privacy Policy）](https://lamlam77777.github.io/acgn-stock-bot/privacy)
+* [服務條款（Terms of Service）](https://www.google.com/search?q=https://github.com/lamlam77777/acgn-stock-bot/blob/main/TERMS.md)
+
+* [隱私權政策（Privacy Policy）](https://www.google.com/search?q=https://github.com/lamlam77777/acgn-stock-bot/blob/main/PRIVACY.md)
 
 ## 免責聲明
 
