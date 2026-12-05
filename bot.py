@@ -63,7 +63,6 @@ log = logging.getLogger("acgn-stock-bot")
 _raw_round_notify_ch = os.getenv("ROUND_NOTIFY_CHANNEL_ID", "").strip()
 ROUND_NOTIFY_CHANNEL_ID: int | None = int(_raw_round_notify_ch) if _raw_round_notify_ch.isdigit() else None
 SCHEDULE_CHECK_SECONDS = max(15, int(os.getenv("SCHEDULE_CHECK_SECONDS", "30")))
-ROUND_WATCH_MINUTES = max(5, int(os.getenv("ROUND_WATCH_MINUTES", "10")))
 CATALOG_REFRESH_MINUTES = max(5, int(os.getenv("CATALOG_REFRESH_MINUTES", "15")))
 RANK_SYNC_HOURS = max(1, int(os.getenv("RANK_SYNC_HOURS", "6")))
 
@@ -1033,6 +1032,9 @@ class ACGNStockBot(discord.Client):
         self._owner_ids: set[int] | None = None
         self._last_manual_rank_sync_ts: float = 0.0
         self._rank_sync_lock: asyncio.Lock = asyncio.Lock()
+        self._round_scheduler_task: asyncio.Task | None = None
+        self._round_next_wake_ts: float | None = None
+        self._round_next_event_label: str = "啟動同步中"
         self.realtime = DDPRealtimeWatcher(
             on_company_changed=self._on_realtime_company_changed,
             on_order_added=self._on_realtime_order_added,
@@ -1076,6 +1078,9 @@ class ACGNStockBot(discord.Client):
         except Exception as exc:
             log.debug("寫入快取 %s 失敗: %s", key, exc)
 
+    def is_round_scheduler_running(self) -> bool:
+        return bool(self._round_scheduler_task and not self._round_scheduler_task.done())
+
     def get_current_intervals(self) -> dict[str, int]:
         def _read_int(key: str, default: int, lo: int, hi: int) -> int:
             raw = self.store.get_meta(key)
@@ -1088,7 +1093,6 @@ class ACGNStockBot(discord.Client):
 
         return {
             "schedule_check_sec": _read_int("interval_schedule_check_sec", SCHEDULE_CHECK_SECONDS, 15, 300),
-            "round_watch_min": _read_int("interval_round_watch_min", ROUND_WATCH_MINUTES, 5, 120),
             "catalog_refresh_min": _read_int("interval_catalog_refresh_min", CATALOG_REFRESH_MINUTES, 5, 120),
             "rank_sync_hours": _read_int("interval_rank_sync_hours", RANK_SYNC_HOURS, 1, 48),
         }
@@ -1096,14 +1100,11 @@ class ACGNStockBot(discord.Client):
     def apply_intervals(
         self,
         schedule_check_sec: int | None = None,
-        round_watch_min: int | None = None,
         catalog_refresh_min: int | None = None,
         rank_sync_hours: int | None = None,
     ) -> dict[str, int]:
         if schedule_check_sec is not None:
             self.store.set_meta("interval_schedule_check_sec", str(schedule_check_sec))
-        if round_watch_min is not None:
-            self.store.set_meta("interval_round_watch_min", str(round_watch_min))
         if catalog_refresh_min is not None:
             self.store.set_meta("interval_catalog_refresh_min", str(catalog_refresh_min))
         if rank_sync_hours is not None:
@@ -1111,7 +1112,6 @@ class ACGNStockBot(discord.Client):
 
         cfg = self.get_current_intervals()
         self.scheduled_push_loop.change_interval(seconds=cfg["schedule_check_sec"])
-        self.round_watch_loop.change_interval(minutes=cfg["round_watch_min"])
         self.refresh_company_catalog_loop.change_interval(minutes=cfg["catalog_refresh_min"])
         self.refresh_rank_users_loop.change_interval(hours=cfg["rank_sync_hours"])
         return cfg
@@ -1149,7 +1149,7 @@ class ACGNStockBot(discord.Client):
         self.realtime.start()
         self.refresh_company_catalog_loop.start()
         self.refresh_rank_users_loop.start()
-        self.round_watch_loop.start()
+        self._round_scheduler_task = asyncio.create_task(self._run_round_scheduler())
         self.scheduled_push_loop.start()
         asyncio.create_task(self._preload_museum_rounds())
         asyncio.create_task(self._preload_fsc_members())
@@ -1176,7 +1176,8 @@ class ACGNStockBot(discord.Client):
         await self.realtime.stop()
         self.refresh_company_catalog_loop.cancel()
         self.refresh_rank_users_loop.cancel()
-        self.round_watch_loop.cancel()
+        if self._round_scheduler_task and not self._round_scheduler_task.done():
+            self._round_scheduler_task.cancel()
         self.scheduled_push_loop.cancel()
         await self.api.close()
         await super().close()
@@ -1313,106 +1314,161 @@ class ACGNStockBot(discord.Client):
                 view=view,
             )
 
-    @tasks.loop(minutes=ROUND_WATCH_MINUTES)
-    async def round_watch_loop(self) -> None:
-        try:
-            # 1) 檢查是否已到「新賽季開始一個月後」的博物館自動更新時間
+    def _compute_next_round_wake(self, end_sec: int | None, now_ts: float | None = None) -> tuple[float, str]:
+        """依據伺服器記錄的賽季結束時間與博物館 30 天更新時間，計算下一次精準喚醒時間點。"""
+        now = time.time() if now_ts is None else now_ts
+        candidates: list[tuple[float, str]] = []
+
+        raw_due = self.store.get_meta("museum_refresh_due_ts")
+        if raw_due:
             try:
-                await self._check_and_run_museum_refresh()
-            except Exception as m_exc:
-                log.warning("博物館自動更新排程執行失敗: %s", m_exc)
-
-            # 2) 檢查當前賽季是否切換
-            round_doc = await self.api.get_current_round(use_cache=False)
-            if not round_doc or not round_doc.get("_id"):
-                return
-
-            new_round_id = str(round_doc["_id"])
-            saved_round_id = self.store.get_meta("current_round_id")
-            begin_sec = _ejson_unix_sec(round_doc.get("beginDate"))
-            end_sec = _ejson_unix_sec(round_doc.get("endDate"))
-
-            # 首次啟動僅記錄當前賽季 ID，若本賽季尚未滿 30 天則順便排定博物館自動更新
-            if not saved_round_id:
-                self.store.set_meta("current_round_id", new_round_id)
-                if begin_sec and (begin_sec + 30 * 86400) > time.time():
-                    due_ts = begin_sec + 30 * 86400
-                    self.store.set_meta("museum_refresh_due_ts", str(int(due_ts)))
-                    log.info("首次記錄賽季 ID：%s，並排定博物館自動更新於 %d", new_round_id, due_ts)
+                due_ts = float(raw_due)
+                if due_ts > now:
+                    candidates.append((due_ts + 10.0, "歷史博物館 30 天自動更新"))
                 else:
-                    log.info("首次記錄當前賽季 ID：%s", new_round_id)
-                return
+                    candidates.append((now + 15.0, "歷史博物館自動更新重試"))
+            except ValueError:
+                pass
 
-            if new_round_id == saved_round_id:
-                return
+        if end_sec:
+            rollover_ts = float(end_sec) + 15.0
+            if rollover_ts > now:
+                candidates.append((rollover_ts, "新賽季切換偵測"))
+            else:
+                # 已過官方結束時間但新賽季尚未建立，改為每 2 分鐘重試直到換季完成
+                candidates.append((now + 120.0, "等待官方新賽季建立"))
+        else:
+            candidates.append((now + 6 * 3600.0, "補查官方賽季時間"))
 
-            # 偵測到新賽季：清理非保留資料、更新賽季紀錄，並排定 30 天後自動更新博物館
-            stats = self.store.cleanup_for_new_round()
+        return min(candidates, key=lambda item: item[0])
+
+    async def _sync_round_state_once(self) -> tuple[int | None, int | None]:
+        """向官方伺服器查詢一次當前賽季，同步起訖時間、執行博物館更新與換季自動清理。"""
+        # 1) 檢查是否已到「新賽季開始一個月後」的博物館自動更新時間
+        try:
+            await self._check_and_run_museum_refresh()
+        except Exception as m_exc:
+            log.warning("博物館自動更新排程執行失敗: %s", m_exc)
+
+        # 2) 向官方查詢當前賽季紀錄（含 beginDate / endDate）
+        round_doc = await self.api.get_current_round(use_cache=False)
+        if not round_doc or not round_doc.get("_id"):
+            return None, None
+
+        new_round_id = str(round_doc["_id"])
+        saved_round_id = self.store.get_meta("current_round_id")
+        begin_sec = _ejson_unix_sec(round_doc.get("beginDate"))
+        end_sec = _ejson_unix_sec(round_doc.get("endDate"))
+
+        if begin_sec:
+            self.store.set_meta("round_begin_ts", str(begin_sec))
+        if end_sec:
+            self.store.set_meta("round_end_ts", str(end_sec))
+
+        # 首次啟動僅記錄當前賽季 ID，若本賽季尚未滿 30 天則順便排定博物館自動更新
+        if not saved_round_id:
             self.store.set_meta("current_round_id", new_round_id)
-            due_ts = int((begin_sec or time.time()) + 30 * 86400)
-            self.store.set_meta("museum_refresh_due_ts", str(due_ts))
-            self.company_catalog = []
-            self._save_json_meta("cache_company_catalog", [])
-            self.api._cache.clear()
-            await self.sync_realtime_watchers()
-            log.info(
-                "偵測到新賽季 (%s -> %s)，已完成自動清理並排定博物館於 %d 自動更新：%s",
-                saved_round_id,
-                new_round_id,
-                due_ts,
-                stats,
-            )
+            if begin_sec and (begin_sec + 30 * 86400) > time.time():
+                due_ts = begin_sec + 30 * 86400
+                self.store.set_meta("museum_refresh_due_ts", str(int(due_ts)))
+                log.info("首次記錄賽季 ID：%s（結束 %s），排定博物館自動更新於 %d", new_round_id, end_sec, due_ts)
+            else:
+                log.info("首次記錄當前賽季 ID：%s（結束 %s）", new_round_id, end_sec)
+            return begin_sec, end_sec
 
-            period_txt = (
-                f"<t:{begin_sec}:f> ～ <t:{end_sec}:f>"
-                if (begin_sec and end_sec)
-                else "已開始"
-            )
+        if new_round_id == saved_round_id:
+            return begin_sec, end_sec
 
-            embed = discord.Embed(
-                title="🔄 新賽季開始 — 已自動清理舊賽季資料",
-                description=(
-                    f"偵測到賽季切換：`{saved_round_id}` → **`{new_round_id}`**\n"
-                    f"賽季時間：{period_txt}\n"
-                    f"博物館自動更新排程：<t:{due_ts}:f>（<t:{due_ts}:R>）"
-                ),
-                color=discord.Color.green(),
-                timestamp=datetime.now(timezone.utc),
-            )
-            embed.add_field(
-                name="已自動清理項目",
-                value=(
-                    f"• 定時推播訂閱：`{stats['deleted_scheduled']}` 筆\n"
-                    f"• 股價變動通知：`{stats['deleted_price_alerts']}` 筆\n"
-                    f"• 指定價位通知：`{stats['deleted_target_alerts']}` 筆\n"
-                    f"• 新買賣單追蹤：`{stats.get('deleted_order_alerts', 0)}` 筆\n"
-                    f"• 即時成交追蹤：`{stats.get('deleted_trade_alerts', 0)}` 筆\n"
-                    f"• 一般玩家名冊：`{stats['deleted_users']}` 筆（並重置舊排行榜名次）"
-                ),
-                inline=False,
-            )
-            embed.add_field(
-                name="已完整保留項目",
-                value=(
-                    f"• 帳號綁定（`/bind`）：`{stats['kept_bindings']}` 筆\n"
-                    f"• 已釘選／具自訂別稱／已綁定玩家名冊：`{stats['kept_users']}` 筆"
-                ),
-                inline=False,
-            )
-            embed.set_footer(text="請於新賽季公司上市後重新訂閱所需通知。")
+        # 偵測到新賽季：清理非保留資料、更新賽季紀錄，並排定 30 天後自動更新博物館
+        stats = self.store.cleanup_for_new_round()
+        self.store.set_meta("current_round_id", new_round_id)
+        due_ts = int((begin_sec or time.time()) + 30 * 86400)
+        self.store.set_meta("museum_refresh_due_ts", str(due_ts))
+        self.company_catalog = []
+        self._save_json_meta("cache_company_catalog", [])
+        self.api._cache.clear()
+        await self.sync_realtime_watchers()
+        log.info(
+            "偵測到新賽季 (%s -> %s)，已完成自動清理並排定博物館於 %d 自動更新：%s",
+            saved_round_id,
+            new_round_id,
+            due_ts,
+            stats,
+        )
 
-            if not ROUND_NOTIFY_CHANNEL_ID:
-                log.info("未設定 ROUND_NOTIFY_CHANNEL_ID，略過發送換賽季公告")
-                return
-            channel = self.get_channel(ROUND_NOTIFY_CHANNEL_ID) or await self.fetch_channel(ROUND_NOTIFY_CHANNEL_ID)
-            if isinstance(channel, discord.abc.Messageable):
-                await channel.send(embed=embed)
-        except Exception as exc:
-            log.warning("賽季偵測或自動清理失敗: %s", exc)
+        period_txt = (
+            f"<t:{begin_sec}:f> ～ <t:{end_sec}:f>"
+            if (begin_sec and end_sec)
+            else "已開始"
+        )
 
-    @round_watch_loop.before_loop
-    async def before_round_watch(self) -> None:
+        embed = discord.Embed(
+            title="🔄 新賽季開始 — 已自動清理舊賽季資料",
+            description=(
+                f"偵測到賽季切換：`{saved_round_id}` → **`{new_round_id}`**\n"
+                f"賽季時間：{period_txt}\n"
+                f"博物館自動更新排程：<t:{due_ts}:f>（<t:{due_ts}:R>）"
+            ),
+            color=discord.Color.green(),
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.add_field(
+            name="已自動清理項目",
+            value=(
+                f"• 定時推播訂閱：`{stats['deleted_scheduled']}` 筆\n"
+                f"• 股價變動通知：`{stats['deleted_price_alerts']}` 筆\n"
+                f"• 指定價位通知：`{stats['deleted_target_alerts']}` 筆\n"
+                f"• 新買賣單追蹤：`{stats.get('deleted_order_alerts', 0)}` 筆\n"
+                f"• 即時成交追蹤：`{stats.get('deleted_trade_alerts', 0)}` 筆\n"
+                f"• 一般玩家名冊：`{stats['deleted_users']}` 筆（並重置舊排行榜名次）"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="已完整保留項目",
+            value=(
+                f"• 帳號綁定（`/bind`）：`{stats['kept_bindings']}` 筆\n"
+                f"• 已釘選／具自訂別稱／已綁定玩家名冊：`{stats['kept_users']}` 筆"
+            ),
+            inline=False,
+        )
+        embed.set_footer(text="請於新賽季公司上市後重新訂閱所需通知。")
+
+        if not ROUND_NOTIFY_CHANNEL_ID:
+            log.info("未設定 ROUND_NOTIFY_CHANNEL_ID，略過發送換賽季公告")
+            return begin_sec, end_sec
+        channel = self.get_channel(ROUND_NOTIFY_CHANNEL_ID) or await self.fetch_channel(ROUND_NOTIFY_CHANNEL_ID)
+        if isinstance(channel, discord.abc.Messageable):
+            await channel.send(embed=embed)
+        return begin_sec, end_sec
+
+    async def _run_round_scheduler(self) -> None:
+        """依官方伺服器記錄的賽季起訖時間自動排程喚醒，平時零額外輪詢。"""
         await self.wait_until_ready()
+        while not self.is_closed():
+            try:
+                _begin_sec, end_sec = await self._sync_round_state_once()
+                wake_ts, label = self._compute_next_round_wake(end_sec)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("賽季自動排程同步失敗，5 分鐘後重試: %s", exc)
+                wake_ts = time.time() + 300.0
+                label = "連線重試"
+
+            self._round_next_wake_ts = wake_ts
+            self._round_next_event_label = label
+            log.info("新賽季自動排程已就緒：下次喚醒=%d（%s）", int(wake_ts), label)
+
+            try:
+                while not self.is_closed():
+                    remaining = wake_ts - time.time()
+                    if remaining <= 0:
+                        break
+                    # 每小時分片休眠，避免超長 sleep 受系統時間調整影響並保持可即時取消
+                    await asyncio.sleep(min(remaining, 3600.0))
+            except asyncio.CancelledError:
+                raise
 
     # ---------- 背景任務 1：定時推播（同頻道合併卡片並 @所有到期訂閱者） ----------
     @tasks.loop(seconds=SCHEDULE_CHECK_SECONDS)
@@ -2855,20 +2911,18 @@ async def cmd_subscriptions(interaction: discord.Interaction) -> None:
 
 @bot.tree.command(
     name="set_intervals",
-    description="查看或即時調整全部四項定時背景排程週期（限 Bot 擁有者）",
+    description="查看或即時調整定時背景排程週期（限 Bot 擁有者）",
 )
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
     schedule_check_sec="定時推播檢查間隔（秒，15~300，預設 30）",
-    round_watch_min="新賽季切換與博物館排程偵測間隔（分鐘，5~120，預設 10）",
     catalog_refresh_min="公司下拉選單快取更新間隔（分鐘，5~120，預設 15）",
     rank_sync_hours="財富排行榜玩家名冊同步間隔（小時，1~48，預設 6）",
 )
 async def cmd_set_intervals(
     interaction: discord.Interaction,
     schedule_check_sec: app_commands.Range[int, 15, 300] | None = None,
-    round_watch_min: app_commands.Range[int, 5, 120] | None = None,
     catalog_refresh_min: app_commands.Range[int, 5, 120] | None = None,
     rank_sync_hours: app_commands.Range[int, 1, 48] | None = None,
 ) -> None:
@@ -2879,12 +2933,11 @@ async def cmd_set_intervals(
         return
     changed = any(
         v is not None
-        for v in (schedule_check_sec, round_watch_min, catalog_refresh_min, rank_sync_hours)
+        for v in (schedule_check_sec, catalog_refresh_min, rank_sync_hours)
     )
     if changed:
         cfg = bot.apply_intervals(
             schedule_check_sec=schedule_check_sec,
-            round_watch_min=round_watch_min,
             catalog_refresh_min=catalog_refresh_min,
             rank_sync_hours=rank_sync_hours,
         )
@@ -2895,10 +2948,15 @@ async def cmd_set_intervals(
         title = "⏱️ 目前排程與串流設定"
         color = discord.Color.blurple()
 
+    next_wake_txt = (
+        f"📅 依官方賽季自動排程（下次：<t:{int(bot._round_next_wake_ts)}:R>）"
+        if bot._round_next_wake_ts
+        else "📅 依官方賽季時間自動排程"
+    )
     embed = discord.Embed(title=title, color=color, timestamp=datetime.now(timezone.utc))
-    embed.add_field(name="股價／指定價／買賣單／新創", value="⚡ **DDP 長連線即時推播（0 次/分）**", inline=False)
+    embed.add_field(name="股價／指定價／買賣單／成交／新創", value="⚡ **DDP 長連線即時推播（0 次/分）**", inline=False)
+    embed.add_field(name="新賽季與博物館偵測", value=next_wake_txt, inline=False)
     embed.add_field(name="定時推播檢查", value=f"每 `{cfg['schedule_check_sec']}` 秒", inline=True)
-    embed.add_field(name="新賽季與博物館偵測", value=f"每 `{cfg['round_watch_min']}` 分鐘", inline=True)
     embed.add_field(name="公司選單快取更新", value=f"每 `{cfg['catalog_refresh_min']}` 分鐘", inline=True)
     embed.add_field(name="排行榜玩家同步", value=f"每 `{cfg['rank_sync_hours']}` 小時", inline=True)
     embed.set_footer(text="設定已保存至資料庫，重啟 Bot 仍會自動套用。")
@@ -2987,21 +3045,27 @@ async def cmd_status(interaction: discord.Interaction) -> None:
 
     rt_icon = "🟢" if bot.realtime.is_connected else "🟡"
     rt_state = "連線中" if bot.realtime.is_connected else "重連中"
+    rs_running = bot.is_round_scheduler_running()
+    rs_icon = "🟢" if rs_running else "🔴"
+    rs_detail = (
+        f"下次：<t:{int(bot._round_next_wake_ts)}:f>｜{bot._round_next_event_label}"
+        if bot._round_next_wake_ts
+        else bot._round_next_event_label
+    )
     tasks_text = "\n".join(
         [
             f"{rt_icon} DDP 常駐長連線即時推播（{rt_state}｜常駐訂閱 `{bot.realtime.active_sub_count}` 項｜0 次/分）",
+            f"{rs_icon} 新賽季與博物館自動排程（{rs_detail}）",
             loop_state(bot.scheduled_push_loop, f"定時推播排程（每 `{cfg['schedule_check_sec']}` 秒）"),
-            loop_state(bot.round_watch_loop, f"新賽季偵測（每 `{cfg['round_watch_min']}` 分鐘）"),
             loop_state(bot.refresh_company_catalog_loop, f"公司選單快取（每 `{cfg['catalog_refresh_min']}` 分鐘）"),
             loop_state(bot.refresh_rank_users_loop, f"排行榜玩家同步（每 `{cfg['rank_sync_hours']}` 小時）"),
         ]
     )
 
-    all_running = bot.realtime.is_connected and all(
+    all_running = bot.realtime.is_connected and rs_running and all(
         lp.is_running()
         for lp in (
             bot.scheduled_push_loop,
-            bot.round_watch_loop,
             bot.refresh_company_catalog_loop,
             bot.refresh_rank_users_loop,
         )
@@ -3025,8 +3089,13 @@ async def cmd_status(interaction: discord.Interaction) -> None:
     embed.add_field(
         name="快取與資料庫統計",
         value=(
-            f"• 當前賽季 ID：`{round_id}`\n"
-            f"• 預載公司選單：`{len(bot.company_catalog)}` 家｜金管會名單：`{len(bot.fsc_member_ids)}` 位｜DDP/HTTP 快取：`{len(bot.api._cache)}` 筆\n"
+            f"• 當前賽季 ID：`{round_id}`"
+            + (
+                f"（<t:{int(rb)}:d> ～ <t:{int(re_ts)}:f>，<t:{int(re_ts)}:R>結束）\n"
+                if (rb := bot.store.get_meta("round_begin_ts")) and (re_ts := bot.store.get_meta("round_end_ts"))
+                else "\n"
+            )
+            + f"• 預載公司選單：`{len(bot.company_catalog)}` 家｜金管會名單：`{len(bot.fsc_member_ids)}` 位｜DDP/HTTP 快取：`{len(bot.api._cache)}` 筆\n"
             f"• 帳號綁定：`{db_counts['user_bindings']}`｜玩家名冊：`{db_counts['saved_users']}`\n"
             f"• 訂閱數：定時 `{db_counts['scheduled_subs']}`｜股價 `{db_counts['price_alerts']}`｜"
             f"指定價 `{db_counts['target_price_alerts']}`｜買賣單 `{db_counts['order_alerts']}`｜成交 `{db_counts['trade_alerts']}`｜新創 `{db_counts['foundation_alerts']}`\n"
