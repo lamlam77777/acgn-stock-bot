@@ -129,6 +129,14 @@ python bot.py
 
 ```
 
+## 相關開源專案
+
+本機器人的資料查詢、即時串流協議與歷史排名資料參考並介接自以下開源社群專案：
+
+* [ACGN-stock/acgn-stock](https://github.com/ACGN-stock/acgn-stock) — ACGN 股票交易市場主程式（Meteor DDP 介面、營利分配與 VIP 加權規則來源）
+
+* [erase2004/acgn-stock-museum](https://github.com/erase2004/acgn-stock-museum) — ACGN 股票歷史博物館（各賽季設定與歷史排行資料來源）
+
 ## 相關文件
 
 * [服務條款（Terms of Service）](https://lamlam77777.github.io/acgn-stock-bot/terms)
