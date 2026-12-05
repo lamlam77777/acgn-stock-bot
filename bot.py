@@ -3849,8 +3849,7 @@ def build_museum_top3_embeds(
         cname = c.get("companyName") or cid
         url = f"{MUSEUM_BASE_URL}/{rkey}/company/detail/{cid}"
         total_val = c.get("totalValue")
-        last_price = c.get("lastPrice")
-        list_price = c.get("listPrice")
+        price = c.get("lastPrice") if c.get("lastPrice") is not None else c.get("listPrice")
         profit = c.get("profit")
         capital = c.get("capital")
         release = c.get("totalRelease")
@@ -3860,8 +3859,7 @@ def build_museum_top3_embeds(
             url=url,
             description=(
                 f"• 總市值：**`${fmt_num(total_val)}`**｜資本額：`${fmt_num(capital)}`\n"
-                f"• 最後價：`${fmt_num(last_price)}`｜參考價：`${fmt_num(list_price)}`\n"
-                f"• 當季營利：`${fmt_num(profit)}`｜釋股數：`{fmt_num(release)}`"
+                f"• 股價：`${fmt_num(price)}`｜營利：`${fmt_num(profit)}`｜釋股：`{fmt_num(release)}`"
             ),
             color=medal_colors[idx],
         )
