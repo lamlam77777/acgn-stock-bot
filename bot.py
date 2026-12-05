@@ -1337,8 +1337,12 @@ class ACGNStockBot(discord.Client):
         companies = await self.api.get_museum_round_companies(latest["round"], use_cache=False)
         log.info("已自動更新歷史博物館清單（共 %d 期），最新一期：%s", len(rounds), latest["round"])
 
-        embed = build_museum_top3_embed(latest, companies, sort_key="totalValue")
-        embed.title = f"🏛️ [每月自動更新] 歷史博物館 {latest['title']} — 🏆 總市值前 3"
+        embeds = build_museum_top3_embeds(
+            latest,
+            companies,
+            sort_key="totalValue",
+            title_prefix="[每月自動更新] ",
+        )
         view = MuseumTop3View(latest, companies, active_tab="totalValue")
 
         if not ROUND_NOTIFY_CHANNEL_ID:
@@ -1348,7 +1352,7 @@ class ACGNStockBot(discord.Client):
         if isinstance(channel, discord.abc.Messageable):
             await channel.send(
                 content="📢 新賽季已開始滿一個月，已自動更新歷史博物館賽季清單與最新一期歷史前 3 名：",
-                embed=embed,
+                embeds=embeds,
                 view=view,
             )
 
@@ -3787,11 +3791,27 @@ MUSEUM_TOP3_TABS = {
 }
 
 
-def build_museum_top3_embed(
+def _extract_museum_picture_url(company: dict) -> str | None:
+    """從博物館公司資料擷取有效角色縮圖網址（優先 pictureSmall，其次 pictureBig）。"""
+    for key in ("pictureSmall", "pictureBig"):
+        raw = str(company.get(key) or "").strip()
+        if not raw:
+            continue
+        if raw.startswith("//"):
+            return f"https:{raw}"
+        if raw.startswith("/"):
+            return f"{MUSEUM_BASE_URL}{raw}"
+        if raw.startswith(("http://", "https://")):
+            return raw
+    return None
+
+
+def build_museum_top3_embeds(
     round_info: dict,
     companies: list[dict],
     sort_key: str = "totalValue",
-) -> discord.Embed:
+    title_prefix: str = "",
+) -> list[discord.Embed]:
     rkey = round_info["round"]
     rtitle = round_info["title"]
     tab_title, tab_color = MUSEUM_TOP3_TABS.get(sort_key, MUSEUM_TOP3_TABS["totalValue"])
@@ -3804,41 +3824,56 @@ def build_museum_top3_embed(
         reverse=True,
     )[:3]
 
-    medals = ["🥇 第 1 名", "🥈 第 2 名", "🥉 第 3 名"]
-    embed = discord.Embed(
-        title=f"🏛️ 歷史博物館 {rtitle} — {tab_title}",
+    header = discord.Embed(
+        title=f"🏛️ {title_prefix}歷史博物館 {rtitle} — {tab_title}",
         url=f"{MUSEUM_BASE_URL}/{rkey}/",
+        description=f"資料來源：museum.acgn-stock.com（`{rkey}`）｜共 `{len(valid)}` 家未查封公司",
         color=tab_color,
-        timestamp=datetime.now(timezone.utc),
     )
 
     if not ranked:
-        embed.description = "本賽季查無可顯示的公司資料。"
-    else:
-        for idx, c in enumerate(ranked):
-            cid = c.get("_id", "")
-            cname = c.get("companyName") or cid
-            url = f"{MUSEUM_BASE_URL}/{rkey}/company/detail/{cid}"
-            total_val = c.get("totalValue")
-            last_price = c.get("lastPrice")
-            list_price = c.get("listPrice")
-            profit = c.get("profit")
-            capital = c.get("capital")
-            release = c.get("totalRelease")
+        header.description = "本賽季查無可顯示的公司資料。"
+        header.timestamp = datetime.now(timezone.utc)
+        return [header]
 
-            embed.add_field(
-                name=f"{medals[idx]}：{cname}",
-                value=(
-                    f"• 總市值：**`${fmt_num(total_val)}`**｜資本額：`${fmt_num(capital)}`\n"
-                    f"• 最後價：`${fmt_num(last_price)}`｜參考價：`${fmt_num(list_price)}`\n"
-                    f"• 當季營利：`${fmt_num(profit)}`｜釋股數：`{fmt_num(release)}`\n"
-                    f"• [前往博物館詳情頁]({url})"
-                ),
-                inline=False,
-            )
+    medals = ["🥇 第 1 名", "🥈 第 2 名", "🥉 第 3 名"]
+    medal_colors = [
+        discord.Color.from_rgb(241, 196, 15),   # 金
+        discord.Color.from_rgb(189, 195, 199),  # 銀
+        discord.Color.from_rgb(205, 127, 50),   # 銅
+    ]
 
-    embed.set_footer(text=f"資料來源：museum.acgn-stock.com ({rkey})｜共 {len(valid)} 家公司")
-    return embed
+    embeds: list[discord.Embed] = [header]
+    for idx, c in enumerate(ranked):
+        cid = c.get("_id", "")
+        cname = c.get("companyName") or cid
+        url = f"{MUSEUM_BASE_URL}/{rkey}/company/detail/{cid}"
+        total_val = c.get("totalValue")
+        last_price = c.get("lastPrice")
+        list_price = c.get("listPrice")
+        profit = c.get("profit")
+        capital = c.get("capital")
+        release = c.get("totalRelease")
+
+        card = discord.Embed(
+            title=f"{medals[idx]}：{cname}",
+            url=url,
+            description=(
+                f"• 總市值：**`${fmt_num(total_val)}`**｜資本額：`${fmt_num(capital)}`\n"
+                f"• 最後價：`${fmt_num(last_price)}`｜參考價：`${fmt_num(list_price)}`\n"
+                f"• 當季營利：`${fmt_num(profit)}`｜釋股數：`{fmt_num(release)}`"
+            ),
+            color=medal_colors[idx],
+        )
+        pic_url = _extract_museum_picture_url(c)
+        if pic_url:
+            card.set_thumbnail(url=pic_url)
+        if idx == len(ranked) - 1:
+            card.timestamp = datetime.now(timezone.utc)
+            card.set_footer(text="點擊公司名稱可開啟博物館詳情頁｜點擊下方按鈕即時切換四榜")
+        embeds.append(card)
+
+    return embeds
 
 
 class MuseumTop3View(discord.ui.View):
@@ -3872,9 +3907,9 @@ class MuseumTop3View(discord.ui.View):
 
     def _make_callback(self, target_tab: str):
         async def _callback(interaction: discord.Interaction) -> None:
-            embed = build_museum_top3_embed(self.round_info, self.companies, sort_key=target_tab)
+            embeds = build_museum_top3_embeds(self.round_info, self.companies, sort_key=target_tab)
             view = MuseumTop3View(self.round_info, self.companies, active_tab=target_tab)
-            await interaction.response.edit_message(embed=embed, view=view)
+            await interaction.response.edit_message(embeds=embeds, view=view)
 
         return _callback
 
@@ -3916,9 +3951,9 @@ async def cmd_museum_top3(
         await interaction.followup.send(f"查詢歷史博物館失敗：{exc}")
         return
 
-    embed = build_museum_top3_embed(round_info, companies, sort_key="totalValue")
+    embeds = build_museum_top3_embeds(round_info, companies, sort_key="totalValue")
     view = MuseumTop3View(round_info, companies, active_tab="totalValue")
-    await interaction.followup.send(embed=embed, view=view)
+    await interaction.followup.send(embeds=embeds, view=view)
 
 
 @bot.tree.error
