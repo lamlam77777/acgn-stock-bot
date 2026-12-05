@@ -1750,10 +1750,17 @@ class ACGNStockBot(discord.Client):
             # 優先從本地 SQLite 名冊 0ms 取得玩家名稱，查不到才以 1.2 秒超時向遠端補查
             raw_uname: str | None = None
             if uid and not is_special_account_id(uid):
-                local_user = self.store.get_user(uid)
-                if local_user and local_user.name:
-                    raw_uname = local_user.name
-                else:
+                try:
+                    with self.store._connect() as conn:
+                        row = conn.execute(
+                            "SELECT name FROM saved_users WHERE user_id = ?",
+                            (uid,),
+                        ).fetchone()
+                    if row and row["name"]:
+                        raw_uname = str(row["name"])
+                except Exception:
+                    raw_uname = None
+                if not raw_uname:
                     try:
                         uinfo = await asyncio.wait_for(self.api.get_user_info_http(uid), timeout=1.2)
                         raw_uname = (uinfo or {}).get("name")
