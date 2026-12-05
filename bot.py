@@ -2,33 +2,35 @@
 ACGN Stock Discord Bot 主程式。
 
 提供 ACGN 股票交易市場（acgn-stock.com）與歷史博物館（museum.acgn-stock.com）的即時查詢、
-VIP 加權分紅試算、商業季度排行、系統／金管會帳號徽章標示，以及單一 Meteor DDP WebSocket 長連線即時推播。
+VIP 加權分紅試算、商業季度排行、系統／金管會帳號徽章標示、單一 Meteor DDP WebSocket 長連線即時推播，
+以及依據官方賽季起訖時間與新創 12 小時規則運作的零輪詢自動排程（支援公會安裝＋使用者安裝分流）。
 
 支援指令：
-[市場、帳號與持股查詢]
-- /stock <company> [vip_level]     : 整合查詢面板（總覽與本益比、即時買賣單、前十大股東與一鍵查持股）
-- /bind <user> / /unbind           : 綁定或解除自己的 ACGN 帳號
-- /me                              : 快速查看自己已綁定帳號的財富、餘額、消費券與持股
-- /dividends [user]                : 一次統計所有持股公司的本季預估總分紅（含個人 VIP 加權）
-- /holdings [user]                 : 查詢指定玩家（或自己）的財富、稅務、餘額、消費券與持股清單
-- /foundations                     : 查看目前所有進行中的新創計畫清單
+[市場、帳號與持股查詢（支援公會／使用者安裝）]
+- /stock <company> [vip_level]        : 整合查詢面板（總覽與本益比、即時買賣單、前十大股東與一鍵查持股）
+- /bind <user> / /unbind              : 綁定或解除自己的 ACGN 帳號
+- /me                                 : 快速查看自己已綁定帳號的財富、餘額、消費券與持股
+- /dividends [user]                   : 一次統計所有持股公司的本季預估總分紅（含個人 VIP 加權）
+- /holdings [user]                    : 查詢指定玩家（或自己）的財富、稅務、餘額、消費券與持股清單
+- /foundations                        : 查看目前所有進行中的新創計畫清單與 12 小時截止倒數
 
-[商業季報與歷史博物館]
-- /season_report                   : 最新商業季度五大排行榜（營利／熱門／市值／資本額／大富翁）與分頁瀏覽
-- /museum_top3                     : 查詢歷史博物館各賽季前三名（總市值／股價／營利／資本額）
+[商業季報與歷史博物館（支援公會／使用者安裝）]
+- /season_report                      : 最新商業季度五大排行榜（營利／熱門／市值／資本額／大富翁）與分頁瀏覽
+- /museum_top3                        : 查詢歷史博物館各賽季前三名（總市值／股價／營利／資本額）
 
-[即時推播與訂閱管理（皆自動 @訂閱者）]
-- /sub_schedule / /unsub_schedule  : 公司定時推播通知（1～1440 分鐘）
-- /sub_price / /unsub_price        : 公司股價更新即時通知
-- /sub_target / /unsub_target      : 指定價位達標通知（支援高於／低於、單次／重複）
-- /sub_orders / /unsub_orders      : 新掛出買單／賣單即時追蹤
-- /sub_trades / /unsub_trades      : 實際成交紀錄即時追蹤（支援最低成交額門檻）
-- /sub_foundation / /unsub_foundation : 新創計畫發起通知
-- /subscriptions / /unsubscribe    : 查看本頻道所有訂閱並透過互動多選選單一鍵取消
+[即時推播與訂閱管理（僅限公會安裝，皆自動 @訂閱者）]
+- /sub_schedule / /unsub_schedule     : 公司定時推播通知（1～1440 分鐘）
+- /sub_price / /unsub_price           : 公司股價更新即時通知
+- /sub_target / /unsub_target         : 指定價位達標通知（支援高於／低於、單次／重複）
+- /sub_orders / /unsub_orders         : 新掛出買單／賣單即時追蹤
+- /sub_trades / /unsub_trades         : 實際成交紀錄即時追蹤（支援最低成交額門檻）
+- /sub_foundation / /unsub_foundation : 新創發起與 12 小時到期結算結果通知（成功上市自動補查新股快取）
+- /subscriptions / /unsubscribe       : 查看本頻道所有訂閱並透過互動多選選單一鍵取消
 
 [玩家名冊與系統維運]
-- /user_add / /user_remove / /sync_rank_users : 管理玩家下拉選單名冊與批次匯入大富翁排行
-- /set_intervals / /status         : 動態調整背景排程週期與檢視 Bot 連線、記憶體、資料庫健康狀態
+- /user_add / /user_remove            : 管理玩家下拉選單名冊與自訂別稱
+- /sync_rank_users                    : 批次匯入最新大富翁排行至選單（全域 10 分鐘冷卻，Bot 擁有者豁免）
+- /set_intervals / /status            : 調整三項背景排程週期與檢視運行狀態、賽季實時倒數（限 Bot 擁有者）
 """
 
 from __future__ import annotations
@@ -65,6 +67,7 @@ ROUND_NOTIFY_CHANNEL_ID: int | None = int(_raw_round_notify_ch) if _raw_round_no
 SCHEDULE_CHECK_SECONDS = max(15, int(os.getenv("SCHEDULE_CHECK_SECONDS", "30")))
 CATALOG_REFRESH_MINUTES = max(5, int(os.getenv("CATALOG_REFRESH_MINUTES", "15")))
 RANK_SYNC_HOURS = max(1, int(os.getenv("RANK_SYNC_HOURS", "6")))
+FOUNDATION_EXPIRE_SECONDS = 43200  # 官方 config.js foundExpireTime = 43,200,000 ms（12 小時）
 
 PRICE_FIELD_LABEL = {
     "lastPrice": "最後價格",
@@ -1035,6 +1038,7 @@ class ACGNStockBot(discord.Client):
         self._round_scheduler_task: asyncio.Task | None = None
         self._round_next_wake_ts: float | None = None
         self._round_next_event_label: str = "啟動同步中"
+        self._foundation_end_tasks: dict[str, asyncio.Task] = {}
         self.realtime = DDPRealtimeWatcher(
             on_company_changed=self._on_realtime_company_changed,
             on_order_added=self._on_realtime_order_added,
@@ -1133,7 +1137,7 @@ class ACGNStockBot(discord.Client):
             if o.watch_type in ("both", "sell"):
                 order_watches[o.company_id].add("sell")
 
-        watch_foundations = len(self.store.list_all_foundation_alerts()) > 0
+        watch_foundations = True  # 常駐監聽新創計畫以自動排定 12 小時結算與新股快取補查（單一長連線，0 次/分）
         trade_company_ids = {t.company_id for t in self.store.list_all_trade_alerts()}
         await self.realtime.sync_subscriptions(
             company_ids=company_ids,
@@ -1153,6 +1157,7 @@ class ACGNStockBot(discord.Client):
         self.scheduled_push_loop.start()
         asyncio.create_task(self._preload_museum_rounds())
         asyncio.create_task(self._preload_fsc_members())
+        asyncio.create_task(self._bootstrap_foundation_schedules())
         log.info("Slash commands synced, realtime DDP watcher & background tasks started. intervals=%s", cfg)
 
     async def _preload_fsc_members(self, force: bool = False) -> set[str]:
@@ -1178,47 +1183,78 @@ class ACGNStockBot(discord.Client):
         self.refresh_rank_users_loop.cancel()
         if self._round_scheduler_task and not self._round_scheduler_task.done():
             self._round_scheduler_task.cancel()
+        for t in list(self._foundation_end_tasks.values()):
+            if not t.done():
+                t.cancel()
+        self._foundation_end_tasks.clear()
         self.scheduled_push_loop.cancel()
         await self.api.close()
         await super().close()
 
     # ---------- 背景任務 0A：定期更新公司選單快取（提前結束分頁＋寫入 SQLite 秒開） ----------
+    async def _refresh_company_catalog_once(self) -> int:
+        """重新抓取上市公司清單並更新記憶體與 SQLite 選單快取。"""
+        merged: dict[str, dict] = {}
+        for offset in (0, 12, 24, 36, 48):
+            batch = await self.api.search_companies(
+                keyword="",
+                match_type="fuzzy",
+                sort_by="totalValue",
+                offset=offset,
+                use_cache=False,
+            )
+            for c in batch:
+                cid = c.get("_id")
+                if cid:
+                    merged[cid] = {
+                        "_id": cid,
+                        "companyName": c.get("companyName") or cid,
+                        "lastPrice": c.get("lastPrice"),
+                        "listPrice": c.get("listPrice"),
+                        "totalValue": c.get("totalValue") or 0,
+                        "tags": (c.get("tags") or [])[:10],
+                    }
+            # 不足一頁（12 家）表示已抓完所有上市公司，直接結束省去多餘 DDP 呼叫
+            if len(batch) < 12:
+                break
+            await asyncio.sleep(1.5)
+
+        if merged:
+            self.company_catalog = sorted(
+                merged.values(),
+                key=lambda c: c.get("totalValue") or 0,
+                reverse=True,
+            )
+            self._save_json_meta("cache_company_catalog", self.company_catalog)
+            log.info("公司選單快取已更新並持久化，共 %d 家公司。", len(self.company_catalog))
+        return len(self.company_catalog)
+
+    def _upsert_company_in_catalog(self, company: dict) -> None:
+        """將單一新上市公司立即寫入記憶體與 SQLite 選單快取，讓 /stock 下拉選單秒現。"""
+        cid = str(company.get("_id") or "").strip()
+        if not cid:
+            return
+        entry = {
+            "_id": cid,
+            "companyName": company.get("companyName") or cid,
+            "lastPrice": company.get("lastPrice"),
+            "listPrice": company.get("listPrice"),
+            "totalValue": company.get("totalValue") or 0,
+            "tags": (company.get("tags") or [])[:10],
+        }
+        updated = [c for c in self.company_catalog if str(c.get("_id") or "") != cid]
+        updated.append(entry)
+        self.company_catalog = sorted(
+            updated,
+            key=lambda c: c.get("totalValue") or 0,
+            reverse=True,
+        )
+        self._save_json_meta("cache_company_catalog", self.company_catalog)
+
     @tasks.loop(minutes=15)
     async def refresh_company_catalog_loop(self) -> None:
         try:
-            merged: dict[str, dict] = {}
-            for offset in (0, 12, 24, 36, 48):
-                batch = await self.api.search_companies(
-                    keyword="",
-                    match_type="fuzzy",
-                    sort_by="totalValue",
-                    offset=offset,
-                    use_cache=False,
-                )
-                for c in batch:
-                    cid = c.get("_id")
-                    if cid:
-                        merged[cid] = {
-                            "_id": cid,
-                            "companyName": c.get("companyName") or cid,
-                            "lastPrice": c.get("lastPrice"),
-                            "listPrice": c.get("listPrice"),
-                            "totalValue": c.get("totalValue") or 0,
-                            "tags": (c.get("tags") or [])[:10],
-                        }
-                # 不足一頁（12 家）表示已抓完所有上市公司，直接結束省去多餘 DDP 呼叫
-                if len(batch) < 12:
-                    break
-                await asyncio.sleep(1.5)
-
-            if merged:
-                self.company_catalog = sorted(
-                    merged.values(),
-                    key=lambda c: c.get("totalValue") or 0,
-                    reverse=True,
-                )
-                self._save_json_meta("cache_company_catalog", self.company_catalog)
-                log.info("公司選單快取已更新並持久化，共 %d 家公司。", len(self.company_catalog))
+            await self._refresh_company_catalog_once()
         except Exception as exc:
             log.warning("更新公司選單快取失敗: %s", exc)
 
@@ -1271,7 +1307,7 @@ class ACGNStockBot(discord.Client):
     async def before_refresh_rank_users(self) -> None:
         await self.wait_until_ready()
 
-    # ---------- 背景任務 0C：賽季切換偵測、自動清理與一個月後博物館自動更新 ----------
+    # ---------- 背景任務 0C：依官方賽季起訖時間自動排程換季清理與 30 天後博物館更新 ----------
     async def _check_and_run_museum_refresh(self) -> None:
         raw_due = self.store.get_meta("museum_refresh_due_ts")
         if not raw_due:
@@ -1751,11 +1787,220 @@ class ACGNStockBot(discord.Client):
         except Exception as exc:
             log.warning("處理即時新買賣單事件失敗 (%s): %s", cid, exc)
 
-    # ---------- 即時長連線回呼 3：新創計畫推播 ----------
+    # ---------- 即時長連線回呼 3：新創計畫推播與到期結果排程 ----------
+    def _load_tracked_foundations(self) -> dict[str, dict]:
+        raw = self.store.get_meta("tracked_foundations")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_tracked_foundations(self, tracked: dict[str, dict]) -> None:
+        try:
+            self.store.set_meta("tracked_foundations", json.dumps(tracked, ensure_ascii=False))
+        except Exception as exc:
+            log.debug("儲存 tracked_foundations 失敗: %s", exc)
+
+    def schedule_foundation_end_check(self, foundation: dict) -> int | None:
+        """依據新創發起時間（createdAt + 12 小時）排定到期結果檢查任務。"""
+        fid = str(foundation.get("_id") or "").strip()
+        if not fid:
+            return None
+        created_sec = _ejson_unix_sec(foundation.get("createdAt"))
+        if not created_sec:
+            raw_end = foundation.get("end_ts")
+            end_ts = int(raw_end) if raw_end else None
+        else:
+            end_ts = int(created_sec) + FOUNDATION_EXPIRE_SECONDS
+        if not end_ts:
+            return None
+
+        tracked = self._load_tracked_foundations()
+        tracked[fid] = {
+            "_id": fid,
+            "companyName": foundation.get("companyName") or fid,
+            "founder": str(foundation.get("founder") or ""),
+            "picture": foundation.get("pictureBig") or foundation.get("pictureSmall") or "",
+            "created_ts": int(created_sec) if created_sec else (end_ts - FOUNDATION_EXPIRE_SECONDS),
+            "end_ts": end_ts,
+        }
+        self._save_tracked_foundations(tracked)
+
+        existing = self._foundation_end_tasks.get(fid)
+        if existing and not existing.done():
+            return end_ts
+
+        self._foundation_end_tasks[fid] = asyncio.create_task(
+            self._wait_and_check_foundation_result(fid, tracked[fid])
+        )
+        return end_ts
+
+    async def _bootstrap_foundation_schedules(self) -> None:
+        """啟動時恢復未結算的新創到期排程，並掃描盤面現有進行中的新創計畫。"""
+        await self.wait_until_ready()
+        try:
+            now = time.time()
+            # 1) 恢復 SQLite 裡先前已追蹤但尚未結算的新創（超過 24 小時的過期舊紀錄直接清掉）
+            tracked = self._load_tracked_foundations()
+            pruned = False
+            for fid, info in list(tracked.items()):
+                end_ts = int(info.get("end_ts") or 0)
+                if not end_ts or (now - end_ts) > 86400:
+                    tracked.pop(fid, None)
+                    pruned = True
+                else:
+                    self.schedule_foundation_end_check(info)
+            if pruned:
+                self._save_tracked_foundations(tracked)
+
+            # 2) 主動抓取一次盤面目前進行中的新創並排入到期檢查
+            items = await self.api.get_foundation_list(keyword="", offset=0, use_cache=False)
+            for f in items:
+                self.schedule_foundation_end_check(f)
+            if items:
+                log.info("已為盤面 %d 筆進行中新創計畫排定到期結果檢查。", len(items))
+        except Exception as exc:
+            log.warning("初始化新創到期排程失敗: %s", exc)
+
+    async def _wait_and_check_foundation_result(self, fid: str, info: dict) -> None:
+        """休眠至新創結束時間（+20 秒緩衝），檢查是否成功上市並通知訂閱者與補查公司快取。"""
+        try:
+            end_ts = int(info.get("end_ts") or 0)
+            target_ts = float(end_ts) + 20.0
+            while not self.is_closed():
+                rem = target_ts - time.time()
+                if rem <= 0:
+                    break
+                await asyncio.sleep(min(rem, 1800.0))
+            if self.is_closed():
+                return
+
+            cname = str(info.get("companyName") or fid)
+            founder_uid = str(info.get("founder") or "")
+            picture = str(info.get("picture") or "")
+
+            # 最多檢查 4 次（間隔 90 秒），避免官方結算排程略有延遲時誤判
+            company: dict | None = None
+            still_in_foundation = False
+            for attempt in range(4):
+                try:
+                    company = await self.api.get_company_detail(fid, use_cache=False)
+                except Exception as exc:
+                    log.debug("檢查新創 %s 上市狀態失敗 (第 %d 次): %s", fid, attempt + 1, exc)
+                    company = None
+
+                if company and str(company.get("_id") or "") == fid:
+                    break
+
+                # 尚未出現在 companies，確認是否仍滯留在 foundations 等待官方結算
+                try:
+                    active_foundations = await self.api.get_foundation_list(keyword="", offset=0, use_cache=False)
+                    still_in_foundation = any(str(f.get("_id") or "") == fid for f in active_foundations)
+                except Exception:
+                    still_in_foundation = False
+
+                if not still_in_foundation:
+                    break
+                if attempt < 3:
+                    await asyncio.sleep(90.0)
+
+            succeeded = bool(company and str(company.get("_id") or "") == fid)
+
+            # 若新創成功上市：立即寫入新股並觸發一次完整公司選單快取補查
+            if succeeded and company:
+                self._upsert_company_in_catalog(company)
+                try:
+                    await self._refresh_company_catalog_once()
+                except Exception as c_exc:
+                    log.warning("新創成功後補查公司選單快取失敗: %s", c_exc)
+                log.info("新創計畫 %s (%s) 已成功上市，完成公司選單快取補查。", cname, fid)
+            elif still_in_foundation:
+                # 多次重試後仍在盤面，不誤發失敗通知
+                log.info("新創計畫 %s (%s) 到期後仍在盤面等待官方結算，本次略過判定。", cname, fid)
+                return
+            else:
+                log.info("新創計畫 %s (%s) 未成立（募資不足或已撤回）。", cname, fid)
+
+            # 通知所有訂閱新創的頻道與用戶（@mention）
+            subs = self.store.list_all_foundation_alerts()
+            if subs:
+                founder_name = "未知"
+                if founder_uid:
+                    try:
+                        uinfo = await self.api.get_user_info_http(founder_uid)
+                        founder_name = (uinfo or {}).get("name") or founder_uid[:8]
+                    except Exception:
+                        founder_name = founder_uid[:8]
+
+                if succeeded and company:
+                    cname_final = company.get("companyName") or cname
+                    init_price = company.get("lastPrice") or company.get("listPrice")
+                    total_release = company.get("totalRelease")
+                    capital = company.get("capital")
+                    embed = discord.Embed(
+                        title=f"🎉 [新創成功上市] {cname_final}",
+                        url=f"{BASE_URL}/company/detail/{fid}",
+                        description="新創計畫已成功通過募資並正式上市！系統已同步更新 `/stock` 下拉選單快取。",
+                        color=discord.Color.green(),
+                        timestamp=datetime.now(timezone.utc),
+                    )
+                    if company.get("pictureBig") or company.get("pictureSmall") or picture:
+                        embed.set_thumbnail(url=company.get("pictureBig") or company.get("pictureSmall") or picture)
+                    embed.add_field(name="創立人", value=founder_name, inline=True)
+                    embed.add_field(name="初始股價", value=f"`${fmt_num(init_price)}`", inline=True)
+                    embed.add_field(name="初始釋股", value=f"`{fmt_num(total_release)}` 股", inline=True)
+                    embed.add_field(name="公司資本額", value=f"`${fmt_num(capital)}`", inline=True)
+                    embed.set_footer(text=f"Company ID: {fid}｜現在可直接用 /stock 查詢")
+                else:
+                    embed = discord.Embed(
+                        title=f"❌ [新創失敗] {cname}",
+                        description="此新創計畫已達 12 小時截止時間，因投資人數未達門檻或已撤回而未能成立。",
+                        color=discord.Color.red(),
+                        timestamp=datetime.now(timezone.utc),
+                    )
+                    if picture:
+                        embed.set_thumbnail(url=picture)
+                    embed.add_field(name="創立人", value=founder_name, inline=True)
+                    embed.add_field(name="原定截止時間", value=f"<t:{end_ts}:f>", inline=True)
+                    embed.set_footer(text=f"Foundation ID: {fid}")
+
+                by_channel: dict[int, list] = defaultdict(list)
+                for s in subs:
+                    by_channel[s.channel_id].append(s)
+
+                for ch_id, ch_subs in by_channel.items():
+                    try:
+                        channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
+                        mentions = format_mentions([s.user_id for s in ch_subs])
+                        if isinstance(channel, discord.abc.Messageable):
+                            await channel.send(
+                                content=mentions,
+                                embed=embed,
+                                allowed_mentions=discord.AllowedMentions(users=True),
+                            )
+                    except Exception as ch_exc:
+                        log.warning("新創結果通知發送至頻道 %s 失敗: %s", ch_id, ch_exc)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("新創到期結果檢查任務異常 (%s): %s", fid, exc)
+        finally:
+            self._foundation_end_tasks.pop(fid, None)
+            tracked = self._load_tracked_foundations()
+            if fid in tracked:
+                tracked.pop(fid, None)
+                self._save_tracked_foundations(tracked)
+
     async def _on_realtime_foundation_added(self, foundation: dict) -> None:
         fid = str(foundation.get("_id") or "")
         if not fid:
             return
+
+        # 無論目前是否有訂閱者，皆排定 12 小時到期結果檢查（成功時自動補查新股快取）
+        end_ts = self.schedule_foundation_end_check(foundation)
 
         try:
             subs = [
@@ -1795,7 +2040,9 @@ class ACGNStockBot(discord.Client):
             embed.add_field(name="投資人數", value=f"`{len(invest_list)}` 人", inline=True)
             embed.add_field(name="目前募資金額", value=f"`${fmt_num(total_invest)}`", inline=True)
             embed.add_field(name="標籤", value=truncate_label(tags, 200), inline=False)
-            embed.add_field(name="發起時間", value=created_txt, inline=False)
+            embed.add_field(name="發起時間", value=created_txt, inline=True)
+            if end_ts:
+                embed.add_field(name="預計截止（12 小時）", value=f"<t:{end_ts}:f>（<t:{end_ts}:R>）", inline=True)
             embed.set_footer(text=f"Foundation ID: {fid}")
 
             by_channel: dict[int, list] = defaultdict(list)
@@ -2755,9 +3002,11 @@ async def cmd_foundations(interaction: discord.Interaction) -> None:
         founder = founder_map.get(str(f.get("founder") or ""), "未知")
         invest_list = f.get("invest") or []
         total_invest = sum(int(i.get("amount") or 0) for i in invest_list)
+        end_ts = bot.schedule_foundation_end_check(f)
+        end_txt = f"｜截止 <t:{end_ts}:R>" if end_ts else ""
         lines.append(
             f"{idx}. [{cname}]({BASE_URL}/foundation/view/{fid})｜"
-            f"創立人：{founder}｜`{len(invest_list)}` 人／`${fmt_num(total_invest)}`"
+            f"創立人：{founder}｜`{len(invest_list)}` 人／`${fmt_num(total_invest)}`{end_txt}"
         )
 
     embed = discord.Embed(
@@ -2778,6 +3027,8 @@ async def cmd_sub_foundation(interaction: discord.Interaction) -> None:
     try:
         items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=False)
         seen_ids = [str(f["_id"]) for f in items if f.get("_id")]
+        for f in items:
+            bot.schedule_foundation_end_check(f)
     except Exception:
         items = []
         seen_ids = []
@@ -2790,7 +3041,7 @@ async def cmd_sub_foundation(interaction: discord.Interaction) -> None:
     await bot.sync_realtime_watchers()
     await interaction.followup.send(
         f"已為 {interaction.user.mention} 開啟本頻道的**新創計畫通知**（目前盤面已有 `{len(items)}` 筆進行中新創計畫），"
-        "之後有新公司發起新創時將自動 @通知。"
+        "之後有新公司發起新創、或新創到期結算（成功上市／失敗）時皆會自動 @通知。"
     )
 
 
@@ -3110,7 +3361,7 @@ def build_status_embed() -> discord.Embed:
     embed.add_field(
         name="快取與資料庫統計",
         value=(
-            f"• 預載公司選單：`{len(bot.company_catalog)}` 家｜金管會名單：`{len(bot.fsc_member_ids)}` 位｜DDP/HTTP 快取：`{len(bot.api._cache)}` 筆\n"
+            f"• 預載公司選單：`{len(bot.company_catalog)}` 家｜金管會名單：`{len(bot.fsc_member_ids)}` 位｜待結算新創排程：`{len(bot._foundation_end_tasks)}` 筆｜快取：`{len(bot.api._cache)}` 筆\n"
             f"• 帳號綁定：`{db_counts['user_bindings']}`｜玩家名冊：`{db_counts['saved_users']}`\n"
             f"• 訂閱數：定時 `{db_counts['scheduled_subs']}`｜股價 `{db_counts['price_alerts']}`｜"
             f"指定價 `{db_counts['target_price_alerts']}`｜買賣單 `{db_counts['order_alerts']}`｜成交 `{db_counts['trade_alerts']}`｜新創 `{db_counts['foundation_alerts']}`\n"
