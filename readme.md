@@ -135,7 +135,7 @@ python bot.py
 
 * [ACGN-stock/acgn-stock](https://github.com/ACGN-stock/acgn-stock) — ACGN 股票交易市場主程式（Meteor DDP 介面、營利分配與 VIP 加權規則來源）
 
-* [erase2004/acgn-stock-museum](https://github.com/erase2004/acgn-stock-museum) — ACGN 股票歷史博物館（各賽季設定與歷史排行資料來源）
+* [erase2004/acgn-stock-museum](https://github.com/erase2004/acgn-stock-museum) — ACGN 股票歷史博物館（歷史排行資料來源）
 
 ## 相關文件
 
