@@ -7,22 +7,22 @@ VIP 加權分紅試算、商業季度排行、系統／金管會帳號徽章標�
 
 支援指令：
 [市場、帳號與持股查詢（支援公會／使用者安裝）]
-- /stock <company> [vip_level]        : 整合查詢面板（總覽與本益比、即時買賣單、前十大股東與一鍵查持股）
+- /stock <company> [vip_level]        : 整合查詢面板（總覽、董事長／經理、本益比、即時買賣單、前十大股東）
 - /bind <user> / /unbind              : 綁定或解除自己的 ACGN 帳號
 - /me                                 : 快速查看自己已綁定帳號的財富、餘額、消費券與持股
 - /dividends [user]                   : 一次統計所有持股公司的本季預估總分紅（含個人 VIP 加權）
-- /holdings [user]                    : 查詢指定玩家（或自己）的財富、稅務、餘額、消費券與持股清單
+- /holdings [user]                    : 查詢指定玩家（或自己）的財富、稅務、餘額、消費券與持股（含董事長／經理標註）
 - /foundations                        : 查看目前所有進行中的新創計畫清單與 12 小時截止倒數
 
 [商業季報與歷史博物館（支援公會／使用者安裝）]
 - /season_report                      : 最新商業季度五大排行榜（營利／熱門／市值／資本額／大富翁）與分頁瀏覽
-- /museum_top3                        : 查詢歷史博物館各賽季前三名（總市值／股價／營利／資本額）
+- /museum_top3                        : 歷史博物館各賽季前三名多卡片（含角色圖像、股價、董事長與經理）
 
 [即時推播與訂閱管理（僅限公會安裝，皆自動 @訂閱者）]
 - /sub_schedule / /unsub_schedule     : 公司定時推播通知（1～1440 分鐘）
 - /sub_price / /unsub_price           : 公司股價更新即時通知
 - /sub_target / /unsub_target         : 指定價位達標通知（支援高於／低於、單次／重複）
-- /sub_orders / /unsub_orders         : 新掛出買單／賣單即時追蹤
+- /sub_orders / /unsub_orders         : 新掛出買單／賣單雙軌即時追蹤（companyOrders＋companyLog 去重互補）
 - /sub_trades / /unsub_trades         : 實際成交紀錄即時追蹤（支援最低成交額門檻）
 - /sub_foundation / /unsub_foundation : 新創發起與 12 小時到期結算結果通知（成功上市自動補查新股快取）
 - /subscriptions / /unsubscribe       : 查看本頻道所有訂閱並透過互動多選選單一鍵取消
