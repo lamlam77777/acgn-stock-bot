@@ -830,6 +830,54 @@ class ACGNStockClient:
         )
         return target_season_id, [r for r in resolved if r is not None]
 
+    async def get_account_chairman_titles(
+        self,
+        user_id: str,
+        offset: int = 0,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        """查詢指定玩家擔任董事長的公司清單（對應 accountChairmanTitle publication）。"""
+        cache_key = f"accountChairmanTitle:{user_id}:{offset}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+        try:
+            collections = await self._ddp_subscribe_once("accountChairmanTitle", [user_id, offset])
+            items = [
+                c
+                for c in collections.get("companies", {}).values()
+                if str(c.get("chairman") or "") == user_id and not c.get("isSeal")
+            ]
+        except Exception:
+            items = []
+        self._set_cached(cache_key, items, ttl=60.0)
+        return items
+
+    async def get_account_manager_titles(
+        self,
+        user_id: str,
+        offset: int = 0,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        """查詢指定玩家擔任經理人的公司清單（對應 accountManagerTitle publication）。"""
+        cache_key = f"accountManagerTitle:{user_id}:{offset}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+        try:
+            collections = await self._ddp_subscribe_once("accountManagerTitle", [user_id, offset])
+            items = [
+                c
+                for c in collections.get("companies", {}).values()
+                if str(c.get("manager") or "") == user_id and not c.get("isSeal")
+            ]
+        except Exception:
+            items = []
+        self._set_cached(cache_key, items, ttl=60.0)
+        return items
+
     async def get_account_taxes(
         self,
         user_id: str,
@@ -1003,6 +1051,45 @@ class ACGNStockClient:
 
         self._set_cached(cache_key, companies, ttl=21600.0)
         return companies
+
+    async def get_museum_round_users(
+        self,
+        round_key: str,
+        use_cache: bool = True,
+    ) -> dict[str, str]:
+        """
+        從 museum.acgn-stock.com/<round>/json/user-data.js 取得該歷史賽季玩家 ID → 名稱對照表。
+        官方 JSON 欄位採精簡鍵名：i = _id, n = name。
+        """
+        cache_key = f"museum:users:{round_key}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        session = await self._get_http()
+        url = f"{MUSEUM_BASE_URL}/{round_key}/json/user-data.js"
+        try:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    return {}
+                raw = (await resp.text()).strip()
+            eq_idx = raw.find("=")
+            if eq_idx == -1:
+                return {}
+            payload = raw[eq_idx + 1 :].strip().rstrip(";")
+            items = json.loads(payload)
+            if not isinstance(items, list):
+                return {}
+            mapping = {
+                str(u.get("i")): str(u.get("n"))
+                for u in items
+                if isinstance(u, dict) and u.get("i") and u.get("n")
+            }
+            self._set_cached(cache_key, mapping, ttl=21600.0)
+            return mapping
+        except Exception:
+            return {}
 
 
 class DDPRealtimeWatcher:

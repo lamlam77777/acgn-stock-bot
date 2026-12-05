@@ -162,12 +162,62 @@ def format_mentions(user_ids: list[int]) -> str | None:
     return " ".join(unique) if unique else None
 
 
+async def resolve_company_officers(
+    api: ACGNStockClient,
+    store: SubscriptionStore,
+    company: dict,
+) -> tuple[str, str]:
+    """並行解析公司董事長與經理人顯示名稱（優先本地名冊 0ms，查無才補查 HTTP）。"""
+    async def _fmt_officer(uid_raw: str | None) -> str:
+        uid = str(uid_raw or "").strip()
+        if not uid or uid == "!none":
+            return "無"
+        if uid in SPECIAL_ACCOUNT_LABELS:
+            return SPECIAL_ACCOUNT_LABELS[uid]
+        if uid.startswith("!"):
+            return f"⚙️ [系統:{uid[1:]}]"
+        raw_name: str | None = None
+        try:
+            with store._connect() as conn:
+                row = conn.execute(
+                    "SELECT name FROM saved_users WHERE user_id = ?",
+                    (uid,),
+                ).fetchone()
+            if row and row["name"]:
+                raw_name = str(row["name"])
+        except Exception:
+            raw_name = None
+        if not raw_name:
+            try:
+                uinfo = await asyncio.wait_for(api.get_user_info_http(uid), timeout=2.0)
+                raw_name = (uinfo or {}).get("name")
+                if raw_name:
+                    store.upsert_user(user_id=uid, name=raw_name, pinned=False)
+            except Exception:
+                raw_name = None
+        disp = format_user_display(
+            uid,
+            raw_name,
+            fsc_member_ids=bot.fsc_member_ids,
+            user_roles_map=bot.user_roles_map,
+        )
+        return f"[{disp}]({BASE_URL}/accountInfo/{uid})"
+
+    chairman_disp, manager_disp = await asyncio.gather(
+        _fmt_officer(company.get("chairman")),
+        _fmt_officer(company.get("manager")),
+    )
+    return chairman_disp, manager_disp
+
+
 def build_company_embed(
     company: dict,
     title_prefix: str = "",
     vip_level: int = 0,
     vip_extra_shares: float = 0.0,
     bound_position: dict | None = None,
+    chairman_display: str | None = None,
+    manager_display: str | None = None,
 ) -> discord.Embed:
     name = company.get("companyName", "未知公司")
     cid = company.get("_id", "")
@@ -204,6 +254,11 @@ def build_company_embed(
     embed.add_field(name="當季營收 (profit)", value=f"`${fmt_num(profit)}`", inline=True)
     embed.add_field(name="總釋股數", value=f"`{fmt_num(total_release)}` 股", inline=True)
     embed.add_field(name="資本額", value=f"`${fmt_num(capital)}`", inline=True)
+
+    if chairman_display is not None or manager_display is not None:
+        chair_title = str(company.get("chairmanTitle") or "董事長").strip() or "董事長"
+        embed.add_field(name=f"👑 {chair_title}", value=chairman_display or "無", inline=True)
+        embed.add_field(name="📋 經理", value=manager_display or "無", inline=True)
 
     pe_text = (
         f"• 股東分紅占比：`{pe.director_bonus_rate_percent:.0f}%`｜"
@@ -422,9 +477,10 @@ class CompanyDashboardView(discord.ui.View):
 
             bound = bot.store.get_bound_account(interaction.user.id)
             if bound:
-                vip_extra, pos = await asyncio.gather(
+                vip_extra, pos, (chair_disp, mgr_disp) = await asyncio.gather(
                     bot.api.get_company_vip_extra_shares(self.company_id),
                     bot.api.get_user_company_position(bound.acgn_user_id, self.company_id),
+                    resolve_company_officers(bot.api, bot.store, comp),
                 )
                 effective_vip = self.manual_vip_level if self.manual_vip_level is not None else pos["vip_level"]
                 bound_position = {
@@ -434,7 +490,10 @@ class CompanyDashboardView(discord.ui.View):
                     "vip_overridden": self.manual_vip_level is not None and self.manual_vip_level != pos["vip_level"],
                 }
             else:
-                vip_extra = await bot.api.get_company_vip_extra_shares(self.company_id)
+                vip_extra, (chair_disp, mgr_disp) = await asyncio.gather(
+                    bot.api.get_company_vip_extra_shares(self.company_id),
+                    resolve_company_officers(bot.api, bot.store, comp),
+                )
                 effective_vip = self.manual_vip_level if self.manual_vip_level is not None else 0
                 bound_position = None
 
@@ -443,6 +502,8 @@ class CompanyDashboardView(discord.ui.View):
                 vip_level=effective_vip,
                 vip_extra_shares=vip_extra,
                 bound_position=bound_position,
+                chairman_display=chair_disp,
+                manager_display=mgr_disp,
             )
             view = CompanyDashboardView(
                 self.company_id,
@@ -940,11 +1001,13 @@ async def build_holdings_embed(
     user_id: str,
     limit: int = 10,
 ) -> tuple[discord.Embed | None, str]:
-    account_doc, user_http, stocks, taxes = await asyncio.gather(
+    account_doc, user_http, stocks, taxes, chairman_titles, manager_titles = await asyncio.gather(
         api.get_account_info(user_id),
         api.get_user_info_http(user_id),
         api.get_account_own_stocks(user_id, offset=0, limit=limit, include_seal=False),
         api.get_account_taxes(user_id, offset=0),
+        api.get_account_chairman_titles(user_id, offset=0),
+        api.get_account_manager_titles(user_id, offset=0),
     )
 
     profile = (account_doc or {}).get("profile") or {}
@@ -1001,17 +1064,62 @@ async def build_holdings_embed(
         inline=False,
     )
 
-    if stocks:
-        cids = [s["companyId"] for s in stocks if s.get("companyId")]
-        c_infos = await asyncio.gather(*(api.get_company_info_http(cid) for cid in cids))
-        cname_map = {cid: (info or {}).get("companyName") or cid for cid, info in zip(cids, c_infos)}
+    # 彙整所有需要解析名稱的公司 ID（持股＋擔任董事長＋擔任經理）
+    all_cids: list[str] = []
+    for cid in (
+        [str(s.get("companyId") or "") for s in stocks]
+        + [str(c.get("_id") or "") for c in chairman_titles]
+        + [str(c.get("_id") or "") for c in manager_titles]
+    ):
+        if cid and cid not in all_cids:
+            all_cids.append(cid)
 
+    cname_map: dict[str, str] = {
+        str(c.get("_id") or ""): str(c.get("companyName") or "")
+        for c in bot.company_catalog
+        if c.get("_id") and c.get("companyName")
+    }
+    missing_cids = [cid for cid in all_cids if cid not in cname_map]
+    if missing_cids:
+        c_infos = await asyncio.gather(*(api.get_company_info_http(cid) for cid in missing_cids))
+        for cid, info in zip(missing_cids, c_infos):
+            cname_map[cid] = (info or {}).get("companyName") or cid
+
+    chair_cids = {str(c.get("_id") or "") for c in chairman_titles if c.get("_id")}
+    mgr_cids = {str(c.get("_id") or "") for c in manager_titles if c.get("_id")}
+
+    chair_links = [
+        f"[{cname_map.get(str(c['_id']), str(c['_id']))}]({BASE_URL}/company/detail/{c['_id']})"
+        for c in chairman_titles[:10]
+        if c.get("_id")
+    ]
+    mgr_links = [
+        f"[{cname_map.get(str(c['_id']), str(c['_id']))}]({BASE_URL}/company/detail/{c['_id']})"
+        for c in manager_titles[:10]
+        if c.get("_id")
+    ]
+    embed.add_field(
+        name="🏢 擔任職位（董事長／經理）",
+        value=(
+            f"• 👑 董事長：{'、'.join(chair_links) if chair_links else '無'}\n"
+            f"• 📋 經理：{'、'.join(mgr_links) if mgr_links else '無'}"
+        ),
+        inline=False,
+    )
+
+    if stocks:
         lines = []
         for idx, s in enumerate(stocks, start=1):
-            cid = s.get("companyId", "")
+            cid = str(s.get("companyId") or "")
             cname = cname_map.get(cid, cid)
             qty = int(s.get("stocks", 0))
-            lines.append(f"{idx}. [{cname}]({BASE_URL}/company/detail/{cid}) — `{fmt_num(qty)}` 股")
+            title_tags = []
+            if cid in chair_cids:
+                title_tags.append("👑董事長")
+            if cid in mgr_cids:
+                title_tags.append("📋經理")
+            tag_str = f"（{'／'.join(title_tags)}）" if title_tags else ""
+            lines.append(f"{idx}. [{cname}]({BASE_URL}/company/detail/{cid}) — `{fmt_num(qty)}` 股{tag_str}")
         holdings_text = "\n".join(lines)
     else:
         holdings_text = "目前無持股"
@@ -1334,7 +1442,10 @@ class ACGNStockBot(discord.Client):
             return
 
         latest = rounds[0]
-        companies = await self.api.get_museum_round_companies(latest["round"], use_cache=False)
+        companies, user_map = await asyncio.gather(
+            self.api.get_museum_round_companies(latest["round"], use_cache=False),
+            self.api.get_museum_round_users(latest["round"], use_cache=False),
+        )
         log.info("已自動更新歷史博物館清單（共 %d 期），最新一期：%s", len(rounds), latest["round"])
 
         embeds = build_museum_top3_embeds(
@@ -1342,8 +1453,9 @@ class ACGNStockBot(discord.Client):
             companies,
             sort_key="totalValue",
             title_prefix="[每月自動更新] ",
+            user_map=user_map,
         )
-        view = MuseumTop3View(latest, companies, active_tab="totalValue")
+        view = MuseumTop3View(latest, companies, active_tab="totalValue", user_map=user_map)
 
         if not ROUND_NOTIFY_CHANNEL_ID:
             log.info("未設定 ROUND_NOTIFY_CHANNEL_ID，略過發送歷史博物館自動更新公告")
@@ -2432,9 +2544,10 @@ async def cmd_stock(
         bound = bot.store.get_bound_account(interaction.user.id)
 
         if bound:
-            vip_extra, pos = await asyncio.gather(
+            vip_extra, pos, (chair_disp, mgr_disp) = await asyncio.gather(
                 bot.api.get_company_vip_extra_shares(cid),
                 bot.api.get_user_company_position(bound.acgn_user_id, cid),
+                resolve_company_officers(bot.api, bot.store, data),
             )
             effective_vip = vip_level if vip_level is not None else pos["vip_level"]
             bound_position = {
@@ -2444,7 +2557,10 @@ async def cmd_stock(
                 "vip_overridden": vip_level is not None and vip_level != pos["vip_level"],
             }
         else:
-            vip_extra = await bot.api.get_company_vip_extra_shares(cid)
+            vip_extra, (chair_disp, mgr_disp) = await asyncio.gather(
+                bot.api.get_company_vip_extra_shares(cid),
+                resolve_company_officers(bot.api, bot.store, data),
+            )
             effective_vip = vip_level if vip_level is not None else 0
             bound_position = None
     except Exception as exc:
@@ -2456,6 +2572,8 @@ async def cmd_stock(
         vip_level=effective_vip,
         vip_extra_shares=vip_extra,
         bound_position=bound_position,
+        chairman_display=chair_disp,
+        manager_display=mgr_disp,
     )
     view = CompanyDashboardView(
         company_id=cid,
@@ -3806,11 +3924,24 @@ def _extract_museum_picture_url(company: dict) -> str | None:
     return None
 
 
+def _format_museum_user(uid: str | None, rkey: str, user_map: dict[str, str] | None) -> str:
+    uid_str = str(uid or "").strip()
+    if not uid_str or uid_str == "!none":
+        return "無"
+    if uid_str in SPECIAL_ACCOUNT_LABELS:
+        return SPECIAL_ACCOUNT_LABELS[uid_str]
+    if uid_str.startswith("!"):
+        return f"⚙️ [系統:{uid_str[1:]}]"
+    name = (user_map or {}).get(uid_str) or uid_str[:8]
+    return f"[{name}]({MUSEUM_BASE_URL}/{rkey}/accountInfo/{uid_str})"
+
+
 def build_museum_top3_embeds(
     round_info: dict,
     companies: list[dict],
     sort_key: str = "totalValue",
     title_prefix: str = "",
+    user_map: dict[str, str] | None = None,
 ) -> list[discord.Embed]:
     rkey = round_info["round"]
     rtitle = round_info["title"]
@@ -3853,23 +3984,30 @@ def build_museum_top3_embeds(
         profit = c.get("profit")
         capital = c.get("capital")
         release = c.get("totalRelease")
+        chairman_txt = _format_museum_user(c.get("chairman"), rkey, user_map)
+        manager_txt = _format_museum_user(c.get("manager"), rkey, user_map)
 
         card = discord.Embed(
             title=f"{medals[idx]}：{cname}",
             url=url,
             description=(
                 f"• 總市值：**`${fmt_num(total_val)}`**｜資本額：`${fmt_num(capital)}`\n"
-                f"• 股價：`${fmt_num(price)}`｜營利：`${fmt_num(profit)}`｜釋股：`{fmt_num(release)}`"
+                f"• 股價：`${fmt_num(price)}`｜營利：`${fmt_num(profit)}`｜釋股：`{fmt_num(release)}`\n"
+                f"• 董事長：{chairman_txt}｜經理：{manager_txt}"
             ),
             color=medal_colors[idx],
         )
         pic_url = _extract_museum_picture_url(c)
         if pic_url:
             card.set_thumbnail(url=pic_url)
-        if idx == len(ranked) - 1:
-            card.timestamp = datetime.now(timezone.utc)
-            card.set_footer(text="點擊公司名稱可開啟博物館詳情頁｜點擊下方按鈕即時切換四榜")
         embeds.append(card)
+
+    footer_card = discord.Embed(
+        color=tab_color,
+        timestamp=datetime.now(timezone.utc),
+    )
+    footer_card.set_footer(text="點擊公司名稱可開啟博物館詳情頁｜點擊下方按鈕即時切換四榜")
+    embeds.append(footer_card)
 
     return embeds
 
@@ -3882,11 +4020,13 @@ class MuseumTop3View(discord.ui.View):
         round_info: dict,
         companies: list[dict],
         active_tab: str = "totalValue",
+        user_map: dict[str, str] | None = None,
     ) -> None:
         super().__init__(timeout=300)
         self.round_info = round_info
         self.companies = companies
         self.active_tab = active_tab
+        self.user_map = user_map or {}
 
         btn_specs = [
             ("totalValue", "總市值前 3"),
@@ -3905,8 +4045,12 @@ class MuseumTop3View(discord.ui.View):
 
     def _make_callback(self, target_tab: str):
         async def _callback(interaction: discord.Interaction) -> None:
-            embeds = build_museum_top3_embeds(self.round_info, self.companies, sort_key=target_tab)
-            view = MuseumTop3View(self.round_info, self.companies, active_tab=target_tab)
+            embeds = build_museum_top3_embeds(
+                self.round_info, self.companies, sort_key=target_tab, user_map=self.user_map
+            )
+            view = MuseumTop3View(
+                self.round_info, self.companies, active_tab=target_tab, user_map=self.user_map
+            )
             await interaction.response.edit_message(embeds=embeds, view=view)
 
         return _callback
@@ -3944,13 +4088,16 @@ async def cmd_museum_top3(
         else:
             round_info = rounds[0]
 
-        companies = await bot.api.get_museum_round_companies(round_info["round"], use_cache=True)
+        companies, user_map = await asyncio.gather(
+            bot.api.get_museum_round_companies(round_info["round"], use_cache=True),
+            bot.api.get_museum_round_users(round_info["round"], use_cache=True),
+        )
     except Exception as exc:
         await interaction.followup.send(f"查詢歷史博物館失敗：{exc}")
         return
 
-    embeds = build_museum_top3_embeds(round_info, companies, sort_key="totalValue")
-    view = MuseumTop3View(round_info, companies, active_tab="totalValue")
+    embeds = build_museum_top3_embeds(round_info, companies, sort_key="totalValue", user_map=user_map)
+    view = MuseumTop3View(round_info, companies, active_tab="totalValue", user_map=user_map)
     await interaction.followup.send(embeds=embeds, view=view)
 
 
