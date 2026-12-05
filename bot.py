@@ -1031,6 +1031,8 @@ class ACGNStockBot(discord.Client):
         self.user_roles_map: dict[str, list[str]] = self.store.get_all_user_roles()
         self.started_at: float = time.time()
         self._owner_ids: set[int] | None = None
+        self._last_manual_rank_sync_ts: float = 0.0
+        self._rank_sync_lock: asyncio.Lock = asyncio.Lock()
         self.realtime = DDPRealtimeWatcher(
             on_company_changed=self._on_realtime_company_changed,
             on_order_added=self._on_realtime_order_added,
@@ -2335,25 +2337,50 @@ async def cmd_user_remove(interaction: discord.Interaction, user: str) -> None:
         await interaction.response.send_message("名冊中找不到該玩家。", ephemeral=True)
 
 
-@bot.tree.command(name="sync_rank_users", description="從最新一季財富排行榜批次匯入玩家至下拉選單")
+SYNC_RANK_GLOBAL_COOLDOWN_SEC = 600.0  # 全域 10 分鐘冷卻（防止多人連按觸發官方限流）
+
+
+@bot.tree.command(name="sync_rank_users", description="從最新一季財富排行榜批次匯入玩家至下拉選單（全域 10 分鐘冷卻）")
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(limit="匯入前幾名玩家（10~100，預設 100）")
-@app_commands.checks.cooldown(1, 60.0)
 async def cmd_sync_rank_users(
     interaction: discord.Interaction,
     limit: app_commands.Range[int, 10, 100] = 100,
 ) -> None:
-    await interaction.response.defer(ephemeral=True)
-    try:
-        season_id, rank_users = await bot.api.get_latest_wealth_rank_users(
-            limit=limit,
-            use_cache=False,
+    is_owner = await bot.is_bot_owner(interaction.user.id)
+    now = time.time()
+
+    if bot._rank_sync_lock.locked():
+        await interaction.response.send_message(
+            "⏳ 系統正在同步財富排行榜中，請稍候再試。", ephemeral=True
         )
-        count = bot.store.bulk_upsert_rank_users(rank_users)
-    except Exception as exc:
-        await interaction.followup.send(f"匯入財富排行榜失敗：{exc}", ephemeral=True)
         return
+
+    elapsed = now - bot._last_manual_rank_sync_ts
+    if not is_owner and elapsed < SYNC_RANK_GLOBAL_COOLDOWN_SEC:
+        rem = int(SYNC_RANK_GLOBAL_COOLDOWN_SEC - elapsed) + 1
+        mins, secs = divmod(rem, 60)
+        wait_txt = f"{mins} 分 {secs} 秒" if mins else f"{secs} 秒"
+        await interaction.response.send_message(
+            f"⏳ `/sync_rank_users` 全域冷卻中，請於 **{wait_txt}** 後再試"
+            "（系統背景亦會定期自動同步最新排行榜）。",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    async with bot._rank_sync_lock:
+        try:
+            season_id, rank_users = await bot.api.get_latest_wealth_rank_users(
+                limit=limit,
+                use_cache=False,
+            )
+            count = bot.store.bulk_upsert_rank_users(rank_users)
+            bot._last_manual_rank_sync_ts = time.time()
+        except Exception as exc:
+            await interaction.followup.send(f"匯入財富排行榜失敗：{exc}", ephemeral=True)
+            return
 
     if count == 0:
         await interaction.followup.send("目前查無可匯入的財富排行榜資料。", ephemeral=True)
