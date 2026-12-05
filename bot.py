@@ -1039,6 +1039,8 @@ class ACGNStockBot(discord.Client):
         self._round_next_wake_ts: float | None = None
         self._round_next_event_label: str = "啟動同步中"
         self._foundation_end_tasks: dict[str, asyncio.Task] = {}
+        # 跨來源新單指紋去重 {(cid, t_key, uid, price, remain): (ts, source)}
+        self._recent_order_fingerprints: dict[tuple, tuple[float, str]] = {}
         self.realtime = DDPRealtimeWatcher(
             on_company_changed=self._on_realtime_company_changed,
             on_order_added=self._on_realtime_order_added,
@@ -1718,6 +1720,22 @@ class ACGNStockBot(discord.Client):
         if not oid or not cid or not t_key:
             return
 
+        source = str(order.get("_source") or "orders")
+        uid = str(order.get("userId") or "")
+        remain = max(0, int(order.get("amount", 0)) - int(order.get("done", 0)))
+        price = order.get("unitPrice")
+
+        # 跨來源去重（companyOrders 秒推與 companyLog 補推若在 60 秒內命中同一筆下單指紋，僅通知一次）
+        now_ts = time.time()
+        self._recent_order_fingerprints = {
+            k: v for k, v in self._recent_order_fingerprints.items() if (now_ts - v[0]) < 60.0
+        }
+        fp = (cid, t_key, uid, price, remain)
+        prev = self._recent_order_fingerprints.get(fp)
+        if prev and prev[1] != source:
+            return
+        self._recent_order_fingerprints[fp] = (now_ts, source)
+
         try:
             subs = [
                 s
@@ -1729,19 +1747,21 @@ class ACGNStockBot(discord.Client):
             if not subs:
                 return
 
-            uid = str(order.get("userId") or "")
-            uinfo = (
-                await self.api.get_user_info_http(uid)
-                if (uid and not is_special_account_id(uid))
-                else None
-            )
-            raw_uname = (uinfo or {}).get("name")
-            if raw_uname and uid:
-                self.store.upsert_user(user_id=uid, name=raw_uname, pinned=False)
+            # 優先從本地 SQLite 名冊 0ms 取得玩家名稱，查不到才以 1.2 秒超時向遠端補查
+            raw_uname: str | None = None
+            if uid and not is_special_account_id(uid):
+                local_user = self.store.get_user(uid)
+                if local_user and local_user.name:
+                    raw_uname = local_user.name
+                else:
+                    try:
+                        uinfo = await asyncio.wait_for(self.api.get_user_info_http(uid), timeout=1.2)
+                        raw_uname = (uinfo or {}).get("name")
+                        if raw_uname:
+                            self.store.upsert_user(user_id=uid, name=raw_uname, pinned=False)
+                    except Exception:
+                        raw_uname = None
             uname = format_user_display(uid, raw_uname, fsc_member_ids=self.fsc_member_ids, user_roles_map=self.user_roles_map)
-
-            remain = max(0, int(order.get("amount", 0)) - int(order.get("done", 0)))
-            price = order.get("unitPrice")
             cname = subs[0].company_name
 
             by_channel: dict[int, list] = defaultdict(list)

@@ -1113,8 +1113,10 @@ class DDPRealtimeWatcher:
                 "foundationList",
                 [{"keyword": "", "matchType": "fuzzy", "offset": 0}],
             )
-        for cid in sorted(trade_company_ids or set()):
-            desired[f"trades:{cid}"] = ("companyLog", [cid, False, 0])
+        # 掛單追蹤與成交追蹤共用同一條 companyLog 訂閱（涵蓋第 11 價位以後的新單與秒成交單）
+        log_company_ids = set(trade_company_ids or set()) | set(order_watches.keys())
+        for cid in sorted(log_company_ids):
+            desired[f"log:{cid}"] = ("companyLog", [cid, False, 0])
 
         self._desired_subs = desired
         if not self._connected or self._ws is None:
@@ -1208,11 +1210,27 @@ class DDPRealtimeWatcher:
                 if "foundations" in self._ready_keys:
                     asyncio.create_task(self.on_foundation_added(dict(fields)))
 
-            elif col == "log" and self.on_trade_added:
-                if fields.get("logType") == "交易紀錄":
-                    cid = str(fields.get("companyId") or "")
-                    if f"trades:{cid}" in self._ready_keys:
+            elif col == "log":
+                cid = str(fields.get("companyId") or "")
+                if f"log:{cid}" in self._ready_keys:
+                    ltype = fields.get("logType")
+                    if ltype == "交易紀錄" and self.on_trade_added:
                         asyncio.create_task(self.on_trade_added(dict(fields)))
+                    elif ltype in ("購買下單", "販賣下單") and self.on_order_added:
+                        raw_uids = fields.get("userId")
+                        uid = raw_uids[0] if isinstance(raw_uids, list) and raw_uids else (str(raw_uids or ""))
+                        data = fields.get("data") or {}
+                        synth_order = {
+                            "_id": f"log:{doc_id}",
+                            "companyId": cid,
+                            "orderType": "購入" if ltype == "購買下單" else "賣出",
+                            "userId": str(uid),
+                            "unitPrice": data.get("price"),
+                            "amount": data.get("amount", 0),
+                            "done": 0,
+                            "_source": "log",
+                        }
+                        asyncio.create_task(self.on_order_added(synth_order))
 
             elif col == "companies" and self.on_company_changed:
                 # 首次 added 也觸發一次比對（用來補通知斷線期間發生的股價變動或達標）
