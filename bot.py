@@ -1032,12 +1032,33 @@ class ACGNStockBot(discord.Client):
         self.fsc_member_ids: set[str] = set()
         self.user_roles_map: dict[str, list[str]] = self.store.get_all_user_roles()
         self.started_at: float = time.time()
+        self._owner_ids: set[int] | None = None
         self.realtime = DDPRealtimeWatcher(
             on_company_changed=self._on_realtime_company_changed,
             on_order_added=self._on_realtime_order_added,
             on_foundation_added=self._on_realtime_foundation_added,
             on_trade_added=self._on_realtime_trade_added,
         )
+
+    async def is_bot_owner(self, user_id: int) -> bool:
+        if self._owner_ids is None:
+            owners: set[int] = set()
+            raw_env = os.getenv("BOT_OWNER_ID", "") or os.getenv("BOT_OWNER_IDS", "")
+            for part in raw_env.split(","):
+                part = part.strip()
+                if part.isdigit():
+                    owners.add(int(part))
+            try:
+                app_info = await self.application_info()
+                if getattr(app_info, "team", None) and getattr(app_info.team, "members", None):
+                    for member in app_info.team.members:
+                        owners.add(int(member.id))
+                elif getattr(app_info, "owner", None):
+                    owners.add(int(app_info.owner.id))
+            except Exception as exc:
+                log.warning("取得 Bot 擁有者資訊失敗: %s", exc)
+            self._owner_ids = owners
+        return int(user_id) in self._owner_ids
 
     def _load_json_meta(self, key: str) -> list[dict]:
         raw = self.store.get_meta(key)
@@ -2755,9 +2776,8 @@ async def cmd_subscriptions(interaction: discord.Interaction) -> None:
 
 @bot.tree.command(
     name="set_intervals",
-    description="查看或即時調整全部四項定時背景排程週期（免重啟，設定自動保存）",
+    description="查看或即時調整全部四項定時背景排程週期（限 Bot 擁有者）",
 )
-@app_commands.default_permissions(manage_guild=True)
 @app_commands.describe(
     schedule_check_sec="定時推播檢查間隔（秒，15~300，預設 30）",
     round_watch_min="新賽季切換與博物館排程偵測間隔（分鐘，5~120，預設 10）",
@@ -2771,6 +2791,11 @@ async def cmd_set_intervals(
     catalog_refresh_min: app_commands.Range[int, 5, 120] | None = None,
     rank_sync_hours: app_commands.Range[int, 1, 48] | None = None,
 ) -> None:
+    if not await bot.is_bot_owner(interaction.user.id):
+        await interaction.response.send_message(
+            "⛔ 此指令僅限 Bot 擁有者使用。", ephemeral=True
+        )
+        return
     changed = any(
         v is not None
         for v in (schedule_check_sec, round_watch_min, catalog_refresh_min, rank_sync_hours)
@@ -2835,8 +2860,13 @@ def _fmt_uptime(seconds: float) -> str:
     return " ".join(parts)
 
 
-@bot.tree.command(name="status", description="查看 Bot 連線狀態、記憶體、背景排程健康度與資料庫統計")
+@bot.tree.command(name="status", description="查看 Bot 連線狀態、記憶體、背景排程健康度與資料庫統計（限 Bot 擁有者）")
 async def cmd_status(interaction: discord.Interaction) -> None:
+    if not await bot.is_bot_owner(interaction.user.id):
+        await interaction.response.send_message(
+            "⛔ 此指令僅限 Bot 擁有者使用。", ephemeral=True
+        )
+        return
     now = time.time()
     uptime_txt = _fmt_uptime(now - bot.started_at)
     start_unix = int(bot.started_at)
