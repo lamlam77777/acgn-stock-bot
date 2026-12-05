@@ -7,7 +7,7 @@ VIP 加權分紅試算、商業季度排行、系統／金管會帳號徽章標�
 
 支援指令：
 [市場、帳號與持股查詢（支援公會／使用者安裝）]
-- /stock <company> [vip_level]        : 整合查詢面板（總覽、董事長／經理、本益比、即時買賣單、前十大股東）
+- /stock <company> [vip_level]        : 整合查詢面板（總覽、董事長／經理、本益比、即時買賣單、股東持股排行分頁）
 - /bind <user> / /unbind              : 綁定或解除自己的 ACGN 帳號
 - /me                                 : 快速查看自己已綁定帳號的財富、餘額、消費券與持股
 - /dividends [user]                   : 一次統計所有持股公司的本季預估總分紅（含個人 VIP 加權）
@@ -361,15 +361,24 @@ async def build_directors_embed_and_options(
     api: ACGNStockClient,
     store: SubscriptionStore,
     comp: dict,
-) -> tuple[discord.Embed, list[discord.SelectOption]]:
-    """建立公司前十大股東 Embed 與互動下拉選單選項。"""
+    page: int = 0,
+) -> tuple[discord.Embed, list[discord.SelectOption], bool]:
+    """建立公司股東持股排行 Embed（支援分頁，每頁 10 名）與該頁股東互動下拉選單選項。"""
     cid = comp["_id"]
-    directors = await api.get_company_directors(cid, offset=0)
+    page = max(0, int(page))
+    page_size = 10
+    offset = page * page_size
+    directors = await api.get_company_directors(cid, offset=offset)
+    page_items = directors[:page_size]
+    has_next = len(directors) >= page_size
 
     total_release = comp.get("totalRelease") or 0
+    chair_uid = str(comp.get("chairman") or "")
+    mgr_uid = str(comp.get("manager") or "")
+
     user_ids = [
         d.get("userId")
-        for d in directors[:10]
+        for d in page_items
         if d.get("userId") and not is_special_account_id(d.get("userId"))
     ]
     infos = await asyncio.gather(*(api.get_user_info_http(uid) for uid in user_ids)) if user_ids else []
@@ -380,14 +389,27 @@ async def build_directors_embed_and_options(
         if uname:
             store.upsert_user(user_id=uid, name=uname, pinned=False)
 
+    start_rank = offset + 1
+    end_rank = offset + len(page_items)
     lines = []
     select_options: list[discord.SelectOption] = []
-    for idx, d in enumerate(directors[:10], start=1):
-        uid = d.get("userId", "")
+    for idx, d in enumerate(page_items, start=start_rank):
+        uid = str(d.get("userId") or "")
         stocks = int(d.get("stocks", 0))
         ratio = (stocks / total_release * 100) if total_release > 0 else 0.0
-        uname = format_user_display(uid, user_map.get(uid), fsc_member_ids=bot.fsc_member_ids, user_roles_map=bot.user_roles_map)
-        lines.append(f"{idx}. **{uname}** — `{fmt_num(stocks)}` 股（`{ratio:.2f}%`）")
+        uname = format_user_display(
+            uid,
+            user_map.get(uid),
+            fsc_member_ids=bot.fsc_member_ids,
+            user_roles_map=bot.user_roles_map,
+        )
+        officer_tags = []
+        if uid and uid == chair_uid:
+            officer_tags.append("👑董事長")
+        if uid and uid == mgr_uid:
+            officer_tags.append("📋經理")
+        tag_txt = f"（{'／'.join(officer_tags)}）" if officer_tags else ""
+        lines.append(f"{idx}. **{uname}**{tag_txt} — `{fmt_num(stocks)}` 股（`{ratio:.2f}%`）")
         if uid and not is_special_account_id(uid):
             select_options.append(
                 discord.SelectOption(
@@ -397,25 +419,27 @@ async def build_directors_embed_and_options(
                 )
             )
 
+    empty_msg = "本頁已無更多股東資料。" if page > 0 else "查無股東資料"
     embed = discord.Embed(
-        title=f"{comp.get('companyName')} — 股東持股排行",
+        title=f"{comp.get('companyName')} — 股東持股排行（第 {page + 1} 頁）",
         url=f"{BASE_URL}/company/detail/{cid}",
-        description="\n".join(lines) if lines else "查無股東資料",
+        description="\n".join(lines) if lines else empty_msg,
         color=discord.Color.purple(),
         timestamp=datetime.now(timezone.utc),
     )
     if comp.get("pictureBig"):
         embed.set_thumbnail(url=comp["pictureBig"])
-    embed.set_footer(text=f"Company ID: {cid}")
-    return embed, select_options
+    range_txt = f"第 {start_rank}～{end_rank} 名" if page_items else "無資料"
+    embed.set_footer(text=f"Company ID: {cid}｜{range_txt}｜可點下方翻頁或下拉選取股東")
+    return embed, select_options, has_next
 
 
 class CompanyDashboardView(discord.ui.View):
     """
-    整合 /stock、/orders、/directors 的互動分頁面板：
-    - 總覽與本益比
+    整合 /stock 的互動分頁面板：
+    - 總覽與本益比（含董事長／經理與綁定帳號個人分紅試算）
     - 即時買賣單
-    - 股東持股排行（附股東下拉選單，點擊即可查看該股東資產與持股）
+    - 股東持股排行（支援前後翻頁與本頁股東下拉選單，點擊即可查看該股東資產與持股）
     """
 
     def __init__(
@@ -425,12 +449,16 @@ class CompanyDashboardView(discord.ui.View):
         manual_vip_level: int | None = None,
         active_tab: str = "overview",
         director_options: list[discord.SelectOption] | None = None,
+        directors_page: int = 0,
+        directors_has_next: bool = False,
     ) -> None:
         super().__init__(timeout=300)
         self.company_id = company_id
         self.requester_id = requester_id
         self.manual_vip_level = manual_vip_level
         self.active_tab = active_tab
+        self.directors_page = max(0, int(directors_page))
+        self.directors_has_next = bool(directors_has_next)
 
         btn_overview = discord.ui.Button(
             label="總覽與本益比",
@@ -456,16 +484,43 @@ class CompanyDashboardView(discord.ui.View):
         btn_directors.callback = self._on_directors
         self.add_item(btn_directors)
 
-        if active_tab == "directors" and director_options:
-            select = discord.ui.Select(
-                placeholder="點此選取股東直接查看其資產與持股…",
-                min_values=1,
-                max_values=1,
-                options=director_options[:25],
-                row=1,
+        if active_tab == "directors":
+            if director_options:
+                select = discord.ui.Select(
+                    placeholder="點此選取本頁股東直接查看其資產與持股…",
+                    min_values=1,
+                    max_values=1,
+                    options=director_options[:25],
+                    row=1,
+                )
+                select.callback = self._on_select_director
+                self.add_item(select)
+
+            prev_btn = discord.ui.Button(
+                label="◀️ 上一頁",
+                style=discord.ButtonStyle.secondary,
+                disabled=(self.directors_page <= 0),
+                row=2,
             )
-            select.callback = self._on_select_director
-            self.add_item(select)
+            prev_btn.callback = self._on_directors_prev
+            self.add_item(prev_btn)
+
+            page_btn = discord.ui.Button(
+                label=f"第 {self.directors_page + 1} 頁",
+                style=discord.ButtonStyle.secondary,
+                disabled=True,
+                row=2,
+            )
+            self.add_item(page_btn)
+
+            next_btn = discord.ui.Button(
+                label="下一頁 ▶️",
+                style=discord.ButtonStyle.secondary,
+                disabled=(not self.directors_has_next),
+                row=2,
+            )
+            next_btn.callback = self._on_directors_next
+            self.add_item(next_btn)
 
     async def _on_overview(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
@@ -533,24 +588,38 @@ class CompanyDashboardView(discord.ui.View):
         except Exception as exc:
             await interaction.followup.send(f"查詢買賣單失敗：{exc}", ephemeral=True)
 
-    async def _on_directors(self, interaction: discord.Interaction) -> None:
+    async def _render_directors_page(self, interaction: discord.Interaction, target_page: int) -> None:
         await interaction.response.defer()
         try:
             comp = await bot.api.get_company_detail(self.company_id)
             if not comp:
                 await interaction.followup.send("查無該公司資料。", ephemeral=True)
                 return
-            embed, options = await build_directors_embed_and_options(bot.api, bot.store, comp)
+            target_page = max(0, int(target_page))
+            embed, options, has_next = await build_directors_embed_and_options(
+                bot.api, bot.store, comp, page=target_page
+            )
             view = CompanyDashboardView(
                 self.company_id,
                 self.requester_id,
                 manual_vip_level=self.manual_vip_level,
                 active_tab="directors",
                 director_options=options,
+                directors_page=target_page,
+                directors_has_next=has_next,
             )
             await interaction.edit_original_response(embed=embed, view=view)
         except Exception as exc:
             await interaction.followup.send(f"查詢股東名單失敗：{exc}", ephemeral=True)
+
+    async def _on_directors(self, interaction: discord.Interaction) -> None:
+        await self._render_directors_page(interaction, target_page=0)
+
+    async def _on_directors_prev(self, interaction: discord.Interaction) -> None:
+        await self._render_directors_page(interaction, target_page=max(0, self.directors_page - 1))
+
+    async def _on_directors_next(self, interaction: discord.Interaction) -> None:
+        await self._render_directors_page(interaction, target_page=self.directors_page + 1)
 
     async def _on_select_director(self, interaction: discord.Interaction) -> None:
         selected_uid = interaction.data["values"][0]  # type: ignore[index]
@@ -2499,7 +2568,7 @@ async def channel_trade_alert_autocomplete(
 
 @bot.tree.command(
     name="stock",
-    description="整合查詢公司股價、本益比、即時買賣單與前十大股東（按鈕一鍵切換）",
+    description="整合查詢公司股價、董事長／經理、本益比、即時買賣單與股東持股排行（支援分頁切換）",
 )
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
