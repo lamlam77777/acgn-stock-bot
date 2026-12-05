@@ -843,10 +843,10 @@ class ACGNStockClient:
             if cached is not None:
                 return cached
         try:
-            collections = await self._ddp_subscribe_once("accountChairmanTitle", [user_id, offset])
+            data = await self._ddp_subscribe("accountChairmanTitle", [user_id, offset], {"companies"})
             items = [
                 c
-                for c in collections.get("companies", {}).values()
+                for c in data["companies"]
                 if str(c.get("chairman") or "") == user_id and not c.get("isSeal")
             ]
         except Exception:
@@ -867,10 +867,10 @@ class ACGNStockClient:
             if cached is not None:
                 return cached
         try:
-            collections = await self._ddp_subscribe_once("accountManagerTitle", [user_id, offset])
+            data = await self._ddp_subscribe("accountManagerTitle", [user_id, offset], {"companies"})
             items = [
                 c
-                for c in collections.get("companies", {}).values()
+                for c in data["companies"]
                 if str(c.get("manager") or "") == user_id and not c.get("isSeal")
             ]
         except Exception:

@@ -1088,25 +1088,6 @@ async def build_holdings_embed(
     chair_cids = {str(c.get("_id") or "") for c in chairman_titles if c.get("_id")}
     mgr_cids = {str(c.get("_id") or "") for c in manager_titles if c.get("_id")}
 
-    chair_links = [
-        f"[{cname_map.get(str(c['_id']), str(c['_id']))}]({BASE_URL}/company/detail/{c['_id']})"
-        for c in chairman_titles[:10]
-        if c.get("_id")
-    ]
-    mgr_links = [
-        f"[{cname_map.get(str(c['_id']), str(c['_id']))}]({BASE_URL}/company/detail/{c['_id']})"
-        for c in manager_titles[:10]
-        if c.get("_id")
-    ]
-    embed.add_field(
-        name="🏢 擔任職位（董事長／經理）",
-        value=(
-            f"• 👑 董事長：{'、'.join(chair_links) if chair_links else '無'}\n"
-            f"• 📋 經理：{'、'.join(mgr_links) if mgr_links else '無'}"
-        ),
-        inline=False,
-    )
-
     if stocks:
         lines = []
         for idx, s in enumerate(stocks, start=1):
