@@ -4,7 +4,7 @@
 
 ## 立即安裝 Bot
 
-- **[點此安裝 ACGN Stock Bot](https://www.google.com/search?q=https://discord.com/oauth2/authorize%3Fclient_id%3D1577731105245634661)**
+- **[點此安裝 ACGN Stock Bot](https://discord.com/oauth2/authorize?client_id=1577731105245634661)**
   - **公會安裝（加入伺服器）**：可使用全部指令，包含頻道即時推播與訂閱通知（`/sub_*`）。
   - **使用者安裝（新增至個人帳號）**：可在任意伺服器、群組或私訊使用所有查詢、綁定、分紅試算與排行榜指令。
 
@@ -131,9 +131,9 @@ python bot.py
 
 ## 相關文件
 
-* [服務條款（Terms of Service）](https://www.google.com/search?q=https://github.com/lamlam77777/acgn-stock-bot/blob/main/terms.md)
+* [服務條款（Terms of Service）](https://lamlam77777.github.io/acgn-stock-bot/terms)
 
-* [隱私權政策（Privacy Policy）](https://www.google.com/search?q=https://github.com/lamlam77777/acgn-stock-bot/blob/main/privacy.md)
+* [隱私權政策（Privacy Policy）](https://lamlam77777.github.io/acgn-stock-bot/privacy)
 
 ## 免責聲明
 
