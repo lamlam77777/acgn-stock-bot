@@ -2,6 +2,12 @@
 
 專為 [ACGN 股票交易市場（acgn-stock.com）](https://acgn-stock.com/) 與 [ACGN 股票博物館（museum.acgn-stock.com）](https://museum.acgn-stock.com/) 打造的 Discord 機器人，支援即時行情查詢、VIP 加權分紅試算、商業季度排行榜，以及基於 Meteor DDP 長連線的即時推播通知。
 
+## 立即安裝 Bot
+
+- **[點此安裝 ACGN Stock Bot](https://www.google.com/search?q=https://discord.com/oauth2/authorize%3Fclient_id%3D1577731105245634661)**
+  - **公會安裝（加入伺服器）**：可使用全部指令，包含頻道即時推播與訂閱通知（`/sub_*`）。
+  - **使用者安裝（新增至個人帳號）**：可在任意伺服器、群組或私訊使用所有查詢、綁定、分紅試算與排行榜指令。
+
 ## 核心特色
 
 * **互動式公司儀表板（`/stock`）**：整合參考價、成交價、本益比、即時買賣單與前十大股東排行，支援按鈕切換分頁與下拉選單一鍵查看股東持股。
@@ -66,8 +72,8 @@
 ├── ddp_client.py               # Meteor DDP 客戶端、WebSocket 即時監聽與博物館資料抓取
 ├── storage.py                  # SQLite 持久化儲存層（訂閱、綁定、玩家名冊與系統狀態）
 ├── requirements.txt            # Python 相依套件清單
-├── TERMS.md                    # 服務條款
-├── PRIVACY.md                  # 隱私權政策
+├── terms.md                    # 服務條款
+├── privacy.md                  # 隱私權政策
 └── .github/workflows/deploy.yml # GitHub Actions 自動語法檢查與 SSH 部署工作流程
 
 ```
@@ -125,9 +131,9 @@ python bot.py
 
 ## 相關文件
 
-* [服務條款（Terms of Service）](https://www.google.com/search?q=https://github.com/lamlam77777/acgn-stock-bot/blob/main/TERMS.md)
+* [服務條款（Terms of Service）](https://www.google.com/search?q=https://github.com/lamlam77777/acgn-stock-bot/blob/main/terms.md)
 
-* [隱私權政策（Privacy Policy）](https://www.google.com/search?q=https://github.com/lamlam77777/acgn-stock-bot/blob/main/PRIVACY.md)
+* [隱私權政策（Privacy Policy）](https://www.google.com/search?q=https://github.com/lamlam77777/acgn-stock-bot/blob/main/privacy.md)
 
 ## 免責聲明
 

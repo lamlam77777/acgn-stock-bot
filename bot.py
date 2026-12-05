@@ -2072,6 +2072,8 @@ async def channel_trade_alert_autocomplete(
     name="stock",
     description="整合查詢公司股價、本益比、即時買賣單與前十大股東（按鈕一鍵切換）",
 )
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
     company="從下拉選單選取公司（可輸入關鍵字篩選）",
     vip_level="選填：手動指定模擬 VIP 等級（0~5）；留空時自動讀取已綁定帳號的實際 VIP 等級",
@@ -2129,6 +2131,8 @@ async def cmd_stock(
 
 
 @bot.tree.command(name="bind", description="綁定你的 ACGN 帳號，查詢 /stock 時自動帶入持股數、VIP 等級與分紅估算")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(user="從下拉選單選取你的 ACGN 帳號（或直接貼上帳號頁面的 User ID）")
 @app_commands.autocomplete(user=user_autocomplete)
 async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
@@ -2157,6 +2161,8 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
 
 
 @bot.tree.command(name="unbind", description="解除目前 Discord 帳號與 ACGN 帳號的綁定")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def cmd_unbind(interaction: discord.Interaction) -> None:
     removed = bot.store.unbind_account(interaction.user.id)
     if removed:
@@ -2166,6 +2172,8 @@ async def cmd_unbind(interaction: discord.Interaction) -> None:
 
 
 @bot.tree.command(name="me", description="快速查看自己已綁定 ACGN 帳號的財富、餘額、消費券與持股")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(limit="持股顯示筆數（1~20，預設 10）")
 @app_commands.checks.cooldown(1, 5.0)
 async def cmd_me(
@@ -2197,6 +2205,8 @@ async def cmd_me(
     name="dividends",
     description="一次統計所有持股公司的本季預估總分紅（含各公司個人 VIP 加權）",
 )
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
     user="選填：從下拉選單選取玩家（留空則統計你已綁定的 ACGN 帳號）",
     max_companies="最多統計前幾大持股公司（1~30，預設 15，避免觸發限速）",
@@ -2244,6 +2254,8 @@ async def cmd_dividends(
     name="holdings",
     description="從選單選取玩家，查詢上季度財富、帳號餘額、剩餘消費券與持股清單",
 )
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
     user="選填：從下拉選單選取玩家（留空則查詢你已綁定的 ACGN 帳號）",
     limit="持股顯示筆數（1~20，預設 10）",
@@ -2280,6 +2292,8 @@ async def cmd_holdings(
 
 
 @bot.tree.command(name="user_add", description="從選單選取玩家並釘選置頂（可自訂別稱，亦支援直接貼上 User ID）")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
     user="從排行榜／名冊下拉選單選取玩家（或直接貼上未上榜玩家的 User ID）",
     alias="選填：自訂備註或別稱（方便選單搜尋）",
@@ -2309,6 +2323,8 @@ async def cmd_user_add(
 
 
 @bot.tree.command(name="user_remove", description="從下拉選單名冊移除玩家")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(user="從下拉選單選取要移除的玩家")
 @app_commands.autocomplete(user=user_autocomplete)
 async def cmd_user_remove(interaction: discord.Interaction, user: str) -> None:
@@ -2320,6 +2336,8 @@ async def cmd_user_remove(interaction: discord.Interaction, user: str) -> None:
 
 
 @bot.tree.command(name="sync_rank_users", description="從最新一季財富排行榜批次匯入玩家至下拉選單")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(limit="匯入前幾名玩家（10~100，預設 100）")
 @app_commands.checks.cooldown(1, 60.0)
 async def cmd_sync_rank_users(
@@ -2349,6 +2367,8 @@ async def cmd_sync_rank_users(
 
 
 @bot.tree.command(name="sub_schedule", description="從選單選取公司，訂閱此頻道的定時推播通知（會 @通知你）")
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 @app_commands.describe(
     company="從下拉選單選取公司（可輸入關鍵字篩選）",
     interval_minutes="推播間隔分鐘數（1~1440，預設 60 分鐘）",
@@ -2379,6 +2399,8 @@ async def cmd_sub_schedule(
 
 
 @bot.tree.command(name="unsub_schedule", description="取消你的定時推播通知（留空將彈出互動多選選單）")
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 @app_commands.describe(company="選填：從下拉選單選取公司；留空則彈出互動多選選單")
 @app_commands.autocomplete(company=channel_schedule_autocomplete)
 async def cmd_unsub_schedule(interaction: discord.Interaction, company: str | None = None) -> None:
@@ -2405,6 +2427,8 @@ async def cmd_unsub_schedule(interaction: discord.Interaction, company: str | No
 
 
 @bot.tree.command(name="sub_price", description="從選單選取公司，訂閱股價更新通知（變動時會 @通知你）")
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 @app_commands.describe(company="從下拉選單選取公司（可輸入關鍵字篩選）")
 @app_commands.autocomplete(company=company_autocomplete)
 async def cmd_sub_price(interaction: discord.Interaction, company: str) -> None:
@@ -2430,6 +2454,8 @@ async def cmd_sub_price(interaction: discord.Interaction, company: str) -> None:
 
 
 @bot.tree.command(name="unsub_price", description="取消你的股價更新通知（留空將彈出互動多選選單）")
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 @app_commands.describe(company="選填：從下拉選單選取公司；留空則彈出互動多選選單")
 @app_commands.autocomplete(company=channel_price_alert_autocomplete)
 async def cmd_unsub_price(interaction: discord.Interaction, company: str | None = None) -> None:
@@ -2456,6 +2482,8 @@ async def cmd_unsub_price(interaction: discord.Interaction, company: str | None 
 
 
 @bot.tree.command(name="sub_target", description="從選單選取公司，訂閱指定價位通知（達標時會 @通知你）")
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 @app_commands.describe(
     company="從下拉選單選取公司（可輸入關鍵字篩選）",
     direction="觸發方向（高於等於 / 低於等於）",
@@ -2508,6 +2536,8 @@ async def cmd_sub_target(
 
 
 @bot.tree.command(name="unsub_target", description="取消你的指定價位通知（留空將彈出互動多選選單）")
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 @app_commands.describe(alert_id="選填：從下拉選單選取通知；留空則彈出互動多選選單")
 @app_commands.autocomplete(alert_id=channel_target_alert_autocomplete)
 async def cmd_unsub_target(interaction: discord.Interaction, alert_id: int | None = None) -> None:
@@ -2531,6 +2561,8 @@ async def cmd_unsub_target(interaction: discord.Interaction, alert_id: int | Non
 
 
 @bot.tree.command(name="sub_orders", description="從選單選取公司，追蹤新掛出的買單／賣單通知（會 @通知你）")
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 @app_commands.describe(
     company="從下拉選單選取公司（可輸入關鍵字篩選）",
     order_type="要追蹤的掛單類型（預設同時追蹤買單與賣單）",
@@ -2583,6 +2615,8 @@ async def cmd_sub_orders(
 
 
 @bot.tree.command(name="unsub_orders", description="取消你的新買賣單追蹤通知（留空將彈出互動多選選單）")
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 @app_commands.describe(company="選填：從下拉選單選取公司；留空則彈出互動多選選單")
 @app_commands.autocomplete(company=channel_order_alert_autocomplete)
 async def cmd_unsub_orders(interaction: discord.Interaction, company: str | None = None) -> None:
@@ -2609,6 +2643,8 @@ async def cmd_unsub_orders(interaction: discord.Interaction, company: str | None
 
 
 @bot.tree.command(name="foundations", description="查看目前所有進行中的新創計畫清單")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.checks.cooldown(1, 5.0)
 async def cmd_foundations(interaction: discord.Interaction) -> None:
     await interaction.response.defer()
@@ -2652,6 +2688,8 @@ async def cmd_foundations(interaction: discord.Interaction) -> None:
 
 
 @bot.tree.command(name="sub_foundation", description="訂閱本頻道的新創計畫通知（有新公司發起新創時自動 @通知你）")
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 async def cmd_sub_foundation(interaction: discord.Interaction) -> None:
     await interaction.response.defer()
     try:
@@ -2674,6 +2712,8 @@ async def cmd_sub_foundation(interaction: discord.Interaction) -> None:
 
 
 @bot.tree.command(name="unsub_foundation", description="取消本頻道的新創計畫通知")
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 async def cmd_unsub_foundation(interaction: discord.Interaction) -> None:
     removed = bot.store.remove_foundation_alert(interaction.channel_id, interaction.user.id)
     if removed:
@@ -2684,6 +2724,8 @@ async def cmd_unsub_foundation(interaction: discord.Interaction) -> None:
 
 
 @bot.tree.command(name="sub_trades", description="從選單選取公司，即時追蹤每一筆實際成交紀錄（會 @通知你）")
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 @app_commands.describe(
     company="從下拉選單選取公司（可輸入關鍵字篩選）",
     min_total="選填：最低成交總金額門檻（預設 0＝全部成交皆通知；可設例如 100000 只追大單）",
@@ -2717,6 +2759,8 @@ async def cmd_sub_trades(
 
 
 @bot.tree.command(name="unsub_trades", description="取消你的即時成交追蹤通知（留空將彈出互動多選選單）")
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 @app_commands.describe(company="選填：從下拉選單選取公司；留空則彈出互動多選選單")
 @app_commands.autocomplete(company=channel_trade_alert_autocomplete)
 async def cmd_unsub_trades(interaction: discord.Interaction, company: str | None = None) -> None:
@@ -2743,6 +2787,8 @@ async def cmd_unsub_trades(interaction: discord.Interaction, company: str | None
 
 
 @bot.tree.command(name="unsubscribe", description="開啟互動多選選單，一次勾選取消你在本頻道的各項訂閱")
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 async def cmd_unsubscribe(interaction: discord.Interaction) -> None:
     options = build_unsubscribe_options(
         bot.store, interaction.channel_id, interaction.user.id, category="all"
@@ -2760,6 +2806,8 @@ async def cmd_unsubscribe(interaction: discord.Interaction) -> None:
 
 
 @bot.tree.command(name="subscriptions", description="列出本頻道所有訂閱，並附互動選單可直接取消自己的訂閱")
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 async def cmd_subscriptions(interaction: discord.Interaction) -> None:
     embed = build_subscriptions_embed(bot.store, interaction.channel_id)
     options = build_unsubscribe_options(
@@ -2782,6 +2830,8 @@ async def cmd_subscriptions(interaction: discord.Interaction) -> None:
     name="set_intervals",
     description="查看或即時調整全部四項定時背景排程週期（限 Bot 擁有者）",
 )
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
     schedule_check_sec="定時推播檢查間隔（秒，15~300，預設 30）",
     round_watch_min="新賽季切換與博物館排程偵測間隔（分鐘，5~120，預設 10）",
@@ -2865,6 +2915,8 @@ def _fmt_uptime(seconds: float) -> str:
 
 
 @bot.tree.command(name="status", description="查看 Bot 連線狀態、記憶體、背景排程健康度與資料庫統計（限 Bot 擁有者）")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def cmd_status(interaction: discord.Interaction) -> None:
     if not await bot.is_bot_owner(interaction.user.id):
         await interaction.response.send_message(
@@ -3239,6 +3291,8 @@ class SeasonReportView(discord.ui.View):
     name="season_report",
     description="查看最新一期商業季度報告（營利、股價、市值、資本額與大富翁五榜切換）",
 )
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(board="選填：預設開啟哪一張排行榜（預設為營利排行）")
 @app_commands.choices(
     board=[
@@ -3414,6 +3468,8 @@ class MuseumTop3View(discord.ui.View):
     name="museum_top3",
     description="查看 ACGN 股市歷史博物館各賽季歷史前 3 名（總市值／股價／營利／資本額）",
 )
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
     round="選填：從下拉選單選取歷史賽季（留空預設顯示最新一期歷史賽季）",
 )
