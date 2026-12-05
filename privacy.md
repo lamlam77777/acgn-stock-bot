@@ -41,5 +41,5 @@
 
 如對本隱私權政策或資料刪除有任何疑問，請透過以下管道聯繫開發者：
 
-- **GitHub Issues**：https://github.com/lamlam77777/acgn-stock-bot/issues
-- **開發者聯絡方式**：https://discord.com/users/213693948709830666
+- **GitHub Issues**：[前往回報問題](https://github.com/lamlam77777/acgn-stock-bot/issues)
+- **開發者聯絡方式**：[Discord 個人檔案](https://discord.com/users/213693948709830666)
