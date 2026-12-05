@@ -1,6 +1,6 @@
 # ACGN Stock Discord Bot
 
-專為 [ACGN 股票交易市場（acgn-stock.com）](https://acgn-stock.com/) 與 [ACGN 股票博物館（museum.acgn-stock.com）](https://museum.acgn-stock.com/) 打造的 Discord 機器人，支援即時行情查詢、VIP 加權分紅試算、商業季度排行榜，以及基於 Meteor DDP 長連線的即時推播通知。
+專為 [ACGN 股票交易市場（acgn-stock.com）](https://acgn-stock.com/)打造的 Discord 機器人，支援即時行情查詢、VIP 加權分紅試算、商業季度排行榜，以及基於 Meteor DDP 長連線的即時推播通知。
 
 ## 立即安裝 Bot
 
