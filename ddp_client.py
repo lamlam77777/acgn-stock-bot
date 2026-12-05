@@ -1,6 +1,16 @@
 """
-ACGN Stock Meteor DDP & HTTP 非同步查詢客戶端。
-對應開源專案：https://github.com/ACGN-stock/acgn-stock
+ACGN Stock Meteor DDP 與 HTTP 非同步客戶端模組。
+
+主要功能：
+- ACGNStockClient   : 透過 Meteor DDP / HTTP 查詢公司詳情、即時買賣單、股東持股、個人資產與稅務、
+                      商業季報排行、金管會／系統權限身分，以及博物館（museum.acgn-stock.com）歷史賽季資料。
+- DDPRealtimeWatcher: 維持單一持久 WebSocket 長連線，即時監聽股價、掛單、成交紀錄與新創計畫變動，
+                      避免重複訂閱觸發伺服器限流。
+- calculate_pe_ratios: 依官方營利分配規則與個人 VIP 等級加權，計算預估分紅與本益比。
+
+對應開源專案：
+- https://github.com/ACGN-stock/acgn-stock
+- https://github.com/erase2004/acgn-stock-museum
 """
 
 from __future__ import annotations

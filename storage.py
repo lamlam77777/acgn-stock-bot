@@ -1,7 +1,11 @@
 """
-SQLite 訂閱、選單名冊與帳號綁定持久化儲存模組：
-管理定時推播通知、股價變動通知、指定價位通知（皆記錄訂閱者 user_id 以支援 @通知與各自管理）、
-玩家選單名冊與 Discord ↔ ACGN 帳號綁定。
+SQLite 持久化儲存模組（SubscriptionStore）。
+
+管理以下資料表與換賽季自動清理邏輯：
+- 推播與追蹤訂閱：scheduled_subs（定時推播）、price_alerts（股價變動）、target_price_alerts（指定價位）、
+                  order_alerts（新掛單）、trade_alerts（即時成交）、foundation_alerts（新創計畫）
+- 使用者與名冊  ：user_bindings（Discord ↔ ACGN 帳號綁定）、saved_users（玩家選單名冊與身分徽章快取）
+- 系統運作狀態  ：bot_meta（賽季 ID、排程週期設定、公司選單與博物館更新時間快取）
 """
 
 from __future__ import annotations

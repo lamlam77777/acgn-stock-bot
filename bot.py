@@ -1,20 +1,34 @@
 """
-ACGN Stock Discord Bot 主程式（整合式 /stock 面板、帳號綁定、全持股總分紅統計、選單選取、排行榜匯入與 @訂閱者 推播）。
+ACGN Stock Discord Bot 主程式。
 
-支援功能：
-1. /stock <company> [vip_level] - 整合查詢面板：切換檢視「總覽與本益比（含綁定持股/分紅）」、「即時買賣單」、「前十大股東（含點選看資產）」
-2. /bind <user> / /unbind       - 綁定或解除自己的 ACGN 帳號
-3. /me                          - 快速查看自己綁定帳號的財富、餘額、消費券與持股（附一鍵試算總分紅按鈕）
-4. /dividends [user]            - 一次統計所有持股公司的本季預估總分紅與參考總市值
-5. /holdings [user]             - 選單選取玩家查詢資產與持股（留空時查詢自己已綁定帳號）
-6. /user_add <user> [alias]     - 從選單選取玩家釘選置頂（可設別稱，亦相容直接貼 User ID）
-7. /user_remove <user>          - 從選單名冊移除玩家
-8. /sync_rank_users             - 立即從最新財富排行榜批次匯入玩家至選單
-9. /sub_schedule / /unsub_schedule - 定時推播訂閱與互動選單取消（推播時自動 @訂閱者）
-10. /sub_price / /unsub_price      - 股價更新通知訂閱與互動選單取消（變動時自動 @訂閱者）
-11. /sub_target / /unsub_target    - 指定價位通知訂閱與互動選單取消（達標時自動 @訂閱者）
-12. /unsubscribe                   - 彈出互動多選選單，一次勾選取消你在本頻道的任一訂閱
-13. /subscriptions                 - 查看本頻道所有訂閱，並附互動選單可直接取消自己的訂閱
+提供 ACGN 股票交易市場（acgn-stock.com）與歷史博物館（museum.acgn-stock.com）的即時查詢、
+VIP 加權分紅試算、商業季度排行、系統／金管會帳號徽章標示，以及單一 Meteor DDP WebSocket 長連線即時推播。
+
+支援指令：
+[市場、帳號與持股查詢]
+- /stock <company> [vip_level]     : 整合查詢面板（總覽與本益比、即時買賣單、前十大股東與一鍵查持股）
+- /bind <user> / /unbind           : 綁定或解除自己的 ACGN 帳號
+- /me                              : 快速查看自己已綁定帳號的財富、餘額、消費券與持股
+- /dividends [user]                : 一次統計所有持股公司的本季預估總分紅（含個人 VIP 加權）
+- /holdings [user]                 : 查詢指定玩家（或自己）的財富、稅務、餘額、消費券與持股清單
+- /foundations                     : 查看目前所有進行中的新創計畫清單
+
+[商業季報與歷史博物館]
+- /season_report                   : 最新商業季度五大排行榜（營利／熱門／市值／資本額／大富翁）與分頁瀏覽
+- /museum_top3                     : 查詢歷史博物館各賽季前三名（總市值／股價／營利／資本額）
+
+[即時推播與訂閱管理（皆自動 @訂閱者）]
+- /sub_schedule / /unsub_schedule  : 公司定時推播通知（1～1440 分鐘）
+- /sub_price / /unsub_price        : 公司股價更新即時通知
+- /sub_target / /unsub_target      : 指定價位達標通知（支援高於／低於、單次／重複）
+- /sub_orders / /unsub_orders      : 新掛出買單／賣單即時追蹤
+- /sub_trades / /unsub_trades      : 實際成交紀錄即時追蹤（支援最低成交額門檻）
+- /sub_foundation / /unsub_foundation : 新創計畫發起通知
+- /subscriptions / /unsubscribe    : 查看本頻道所有訂閱並透過互動多選選單一鍵取消
+
+[玩家名冊與系統維運]
+- /user_add / /user_remove / /sync_rank_users : 管理玩家下拉選單名冊與批次匯入大富翁排行
+- /set_intervals / /status         : 動態調整背景排程週期與檢視 Bot 連線、記憶體、資料庫健康狀態
 """
 
 from __future__ import annotations
@@ -2703,7 +2717,7 @@ async def cmd_unsub_trades(interaction: discord.Interaction, company: str | None
         await interaction.followup.send("你在本頻道未訂閱該公司的即時成交追蹤。")
 
 
-@bot.tree.command(name="unsubscribe", description="開啟互動多選選單，一次勾選取消你在本頻道的定時／股價／指定價位訂閱")
+@bot.tree.command(name="unsubscribe", description="開啟互動多選選單，一次勾選取消你在本頻道的各項訂閱")
 async def cmd_unsubscribe(interaction: discord.Interaction) -> None:
     options = build_unsubscribe_options(
         bot.store, interaction.channel_id, interaction.user.id, category="all"
