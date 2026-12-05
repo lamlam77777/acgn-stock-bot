@@ -99,7 +99,7 @@ pip install -r requirements.txt
 
 ### 3. 設定環境變數
 
-在專案根目錄建立 `.env` 檔案（請勿將 `.env` 上傳至公開儲存庫）：
+在專案根目錄建立 `.env` 檔案：
 
 ```
 # 必填：Discord Bot Token
