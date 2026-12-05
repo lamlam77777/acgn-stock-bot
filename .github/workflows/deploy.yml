@@ -1,1 +1,42 @@
+name: Deploy ACGN Stock Bot to GCP
 
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  check-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Python syntax before deploying
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile check
+        run: python -m py_compile bot.py ddp_client.py storage.py
+
+      - name: Deploy to GCP VM via SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.GCP_HOST }}
+          username: ${{ secrets.GCP_USER }}
+          key: ${{ secrets.GCP_SSH_KEY }}
+          port: 22
+          script_stop: true
+          script: |
+            set -e
+            cd ~
+            git fetch origin main
+            git reset --hard origin/main
+            ./venv/bin/pip install -q -r requirements.txt
+            sudo systemctl restart acgn-bot
+            sleep 2
+            sudo systemctl is-active --quiet acgn-bot
+            echo "Deploy succeeded: acgn-bot is active."
