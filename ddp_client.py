@@ -1,0 +1,1281 @@
+"""
+ACGN Stock Meteor DDP & HTTP 非同步查詢客戶端。
+對應開源專案：https://github.com/ACGN-stock/acgn-stock
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable
+
+import aiohttp
+import websockets
+
+DDP_URL = "wss://acgn-stock.com/websocket"
+BASE_URL = "https://acgn-stock.com"
+MUSEUM_BASE_URL = "https://museum.acgn-stock.com"
+MUSEUM_SITES_TS_URL = "https://raw.githubusercontent.com/erase2004/acgn-stock-museum/main/src/configs/sites.ts"
+
+# 對應 config.js 中的預設營利分配與 VIP 加權參數
+INCOME_TAX_RATE_PERCENT = 10.0
+EMPLOYEE_VOTING_REWARD_PERCENT = 1.0
+
+VIP_STOCK_BONUS_FACTOR: dict[int, float] = {
+    0: 1.00,
+    1: 1.02,
+    2: 1.05,
+    3: 1.10,
+    4: 1.25,
+    5: 2.00,
+}
+
+
+@dataclass
+class PERatioResult:
+    gross_eps: float | None
+    net_dps: float | None
+    vip_level: int
+    vip_factor: float
+    effective_total_release: float
+    vip_extra_weighted_shares: float
+    vip_net_dps: float | None
+    director_bonus_rate_percent: float
+    pe_list_gross: float | None
+    pe_last_gross: float | None
+    pe_list_net: float | None
+    pe_last_net: float | None
+    pe_list_vip: float | None
+    pe_last_vip: float | None
+
+
+def _ejson_date_ms(val: Any) -> int:
+    """解析 Meteor EJSON 日期物件 {"$date": ms} 為整數毫秒。"""
+    if isinstance(val, dict) and "$date" in val:
+        return int(val["$date"])
+    if isinstance(val, (int, float)):
+        return int(val)
+    return 0
+
+
+def estimate_vip_extra_shares(
+    vips: list[dict[str, Any]] | None,
+    directors: list[dict[str, Any]] | None,
+) -> float:
+    """
+    依公司 VIP 列表與股東持股列表估算 VIP 加權產生的額外虛擬股數：
+    sum((stockBonusFactor[level] - 1.0) * stocks)
+    """
+    if not vips or not directors:
+        return 0.0
+
+    vip_level_by_user: dict[str, int] = {}
+    for v in vips:
+        uid = v.get("userId")
+        lvl = int(v.get("level") or 0)
+        if uid and lvl > 0:
+            vip_level_by_user[uid] = max(vip_level_by_user.get(uid, 0), min(lvl, 5))
+
+    extra = 0.0
+    for d in directors:
+        uid = d.get("userId")
+        if uid in vip_level_by_user:
+            lvl = vip_level_by_user[uid]
+            factor = VIP_STOCK_BONUS_FACTOR.get(lvl, 1.0)
+            extra += float(d.get("stocks") or 0) * (factor - 1.0)
+    return extra
+
+
+def calculate_pe_ratios(
+    company: dict[str, Any],
+    vip_level: int = 0,
+    vip_extra_weighted_shares: float = 0.0,
+) -> PERatioResult:
+    """
+    計算公司帳面本益比、未加權分紅本益比，以及計入 VIP 股權加權後的預估分紅與本益比。
+    """
+    vip_level = max(0, min(5, int(vip_level)))
+    vip_factor = VIP_STOCK_BONUS_FACTOR[vip_level]
+
+    list_price = float(company.get("listPrice") or 0)
+    last_price = float(company.get("lastPrice") or 0)
+    profit = float(company.get("profit") or 0)
+    total_release = float(company.get("totalRelease") or 0)
+    effective_total_release = total_release + max(0.0, float(vip_extra_weighted_shares))
+
+    manager_bonus = float(company.get("managerBonusRatePercent", 5))
+    employee_bonus = float(company.get("employeeBonusRatePercent", 5))
+    capital_increase = float(company.get("capitalIncreaseRatePercent", 3))
+
+    director_bonus_pct = max(
+        0.0,
+        100.0
+        - INCOME_TAX_RATE_PERCENT
+        - EMPLOYEE_VOTING_REWARD_PERCENT
+        - manager_bonus
+        - employee_bonus
+        - capital_increase,
+    )
+
+    if total_release <= 0 or profit <= 0:
+        return PERatioResult(
+            gross_eps=0.0 if total_release > 0 else None,
+            net_dps=0.0 if total_release > 0 else None,
+            vip_level=vip_level,
+            vip_factor=vip_factor,
+            effective_total_release=effective_total_release,
+            vip_extra_weighted_shares=max(0.0, float(vip_extra_weighted_shares)),
+            vip_net_dps=0.0 if total_release > 0 else None,
+            director_bonus_rate_percent=director_bonus_pct,
+            pe_list_gross=None,
+            pe_last_gross=None,
+            pe_list_net=None,
+            pe_last_net=None,
+            pe_list_vip=None,
+            pe_last_vip=None,
+        )
+
+    distributable_profit = profit * (director_bonus_pct / 100.0)
+    gross_eps = profit / total_release
+    net_dps = distributable_profit / total_release
+    vip_net_dps = (
+        (distributable_profit * vip_factor) / effective_total_release
+        if effective_total_release > 0
+        else None
+    )
+
+    pe_list_gross = (list_price / gross_eps) if (list_price > 0 and gross_eps > 0) else None
+    pe_last_gross = (last_price / gross_eps) if (last_price > 0 and gross_eps > 0) else None
+    pe_list_net = (list_price / net_dps) if (list_price > 0 and net_dps > 0) else None
+    pe_last_net = (last_price / net_dps) if (last_price > 0 and net_dps > 0) else None
+    pe_list_vip = (list_price / vip_net_dps) if (list_price > 0 and vip_net_dps and vip_net_dps > 0) else None
+    pe_last_vip = (last_price / vip_net_dps) if (last_price > 0 and vip_net_dps and vip_net_dps > 0) else None
+
+    return PERatioResult(
+        gross_eps=gross_eps,
+        net_dps=net_dps,
+        vip_level=vip_level,
+        vip_factor=vip_factor,
+        effective_total_release=effective_total_release,
+        vip_extra_weighted_shares=max(0.0, float(vip_extra_weighted_shares)),
+        vip_net_dps=vip_net_dps,
+        director_bonus_rate_percent=director_bonus_pct,
+        pe_list_gross=pe_list_gross,
+        pe_last_gross=pe_last_gross,
+        pe_list_net=pe_list_net,
+        pe_last_net=pe_last_net,
+        pe_list_vip=pe_list_vip,
+        pe_last_vip=pe_last_vip,
+    )
+
+
+class ACGNStockClient:
+    """
+    封裝 Meteor DDP 訂閱查詢與簡易 HTTP 端點，內建 TTL 快取與並發限流，
+    避免觸發伺服器的 limitSubscription（多數訂閱為每分鐘最多 20 次）。
+    """
+
+    def __init__(self, cache_ttl: float = 45.0, timeout: float = 12.0) -> None:
+        self.cache_ttl = cache_ttl
+        self.timeout = timeout
+        self._cache: dict[str, tuple[float, Any]] = {}
+        self._ddp_sem = asyncio.Semaphore(2)
+        self._http_session: aiohttp.ClientSession | None = None
+
+    async def _get_http(self) -> aiohttp.ClientSession:
+        if self._http_session is None or self._http_session.closed:
+            self._http_session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=self.timeout)
+            )
+        return self._http_session
+
+    async def close(self) -> None:
+        if self._http_session and not self._http_session.closed:
+            await self._http_session.close()
+
+    def _get_cached(self, key: str) -> Any | None:
+        entry = self._cache.get(key)
+        if not entry:
+            return None
+        expires_at, value = entry
+        if time.monotonic() < expires_at:
+            return value
+        self._cache.pop(key, None)
+        return None
+
+    def _prune_cache(self, max_entries: int = 500) -> None:
+        """清除已過期快取，超過上限時淘汰最快到期的項目，防止長期運行記憶體膨脹。"""
+        now = time.monotonic()
+        expired = [k for k, (exp, _) in self._cache.items() if exp <= now]
+        for k in expired:
+            self._cache.pop(k, None)
+        if len(self._cache) > max_entries:
+            overflow = len(self._cache) - max_entries
+            oldest = sorted(self._cache.items(), key=lambda kv: kv[1][0])[:overflow]
+            for k, _ in oldest:
+                self._cache.pop(k, None)
+
+    def _set_cached(self, key: str, value: Any, ttl: float | None = None) -> None:
+        if len(self._cache) >= 500:
+            self._prune_cache(max_entries=450)
+        self._cache[key] = (time.monotonic() + (ttl if ttl is not None else self.cache_ttl), value)
+
+    async def _ddp_subscribe(
+        self,
+        pub_name: str,
+        params: list[Any],
+        target_collections: set[str],
+    ) -> dict[str, list[dict[str, Any]]]:
+        """建立短連線 DDP、執行單次訂閱並於 ready 後立即 unsub。"""
+        sub_id = str(uuid.uuid4())
+        collected: dict[str, dict[str, dict[str, Any]]] = {c: {} for c in target_collections}
+
+        async with self._ddp_sem:
+            async with websockets.connect(DDP_URL, open_timeout=self.timeout) as ws:
+                await ws.send(json.dumps({"msg": "connect", "version": "1", "support": ["1"]}))
+
+                while True:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=self.timeout)
+                    msg = json.loads(raw)
+                    mtype = msg.get("msg")
+                    if mtype == "connected":
+                        break
+                    if mtype == "ping":
+                        await ws.send(json.dumps({"msg": "pong", "id": msg.get("id")}))
+
+                await ws.send(
+                    json.dumps(
+                        {
+                            "msg": "sub",
+                            "id": sub_id,
+                            "name": pub_name,
+                            "params": params,
+                        }
+                    )
+                )
+
+                while True:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=self.timeout)
+                    msg = json.loads(raw)
+                    mtype = msg.get("msg")
+
+                    if mtype == "ping":
+                        await ws.send(json.dumps({"msg": "pong", "id": msg.get("id")}))
+                    elif mtype == "added":
+                        col = msg.get("collection")
+                        if col in collected:
+                            doc = dict(msg.get("fields", {}))
+                            doc["_id"] = msg.get("id")
+                            collected[col][doc["_id"]] = doc
+                    elif mtype == "changed":
+                        col = msg.get("collection")
+                        doc_id = msg.get("id")
+                        if col in collected and doc_id in collected[col]:
+                            collected[col][doc_id].update(msg.get("fields", {}))
+                    elif mtype == "ready" and sub_id in msg.get("subs", []):
+                        break
+                    elif mtype == "nosub" and msg.get("id") == sub_id:
+                        err = msg.get("error") or {}
+                        raise RuntimeError(f"DDP 訂閱失敗 ({pub_name}): {err.get('reason') or err}")
+
+                await ws.send(json.dumps({"msg": "unsub", "id": sub_id}))
+
+        return {col: list(docs.values()) for col, docs in collected.items()}
+
+    async def search_companies(
+        self,
+        keyword: str,
+        match_type: str = "fuzzy",
+        sort_by: str = "totalValue",
+        offset: int = 0,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        cache_key = f"companyList:{keyword}:{match_type}:{sort_by}:{offset}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        data = await self._ddp_subscribe(
+            "companyList",
+            [
+                {
+                    "keyword": keyword,
+                    "matchType": match_type,
+                    "onlyShow": "none",
+                    "sortBy": sort_by,
+                    "offset": offset,
+                }
+            ],
+            {"companies"},
+        )
+        companies = data["companies"]
+        self._set_cached(cache_key, companies, ttl=30.0)
+        return companies
+
+    async def get_foundation_list(
+        self,
+        keyword: str = "",
+        offset: int = 0,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        """訂閱 foundationList 取得目前進行中的新創計畫清單。"""
+        cache_key = f"foundationList:{keyword}:{offset}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        data = await self._ddp_subscribe(
+            "foundationList",
+            [{"keyword": keyword, "matchType": "fuzzy", "offset": offset}],
+            {"foundations"},
+        )
+        items = data["foundations"]
+        items.sort(key=lambda f: _ejson_date_ms(f.get("createdAt")), reverse=True)
+        self._set_cached(cache_key, items, ttl=30.0)
+        return items
+
+    async def get_company_detail(self, company_id: str, use_cache: bool = True) -> dict[str, Any] | None:
+        cache_key = f"companyDetail:{company_id}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        data = await self._ddp_subscribe("companyDetail", [company_id], {"companies"})
+        company = data["companies"][0] if data["companies"] else None
+        if company is not None:
+            self._set_cached(cache_key, company)
+        return company
+
+    async def resolve_company(self, query: str, use_cache: bool = True) -> dict[str, Any] | None:
+        query = query.strip()
+        if not query:
+            return None
+
+        if len(query) == 17 and query.isalnum():
+            detail = await self.get_company_detail(query, use_cache=use_cache)
+            if detail:
+                return detail
+
+        matches = await self.search_companies(query, match_type="fuzzy", use_cache=use_cache)
+        if not matches:
+            return await self.get_company_detail(query, use_cache=use_cache)
+
+        target = next((c for c in matches if c.get("companyName") == query), matches[0])
+        return await self.get_company_detail(target["_id"], use_cache=use_cache)
+
+    async def get_company_orders(
+        self,
+        company_id: str,
+        order_type: str,
+        offset: int = 0,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        if order_type not in ("buy", "sell"):
+            raise ValueError("order_type 必須為 'buy' 或 'sell'")
+
+        cache_key = f"companyOrders:{company_id}:{order_type}:{offset}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        data = await self._ddp_subscribe(
+            "companyOrders",
+            [{"companyId": company_id, "type": order_type, "offset": offset}],
+            {"orders"},
+        )
+        orders = data["orders"]
+        orders.sort(key=lambda o: o.get("unitPrice", 0), reverse=(order_type == "buy"))
+        self._set_cached(cache_key, orders, ttl=25.0)
+        return orders
+
+    async def get_company_directors(
+        self,
+        company_id: str,
+        offset: int = 0,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        cache_key = f"companyDirector:{company_id}:{offset}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        data = await self._ddp_subscribe("companyDirector", [company_id, offset], {"directors"})
+        directors = data["directors"]
+        directors.sort(key=lambda d: d.get("stocks", 0), reverse=True)
+        self._set_cached(cache_key, directors, ttl=45.0)
+        return directors
+
+    async def get_company_vips(
+        self,
+        company_id: str,
+        level: int | None = None,
+        offset: int = 0,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        cache_key = f"companyVips:{company_id}:{level}:{offset}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        params_obj: dict[str, Any] = {"companyId": company_id, "offset": offset}
+        if level is not None:
+            params_obj["level"] = int(level)
+
+        data = await self._ddp_subscribe("companyVips", [params_obj], {"vips"})
+        vips = data["vips"]
+        self._set_cached(cache_key, vips, ttl=900.0)
+        return vips
+
+    async def get_company_vip_extra_shares(
+        self,
+        company_id: str,
+        use_cache: bool = True,
+    ) -> float:
+        cache_key = f"vipExtraShares:{company_id}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        vips, directors = await asyncio.gather(
+            self.get_company_vips(company_id, level=None, offset=0, use_cache=use_cache),
+            self.get_company_directors(company_id, offset=0, use_cache=use_cache),
+        )
+        extra = estimate_vip_extra_shares(vips, directors)
+        self._set_cached(cache_key, extra, ttl=900.0)
+        return extra
+
+    async def get_account_vip_titles(
+        self,
+        user_id: str,
+        offset: int = 0,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        cache_key = f"accountVipTitle:{user_id}:{offset}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        data = await self._ddp_subscribe("accountVipTitle", [user_id, offset], {"vips"})
+        vips = data["vips"]
+        self._set_cached(cache_key, vips, ttl=900.0)
+        return vips
+
+    async def get_all_account_vip_map(
+        self,
+        user_id: str,
+        max_pages: int = 5,
+        use_cache: bool = True,
+    ) -> dict[str, int]:
+        """取得玩家在所有公司的 VIP 等級對照表 {companyId: level}。"""
+        cache_key = f"allVipMap:{user_id}:{max_pages}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        vip_map: dict[str, int] = {}
+        for page_idx in range(max_pages):
+            page = await self.get_account_vip_titles(user_id, offset=page_idx * 10, use_cache=use_cache)
+            for v in page:
+                cid = v.get("companyId")
+                lvl = max(0, min(5, int(v.get("level") or 0)))
+                if cid and lvl > 0:
+                    vip_map[cid] = max(vip_map.get(cid, 0), lvl)
+            if len(page) < 10:
+                break
+
+        self._set_cached(cache_key, vip_map, ttl=120.0)
+        return vip_map
+
+    async def get_user_company_position(
+        self,
+        user_id: str,
+        company_id: str,
+        use_cache: bool = True,
+    ) -> dict[str, int]:
+        stocks_list, company_vips = await asyncio.gather(
+            self.get_account_own_stocks(user_id, offset=0, limit=500, include_seal=False, use_cache=use_cache),
+            self.get_company_vips(company_id, level=None, offset=0, use_cache=use_cache),
+        )
+
+        stocks = 0
+        for s in stocks_list:
+            if s.get("companyId") == company_id:
+                stocks = int(s.get("stocks") or 0)
+                break
+
+        vip_level: int | None = None
+        for v in company_vips:
+            if v.get("userId") == user_id:
+                vip_level = max(0, min(5, int(v.get("level") or 0)))
+                break
+
+        if vip_level is None:
+            vip_map = await self.get_all_account_vip_map(user_id, max_pages=3, use_cache=use_cache)
+            vip_level = vip_map.get(company_id, 0)
+
+        return {
+            "stocks": stocks,
+            "vip_level": vip_level,
+        }
+
+    async def estimate_portfolio_dividends(
+        self,
+        user_id: str,
+        max_companies: int = 15,
+        include_vip_dilution: bool = True,
+        use_cache: bool = True,
+    ) -> dict[str, Any]:
+        """
+        一次統計玩家所有持股公司的本季預估總分紅與持股總市值。
+        內建限速保護，避免觸發伺服器每分鐘 20 次的訂閱上限。
+        """
+        holdings, vip_map = await asyncio.gather(
+            self.get_account_own_stocks(user_id, offset=0, limit=500, include_seal=False, use_cache=use_cache),
+            self.get_all_account_vip_map(user_id, max_pages=5, use_cache=use_cache),
+        )
+
+        total_held_count = len(holdings)
+        target_holdings = holdings[:max_companies]
+
+        items: list[dict[str, Any]] = []
+        failed_count = 0
+        total_dividend = 0.0
+        total_stock_value = 0
+
+        for idx, h in enumerate(target_holdings):
+            cid = h.get("companyId")
+            qty = int(h.get("stocks") or 0)
+            if not cid or qty <= 0:
+                continue
+
+            # 若查詢筆數超過 12 家，適度間隔避免觸發每分鐘 20 次訂閱限制
+            if idx >= 12:
+                await asyncio.sleep(3.2)
+
+            try:
+                company = await self.get_company_detail(cid, use_cache=use_cache)
+                if not company:
+                    failed_count += 1
+                    continue
+
+                vip_extra = 0.0
+                if include_vip_dilution:
+                    vip_extra = await self.get_company_vip_extra_shares(cid, use_cache=use_cache)
+
+                my_vip = vip_map.get(cid, 0)
+                pe = calculate_pe_ratios(
+                    company,
+                    vip_level=my_vip,
+                    vip_extra_weighted_shares=vip_extra,
+                )
+
+                est_div = (qty * pe.vip_net_dps) if (pe.vip_net_dps is not None) else 0.0
+                list_price = int(company.get("listPrice") or 0)
+                stock_val = qty * list_price
+
+                total_dividend += est_div
+                total_stock_value += stock_val
+
+                items.append(
+                    {
+                        "companyId": cid,
+                        "companyName": company.get("companyName") or cid,
+                        "stocks": qty,
+                        "listPrice": list_price,
+                        "stockValue": stock_val,
+                        "vipLevel": my_vip,
+                        "vipFactor": pe.vip_factor,
+                        "estDividend": est_div,
+                    }
+                )
+            except Exception:
+                failed_count += 1
+
+        items.sort(key=lambda x: x["estDividend"], reverse=True)
+        return {
+            "totalHeldCount": total_held_count,
+            "calculatedCount": len(items),
+            "failedCount": failed_count,
+            "totalDividend": total_dividend,
+            "totalStockValue": total_stock_value,
+            "includeVipDilution": include_vip_dilution,
+            "items": items,
+        }
+
+    async def get_current_round(self, use_cache: bool = True) -> dict[str, Any] | None:
+        """
+        訂閱 currentRound 取得當前賽季資訊（_id, beginDate, endDate）。
+        註：currentRound 伺服器端限速每分鐘最多 5 次，預設快取 10 分鐘。
+        """
+        cache_key = "currentRound"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        data = await self._ddp_subscribe("currentRound", [], {"round", "variables"})
+        rounds = sorted(
+            data["round"],
+            key=lambda r: _ejson_date_ms(r.get("beginDate")),
+            reverse=True,
+        )
+        current_round = rounds[0] if rounds else None
+        if current_round is None:
+            for v in data["variables"]:
+                if v.get("_id") == "currentRoundId" and v.get("value"):
+                    current_round = {"_id": v["value"]}
+                    break
+
+        if current_round is not None:
+            self._set_cached(cache_key, current_round, ttl=600.0)
+        return current_round
+
+    async def get_recent_seasons(self, use_cache: bool = True) -> list[dict[str, Any]]:
+        cache_key = "currentSeason"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        data = await self._ddp_subscribe("currentSeason", [], {"season", "variables"})
+        seasons = sorted(
+            data["season"],
+            key=lambda s: _ejson_date_ms(s.get("beginDate")),
+            reverse=True,
+        )
+        self._set_cached(cache_key, seasons, ttl=600.0)
+        return seasons
+
+    async def get_season_report(
+        self,
+        season_id: str,
+        use_cache: bool = True,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """
+        一次訂閱 rankListBySeasonId 取得指定商業季度的完整五張季度報告排行榜：
+        - price (rankCompanyPrice)
+        - profit (rankCompanyProfit)
+        - value (rankCompanyValue)
+        - capital (rankCompanyCapital)
+        - wealth (rankUserWealth)
+        """
+        cache_key = f"seasonReport:{season_id}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        data = await self._ddp_subscribe(
+            "rankListBySeasonId",
+            [season_id],
+            {
+                "rankCompanyPrice",
+                "rankCompanyProfit",
+                "rankCompanyValue",
+                "rankCompanyCapital",
+                "rankUserWealth",
+            },
+        )
+
+        report = {
+            # rankCompanyPrice 實際欄位為 totalDealMoney / productProfit / totalDealAmount（熱門交易排行）
+            "price": sorted(
+                data["rankCompanyPrice"],
+                key=lambda r: (
+                    float(r.get("totalDealMoney") or 0) + float(r.get("productProfit") or 0),
+                    float(r.get("productProfit") or 0),
+                ),
+                reverse=True,
+            ),
+            # rankCompanyProfit 實際欄位為 profit / totalRelease / avgPrice / priceToEarn
+            "profit": sorted(
+                data["rankCompanyProfit"],
+                key=lambda r: (
+                    float(r.get("priceToEarn") or 0),
+                    float(r.get("profit") or 0),
+                ),
+                reverse=True,
+            ),
+            # rankCompanyValue 實際欄位為 lastPrice / totalRelease（總市值 = lastPrice * totalRelease）
+            "value": sorted(
+                data["rankCompanyValue"],
+                key=lambda r: int(r.get("totalValue") or 0)
+                or (int(r.get("lastPrice") or 0) * int(r.get("totalRelease") or 0)),
+                reverse=True,
+            ),
+            "capital": sorted(
+                data["rankCompanyCapital"],
+                key=lambda r: int(r.get("capital") or 0),
+                reverse=True,
+            ),
+            "wealth": sorted(
+                data["rankUserWealth"],
+                key=lambda r: int(r.get("money") or 0) + int(r.get("stocksValue") or 0),
+                reverse=True,
+            ),
+        }
+        self._set_cached(cache_key, report, ttl=600.0)
+        return report
+
+    async def get_latest_season_report(
+        self,
+        use_cache: bool = True,
+    ) -> tuple[dict[str, Any] | None, dict[str, list[dict[str, Any]]]]:
+        """自動找出最新一期已有結算資料的商業季度與完整五張排行榜。"""
+        seasons = await self.get_recent_seasons(use_cache=use_cache)
+        for s in seasons:
+            sid = s.get("_id")
+            if not sid:
+                continue
+            report = await self.get_season_report(sid, use_cache=use_cache)
+            if any(report.values()):
+                return s, report
+        return (seasons[0] if seasons else None), {
+            "price": [],
+            "profit": [],
+            "value": [],
+            "capital": [],
+            "wealth": [],
+        }
+
+    async def get_wealth_rank_list(
+        self,
+        season_id: str,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        cache_key = f"rankUserWealth:{season_id}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        data = await self._ddp_subscribe(
+            "rankListBySeasonId",
+            [season_id],
+            {"rankUserWealth"},
+        )
+        rows = data["rankUserWealth"]
+        rows.sort(
+            key=lambda r: int(r.get("money") or 0) + int(r.get("stocksValue") or 0),
+            reverse=True,
+        )
+        self._set_cached(cache_key, rows, ttl=600.0)
+        return rows
+
+    async def get_latest_wealth_rank_users(
+        self,
+        limit: int = 100,
+        use_cache: bool = True,
+    ) -> tuple[str | None, list[dict[str, Any]]]:
+        seasons = await self.get_recent_seasons(use_cache=use_cache)
+        target_season_id: str | None = None
+        rank_rows: list[dict[str, Any]] = []
+
+        for s in seasons:
+            sid = s.get("_id")
+            if not sid:
+                continue
+            rows = await self.get_wealth_rank_list(sid, use_cache=use_cache)
+            if rows:
+                target_season_id = sid
+                rank_rows = rows[:limit]
+                break
+
+        if not rank_rows:
+            return target_season_id, []
+
+        sem = asyncio.Semaphore(8)
+
+        async def resolve_one(idx: int, row: dict[str, Any]) -> dict[str, Any] | None:
+            uid = row.get("userId")
+            if not uid:
+                return None
+            total_wealth = int(row.get("money") or 0) + int(row.get("stocksValue") or 0)
+            async with sem:
+                info = await self.get_user_info_http(uid)
+            name = (info or {}).get("name") or uid[:8]
+            return {
+                "userId": uid,
+                "name": name,
+                "totalWealth": total_wealth,
+                "rank": idx,
+            }
+
+        resolved = await asyncio.gather(
+            *(resolve_one(idx, row) for idx, row in enumerate(rank_rows, start=1))
+        )
+        return target_season_id, [r for r in resolved if r is not None]
+
+    async def get_account_taxes(
+        self,
+        user_id: str,
+        offset: int = 0,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        """訂閱 accountInfoTax 取得玩家待繳稅單（股票稅、現金稅、殭屍稅、罰金、已繳與期限）。"""
+        cache_key = f"accountInfoTax:{user_id}:{offset}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        data = await self._ddp_subscribe("accountInfoTax", [user_id, offset], {"taxes"})
+        taxes = data["taxes"]
+        taxes.sort(key=lambda t: _ejson_date_ms(t.get("expireDate")))
+        self._set_cached(cache_key, taxes, ttl=45.0)
+        return taxes
+
+    async def get_fsc_member_ids(self, use_cache: bool = True) -> set[str]:
+        """訂閱 fscMembers 取得所有金管會成員的 userId 集合（快取 1 小時）。"""
+        cache_key = "fscMembers"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return set(cached)
+
+        data = await self._ddp_subscribe("fscMembers", [], {"users"})
+        ids = {str(u["_id"]) for u in data["users"] if u.get("_id")}
+        self._set_cached(cache_key, list(ids), ttl=3600.0)
+        return ids
+
+    async def get_account_info(self, user_id: str, use_cache: bool = True) -> dict[str, Any] | None:
+        cache_key = f"accountInfo:{user_id}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        data = await self._ddp_subscribe("accountInfo", [user_id], {"users"})
+        user = data["users"][0] if data["users"] else None
+        if user is not None:
+            self._set_cached(cache_key, user, ttl=45.0)
+        return user
+
+    async def get_account_own_stocks(
+        self,
+        user_id: str,
+        offset: int = 0,
+        limit: int = 10,
+        include_seal: bool = False,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        cache_key = f"accountOwnStocks:{user_id}:{offset}:{limit}:{include_seal}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        data = await self._ddp_subscribe(
+            "accountOwnStocks",
+            [user_id, offset, {"limit": limit, "includeSeal": include_seal}],
+            {"directors"},
+        )
+        stocks = data["directors"]
+        stocks.sort(key=lambda s: s.get("stocks", 0), reverse=True)
+        self._set_cached(cache_key, stocks, ttl=45.0)
+        return stocks
+
+    async def get_user_info_http(self, user_id: str) -> dict[str, Any] | None:
+        cache_key = f"http:userInfo:{user_id}"
+        cached = self._get_cached(cache_key)
+        if cached is not None:
+            return cached
+
+        session = await self._get_http()
+        async with session.get(f"{BASE_URL}/userInfo", params={"id": user_id}) as resp:
+            if resp.status != 200:
+                return None
+            data = await resp.json(content_type=None)
+            self._set_cached(cache_key, data, ttl=3600.0)
+            return data
+
+    async def get_company_info_http(self, company_id: str) -> dict[str, Any] | None:
+        cache_key = f"http:companyInfo:{company_id}"
+        cached = self._get_cached(cache_key)
+        if cached is not None:
+            return cached
+
+        session = await self._get_http()
+        async with session.get(f"{BASE_URL}/companyInfo", params={"id": company_id}) as resp:
+            if resp.status != 200:
+                return None
+            data = await resp.json(content_type=None)
+            self._set_cached(cache_key, data, ttl=3600.0)
+            return data
+
+    async def get_museum_rounds(self, use_cache: bool = True) -> list[dict[str, Any]]:
+        """
+        從 ACGN 股市歷史博物館設定檔 (sites.ts) 取得所有有效歷史賽季清單（由新到舊）。
+        """
+        cache_key = "museum:rounds"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        session = await self._get_http()
+        async with session.get(MUSEUM_SITES_TS_URL) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"無法讀取博物館賽季清單 (HTTP {resp.status})")
+            text = await resp.text()
+
+        # 解析 siteList 中的每個 roundN 區塊
+        pattern = re.compile(
+            r"(round\d+)\s*:\s*\{([\s\S]*?)\n\s*\},",
+            re.MULTILINE,
+        )
+        rounds: list[dict[str, Any]] = []
+        for m in pattern.finditer(text):
+            rkey = m.group(1)
+            body = m.group(2)
+            if re.search(r"disabled\s*:\s*true", body):
+                continue
+            title_m = re.search(r"title\s*:\s*['\"]([^'\"]+)['\"]", body)
+            year_m = re.search(r"year\s*:\s*(\d+)", body)
+            if not title_m:
+                continue
+            rounds.append(
+                {
+                    "round": rkey,
+                    "num": int(rkey.replace("round", "")),
+                    "year": int(year_m.group(1)) if year_m else 0,
+                    "title": title_m.group(1),
+                }
+            )
+
+        rounds.sort(key=lambda r: r["num"], reverse=True)
+        self._set_cached(cache_key, rounds, ttl=21600.0)
+        return rounds
+
+    async def get_museum_round_companies(
+        self,
+        round_key: str,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        """
+        從 museum.acgn-stock.com/<round>/json/company-list-data.js 取得該歷史賽季完整公司清單。
+        """
+        cache_key = f"museum:companies:{round_key}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        session = await self._get_http()
+        url = f"{MUSEUM_BASE_URL}/{round_key}/json/company-list-data.js"
+        async with session.get(url) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"無法讀取博物館賽季資料 {round_key} (HTTP {resp.status})")
+            raw = (await resp.text()).strip()
+
+        # 移除 JS 模組前綴 `export const data = ` 與結尾分號
+        eq_idx = raw.find("=")
+        if eq_idx == -1:
+            raise RuntimeError(f"博物館資料格式異常 ({round_key})")
+        payload = raw[eq_idx + 1 :].strip().rstrip(";")
+        companies = json.loads(payload)
+        if not isinstance(companies, list):
+            raise RuntimeError(f"博物館資料非清單格式 ({round_key})")
+
+        self._set_cached(cache_key, companies, ttl=21600.0)
+        return companies
+
+
+class DDPRealtimeWatcher:
+    """
+    單一常駐 Meteor DDP WebSocket 長連線監控器：
+    - 啟動與變更訂閱時只發送 1 次 sub，之後不 unsub，平常每分鐘消耗 0 次訂閱額度
+    - 伺服器主動推送 added / changed / removed 時立即觸發回呼（秒級通知）
+    - 斷線時自動指數退避重連並恢復所有訂閱
+    """
+
+    def __init__(
+        self,
+        on_company_changed: Callable[[dict[str, Any], int | None, int | None], Awaitable[None]] | None = None,
+        on_order_added: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_foundation_added: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_trade_added: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    ) -> None:
+        self.on_company_changed = on_company_changed
+        self.on_order_added = on_order_added
+        self.on_foundation_added = on_foundation_added
+        self.on_trade_added = on_trade_added
+        self._log = logging.getLogger("acgn-ddp-realtime")
+
+        # desired_subs: logical_key -> (pub_name, params)
+        self._desired_subs: dict[str, tuple[str, list[Any]]] = {}
+        # active_subs: logical_key -> sub_id (目前這條連線已發送的訂閱)
+        self._active_subs: dict[str, str] = {}
+        # sub_id -> logical_key
+        self._id_to_key: dict[str, str] = {}
+        # 已收到 ready 的 logical_key 集合（ready 之前的 added 屬於初始快照，不視為新單）
+        self._ready_keys: set[str] = set()
+
+        # 本地即時資料鏡像：collection -> {doc_id: doc_dict}
+        self.docs: dict[str, dict[str, dict[str, Any]]] = {
+            "companies": {},
+            "orders": {},
+            "foundations": {},
+            "log": {},
+        }
+
+        self._ws: Any = None
+        self._connected: bool = False
+        self._running: bool = False
+        self._task: asyncio.Task | None = None
+        self._send_lock = asyncio.Lock()
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    @property
+    def active_sub_count(self) -> int:
+        return len(self._active_subs)
+
+    def get_company_snapshot(self, company_id: str) -> dict[str, Any] | None:
+        doc = self.docs["companies"].get(company_id)
+        return dict(doc) if doc else None
+
+    def start(self) -> None:
+        if self._task is None or self._task.done():
+            self._running = True
+            self._task = asyncio.create_task(self._run_loop())
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._ws is not None:
+            try:
+                await self._ws.close()
+            except Exception:
+                pass
+        if self._task and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+
+    async def _send_json(self, payload: dict[str, Any]) -> None:
+        ws = self._ws
+        if ws is None:
+            return
+        async with self._send_lock:
+            await ws.send(json.dumps(payload))
+
+    async def sync_subscriptions(
+        self,
+        company_ids: set[str],
+        order_watches: dict[str, set[str]],
+        watch_foundations: bool,
+        trade_company_ids: set[str] | None = None,
+    ) -> None:
+        """
+        依目前 SQLite 訂閱狀態差量同步長連線訂閱（只 sub 新增的、只 unsub 移除的）。
+        order_watches: {company_id: {"buy", "sell"}}
+        """
+        desired: dict[str, tuple[str, list[Any]]] = {}
+        for cid in sorted(company_ids):
+            desired[f"company:{cid}"] = ("companyDetail", [cid])
+        for cid, types in sorted(order_watches.items()):
+            for t in sorted(types):
+                if t in ("buy", "sell"):
+                    desired[f"orders:{cid}:{t}"] = (
+                        "companyOrders",
+                        [{"companyId": cid, "type": t, "offset": 0}],
+                    )
+        if watch_foundations:
+            desired["foundations"] = (
+                "foundationList",
+                [{"keyword": "", "matchType": "fuzzy", "offset": 0}],
+            )
+        for cid in sorted(trade_company_ids or set()):
+            desired[f"trades:{cid}"] = ("companyLog", [cid, False, 0])
+
+        self._desired_subs = desired
+        if not self._connected or self._ws is None:
+            return
+
+        # 取消不再需要的訂閱
+        to_remove = [k for k in list(self._active_subs.keys()) if k not in desired]
+        for key in to_remove:
+            sub_id = self._active_subs.pop(key, None)
+            self._ready_keys.discard(key)
+            if sub_id:
+                self._id_to_key.pop(sub_id, None)
+                try:
+                    await self._send_json({"msg": "unsub", "id": sub_id})
+                except Exception:
+                    pass
+
+        # 新增尚未訂閱的項目（短暫間隔避免啟動瞬間集中爆發）
+        to_add = [k for k in desired.keys() if k not in self._active_subs]
+        for idx, key in enumerate(to_add):
+            pub_name, params = desired[key]
+            sub_id = str(uuid.uuid4())
+            self._active_subs[key] = sub_id
+            self._id_to_key[sub_id] = key
+            try:
+                await self._send_json(
+                    {"msg": "sub", "id": sub_id, "name": pub_name, "params": params}
+                )
+            except Exception:
+                break
+            if idx < len(to_add) - 1:
+                await asyncio.sleep(0.35)
+
+    async def _resubscribe_all(self) -> None:
+        self._active_subs.clear()
+        self._id_to_key.clear()
+        self._ready_keys.clear()
+        for idx, (key, (pub_name, params)) in enumerate(list(self._desired_subs.items())):
+            sub_id = str(uuid.uuid4())
+            self._active_subs[key] = sub_id
+            self._id_to_key[sub_id] = key
+            await self._send_json(
+                {"msg": "sub", "id": sub_id, "name": pub_name, "params": params}
+            )
+            if idx < len(self._desired_subs) - 1:
+                await asyncio.sleep(0.35)
+
+    async def _handle_message(self, msg: dict[str, Any]) -> None:
+        mtype = msg.get("msg")
+
+        if mtype == "ping":
+            await self._send_json({"msg": "pong", "id": msg.get("id")})
+            return
+
+        if mtype == "ready":
+            for sid in msg.get("subs", []):
+                key = self._id_to_key.get(sid)
+                if key:
+                    self._ready_keys.add(key)
+            return
+
+        if mtype == "nosub":
+            sid = msg.get("id")
+            key = self._id_to_key.pop(sid, None) if sid else None
+            if key:
+                self._active_subs.pop(key, None)
+                self._ready_keys.discard(key)
+            err = msg.get("error")
+            if err:
+                self._log.warning("長連線訂閱被拒 (%s): %s", key, err)
+            return
+
+        col = msg.get("collection")
+        doc_id = msg.get("id")
+        if col not in self.docs or not doc_id:
+            return
+
+        if mtype == "added":
+            fields = dict(msg.get("fields", {}))
+            fields["_id"] = doc_id
+            self.docs[col][doc_id] = fields
+
+            if col == "orders" and self.on_order_added:
+                cid = fields.get("companyId", "")
+                otype_raw = fields.get("orderType", "")
+                t_key = "buy" if otype_raw == "購入" else ("sell" if otype_raw == "賣出" else "")
+                if f"orders:{cid}:{t_key}" in self._ready_keys:
+                    asyncio.create_task(self.on_order_added(dict(fields)))
+
+            elif col == "foundations" and self.on_foundation_added:
+                if "foundations" in self._ready_keys:
+                    asyncio.create_task(self.on_foundation_added(dict(fields)))
+
+            elif col == "log" and self.on_trade_added:
+                if fields.get("logType") == "交易紀錄":
+                    cid = str(fields.get("companyId") or "")
+                    if f"trades:{cid}" in self._ready_keys:
+                        asyncio.create_task(self.on_trade_added(dict(fields)))
+
+            elif col == "companies" and self.on_company_changed:
+                # 首次 added 也觸發一次比對（用來補通知斷線期間發生的股價變動或達標）
+                asyncio.create_task(self.on_company_changed(dict(fields), None, None))
+
+        elif mtype == "changed":
+            existing = self.docs[col].get(doc_id)
+            if existing is None:
+                existing = {"_id": doc_id}
+                self.docs[col][doc_id] = existing
+
+            old_last = existing.get("lastPrice")
+            old_list = existing.get("listPrice")
+
+            for k, v in (msg.get("fields") or {}).items():
+                existing[k] = v
+            for k in (msg.get("cleared") or []):
+                existing.pop(k, None)
+
+            if col == "companies" and self.on_company_changed:
+                new_last = existing.get("lastPrice")
+                new_list = existing.get("listPrice")
+                if new_last != old_last or new_list != old_list:
+                    asyncio.create_task(self.on_company_changed(dict(existing), old_last, old_list))
+
+        elif mtype == "removed":
+            self.docs[col].pop(doc_id, None)
+
+    async def _run_loop(self) -> None:
+        backoff = 2.0
+        while self._running:
+            try:
+                async with websockets.connect(
+                    DDP_URL,
+                    open_timeout=15.0,
+                    ping_interval=30.0,
+                    ping_timeout=20.0,
+                ) as ws:
+                    self._ws = ws
+                    await self._send_json({"msg": "connect", "version": "1", "support": ["1"]})
+
+                    while True:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=15.0)
+                        msg = json.loads(raw)
+                        if msg.get("msg") == "connected":
+                            break
+                        if msg.get("msg") == "ping":
+                            await self._send_json({"msg": "pong", "id": msg.get("id")})
+
+                    self._connected = True
+                    backoff = 2.0
+                    self._log.info("Meteor DDP 常駐長連線已建立，開始同步 %d 項訂閱。", len(self._desired_subs))
+                    await self._resubscribe_all()
+
+                    async for raw in ws:
+                        if not self._running:
+                            break
+                        try:
+                            msg = json.loads(raw)
+                            await self._handle_message(msg)
+                        except Exception as msg_exc:
+                            self._log.warning("處理 DDP 推送封包失敗: %s", msg_exc)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                self._log.warning("DDP 常駐長連線中斷，%.0f 秒後自動重連: %s", backoff, exc)
+            finally:
+                self._connected = False
+                self._ws = None
+                self._active_subs.clear()
+                self._id_to_key.clear()
+                self._ready_keys.clear()
+
+            if self._running:
+                await asyncio.sleep(backoff)
+                backoff = min(30.0, backoff * 2.0)

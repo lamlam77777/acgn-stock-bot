@@ -1,0 +1,3426 @@
+"""
+ACGN Stock Discord Bot 主程式（整合式 /stock 面板、帳號綁定、全持股總分紅統計、選單選取、排行榜匯入與 @訂閱者 推播）。
+
+支援功能：
+1. /stock <company> [vip_level] - 整合查詢面板：切換檢視「總覽與本益比（含綁定持股/分紅）」、「即時買賣單」、「前十大股東（含點選看資產）」
+2. /bind <user> / /unbind       - 綁定或解除自己的 ACGN 帳號
+3. /me                          - 快速查看自己綁定帳號的財富、餘額、消費券與持股（附一鍵試算總分紅按鈕）
+4. /dividends [user]            - 一次統計所有持股公司的本季預估總分紅與參考總市值
+5. /holdings [user]             - 選單選取玩家查詢資產與持股（留空時查詢自己已綁定帳號）
+6. /user_add <user> [alias]     - 從選單選取玩家釘選置頂（可設別稱，亦相容直接貼 User ID）
+7. /user_remove <user>          - 從選單名冊移除玩家
+8. /sync_rank_users             - 立即從最新財富排行榜批次匯入玩家至選單
+9. /sub_schedule / /unsub_schedule - 定時推播訂閱與互動選單取消（推播時自動 @訂閱者）
+10. /sub_price / /unsub_price      - 股價更新通知訂閱與互動選單取消（變動時自動 @訂閱者）
+11. /sub_target / /unsub_target    - 指定價位通知訂閱與互動選單取消（達標時自動 @訂閱者）
+12. /unsubscribe                   - 彈出互動多選選單，一次勾選取消你在本頻道的任一訂閱
+13. /subscriptions                 - 查看本頻道所有訂閱，並附互動選單可直接取消自己的訂閱
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+import discord
+from discord import app_commands
+from discord.ext import tasks
+from dotenv import load_dotenv
+
+from ddp_client import (
+    ACGNStockClient,
+    BASE_URL,
+    DDPRealtimeWatcher,
+    MUSEUM_BASE_URL,
+    calculate_pe_ratios,
+)
+from storage import SubscriptionStore
+
+load_dotenv()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+log = logging.getLogger("acgn-stock-bot")
+
+ROUND_NOTIFY_CHANNEL_ID = int(os.getenv("ROUND_NOTIFY_CHANNEL_ID", "536477054158503939"))
+SCHEDULE_CHECK_SECONDS = max(15, int(os.getenv("SCHEDULE_CHECK_SECONDS", "30")))
+PRICE_WATCH_SECONDS = max(15, int(os.getenv("PRICE_WATCH_SECONDS", "30")))
+ORDER_WATCH_SECONDS = max(15, int(os.getenv("ORDER_WATCH_SECONDS", "30")))
+FOUNDATION_WATCH_SECONDS = max(15, int(os.getenv("FOUNDATION_WATCH_SECONDS", "60")))
+ROUND_WATCH_MINUTES = max(5, int(os.getenv("ROUND_WATCH_MINUTES", "10")))
+CATALOG_REFRESH_MINUTES = max(5, int(os.getenv("CATALOG_REFRESH_MINUTES", "15")))
+RANK_SYNC_HOURS = max(1, int(os.getenv("RANK_SYNC_HOURS", "6")))
+
+PRICE_FIELD_LABEL = {
+    "lastPrice": "最後價格",
+    "listPrice": "參考價格",
+}
+DIRECTION_LABEL = {
+    "above": "高於等於 (≥)",
+    "below": "低於等於 (≤)",
+}
+SPECIAL_ACCOUNT_LABELS = {
+    "!system": "⚙️ [系統]",
+    "!FSC": "🏛️ [金管會]",
+    "!none": "無",
+    "!all": "📢 [全體]",
+}
+USER_ROLE_BADGES = {
+    "superAdmin": "👑超級管理員",
+    "generalManager": "📋營運總管",
+    "fscMember": "🛡️金管會",
+    "developer": "💻工程部",
+    "planner": "📝企劃部",
+}
+
+
+def is_special_account_id(uid: str | None) -> bool:
+    return bool(uid and str(uid).startswith("!"))
+
+
+def format_user_display(
+    uid: str | None,
+    raw_name: str | None = None,
+    roles: list[str] | None = None,
+    fsc_member_ids: set[str] | None = None,
+    user_roles_map: dict[str, list[str]] | None = None,
+) -> str:
+    """
+    統一格式化帳號顯示名稱：
+    - !system → ⚙️ [系統]
+    - !FSC    → 🏛️ [金管會]
+    - 金管會成員或系統權限組帳號會自動加上對應徽章標示
+    """
+    uid_str = str(uid or "").strip()
+    if uid_str in SPECIAL_ACCOUNT_LABELS:
+        return SPECIAL_ACCOUNT_LABELS[uid_str]
+    if uid_str.startswith("!"):
+        return f"⚙️ [系統:{uid_str[1:]}]"
+
+    base = (raw_name or "").strip() or (uid_str[:8] if uid_str else "未知")
+    badges: list[str] = []
+    role_set = set(roles or [])
+    if user_roles_map and uid_str in user_roles_map:
+        role_set.update(user_roles_map[uid_str])
+    if fsc_member_ids and uid_str in fsc_member_ids:
+        role_set.add("fscMember")
+
+    for rkey in ("superAdmin", "generalManager", "fscMember", "developer", "planner"):
+        if rkey in role_set:
+            badges.append(USER_ROLE_BADGES[rkey])
+
+    if badges:
+        return f"{base} [{'・'.join(badges)}]"
+    return base
+
+
+ORDER_WATCH_LABEL = {
+    "both": "買單與賣單",
+    "buy": "僅買單",
+    "sell": "僅賣單",
+}
+
+
+def fmt_num(val: int | float | None, decimals: int = 0) -> str:
+    if val is None:
+        return "N/A"
+    if decimals == 0:
+        return f"{int(round(val)):,}"
+    return f"{val:,.{decimals}f}"
+
+
+def truncate_label(text: str, max_len: int = 100) -> str:
+    return text if len(text) <= max_len else text[: max_len - 1] + "…"
+
+
+def format_mentions(user_ids: list[int]) -> str | None:
+    """將有效的 Discord User IDs 轉為去重後的 @提及 字串。"""
+    unique = []
+    seen = set()
+    for uid in user_ids:
+        if uid and uid > 0 and uid not in seen:
+            unique.append(f"<@{uid}>")
+            seen.add(uid)
+    return " ".join(unique) if unique else None
+
+
+def build_company_embed(
+    company: dict,
+    title_prefix: str = "",
+    vip_level: int = 0,
+    vip_extra_shares: float = 0.0,
+    bound_position: dict | None = None,
+) -> discord.Embed:
+    name = company.get("companyName", "未知公司")
+    cid = company.get("_id", "")
+    url = f"{BASE_URL}/company/detail/{cid}"
+
+    list_price = company.get("listPrice")
+    last_price = company.get("lastPrice")
+    profit = company.get("profit", 0)
+    total_release = company.get("totalRelease", 0)
+    total_value = company.get("totalValue", 0)
+    capital = company.get("capital", 0)
+    grade = company.get("grade", "-")
+
+    pe = calculate_pe_ratios(
+        company,
+        vip_level=vip_level,
+        vip_extra_weighted_shares=vip_extra_shares,
+    )
+
+    embed = discord.Embed(
+        title=f"{title_prefix}{name}（評等 {grade}）",
+        url=url,
+        color=discord.Color.blue(),
+        timestamp=datetime.now(timezone.utc),
+    )
+
+    if company.get("pictureBig"):
+        embed.set_thumbnail(url=company["pictureBig"])
+
+    embed.add_field(name="參考價格 (listPrice)", value=f"`${fmt_num(list_price)}`", inline=True)
+    embed.add_field(name="最後價格 (lastPrice)", value=f"`${fmt_num(last_price)}`", inline=True)
+    embed.add_field(name="參考總市值", value=f"`${fmt_num(total_value)}`", inline=True)
+
+    embed.add_field(name="當季營收 (profit)", value=f"`${fmt_num(profit)}`", inline=True)
+    embed.add_field(name="總釋股數", value=f"`{fmt_num(total_release)}` 股", inline=True)
+    embed.add_field(name="資本額", value=f"`${fmt_num(capital)}`", inline=True)
+
+    pe_text = (
+        f"• 股東分紅占比：`{pe.director_bonus_rate_percent:.0f}%`｜"
+        f"VIP 加權後估算總股數：`{fmt_num(pe.effective_total_release, 1)}` 股"
+        f"（額外加權 `+{fmt_num(pe.vip_extra_weighted_shares, 1)}`）\n"
+        f"• 帳面 EPS：`{fmt_num(pe.gross_eps, 2)}`｜未加權每股分紅：`{fmt_num(pe.net_dps, 2)}`\n"
+        f"• **VIP Lv.{pe.vip_level}（×{pe.vip_factor:.2f}）預估每股分紅**：`{fmt_num(pe.vip_net_dps, 2)}`\n"
+        f"• 帳面本益比：參考價 `{fmt_num(pe.pe_list_gross, 2)}` / 最後價 `{fmt_num(pe.pe_last_gross, 2)}`\n"
+        f"• **VIP Lv.{pe.vip_level} 分紅本益比**：參考價 `{fmt_num(pe.pe_list_vip, 2)}` / 最後價 `{fmt_num(pe.pe_last_vip, 2)}`"
+    )
+    embed.add_field(name="本益比與 VIP 加權分紅估算", value=pe_text, inline=False)
+
+    if bound_position is not None:
+        user_name = bound_position["name"]
+        my_stocks = int(bound_position["stocks"])
+        actual_vip = int(bound_position["vip_level"])
+        overridden = bool(bound_position.get("vip_overridden", False))
+
+        est_dividend = (my_stocks * pe.vip_net_dps) if (my_stocks > 0 and pe.vip_net_dps is not None) else 0.0
+        est_stock_value = (my_stocks * (list_price or 0)) if my_stocks > 0 else 0
+        hold_ratio = (my_stocks / total_release * 100.0) if (total_release and my_stocks > 0) else 0.0
+
+        vip_note = (
+            f"實際 `Lv.{actual_vip}`（本次手動模擬 `Lv.{pe.vip_level}`）"
+            if overridden
+            else f"`Lv.{actual_vip}`（×{pe.vip_factor:.2f}）"
+        )
+
+        my_text = (
+            f"• 持有股數：`{fmt_num(my_stocks)}` 股（持股比例 `{hold_ratio:.2f}%`｜參考市值 `${fmt_num(est_stock_value)}`）\n"
+            f"• 本公司 VIP 等級：{vip_note}\n"
+            f"• **本季預估分紅**：**`${fmt_num(est_dividend)}`**"
+        )
+        embed.add_field(
+            name=f"我的持股與本季預估分紅（{user_name}）",
+            value=my_text,
+            inline=False,
+        )
+
+    embed.set_footer(text=f"Company ID: {cid}")
+    return embed
+
+
+async def build_orders_embed(
+    api: ACGNStockClient,
+    store: SubscriptionStore,
+    comp: dict,
+) -> discord.Embed:
+    """建立公司即時買賣單 Embed。"""
+    cid = comp["_id"]
+    buy_orders, sell_orders = await asyncio.gather(
+        api.get_company_orders(cid, "buy", offset=0),
+        api.get_company_orders(cid, "sell", offset=0),
+    )
+
+    user_ids = {
+        o.get("userId")
+        for o in (buy_orders[:10] + sell_orders[:10])
+        if o.get("userId") and not is_special_account_id(o.get("userId"))
+    }
+    user_map: dict[str, str] = {}
+    if user_ids:
+        infos = await asyncio.gather(*(api.get_user_info_http(uid) for uid in user_ids))
+        for uid, info in zip(user_ids, infos):
+            uname = (info or {}).get("name")
+            user_map[uid] = uname or ""
+            if uname:
+                store.upsert_user(user_id=uid, name=uname, pinned=False)
+
+    def format_orders(orders: list[dict]) -> str:
+        if not orders:
+            return "目前無掛單"
+        lines = []
+        for o in orders[:10]:
+            remain = max(0, int(o.get("amount", 0)) - int(o.get("done", 0)))
+            uid = o.get("userId", "")
+            uname = format_user_display(uid, user_map.get(uid), fsc_member_ids=bot.fsc_member_ids, user_roles_map=bot.user_roles_map)
+            lines.append(f"`${fmt_num(o.get('unitPrice'))}` × `{fmt_num(remain)}` 股（{uname}）")
+        return "\n".join(lines)
+
+    embed = discord.Embed(
+        title=f"{comp.get('companyName')} — 即時買賣單",
+        url=f"{BASE_URL}/company/detail/{cid}",
+        color=discord.Color.teal(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    if comp.get("pictureBig"):
+        embed.set_thumbnail(url=comp["pictureBig"])
+    embed.description = (
+        f"參考價格：`{fmt_num(comp.get('listPrice'))}`｜"
+        f"最後價格：`{fmt_num(comp.get('lastPrice'))}`"
+    )
+    embed.add_field(name="買單 (高→低)", value=format_orders(buy_orders), inline=True)
+    embed.add_field(name="賣單 (低→高)", value=format_orders(sell_orders), inline=True)
+    embed.set_footer(text=f"Company ID: {cid}")
+    return embed
+
+
+async def build_directors_embed_and_options(
+    api: ACGNStockClient,
+    store: SubscriptionStore,
+    comp: dict,
+) -> tuple[discord.Embed, list[discord.SelectOption]]:
+    """建立公司前十大股東 Embed 與互動下拉選單選項。"""
+    cid = comp["_id"]
+    directors = await api.get_company_directors(cid, offset=0)
+
+    total_release = comp.get("totalRelease") or 0
+    user_ids = [
+        d.get("userId")
+        for d in directors[:10]
+        if d.get("userId") and not is_special_account_id(d.get("userId"))
+    ]
+    infos = await asyncio.gather(*(api.get_user_info_http(uid) for uid in user_ids)) if user_ids else []
+    user_map: dict[str, str] = {}
+    for uid, info in zip(user_ids, infos):
+        uname = (info or {}).get("name")
+        user_map[uid] = uname or ""
+        if uname:
+            store.upsert_user(user_id=uid, name=uname, pinned=False)
+
+    lines = []
+    select_options: list[discord.SelectOption] = []
+    for idx, d in enumerate(directors[:10], start=1):
+        uid = d.get("userId", "")
+        stocks = int(d.get("stocks", 0))
+        ratio = (stocks / total_release * 100) if total_release > 0 else 0.0
+        uname = format_user_display(uid, user_map.get(uid), fsc_member_ids=bot.fsc_member_ids, user_roles_map=bot.user_roles_map)
+        lines.append(f"{idx}. **{uname}** — `{fmt_num(stocks)}` 股（`{ratio:.2f}%`）")
+        if uid and not is_special_account_id(uid):
+            select_options.append(
+                discord.SelectOption(
+                    label=truncate_label(f"{idx}. {uname}"),
+                    description=truncate_label(f"持股 {fmt_num(stocks)} 股（{ratio:.2f}%）"),
+                    value=uid,
+                )
+            )
+
+    embed = discord.Embed(
+        title=f"{comp.get('companyName')} — 股東持股排行",
+        url=f"{BASE_URL}/company/detail/{cid}",
+        description="\n".join(lines) if lines else "查無股東資料",
+        color=discord.Color.purple(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    if comp.get("pictureBig"):
+        embed.set_thumbnail(url=comp["pictureBig"])
+    embed.set_footer(text=f"Company ID: {cid}")
+    return embed, select_options
+
+
+class CompanyDashboardView(discord.ui.View):
+    """
+    整合 /stock、/orders、/directors 的互動分頁面板：
+    - 總覽與本益比
+    - 即時買賣單
+    - 股東持股排行（附股東下拉選單，點擊即可查看該股東資產與持股）
+    """
+
+    def __init__(
+        self,
+        company_id: str,
+        requester_id: int,
+        manual_vip_level: int | None = None,
+        active_tab: str = "overview",
+        director_options: list[discord.SelectOption] | None = None,
+    ) -> None:
+        super().__init__(timeout=300)
+        self.company_id = company_id
+        self.requester_id = requester_id
+        self.manual_vip_level = manual_vip_level
+        self.active_tab = active_tab
+
+        btn_overview = discord.ui.Button(
+            label="總覽與本益比",
+            style=discord.ButtonStyle.primary if active_tab == "overview" else discord.ButtonStyle.secondary,
+            row=0,
+        )
+        btn_overview.callback = self._on_overview
+        self.add_item(btn_overview)
+
+        btn_orders = discord.ui.Button(
+            label="即時買賣單",
+            style=discord.ButtonStyle.primary if active_tab == "orders" else discord.ButtonStyle.secondary,
+            row=0,
+        )
+        btn_orders.callback = self._on_orders
+        self.add_item(btn_orders)
+
+        btn_directors = discord.ui.Button(
+            label="股東持股排行",
+            style=discord.ButtonStyle.primary if active_tab == "directors" else discord.ButtonStyle.secondary,
+            row=0,
+        )
+        btn_directors.callback = self._on_directors
+        self.add_item(btn_directors)
+
+        if active_tab == "directors" and director_options:
+            select = discord.ui.Select(
+                placeholder="點此選取股東直接查看其資產與持股…",
+                min_values=1,
+                max_values=1,
+                options=director_options[:25],
+                row=1,
+            )
+            select.callback = self._on_select_director
+            self.add_item(select)
+
+    async def _on_overview(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        try:
+            comp = await bot.api.get_company_detail(self.company_id)
+            if not comp:
+                await interaction.followup.send("查無該公司資料。", ephemeral=True)
+                return
+
+            bound = bot.store.get_bound_account(interaction.user.id)
+            if bound:
+                vip_extra, pos = await asyncio.gather(
+                    bot.api.get_company_vip_extra_shares(self.company_id),
+                    bot.api.get_user_company_position(bound.acgn_user_id, self.company_id),
+                )
+                effective_vip = self.manual_vip_level if self.manual_vip_level is not None else pos["vip_level"]
+                bound_position = {
+                    "name": bound.acgn_user_name,
+                    "stocks": pos["stocks"],
+                    "vip_level": pos["vip_level"],
+                    "vip_overridden": self.manual_vip_level is not None and self.manual_vip_level != pos["vip_level"],
+                }
+            else:
+                vip_extra = await bot.api.get_company_vip_extra_shares(self.company_id)
+                effective_vip = self.manual_vip_level if self.manual_vip_level is not None else 0
+                bound_position = None
+
+            embed = build_company_embed(
+                comp,
+                vip_level=effective_vip,
+                vip_extra_shares=vip_extra,
+                bound_position=bound_position,
+            )
+            view = CompanyDashboardView(
+                self.company_id,
+                self.requester_id,
+                manual_vip_level=self.manual_vip_level,
+                active_tab="overview",
+            )
+            await interaction.edit_original_response(embed=embed, view=view)
+        except Exception as exc:
+            await interaction.followup.send(f"切換至總覽失敗：{exc}", ephemeral=True)
+
+    async def _on_orders(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        try:
+            comp = await bot.api.get_company_detail(self.company_id)
+            if not comp:
+                await interaction.followup.send("查無該公司資料。", ephemeral=True)
+                return
+            embed = await build_orders_embed(bot.api, bot.store, comp)
+            view = CompanyDashboardView(
+                self.company_id,
+                self.requester_id,
+                manual_vip_level=self.manual_vip_level,
+                active_tab="orders",
+            )
+            await interaction.edit_original_response(embed=embed, view=view)
+        except Exception as exc:
+            await interaction.followup.send(f"查詢買賣單失敗：{exc}", ephemeral=True)
+
+    async def _on_directors(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        try:
+            comp = await bot.api.get_company_detail(self.company_id)
+            if not comp:
+                await interaction.followup.send("查無該公司資料。", ephemeral=True)
+                return
+            embed, options = await build_directors_embed_and_options(bot.api, bot.store, comp)
+            view = CompanyDashboardView(
+                self.company_id,
+                self.requester_id,
+                manual_vip_level=self.manual_vip_level,
+                active_tab="directors",
+                director_options=options,
+            )
+            await interaction.edit_original_response(embed=embed, view=view)
+        except Exception as exc:
+            await interaction.followup.send(f"查詢股東名單失敗：{exc}", ephemeral=True)
+
+    async def _on_select_director(self, interaction: discord.Interaction) -> None:
+        selected_uid = interaction.data["values"][0]  # type: ignore[index]
+        await interaction.response.defer()
+        try:
+            embed, err = await build_holdings_embed(bot.api, bot.store, selected_uid, limit=10)
+        except Exception as exc:
+            await interaction.followup.send(f"查詢玩家資料失敗：{exc}", ephemeral=True)
+            return
+
+        if not embed:
+            await interaction.followup.send(err, ephemeral=True)
+            return
+        await interaction.followup.send(embed=embed, view=HoldingsActionView(selected_uid))
+
+
+async def build_portfolio_dividends_embed(
+    api: ACGNStockClient,
+    store: SubscriptionStore,
+    user_id: str,
+    max_companies: int = 15,
+    include_vip_dilution: bool = True,
+) -> tuple[discord.Embed | None, str]:
+    user_http, summary = await asyncio.gather(
+        api.get_user_info_http(user_id),
+        api.estimate_portfolio_dividends(
+            user_id,
+            max_companies=max_companies,
+            include_vip_dilution=include_vip_dilution,
+        ),
+    )
+
+    player_name = (user_http or {}).get("name") or user_id
+    if (user_http or {}).get("name"):
+        store.upsert_user(user_id=user_id, name=player_name, pinned=False)
+
+    if summary["totalHeldCount"] == 0:
+        return None, f"玩家 **{player_name}** 目前查無持股資料。"
+
+    total_div = summary["totalDividend"]
+    total_val = summary["totalStockValue"]
+    yield_pct = (total_div / total_val * 100.0) if total_val > 0 else 0.0
+
+    embed = discord.Embed(
+        title=f"{player_name} — 本季持股預估總分紅",
+        url=f"{BASE_URL}/accountInfo/{user_id}",
+        color=discord.Color.gold(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.add_field(name="本季預估總分紅", value=f"**`${fmt_num(total_div)}`**", inline=True)
+    embed.add_field(name="持股參考總市值", value=f"`${fmt_num(total_val)}`", inline=True)
+    embed.add_field(name="預估季殖利率", value=f"`{yield_pct:.2f}%`", inline=True)
+
+    lines = []
+    for idx, it in enumerate(summary["items"][:15], start=1):
+        cname = it["companyName"]
+        cid = it["companyId"]
+        vip_tag = f"VIP Lv.{it['vipLevel']}" if it["vipLevel"] > 0 else "Lv.0"
+        lines.append(
+            f"{idx}. [{cname}]({BASE_URL}/company/detail/{cid})｜"
+            f"`{fmt_num(it['stocks'])}` 股｜`{vip_tag}`｜"
+            f"預估 **`${fmt_num(it['estDividend'])}`**"
+        )
+
+    detail_text = "\n".join(lines) if lines else "查無可計算的公司明細"
+    if len(detail_text) > 1020:
+        detail_text = detail_text[:1015] + "\n…"
+
+    embed.add_field(
+        name=f"各公司預估分紅明細（依分紅高→低，共統計 {summary['calculatedCount']} / {summary['totalHeldCount']} 家）",
+        value=detail_text,
+        inline=False,
+    )
+
+    notes = []
+    if summary["includeVipDilution"]:
+        notes.append("已含個人 VIP 加權與各公司 VIP 稀釋估算")
+    else:
+        notes.append("快速模式：含個人 VIP 加權，未計公司全體 VIP 稀釋")
+    if summary["totalHeldCount"] > max_companies:
+        notes.append(f"僅統計前 {max_companies} 大持股公司")
+    if summary["failedCount"] > 0:
+        notes.append(f"{summary['failedCount']} 家因連線或限速略過")
+
+    embed.set_footer(text="｜".join(notes))
+    return embed, ""
+
+
+def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> discord.Embed:
+    """建立本頻道訂閱清單（依即時行情→盤口成交→定時→全市場邏輯順序排列，並顯示各類筆數）。"""
+    alerts = sorted(
+        store.list_channel_price_alerts(channel_id),
+        key=lambda a: (a.company_name, a.user_id),
+    )
+    targets = sorted(
+        store.list_channel_target_price_alerts(channel_id),
+        key=lambda t: (t.company_name, t.price_field, t.target_price, t.id),
+    )
+    order_subs = sorted(
+        store.list_channel_order_alerts(channel_id),
+        key=lambda o: (o.company_name, o.watch_type, o.user_id),
+    )
+    trade_subs = sorted(
+        store.list_channel_trade_alerts(channel_id),
+        key=lambda t: (t.company_name, t.min_total, t.user_id),
+    )
+    sched = sorted(
+        store.list_channel_scheduled_subs(channel_id),
+        key=lambda s: (s.company_name, s.interval_minutes, s.user_id),
+    )
+    found_subs = sorted(
+        store.list_channel_foundation_alerts(channel_id),
+        key=lambda f: f.user_id,
+    )
+
+    def who(uid: int) -> str:
+        return f"（<@{uid}>）" if uid > 0 else ""
+
+    def clamp(lines: list[str]) -> str:
+        if not lines:
+            return "無"
+        txt = "\n".join(lines)
+        return txt if len(txt) <= 1020 else txt[:1015] + "\n…"
+
+    alert_text = clamp([
+        f"{i}. **{a.company_name}**（最後價 `{fmt_num(a.last_price)}` / 參考價 `{fmt_num(a.list_price)}`）{who(a.user_id)}"
+        for i, a in enumerate(alerts, 1)
+    ])
+    target_text = clamp([
+        f"{i}. `#{t.id}` **{t.company_name}** — {PRICE_FIELD_LABEL.get(t.price_field, t.price_field)} "
+        f"{DIRECTION_LABEL.get(t.direction, t.direction)} `${fmt_num(t.target_price)}`"
+        f"（{'單次' if t.one_shot else '持續'}）{who(t.user_id)}"
+        for i, t in enumerate(targets, 1)
+    ])
+    order_text = clamp([
+        f"{i}. **{o.company_name}**（{ORDER_WATCH_LABEL.get(o.watch_type, o.watch_type)}）{who(o.user_id)}"
+        for i, o in enumerate(order_subs, 1)
+    ])
+    trade_text = clamp([
+        f"{i}. **{t.company_name}**"
+        + (f"（門檻 `${fmt_num(t.min_total)}`）" if t.min_total > 0 else "（全部成交）")
+        + f" {who(t.user_id)}"
+        for i, t in enumerate(trade_subs, 1)
+    ])
+    sched_text = clamp([
+        f"{i}. **{s.company_name}** 每 `{s.interval_minutes}` 分鐘 {who(s.user_id)}"
+        for i, s in enumerate(sched, 1)
+    ])
+    found_text = (
+        "、".join(f"<@{f.user_id}>" if f.user_id > 0 else "全頻道" for f in found_subs)
+        if found_subs
+        else "無"
+    )
+
+    total_count = len(alerts) + len(targets) + len(order_subs) + len(trade_subs) + len(sched) + len(found_subs)
+    embed = discord.Embed(
+        title=f"📋 本頻道訂閱清單（共 {total_count} 筆）",
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(name=f"1. 📈 股價更新通知（{len(alerts)}）", value=alert_text, inline=False)
+    embed.add_field(name=f"2. 🎯 指定價位通知（{len(targets)}）", value=target_text, inline=False)
+    embed.add_field(name=f"3. 📋 新買賣單追蹤（{len(order_subs)}）", value=order_text, inline=False)
+    embed.add_field(name=f"4. 🤝 即時成交追蹤（{len(trade_subs)}）", value=trade_text, inline=False)
+    embed.add_field(name=f"5. ⏰ 定時推播通知（{len(sched)}）", value=sched_text, inline=False)
+    embed.add_field(name=f"6. 🌱 新創計畫通知（{len(found_subs)}）", value=found_text, inline=False)
+    return embed
+
+
+def build_unsubscribe_options(
+    store: SubscriptionStore,
+    channel_id: int,
+    user_id: int,
+    category: str = "all",
+) -> list[discord.SelectOption]:
+    """依與 /subscriptions 相同的分類順序產生取消訂閱選項。"""
+    options: list[discord.SelectOption] = []
+
+    if category in ("all", "price"):
+        alerts = sorted(
+            store.list_channel_price_alerts(channel_id, user_id=user_id),
+            key=lambda a: a.company_name,
+        )
+        for a in alerts:
+            options.append(
+                discord.SelectOption(
+                    label=truncate_label(f"[股價變動] {a.company_name}"),
+                    description=truncate_label(
+                        f"目前紀錄最後價 ${fmt_num(a.last_price)} / 參考價 ${fmt_num(a.list_price)}"
+                    ),
+                    value=f"price:{a.company_id}",
+                )
+            )
+
+    if category in ("all", "target"):
+        targets = sorted(
+            store.list_channel_target_price_alerts(channel_id, user_id=user_id),
+            key=lambda t: (t.company_name, t.price_field, t.target_price, t.id),
+        )
+        for t in targets:
+            field_lbl = PRICE_FIELD_LABEL.get(t.price_field, t.price_field)
+            dir_lbl = DIRECTION_LABEL.get(t.direction, t.direction)
+            options.append(
+                discord.SelectOption(
+                    label=truncate_label(f"[指定價位 #{t.id}] {t.company_name}"),
+                    description=truncate_label(f"{field_lbl} {dir_lbl} ${fmt_num(t.target_price)}"),
+                    value=f"target:{t.id}",
+                )
+            )
+
+    if category in ("all", "order"):
+        order_subs = sorted(
+            store.list_channel_order_alerts(channel_id, user_id=user_id),
+            key=lambda o: o.company_name,
+        )
+        for o in order_subs:
+            options.append(
+                discord.SelectOption(
+                    label=truncate_label(f"[新買賣單] {o.company_name}"),
+                    description=truncate_label(f"追蹤：{ORDER_WATCH_LABEL.get(o.watch_type, o.watch_type)}"),
+                    value=f"order:{o.company_id}",
+                )
+            )
+
+    if category in ("all", "trade"):
+        trade_subs = sorted(
+            store.list_channel_trade_alerts(channel_id, user_id=user_id),
+            key=lambda t: t.company_name,
+        )
+        for t in trade_subs:
+            desc = f"門檻 ≥ ${fmt_num(t.min_total)}" if t.min_total > 0 else "全部成交皆通知"
+            options.append(
+                discord.SelectOption(
+                    label=truncate_label(f"[成交追蹤] {t.company_name}"),
+                    description=truncate_label(desc),
+                    value=f"trade:{t.company_id}",
+                )
+            )
+
+    if category in ("all", "sched"):
+        sched = sorted(
+            store.list_channel_scheduled_subs(channel_id, user_id=user_id),
+            key=lambda s: (s.company_name, s.interval_minutes),
+        )
+        for s in sched:
+            options.append(
+                discord.SelectOption(
+                    label=truncate_label(f"[定時] {s.company_name}"),
+                    description=truncate_label(f"每 {s.interval_minutes} 分鐘推播"),
+                    value=f"sched:{s.company_id}",
+                )
+            )
+
+    if category in ("all", "foundation"):
+        if store.list_channel_foundation_alerts(channel_id, user_id=user_id):
+            options.append(
+                discord.SelectOption(
+                    label="[新創計畫] 新公司發起通知",
+                    description="取消本頻道的新創計畫 @通知",
+                    value="foundation:all",
+                )
+            )
+
+    return options[:25]
+
+
+class UnsubscribeView(discord.ui.View):
+    def __init__(
+        self,
+        channel_id: int,
+        owner_id: int,
+        options: list[discord.SelectOption],
+        category: str = "all",
+        refresh_channel_embed: bool = False,
+    ) -> None:
+        super().__init__(timeout=180)
+        self.channel_id = channel_id
+        self.owner_id = owner_id
+        self.category = category
+        self.refresh_channel_embed = refresh_channel_embed
+
+        placeholder_map = {
+            "all": "選取要取消的訂閱（可多選）…",
+            "sched": "選取要取消的定時推播（可多選）…",
+            "price": "選取要取消的股價更新通知（可多選）…",
+            "target": "選取要取消的指定價位通知（可多選）…",
+            "order": "選取要取消的新買賣單追蹤通知（可多選）…",
+            "trade": "選取要取消的即時成交追蹤通知（可多選）…",
+        }
+        select = discord.ui.Select(
+            placeholder=placeholder_map.get(category, "選取要取消的訂閱（可多選）…"),
+            min_values=1,
+            max_values=len(options),
+            options=options,
+        )
+        select.callback = self._on_select
+        self.add_item(select)
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "這個選單僅限發起指令的訂閱者操作；請輸入 `/unsubscribe` 或 `/subscriptions` 開啟你的專屬取消選單。",
+                ephemeral=True,
+            )
+            return
+
+        selected_values: list[str] = interaction.data["values"]  # type: ignore[index]
+        removed_count = 0
+
+        for val in selected_values:
+            kind, key = val.split(":", 1)
+            if kind == "sched":
+                if bot.store.remove_scheduled_sub(self.channel_id, self.owner_id, key):
+                    removed_count += 1
+            elif kind == "price":
+                if bot.store.remove_price_alert(self.channel_id, self.owner_id, key):
+                    removed_count += 1
+            elif kind == "target":
+                if bot.store.remove_target_price_alert(self.channel_id, self.owner_id, int(key)):
+                    removed_count += 1
+            elif kind == "order":
+                if bot.store.remove_order_alert(self.channel_id, self.owner_id, key):
+                    removed_count += 1
+            elif kind == "trade":
+                if bot.store.remove_trade_alert(self.channel_id, self.owner_id, key):
+                    removed_count += 1
+            elif kind == "foundation":
+                if bot.store.remove_foundation_alert(self.channel_id, self.owner_id):
+                    removed_count += 1
+
+        if removed_count > 0:
+            await bot.sync_realtime_watchers()
+
+        remaining_options = build_unsubscribe_options(
+            bot.store,
+            self.channel_id,
+            self.owner_id,
+            category=self.category,
+        )
+        new_view = (
+            UnsubscribeView(
+                self.channel_id,
+                self.owner_id,
+                remaining_options,
+                category=self.category,
+                refresh_channel_embed=self.refresh_channel_embed,
+            )
+            if remaining_options
+            else None
+        )
+
+        if self.refresh_channel_embed:
+            embed = build_subscriptions_embed(bot.store, self.channel_id)
+            await interaction.response.edit_message(
+                content=f"已為 {interaction.user.mention} 取消 **{removed_count}** 筆訂閱。",
+                embed=embed,
+                view=new_view,
+            )
+        else:
+            msg = (
+                f"已取消 **{removed_count}** 筆訂閱。"
+                + ("（你在此分類已無其他訂閱）" if not remaining_options else "（可繼續勾選取消其他項目）")
+            )
+            await interaction.response.edit_message(content=msg, view=new_view)
+
+
+class HoldingsActionView(discord.ui.View):
+    def __init__(self, user_id: str) -> None:
+        super().__init__(timeout=180)
+        self.user_id = user_id
+
+    @discord.ui.button(label="統計本季預估總分紅", style=discord.ButtonStyle.primary)
+    async def btn_dividends(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        await interaction.response.defer()
+        try:
+            embed, err = await build_portfolio_dividends_embed(
+                bot.api,
+                bot.store,
+                self.user_id,
+                max_companies=15,
+                include_vip_dilution=True,
+            )
+        except Exception as exc:
+            await interaction.followup.send(f"統計總分紅失敗：{exc}", ephemeral=True)
+            return
+
+        if not embed:
+            await interaction.followup.send(err, ephemeral=True)
+            return
+        await interaction.followup.send(embed=embed)
+
+
+def _ejson_unix_sec(val: object) -> int | None:
+    if isinstance(val, dict) and "$date" in val:
+        return int(val["$date"]) // 1000
+    if isinstance(val, (int, float)) and val > 0:
+        return int(val) // 1000
+    return None
+
+
+def format_tax_summary(taxes: list[dict], not_pay_tax: bool = False) -> str:
+    """格式化玩家稅務資訊（股票稅、現金稅、殭屍稅、罰金、已繳與繳稅期限）。"""
+    status_prefix = "⚠️ **逾期未繳稅狀態**\n" if not_pay_tax else ""
+    if not taxes:
+        return f"{status_prefix}目前無待繳稅單"
+
+    total_unpaid = 0
+    lines = []
+    for idx, t in enumerate(taxes[:5], start=1):
+        stock_tax = int(t.get("stockTax") or 0)
+        money_tax = int(t.get("moneyTax") or 0)
+        zombie_tax = int(t.get("zombieTax") or 0)
+        fine = int(t.get("fine") or 0)
+        paid = int(t.get("paid") or 0)
+        total_due = stock_tax + money_tax + zombie_tax + fine
+        unpaid = max(0, total_due - paid)
+        total_unpaid += unpaid
+
+        parts = []
+        if stock_tax > 0:
+            parts.append(f"股票稅 `${fmt_num(stock_tax)}`")
+        if money_tax > 0:
+            parts.append(f"現金稅 `${fmt_num(money_tax)}`")
+        if zombie_tax > 0:
+            parts.append(f"殭屍稅 `${fmt_num(zombie_tax)}`")
+        if fine > 0:
+            parts.append(f"罰金 `${fmt_num(fine)}`")
+        breakdown = "＋".join(parts) if parts else "稅額 `$0`"
+
+        exp_sec = _ejson_unix_sec(t.get("expireDate"))
+        exp_txt = f"｜期限 <t:{exp_sec}:f>（<t:{exp_sec}:R>）" if exp_sec else ""
+        lines.append(
+            f"{idx}. 尚欠 **`${fmt_num(unpaid)}`**（已繳 `${fmt_num(paid)}`／總計 `${fmt_num(total_due)}`）\n"
+            f"   明細：{breakdown}{exp_txt}"
+        )
+
+    header = f"{status_prefix}待繳稅單共 `{len(taxes)}` 筆｜合計尚欠：**`${fmt_num(total_unpaid)}`**\n"
+    text = header + "\n".join(lines)
+    return text if len(text) <= 1020 else text[:1015] + "\n…"
+
+
+async def build_holdings_embed(
+    api: ACGNStockClient,
+    store: SubscriptionStore,
+    user_id: str,
+    limit: int = 10,
+) -> tuple[discord.Embed | None, str]:
+    account_doc, user_http, stocks, taxes = await asyncio.gather(
+        api.get_account_info(user_id),
+        api.get_user_info_http(user_id),
+        api.get_account_own_stocks(user_id, offset=0, limit=limit, include_seal=False),
+        api.get_account_taxes(user_id, offset=0),
+    )
+
+    profile = (account_doc or {}).get("profile") or {}
+    player_name = profile.get("name") or (user_http or {}).get("name") or ""
+
+    if not account_doc and not stocks:
+        return None, f"查無玩家 `{user_id}` 的資料，請先執行 `/sync_rank_users` 或確認 User ID。"
+
+    roles = profile.get("roles") or []
+    display_name = format_user_display(
+        user_id,
+        player_name,
+        roles=roles,
+        fsc_member_ids=bot.fsc_member_ids,
+    )
+    if player_name and not is_special_account_id(user_id):
+        store.upsert_user(user_id=user_id, name=player_name, pinned=False, roles=roles)
+        if roles:
+            bot.user_roles_map[user_id] = list(roles)
+
+    last_wealth = profile.get("lastSeasonTotalWealth")
+    money = profile.get("money")
+    vouchers = profile.get("vouchers")
+    not_pay_tax = bool(profile.get("notPayTax", False))
+
+    role_set = set(roles)
+    if user_id in bot.fsc_member_ids:
+        role_set.add("fscMember")
+    role_badges = [
+        USER_ROLE_BADGES[rk]
+        for rk in ("superAdmin", "generalManager", "fscMember", "developer", "planner")
+        if rk in role_set
+    ]
+    role_desc = (
+        f"身分標示：{' ｜ '.join(role_badges)}"
+        if role_badges
+        else (f"特殊帳號：{SPECIAL_ACCOUNT_LABELS[user_id]}" if user_id in SPECIAL_ACCOUNT_LABELS else None)
+    )
+
+    embed = discord.Embed(
+        title=f"{display_name} — 玩家資產、稅務與持股",
+        url=f"{BASE_URL}/accountInfo/{user_id}",
+        description=role_desc,
+        color=discord.Color.red() if not_pay_tax else discord.Color.orange(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.add_field(name="上季度財富統計", value=f"`${fmt_num(last_wealth)}`", inline=True)
+    embed.add_field(name="帳號當前餘額", value=f"`${fmt_num(money)}`", inline=True)
+    embed.add_field(name="帳號剩餘消費券", value=f"`${fmt_num(vouchers)}`", inline=True)
+
+    embed.add_field(
+        name="稅務資訊",
+        value=format_tax_summary(taxes, not_pay_tax=not_pay_tax),
+        inline=False,
+    )
+
+    if stocks:
+        cids = [s["companyId"] for s in stocks if s.get("companyId")]
+        c_infos = await asyncio.gather(*(api.get_company_info_http(cid) for cid in cids))
+        cname_map = {cid: (info or {}).get("companyName") or cid for cid, info in zip(cids, c_infos)}
+
+        lines = []
+        for idx, s in enumerate(stocks, start=1):
+            cid = s.get("companyId", "")
+            cname = cname_map.get(cid, cid)
+            qty = int(s.get("stocks", 0))
+            lines.append(f"{idx}. [{cname}]({BASE_URL}/company/detail/{cid}) — `{fmt_num(qty)}` 股")
+        holdings_text = "\n".join(lines)
+    else:
+        holdings_text = "目前無持股"
+
+    embed.add_field(name=f"持股清單（前 {len(stocks)} 筆）", value=holdings_text, inline=False)
+    embed.set_footer(text=f"User ID: {user_id}")
+    return embed, ""
+
+
+class ACGNStockBot(discord.Client):
+    def __init__(self) -> None:
+        super().__init__(intents=discord.Intents.default())
+        self.tree = app_commands.CommandTree(self)
+        self.api = ACGNStockClient(cache_ttl=45.0, timeout=12.0)
+        self.store = SubscriptionStore(os.getenv("DB_PATH", "acgn_bot.db"))
+        self.company_catalog: list[dict] = self._load_json_meta("cache_company_catalog")
+        self.museum_rounds: list[dict] = self._load_json_meta("cache_museum_rounds")
+        self.fsc_member_ids: set[str] = set()
+        self.user_roles_map: dict[str, list[str]] = self.store.get_all_user_roles()
+        self.started_at: float = time.time()
+        self.realtime = DDPRealtimeWatcher(
+            on_company_changed=self._on_realtime_company_changed,
+            on_order_added=self._on_realtime_order_added,
+            on_foundation_added=self._on_realtime_foundation_added,
+            on_trade_added=self._on_realtime_trade_added,
+        )
+
+    def _load_json_meta(self, key: str) -> list[dict]:
+        raw = self.store.get_meta(key)
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _save_json_meta(self, key: str, items: list[dict]) -> None:
+        try:
+            self.store.set_meta(key, json.dumps(items, ensure_ascii=False))
+        except Exception as exc:
+            log.debug("寫入快取 %s 失敗: %s", key, exc)
+
+    def get_current_intervals(self) -> dict[str, int]:
+        def _read_int(key: str, default: int, lo: int, hi: int) -> int:
+            raw = self.store.get_meta(key)
+            if raw is None:
+                return default
+            try:
+                return max(lo, min(hi, int(raw)))
+            except ValueError:
+                return default
+
+        return {
+            "schedule_check_sec": _read_int("interval_schedule_check_sec", SCHEDULE_CHECK_SECONDS, 15, 300),
+            "round_watch_min": _read_int("interval_round_watch_min", ROUND_WATCH_MINUTES, 5, 120),
+            "catalog_refresh_min": _read_int("interval_catalog_refresh_min", CATALOG_REFRESH_MINUTES, 5, 120),
+            "rank_sync_hours": _read_int("interval_rank_sync_hours", RANK_SYNC_HOURS, 1, 48),
+        }
+
+    def apply_intervals(
+        self,
+        schedule_check_sec: int | None = None,
+        round_watch_min: int | None = None,
+        catalog_refresh_min: int | None = None,
+        rank_sync_hours: int | None = None,
+    ) -> dict[str, int]:
+        if schedule_check_sec is not None:
+            self.store.set_meta("interval_schedule_check_sec", str(schedule_check_sec))
+        if round_watch_min is not None:
+            self.store.set_meta("interval_round_watch_min", str(round_watch_min))
+        if catalog_refresh_min is not None:
+            self.store.set_meta("interval_catalog_refresh_min", str(catalog_refresh_min))
+        if rank_sync_hours is not None:
+            self.store.set_meta("interval_rank_sync_hours", str(rank_sync_hours))
+
+        cfg = self.get_current_intervals()
+        self.scheduled_push_loop.change_interval(seconds=cfg["schedule_check_sec"])
+        self.round_watch_loop.change_interval(minutes=cfg["round_watch_min"])
+        self.refresh_company_catalog_loop.change_interval(minutes=cfg["catalog_refresh_min"])
+        self.refresh_rank_users_loop.change_interval(hours=cfg["rank_sync_hours"])
+        return cfg
+
+    async def sync_realtime_watchers(self) -> None:
+        """從 SQLite 彙整所有訂閱項目並同步到單一常駐 DDP 長連線。"""
+        company_ids: set[str] = set()
+        for a in self.store.list_all_price_alerts():
+            company_ids.add(a.company_id)
+        for t in self.store.list_all_target_price_alerts():
+            company_ids.add(t.company_id)
+        for s in self.store.list_due_scheduled_subs(now_ts=time.time() + 86400 * 365):
+            company_ids.add(s.company_id)
+
+        order_watches: dict[str, set[str]] = defaultdict(set)
+        for o in self.store.list_all_order_alerts():
+            if o.watch_type in ("both", "buy"):
+                order_watches[o.company_id].add("buy")
+            if o.watch_type in ("both", "sell"):
+                order_watches[o.company_id].add("sell")
+
+        watch_foundations = len(self.store.list_all_foundation_alerts()) > 0
+        trade_company_ids = {t.company_id for t in self.store.list_all_trade_alerts()}
+        await self.realtime.sync_subscriptions(
+            company_ids=company_ids,
+            order_watches=order_watches,
+            watch_foundations=watch_foundations,
+            trade_company_ids=trade_company_ids,
+        )
+
+    async def setup_hook(self) -> None:
+        await self.tree.sync()
+        cfg = self.apply_intervals()
+        await self.sync_realtime_watchers()
+        self.realtime.start()
+        self.refresh_company_catalog_loop.start()
+        self.refresh_rank_users_loop.start()
+        self.round_watch_loop.start()
+        self.scheduled_push_loop.start()
+        asyncio.create_task(self._preload_museum_rounds())
+        asyncio.create_task(self._preload_fsc_members())
+        log.info("Slash commands synced, realtime DDP watcher & background tasks started. intervals=%s", cfg)
+
+    async def _preload_fsc_members(self, force: bool = False) -> set[str]:
+        try:
+            ids = await self.api.get_fsc_member_ids(use_cache=not force)
+            self.fsc_member_ids = ids
+            log.info("已載入金管會成員標示名單，共 %d 位。", len(self.fsc_member_ids))
+        except Exception as exc:
+            log.warning("預載金管會成員名單失敗: %s", exc)
+        return self.fsc_member_ids
+
+    async def _preload_museum_rounds(self) -> None:
+        try:
+            self.museum_rounds = await self.api.get_museum_rounds(use_cache=True)
+            self._save_json_meta("cache_museum_rounds", self.museum_rounds)
+            log.info("已載入歷史博物館賽季清單，共 %d 期。", len(self.museum_rounds))
+        except Exception as exc:
+            log.warning("預載歷史博物館賽季清單失敗: %s", exc)
+
+    async def close(self) -> None:
+        await self.realtime.stop()
+        self.refresh_company_catalog_loop.cancel()
+        self.refresh_rank_users_loop.cancel()
+        self.round_watch_loop.cancel()
+        self.scheduled_push_loop.cancel()
+        await self.api.close()
+        await super().close()
+
+    # ---------- 背景任務 0A：定期更新公司選單快取（提前結束分頁＋寫入 SQLite 秒開） ----------
+    @tasks.loop(minutes=15)
+    async def refresh_company_catalog_loop(self) -> None:
+        try:
+            merged: dict[str, dict] = {}
+            for offset in (0, 12, 24, 36, 48):
+                batch = await self.api.search_companies(
+                    keyword="",
+                    match_type="fuzzy",
+                    sort_by="totalValue",
+                    offset=offset,
+                    use_cache=False,
+                )
+                for c in batch:
+                    cid = c.get("_id")
+                    if cid:
+                        merged[cid] = {
+                            "_id": cid,
+                            "companyName": c.get("companyName") or cid,
+                            "lastPrice": c.get("lastPrice"),
+                            "listPrice": c.get("listPrice"),
+                            "totalValue": c.get("totalValue") or 0,
+                            "tags": (c.get("tags") or [])[:10],
+                        }
+                # 不足一頁（12 家）表示已抓完所有上市公司，直接結束省去多餘 DDP 呼叫
+                if len(batch) < 12:
+                    break
+                await asyncio.sleep(1.5)
+
+            if merged:
+                self.company_catalog = sorted(
+                    merged.values(),
+                    key=lambda c: c.get("totalValue") or 0,
+                    reverse=True,
+                )
+                self._save_json_meta("cache_company_catalog", self.company_catalog)
+                log.info("公司選單快取已更新並持久化，共 %d 家公司。", len(self.company_catalog))
+        except Exception as exc:
+            log.warning("更新公司選單快取失敗: %s", exc)
+
+    @refresh_company_catalog_loop.before_loop
+    async def before_refresh_catalog(self) -> None:
+        await self.wait_until_ready()
+
+    async def _sync_roles_for_users(self, users: list[dict], max_count: int = 30) -> None:
+        """背景限速同步排行榜前段玩家的 profile.roles（企劃部、工程部、管理員、金管會等徽章）。"""
+        updated = 0
+        for u in users[:max_count]:
+            uid = str(u.get("userId") or "").strip()
+            name = str(u.get("name") or "").strip()
+            if not uid or is_special_account_id(uid):
+                continue
+            try:
+                acc = await self.api.get_account_info(uid, use_cache=True)
+                profile = (acc or {}).get("profile") or {}
+                roles = [str(r) for r in (profile.get("roles") or []) if r]
+                real_name = profile.get("name") or name or uid[:8]
+                self.store.upsert_user(user_id=uid, name=real_name, pinned=False, roles=roles)
+                if roles:
+                    self.user_roles_map[uid] = roles
+                    updated += 1
+                else:
+                    self.user_roles_map.pop(uid, None)
+            except Exception as exc:
+                log.debug("背景同步玩家職位失敗 (%s): %s", uid, exc)
+            # 嚴格控管在每分鐘 <= 18 次，避免觸發 accountInfo 每分鐘 20 次上限
+            await asyncio.sleep(3.3)
+        log.info("背景職位徽章同步完成：共掃描 %d 位，發現 %d 位具特殊職位。", min(len(users), max_count), updated)
+
+    # ---------- 背景任務 0B：啟動與定期從財富排行榜匯入玩家至選單並自動載入職位徽章 ----------
+    @tasks.loop(hours=6)
+    async def refresh_rank_users_loop(self) -> None:
+        try:
+            season_id, rank_users = await self.api.get_latest_wealth_rank_users(
+                limit=100,
+                use_cache=False,
+            )
+            count = self.store.bulk_upsert_rank_users(rank_users)
+            log.info("已從財富排行榜（季度 %s）匯入 %d 位玩家至選單名冊。", season_id, count)
+            await self._preload_fsc_members(force=True)
+            if rank_users:
+                await self._sync_roles_for_users(rank_users, max_count=30)
+        except Exception as exc:
+            log.warning("從排行榜匯入玩家失敗: %s", exc)
+
+    @refresh_rank_users_loop.before_loop
+    async def before_refresh_rank_users(self) -> None:
+        await self.wait_until_ready()
+
+    # ---------- 背景任務 0C：賽季切換偵測、自動清理與一個月後博物館自動更新 ----------
+    async def _check_and_run_museum_refresh(self) -> None:
+        raw_due = self.store.get_meta("museum_refresh_due_ts")
+        if not raw_due:
+            return
+        try:
+            due_ts = float(raw_due)
+        except ValueError:
+            self.store.set_meta("museum_refresh_due_ts", "")
+            return
+
+        if time.time() < due_ts:
+            return
+
+        # 到期：強制重新抓取博物館賽季清單與最新一期前 3 名
+        rounds = await self.api.get_museum_rounds(use_cache=False)
+        self.museum_rounds = rounds
+        self._save_json_meta("cache_museum_rounds", rounds)
+        self.store.set_meta("museum_refresh_due_ts", "")
+
+        if not rounds:
+            log.warning("博物館排程自動更新完成，但查無有效賽季清單。")
+            return
+
+        latest = rounds[0]
+        companies = await self.api.get_museum_round_companies(latest["round"], use_cache=False)
+        log.info("已自動更新歷史博物館清單（共 %d 期），最新一期：%s", len(rounds), latest["round"])
+
+        embed = build_museum_top3_embed(latest, companies, sort_key="totalValue")
+        embed.title = f"🏛️ [每月自動更新] 歷史博物館 {latest['title']} — 🏆 總市值前 3"
+        view = MuseumTop3View(latest, companies, active_tab="totalValue")
+
+        channel = self.get_channel(ROUND_NOTIFY_CHANNEL_ID) or await self.fetch_channel(ROUND_NOTIFY_CHANNEL_ID)
+        if isinstance(channel, discord.abc.Messageable):
+            await channel.send(
+                content="📢 新賽季已開始滿一個月，已自動更新歷史博物館賽季清單與最新一期歷史前 3 名：",
+                embed=embed,
+                view=view,
+            )
+
+    @tasks.loop(minutes=ROUND_WATCH_MINUTES)
+    async def round_watch_loop(self) -> None:
+        try:
+            # 1) 檢查是否已到「新賽季開始一個月後」的博物館自動更新時間
+            try:
+                await self._check_and_run_museum_refresh()
+            except Exception as m_exc:
+                log.warning("博物館自動更新排程執行失敗: %s", m_exc)
+
+            # 2) 檢查當前賽季是否切換
+            round_doc = await self.api.get_current_round(use_cache=False)
+            if not round_doc or not round_doc.get("_id"):
+                return
+
+            new_round_id = str(round_doc["_id"])
+            saved_round_id = self.store.get_meta("current_round_id")
+            begin_sec = _ejson_unix_sec(round_doc.get("beginDate"))
+            end_sec = _ejson_unix_sec(round_doc.get("endDate"))
+
+            # 首次啟動僅記錄當前賽季 ID，若本賽季尚未滿 30 天則順便排定博物館自動更新
+            if not saved_round_id:
+                self.store.set_meta("current_round_id", new_round_id)
+                if begin_sec and (begin_sec + 30 * 86400) > time.time():
+                    due_ts = begin_sec + 30 * 86400
+                    self.store.set_meta("museum_refresh_due_ts", str(int(due_ts)))
+                    log.info("首次記錄賽季 ID：%s，並排定博物館自動更新於 %d", new_round_id, due_ts)
+                else:
+                    log.info("首次記錄當前賽季 ID：%s", new_round_id)
+                return
+
+            if new_round_id == saved_round_id:
+                return
+
+            # 偵測到新賽季：清理非保留資料、更新賽季紀錄，並排定 30 天後自動更新博物館
+            stats = self.store.cleanup_for_new_round()
+            self.store.set_meta("current_round_id", new_round_id)
+            due_ts = int((begin_sec or time.time()) + 30 * 86400)
+            self.store.set_meta("museum_refresh_due_ts", str(due_ts))
+            self.company_catalog = []
+            self._save_json_meta("cache_company_catalog", [])
+            self.api._cache.clear()
+            await self.sync_realtime_watchers()
+            log.info(
+                "偵測到新賽季 (%s -> %s)，已完成自動清理並排定博物館於 %d 自動更新：%s",
+                saved_round_id,
+                new_round_id,
+                due_ts,
+                stats,
+            )
+
+            period_txt = (
+                f"<t:{begin_sec}:f> ～ <t:{end_sec}:f>"
+                if (begin_sec and end_sec)
+                else "已開始"
+            )
+
+            embed = discord.Embed(
+                title="🔄 新賽季開始 — 已自動清理舊賽季資料",
+                description=(
+                    f"偵測到賽季切換：`{saved_round_id}` → **`{new_round_id}`**\n"
+                    f"賽季時間：{period_txt}\n"
+                    f"博物館自動更新排程：<t:{due_ts}:f>（<t:{due_ts}:R>）"
+                ),
+                color=discord.Color.green(),
+                timestamp=datetime.now(timezone.utc),
+            )
+            embed.add_field(
+                name="已自動清理項目",
+                value=(
+                    f"• 定時推播訂閱：`{stats['deleted_scheduled']}` 筆\n"
+                    f"• 股價變動通知：`{stats['deleted_price_alerts']}` 筆\n"
+                    f"• 指定價位通知：`{stats['deleted_target_alerts']}` 筆\n"
+                    f"• 新買賣單追蹤：`{stats.get('deleted_order_alerts', 0)}` 筆\n"
+                    f"• 即時成交追蹤：`{stats.get('deleted_trade_alerts', 0)}` 筆\n"
+                    f"• 一般玩家名冊：`{stats['deleted_users']}` 筆（並重置舊排行榜名次）"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="已完整保留項目",
+                value=(
+                    f"• 帳號綁定（`/bind`）：`{stats['kept_bindings']}` 筆\n"
+                    f"• 已釘選／具自訂別稱／已綁定玩家名冊：`{stats['kept_users']}` 筆"
+                ),
+                inline=False,
+            )
+            embed.set_footer(text="請於新賽季公司上市後重新訂閱所需通知。")
+
+            channel = self.get_channel(ROUND_NOTIFY_CHANNEL_ID) or await self.fetch_channel(ROUND_NOTIFY_CHANNEL_ID)
+            if isinstance(channel, discord.abc.Messageable):
+                await channel.send(embed=embed)
+        except Exception as exc:
+            log.warning("賽季偵測或自動清理失敗: %s", exc)
+
+    @round_watch_loop.before_loop
+    async def before_round_watch(self) -> None:
+        await self.wait_until_ready()
+
+    # ---------- 背景任務 1：定時推播（同頻道合併卡片並 @所有到期訂閱者） ----------
+    @tasks.loop(seconds=SCHEDULE_CHECK_SECONDS)
+    async def scheduled_push_loop(self) -> None:
+        try:
+            due_subs = self.store.list_due_scheduled_subs()
+            if not due_subs:
+                return
+
+            log.info("定時推播檢查：發現 %d 筆到期訂閱。", len(due_subs))
+            by_company: dict[str, list] = defaultdict(list)
+            for sub in due_subs:
+                by_company[sub.company_id].append(sub)
+
+            for cid, subs in by_company.items():
+                try:
+                    company = self.realtime.get_company_snapshot(cid) or await self.api.get_company_detail(cid, use_cache=False)
+                    if not company:
+                        log.warning("定時推播略過：找不到公司資料 (%s)", cid)
+                        continue
+
+                    try:
+                        vip_extra = await self.api.get_company_vip_extra_shares(cid, use_cache=True)
+                    except Exception as vip_exc:
+                        log.warning("定時推播取得 VIP 加權失敗 (%s)，改以 0 繼續推播: %s", cid, vip_exc)
+                        vip_extra = 0.0
+
+                    embed = build_company_embed(
+                        company,
+                        title_prefix="[定時推播] ",
+                        vip_level=0,
+                        vip_extra_shares=vip_extra,
+                    )
+
+                    by_channel: dict[int, list] = defaultdict(list)
+                    for sub in subs:
+                        by_channel[sub.channel_id].append(sub)
+
+                    for ch_id, ch_subs in by_channel.items():
+                        try:
+                            channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
+                            mentions = format_mentions([s.user_id for s in ch_subs])
+                            if isinstance(channel, discord.abc.Messageable):
+                                await channel.send(
+                                    content=mentions,
+                                    embed=embed,
+                                    allowed_mentions=discord.AllowedMentions(users=True),
+                                )
+                                log.info("定時推播已發送：公司=%s 頻道=%s 訂閱數=%d", cid, ch_id, len(ch_subs))
+                            else:
+                                log.warning("定時推播失敗：頻道 %s 無法發送訊息", ch_id)
+                            for s in ch_subs:
+                                self.store.mark_scheduled_sent(s.channel_id, s.user_id, cid)
+                        except Exception as ch_exc:
+                            log.warning("定時推播發送至頻道 %s 失敗 (%s): %s", ch_id, cid, ch_exc)
+                except Exception as exc:
+                    log.warning("定時推播失敗 (%s): %s", cid, exc)
+                await asyncio.sleep(3.5)
+        except Exception as outer_exc:
+            log.exception("scheduled_push_loop 發生未預期例外: %s", outer_exc)
+
+    @scheduled_push_loop.before_loop
+    async def before_scheduled_push(self) -> None:
+        await self.wait_until_ready()
+
+    # ---------- 即時長連線回呼 1：股價更新 + 指定價位達標（毫秒級推播，0 重複訂閱） ----------
+    async def _on_realtime_company_changed(
+        self,
+        company: dict,
+        old_last: int | None,
+        old_list: int | None,
+    ) -> None:
+        cid = str(company.get("_id") or "")
+        if not cid:
+            return
+        try:
+            new_last = company.get("lastPrice")
+            new_list = company.get("listPrice")
+
+            # 同步更新公司下拉選單快取中的即時價格
+            for item in self.company_catalog:
+                if item.get("_id") == cid:
+                    item["lastPrice"] = new_last
+                    item["listPrice"] = new_list
+                    if company.get("totalValue") is not None:
+                        item["totalValue"] = company.get("totalValue")
+                    break
+
+            price_subs = [
+                a for a in self.store.list_all_price_alerts() if a.company_id == cid
+            ]
+            target_subs = [
+                t for t in self.store.list_all_target_price_alerts() if t.company_id == cid
+            ]
+            if not price_subs and not target_subs:
+                return
+
+            try:
+                vip_extra = await self.api.get_company_vip_extra_shares(cid, use_cache=True)
+            except Exception:
+                vip_extra = 0.0
+
+            # 1) 股價變動通知
+            changed_subs = [
+                s for s in price_subs if (s.last_price != new_last or s.list_price != new_list)
+            ]
+            if changed_subs:
+                ref = changed_subs[0]
+                diff_last = (
+                    (new_last - ref.last_price)
+                    if (new_last is not None and ref.last_price is not None)
+                    else 0
+                )
+                color = (
+                    discord.Color.green()
+                    if diff_last > 0
+                    else (discord.Color.red() if diff_last < 0 else discord.Color.gold())
+                )
+                embed = build_company_embed(
+                    company,
+                    title_prefix="[股價即時更新] ",
+                    vip_level=0,
+                    vip_extra_shares=vip_extra,
+                )
+                embed.color = color
+                embed.description = (
+                    f"最後價格：`{fmt_num(ref.last_price)}` → **`{fmt_num(new_last)}`**\n"
+                    f"參考價格：`{fmt_num(ref.list_price)}` → **`{fmt_num(new_list)}`**"
+                )
+
+                by_channel: dict[int, list] = defaultdict(list)
+                for sub in changed_subs:
+                    by_channel[sub.channel_id].append(sub)
+
+                for ch_id, ch_subs in by_channel.items():
+                    try:
+                        channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
+                        mentions = format_mentions([s.user_id for s in ch_subs])
+                        if isinstance(channel, discord.abc.Messageable):
+                            await channel.send(
+                                content=mentions,
+                                embed=embed,
+                                allowed_mentions=discord.AllowedMentions(users=True),
+                            )
+                    except Exception as ch_exc:
+                        log.warning("即時股價通知發送至頻道 %s 失敗 (%s): %s", ch_id, cid, ch_exc)
+
+                self.store.update_price_alert_snapshot(cid, new_last, new_list)
+
+            # 2) 指定價位達標通知
+            need_resync = False
+            for alert in target_subs:
+                current_val = new_last if alert.price_field == "lastPrice" else new_list
+                if current_val is None:
+                    continue
+
+                hit = (
+                    current_val >= alert.target_price
+                    if alert.direction == "above"
+                    else current_val <= alert.target_price
+                )
+
+                if hit and not alert.triggered:
+                    field_name = PRICE_FIELD_LABEL.get(alert.price_field, alert.price_field)
+                    dir_name = DIRECTION_LABEL.get(alert.direction, alert.direction)
+                    embed = build_company_embed(
+                        company,
+                        title_prefix="[指定價位達標] ",
+                        vip_level=0,
+                        vip_extra_shares=vip_extra,
+                    )
+                    embed.color = (
+                        discord.Color.green() if alert.direction == "above" else discord.Color.red()
+                    )
+                    embed.description = (
+                        f"觸發條件：{field_name} **{dir_name} `${fmt_num(alert.target_price)}`**\n"
+                        f"目前 {field_name}：**`${fmt_num(current_val)}`**"
+                        + ("（單次觸發，已自動移除此提醒）" if alert.one_shot else "（持續監控中）")
+                    )
+                    try:
+                        channel = self.get_channel(alert.channel_id) or await self.fetch_channel(alert.channel_id)
+                        mentions = format_mentions([alert.user_id])
+                        if isinstance(channel, discord.abc.Messageable):
+                            await channel.send(
+                                content=mentions,
+                                embed=embed,
+                                allowed_mentions=discord.AllowedMentions(users=True),
+                            )
+                    except Exception as ch_exc:
+                        log.warning("指定價位通知發送至頻道 %s 失敗 (%s): %s", alert.channel_id, cid, ch_exc)
+
+                    if alert.one_shot:
+                        self.store.delete_target_price_alert_by_id(alert.id)
+                        need_resync = True
+                    else:
+                        self.store.set_target_price_triggered(alert.id, True)
+                elif not hit and alert.triggered:
+                    self.store.set_target_price_triggered(alert.id, False)
+
+            if need_resync:
+                await self.sync_realtime_watchers()
+        except Exception as exc:
+            log.warning("處理即時股價事件失敗 (%s): %s", cid, exc)
+
+    # ---------- 即時長連線回呼 2：新買賣單推播 ----------
+    async def _on_realtime_order_added(self, order: dict) -> None:
+        oid = str(order.get("_id") or "")
+        cid = str(order.get("companyId") or "")
+        otype_raw = order.get("orderType", "")
+        t_key = "buy" if otype_raw == "購入" else ("sell" if otype_raw == "賣出" else "")
+        if not oid or not cid or not t_key:
+            return
+
+        try:
+            subs = [
+                s
+                for s in self.store.list_all_order_alerts()
+                if s.company_id == cid
+                and s.watch_type in ("both", t_key)
+                and oid not in set(s.seen_order_ids)
+            ]
+            if not subs:
+                return
+
+            uid = str(order.get("userId") or "")
+            uinfo = (
+                await self.api.get_user_info_http(uid)
+                if (uid and not is_special_account_id(uid))
+                else None
+            )
+            raw_uname = (uinfo or {}).get("name")
+            if raw_uname and uid:
+                self.store.upsert_user(user_id=uid, name=raw_uname, pinned=False)
+            uname = format_user_display(uid, raw_uname, fsc_member_ids=self.fsc_member_ids, user_roles_map=self.user_roles_map)
+
+            remain = max(0, int(order.get("amount", 0)) - int(order.get("done", 0)))
+            price = order.get("unitPrice")
+            cname = subs[0].company_name
+
+            by_channel: dict[int, list] = defaultdict(list)
+            for s in subs:
+                by_channel[s.channel_id].append(s)
+
+            label = "🟢 新增買單" if t_key == "buy" else "🔴 新增賣單"
+            embed = discord.Embed(
+                title=f"[即時新單通知] {cname}",
+                url=f"{BASE_URL}/company/detail/{cid}",
+                color=discord.Color.green() if t_key == "buy" else discord.Color.red(),
+                timestamp=datetime.now(timezone.utc),
+            )
+            embed.add_field(
+                name=label,
+                value=f"`${fmt_num(price)}` × `{fmt_num(remain)}` 股（{uname}）",
+                inline=False,
+            )
+            embed.set_footer(text=f"Company ID: {cid}")
+
+            for ch_id, ch_subs in by_channel.items():
+                try:
+                    channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
+                    mentions = format_mentions([s.user_id for s in ch_subs])
+                    if isinstance(channel, discord.abc.Messageable):
+                        await channel.send(
+                            content=mentions,
+                            embed=embed,
+                            allowed_mentions=discord.AllowedMentions(users=True),
+                        )
+                except Exception as ch_exc:
+                    log.warning("即時新單通知發送至頻道 %s 失敗 (%s): %s", ch_id, cid, ch_exc)
+
+            # 更新該公司已看過的掛單快照
+            current_ids = [
+                str(o["_id"])
+                for o in self.realtime.docs["orders"].values()
+                if o.get("companyId") == cid and o.get("_id")
+            ]
+            if oid not in current_ids:
+                current_ids.append(oid)
+            self.store.update_order_alert_seen(cid, current_ids)
+        except Exception as exc:
+            log.warning("處理即時新買賣單事件失敗 (%s): %s", cid, exc)
+
+    # ---------- 即時長連線回呼 3：新創計畫推播 ----------
+    async def _on_realtime_foundation_added(self, foundation: dict) -> None:
+        fid = str(foundation.get("_id") or "")
+        if not fid:
+            return
+
+        try:
+            subs = [
+                s
+                for s in self.store.list_all_foundation_alerts()
+                if fid not in set(s.seen_foundation_ids)
+            ]
+            if not subs:
+                return
+
+            f_uid = str(foundation.get("founder") or "")
+            uinfo = await self.api.get_user_info_http(f_uid) if f_uid else None
+            founder_name = (uinfo or {}).get("name") or (f_uid[:8] if f_uid else "未知")
+            if (uinfo or {}).get("name") and f_uid:
+                self.store.upsert_user(user_id=f_uid, name=founder_name, pinned=False)
+
+            cname = foundation.get("companyName") or fid
+            invest_list = foundation.get("invest") or []
+            total_invest = sum(int(i.get("amount") or 0) for i in invest_list)
+            tags = ", ".join(foundation.get("tags") or []) or "無"
+            desc = (foundation.get("description") or "").strip()
+            if len(desc) > 200:
+                desc = desc[:197] + "…"
+            created_sec = _ejson_unix_sec(foundation.get("createdAt"))
+            created_txt = f"<t:{created_sec}:f>（<t:{created_sec}:R>）" if created_sec else "剛剛"
+
+            embed = discord.Embed(
+                title=f"🌱 [即時新創通知] {cname}",
+                url=f"{BASE_URL}/foundation/view/{fid}",
+                description=desc or "無簡介",
+                color=discord.Color.brand_green(),
+                timestamp=datetime.now(timezone.utc),
+            )
+            if foundation.get("pictureBig") or foundation.get("pictureSmall"):
+                embed.set_thumbnail(url=foundation.get("pictureBig") or foundation.get("pictureSmall"))
+            embed.add_field(name="創立人", value=founder_name, inline=True)
+            embed.add_field(name="投資人數", value=f"`{len(invest_list)}` 人", inline=True)
+            embed.add_field(name="目前募資金額", value=f"`${fmt_num(total_invest)}`", inline=True)
+            embed.add_field(name="標籤", value=truncate_label(tags, 200), inline=False)
+            embed.add_field(name="發起時間", value=created_txt, inline=False)
+            embed.set_footer(text=f"Foundation ID: {fid}")
+
+            by_channel: dict[int, list] = defaultdict(list)
+            for s in subs:
+                by_channel[s.channel_id].append(s)
+
+            for ch_id, ch_subs in by_channel.items():
+                try:
+                    channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
+                    mentions = format_mentions([s.user_id for s in ch_subs])
+                    if isinstance(channel, discord.abc.Messageable):
+                        await channel.send(
+                            content=mentions,
+                            embed=embed,
+                            allowed_mentions=discord.AllowedMentions(users=True),
+                        )
+                except Exception as ch_exc:
+                    log.warning("即時新創通知發送至頻道 %s 失敗: %s", ch_id, ch_exc)
+
+            current_ids = [str(k) for k in self.realtime.docs["foundations"].keys()]
+            if fid not in current_ids:
+                current_ids.append(fid)
+            self.store.update_all_foundation_seen(current_ids)
+        except Exception as exc:
+            log.warning("處理即時新創事件失敗 (%s): %s", fid, exc)
+
+
+    # ---------- 即時長連線回呼 4：即時成交交易追蹤 ----------
+    async def _on_realtime_trade_added(self, trade_log: dict) -> None:
+        cid = str(trade_log.get("companyId") or "")
+        if not cid:
+            return
+        try:
+            data = trade_log.get("data") or {}
+            price = int(data.get("price") or 0)
+            amount = int(data.get("amount") or 0)
+            total_money = price * amount
+            if price <= 0 or amount <= 0:
+                return
+
+            subs = [
+                s
+                for s in self.store.list_all_trade_alerts()
+                if s.company_id == cid and total_money >= s.min_total
+            ]
+            if not subs:
+                return
+
+            uids = trade_log.get("userId") or []
+            buyer_uid = str(uids[0]) if len(uids) >= 1 and uids[0] else ""
+            seller_uid = str(uids[1]) if len(uids) >= 2 and uids[1] else ""
+
+            lookup_uids = [u for u in (buyer_uid, seller_uid) if u and not u.startswith("!")]
+            name_map: dict[str, str] = {}
+            if lookup_uids:
+                infos = await asyncio.gather(*(self.api.get_user_info_http(u) for u in lookup_uids))
+                for u, info in zip(lookup_uids, infos):
+                    uname = (info or {}).get("name")
+                    name_map[u] = uname or u[:8]
+                    if uname:
+                        self.store.upsert_user(user_id=u, name=uname, pinned=False)
+
+            buyer_name = format_user_display(
+                buyer_uid,
+                name_map.get(buyer_uid),
+                fsc_member_ids=self.fsc_member_ids,
+                user_roles_map=self.user_roles_map,
+            )
+            if not seller_uid:
+                seller_name = "🏢 公司釋股"
+            else:
+                seller_name = format_user_display(
+                    seller_uid,
+                    name_map.get(seller_uid),
+                    fsc_member_ids=self.fsc_member_ids,
+                    user_roles_map=self.user_roles_map,
+                )
+            cname = subs[0].company_name
+            created_sec = _ejson_unix_sec(trade_log.get("createdAt"))
+            time_txt = f"<t:{created_sec}:T>" if created_sec else "剛剛"
+
+            embed = discord.Embed(
+                title=f"🤝 [即時成交] {cname}",
+                url=f"{BASE_URL}/company/detail/{cid}",
+                color=discord.Color.gold(),
+                timestamp=datetime.now(timezone.utc),
+            )
+            embed.add_field(name="成交單價", value=f"`${fmt_num(price)}`", inline=True)
+            embed.add_field(name="成交股數", value=f"`{fmt_num(amount)}` 股", inline=True)
+            embed.add_field(name="成交總額", value=f"**`${fmt_num(total_money)}`**", inline=True)
+            embed.add_field(name="買方", value=buyer_name, inline=True)
+            embed.add_field(name="賣方", value=seller_name, inline=True)
+            embed.add_field(name="成交時間", value=time_txt, inline=True)
+            embed.set_footer(text=f"Company ID: {cid}")
+
+            by_channel: dict[int, list] = defaultdict(list)
+            for s in subs:
+                by_channel[s.channel_id].append(s)
+
+            for ch_id, ch_subs in by_channel.items():
+                try:
+                    channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
+                    mentions = format_mentions([s.user_id for s in ch_subs])
+                    if isinstance(channel, discord.abc.Messageable):
+                        await channel.send(
+                            content=mentions,
+                            embed=embed,
+                            allowed_mentions=discord.AllowedMentions(users=True),
+                        )
+                except Exception as ch_exc:
+                    log.warning("即時成交通知發送至頻道 %s 失敗 (%s): %s", ch_id, cid, ch_exc)
+        except Exception as exc:
+            log.warning("處理即時成交事件失敗 (%s): %s", cid, exc)
+
+
+bot = ACGNStockBot()
+
+
+# ==================== Autocomplete 下拉選單 ====================
+
+async def company_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    """
+    公司下拉選單（零等待記憶體快取版）：
+    - 直接從已持久化載入的記憶體快取即時比對（支援公司名稱、標籤 Tags 與 ID），回應時間 < 1ms
+    - 僅當快取已滿 60 家且本地完全無符合結果時，才以 1.2 秒超時向遠端補查，徹底消除手機端轉圈與載入失敗
+    """
+    try:
+        q = current.strip()
+        catalog = bot.company_catalog
+        candidates: list[dict] = []
+
+        if q:
+            q_lower = q.lower()
+            candidates = [
+                c
+                for c in catalog
+                if q_lower in (c.get("companyName") or "").lower()
+                or q_lower in (c.get("_id") or "").lower()
+                or any(q_lower in str(t).lower() for t in (c.get("tags") or []))
+            ]
+            # 只有當市場公司數 >= 60（快取未涵蓋全市場）且本地查無結果時才發遠端搜尋
+            if not candidates and len(catalog) >= 60:
+                try:
+                    candidates = await asyncio.wait_for(
+                        bot.api.search_companies(q, match_type="fuzzy", use_cache=True),
+                        timeout=1.2,
+                    )
+                except Exception as exc:
+                    log.debug("company_autocomplete 遠端補查略過 (%s): %s", q, exc)
+        else:
+            candidates = catalog[:25]
+
+        choices: list[app_commands.Choice[str]] = []
+        for c in candidates[:25]:
+            cid = str(c.get("_id") or "").strip()
+            if not cid:
+                continue
+            name = str(c.get("companyName") or cid).strip() or cid
+            price = c.get("lastPrice")
+            label = truncate_label(f"{name}（最後價 ${fmt_num(price)}）")
+            choices.append(app_commands.Choice(name=label, value=cid[:100]))
+        return choices
+    except Exception as exc:
+        log.warning("company_autocomplete 發生例外: %s", exc)
+        return []
+
+
+async def user_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    try:
+        users = bot.store.search_users(current, limit=25)
+        choices: list[app_commands.Choice[str]] = []
+        for u in users:
+            uid = (u.user_id or "").strip()
+            if not uid:
+                continue
+            pin = "★ " if u.pinned else ""
+            rank_part = f"#{u.rank_pos} " if u.rank_pos is not None else ""
+            alias_part = f" [{u.alias}]" if u.alias else ""
+            disp_name = format_user_display(
+                uid, u.name, roles=u.roles, fsc_member_ids=bot.fsc_member_ids, user_roles_map=bot.user_roles_map
+            )
+            label = truncate_label(f"{pin}{rank_part}{disp_name}{alias_part} ({uid[:6]})")
+            choices.append(app_commands.Choice(name=label, value=uid[:100]))
+        return choices
+    except Exception as exc:
+        log.warning("user_autocomplete 發生例外: %s", exc)
+        return []
+
+
+async def channel_schedule_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    try:
+        if interaction.channel_id is None:
+            return []
+        subs = bot.store.list_channel_scheduled_subs(interaction.channel_id, user_id=interaction.user.id)
+        q = current.strip().lower()
+        choices = []
+        for s in subs:
+            if not q or q in s.company_name.lower() or q in s.company_id.lower():
+                label = truncate_label(f"{s.company_name}（每 {s.interval_minutes} 分鐘）")
+                choices.append(app_commands.Choice(name=label, value=s.company_id[:100]))
+        return choices[:25]
+    except Exception as exc:
+        log.warning("channel_schedule_autocomplete 發生例外: %s", exc)
+        return []
+
+
+async def channel_price_alert_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    try:
+        if interaction.channel_id is None:
+            return []
+        alerts = bot.store.list_channel_price_alerts(interaction.channel_id, user_id=interaction.user.id)
+        q = current.strip().lower()
+        choices = []
+        for a in alerts:
+            if not q or q in a.company_name.lower() or q in a.company_id.lower():
+                label = truncate_label(f"{a.company_name}（最後價 ${fmt_num(a.last_price)}）")
+                choices.append(app_commands.Choice(name=label, value=a.company_id[:100]))
+        return choices[:25]
+    except Exception as exc:
+        log.warning("channel_price_alert_autocomplete 發生例外: %s", exc)
+        return []
+
+
+async def channel_target_alert_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[int]]:
+    try:
+        if interaction.channel_id is None:
+            return []
+        targets = bot.store.list_channel_target_price_alerts(interaction.channel_id, user_id=interaction.user.id)
+        q = current.strip().lower()
+        choices = []
+        for t in targets:
+            text = (
+                f"#{t.id} {t.company_name} "
+                f"{PRICE_FIELD_LABEL.get(t.price_field, t.price_field)} "
+                f"{DIRECTION_LABEL.get(t.direction, t.direction)} ${fmt_num(t.target_price)}"
+            )
+            if not q or q in text.lower():
+                choices.append(app_commands.Choice(name=truncate_label(text), value=t.id))
+        return choices[:25]
+    except Exception as exc:
+        log.warning("channel_target_alert_autocomplete 發生例外: %s", exc)
+        return []
+
+
+async def channel_order_alert_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    try:
+        if interaction.channel_id is None:
+            return []
+        subs = bot.store.list_channel_order_alerts(interaction.channel_id, user_id=interaction.user.id)
+        q = current.strip().lower()
+        choices = []
+        for o in subs:
+            if not q or q in o.company_name.lower() or q in o.company_id.lower():
+                label = truncate_label(
+                    f"{o.company_name}（{ORDER_WATCH_LABEL.get(o.watch_type, o.watch_type)}）"
+                )
+                choices.append(app_commands.Choice(name=label, value=o.company_id[:100]))
+        return choices[:25]
+    except Exception as exc:
+        log.warning("channel_order_alert_autocomplete 發生例外: %s", exc)
+        return []
+
+
+async def museum_round_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    try:
+        rounds = bot.museum_rounds
+        if not rounds:
+            try:
+                rounds = await asyncio.wait_for(bot.api.get_museum_rounds(use_cache=True), timeout=1.5)
+                bot.museum_rounds = rounds
+            except Exception:
+                return []
+
+        q = current.strip().lower()
+        choices: list[app_commands.Choice[str]] = []
+        for r in rounds:
+            label = f"{r['title']} [{r['round']}]"
+            if not q or q in label.lower():
+                choices.append(app_commands.Choice(name=truncate_label(label), value=r["round"]))
+        return choices[:25]
+    except Exception as exc:
+        log.warning("museum_round_autocomplete 發生例外: %s", exc)
+        return []
+
+
+async def channel_trade_alert_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    try:
+        if interaction.channel_id is None:
+            return []
+        subs = bot.store.list_channel_trade_alerts(interaction.channel_id, user_id=interaction.user.id)
+        q = current.strip().lower()
+        choices = []
+        for t in subs:
+            if not q or q in t.company_name.lower() or q in t.company_id.lower():
+                suffix = f"（≥ ${fmt_num(t.min_total)}）" if t.min_total > 0 else "（全部成交）"
+                choices.append(
+                    app_commands.Choice(name=truncate_label(f"{t.company_name}{suffix}"), value=t.company_id[:100])
+                )
+        return choices[:25]
+    except Exception as exc:
+        log.warning("channel_trade_alert_autocomplete 發生例外: %s", exc)
+        return []
+
+
+# ==================== Slash Commands ====================
+
+@bot.tree.command(
+    name="stock",
+    description="整合查詢公司股價、本益比、即時買賣單與前十大股東（按鈕一鍵切換）",
+)
+@app_commands.describe(
+    company="從下拉選單選取公司（可輸入關鍵字篩選）",
+    vip_level="選填：手動指定模擬 VIP 等級（0~5）；留空時自動讀取已綁定帳號的實際 VIP 等級",
+)
+@app_commands.autocomplete(company=company_autocomplete)
+@app_commands.checks.cooldown(1, 5.0)
+async def cmd_stock(
+    interaction: discord.Interaction,
+    company: str,
+    vip_level: app_commands.Range[int, 0, 5] | None = None,
+) -> None:
+    await interaction.response.defer()
+    try:
+        data = await bot.api.resolve_company(company)
+        if not data:
+            await interaction.followup.send(f"找不到符合「{company}」的公司。")
+            return
+
+        cid = data["_id"]
+        bound = bot.store.get_bound_account(interaction.user.id)
+
+        if bound:
+            vip_extra, pos = await asyncio.gather(
+                bot.api.get_company_vip_extra_shares(cid),
+                bot.api.get_user_company_position(bound.acgn_user_id, cid),
+            )
+            effective_vip = vip_level if vip_level is not None else pos["vip_level"]
+            bound_position = {
+                "name": bound.acgn_user_name,
+                "stocks": pos["stocks"],
+                "vip_level": pos["vip_level"],
+                "vip_overridden": vip_level is not None and vip_level != pos["vip_level"],
+            }
+        else:
+            vip_extra = await bot.api.get_company_vip_extra_shares(cid)
+            effective_vip = vip_level if vip_level is not None else 0
+            bound_position = None
+    except Exception as exc:
+        await interaction.followup.send(f"查詢失敗：{exc}")
+        return
+
+    embed = build_company_embed(
+        data,
+        vip_level=effective_vip,
+        vip_extra_shares=vip_extra,
+        bound_position=bound_position,
+    )
+    view = CompanyDashboardView(
+        company_id=cid,
+        requester_id=interaction.user.id,
+        manual_vip_level=vip_level,
+        active_tab="overview",
+    )
+    await interaction.followup.send(embed=embed, view=view)
+
+
+@bot.tree.command(name="bind", description="綁定你的 ACGN 帳號，查詢 /stock 時自動帶入持股數、VIP 等級與分紅估算")
+@app_commands.describe(user="從下拉選單選取你的 ACGN 帳號（或直接貼上帳號頁面的 User ID）")
+@app_commands.autocomplete(user=user_autocomplete)
+async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
+    await interaction.response.defer(ephemeral=True)
+    uid = user.strip()
+    info = await bot.api.get_user_info_http(uid)
+    if not info or not info.get("name"):
+        await interaction.followup.send(
+            f"找不到 ACGN 帳號 `{uid}`，請從選單選取或確認 User ID 是否正確。",
+            ephemeral=True,
+        )
+        return
+
+    acgn_name = info["name"]
+    bot.store.bind_account(
+        discord_user_id=interaction.user.id,
+        acgn_user_id=uid,
+        acgn_user_name=acgn_name,
+    )
+    bot.store.upsert_user(user_id=uid, name=acgn_name, pinned=True)
+    await interaction.followup.send(
+        f"已成功綁定 ACGN 帳號 **{acgn_name}**（`{uid}`）。\n"
+        "之後執行 `/stock` 會自動帶入持股與 VIP 試算分紅，也可用 `/me` 或 `/dividends` 查看總資產與本季預估總分紅。",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="unbind", description="解除目前 Discord 帳號與 ACGN 帳號的綁定")
+async def cmd_unbind(interaction: discord.Interaction) -> None:
+    removed = bot.store.unbind_account(interaction.user.id)
+    if removed:
+        await interaction.response.send_message("已解除你的 ACGN 帳號綁定。", ephemeral=True)
+    else:
+        await interaction.response.send_message("你目前尚未綁定任何 ACGN 帳號。", ephemeral=True)
+
+
+@bot.tree.command(name="me", description="快速查看自己已綁定 ACGN 帳號的財富、餘額、消費券與持股")
+@app_commands.describe(limit="持股顯示筆數（1~20，預設 10）")
+@app_commands.checks.cooldown(1, 5.0)
+async def cmd_me(
+    interaction: discord.Interaction,
+    limit: app_commands.Range[int, 1, 20] = 10,
+) -> None:
+    bound = bot.store.get_bound_account(interaction.user.id)
+    if not bound:
+        await interaction.response.send_message(
+            "你尚未綁定 ACGN 帳號，請先使用 `/bind` 綁定。",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer()
+    try:
+        embed, err = await build_holdings_embed(bot.api, bot.store, bound.acgn_user_id, limit=limit)
+    except Exception as exc:
+        await interaction.followup.send(f"查詢個人資料失敗：{exc}")
+        return
+
+    if not embed:
+        await interaction.followup.send(err)
+        return
+    await interaction.followup.send(embed=embed, view=HoldingsActionView(bound.acgn_user_id))
+
+
+@bot.tree.command(
+    name="dividends",
+    description="一次統計所有持股公司的本季預估總分紅（含各公司個人 VIP 加權）",
+)
+@app_commands.describe(
+    user="選填：從下拉選單選取玩家（留空則統計你已綁定的 ACGN 帳號）",
+    max_companies="最多統計前幾大持股公司（1~30，預設 15，避免觸發限速）",
+    include_vip_dilution="是否一併估算各公司全體 VIP 稀釋股數（預設為是；關閉可加快速度）",
+)
+@app_commands.autocomplete(user=user_autocomplete)
+@app_commands.checks.cooldown(1, 15.0)
+async def cmd_dividends(
+    interaction: discord.Interaction,
+    user: str | None = None,
+    max_companies: app_commands.Range[int, 1, 30] = 15,
+    include_vip_dilution: bool = True,
+) -> None:
+    target_uid = user.strip() if user else None
+    if not target_uid:
+        bound = bot.store.get_bound_account(interaction.user.id)
+        if not bound:
+            await interaction.response.send_message(
+                "請從選單選取玩家，或先使用 `/bind` 綁定自己的 ACGN 帳號。",
+                ephemeral=True,
+            )
+            return
+        target_uid = bound.acgn_user_id
+
+    await interaction.response.defer()
+    try:
+        embed, err = await build_portfolio_dividends_embed(
+            bot.api,
+            bot.store,
+            target_uid,
+            max_companies=max_companies,
+            include_vip_dilution=include_vip_dilution,
+        )
+    except Exception as exc:
+        await interaction.followup.send(f"統計本季預估總分紅失敗：{exc}")
+        return
+
+    if not embed:
+        await interaction.followup.send(err)
+        return
+    await interaction.followup.send(embed=embed)
+
+
+@bot.tree.command(
+    name="holdings",
+    description="從選單選取玩家，查詢上季度財富、帳號餘額、剩餘消費券與持股清單",
+)
+@app_commands.describe(
+    user="選填：從下拉選單選取玩家（留空則查詢你已綁定的 ACGN 帳號）",
+    limit="持股顯示筆數（1~20，預設 10）",
+)
+@app_commands.autocomplete(user=user_autocomplete)
+@app_commands.checks.cooldown(1, 5.0)
+async def cmd_holdings(
+    interaction: discord.Interaction,
+    user: str | None = None,
+    limit: app_commands.Range[int, 1, 20] = 10,
+) -> None:
+    target_uid = user.strip() if user else None
+    if not target_uid:
+        bound = bot.store.get_bound_account(interaction.user.id)
+        if not bound:
+            await interaction.response.send_message(
+                "請從選單選取玩家，或先用 `/bind` 綁定自己的 ACGN 帳號。",
+                ephemeral=True,
+            )
+            return
+        target_uid = bound.acgn_user_id
+
+    await interaction.response.defer()
+    try:
+        embed, err = await build_holdings_embed(bot.api, bot.store, target_uid, limit=limit)
+    except Exception as exc:
+        await interaction.followup.send(f"查詢玩家資料失敗：{exc}")
+        return
+
+    if not embed:
+        await interaction.followup.send(err)
+        return
+    await interaction.followup.send(embed=embed, view=HoldingsActionView(target_uid))
+
+
+@bot.tree.command(name="user_add", description="從選單選取玩家並釘選置頂（可自訂別稱，亦支援直接貼上 User ID）")
+@app_commands.describe(
+    user="從排行榜／名冊下拉選單選取玩家（或直接貼上未上榜玩家的 User ID）",
+    alias="選填：自訂備註或別稱（方便選單搜尋）",
+)
+@app_commands.autocomplete(user=user_autocomplete)
+async def cmd_user_add(
+    interaction: discord.Interaction,
+    user: str,
+    alias: str = "",
+) -> None:
+    await interaction.response.defer(ephemeral=True)
+    uid = user.strip()
+    info = await bot.api.get_user_info_http(uid)
+    if not info or not info.get("name"):
+        await interaction.followup.send(
+            f"找不到玩家 `{uid}`，請從選單選取或確認 User ID 是否正確。",
+            ephemeral=True,
+        )
+        return
+
+    bot.store.upsert_user(user_id=uid, name=info["name"], alias=alias, pinned=True)
+    alias_txt = f"（別稱：`{alias}`）" if alias.strip() else ""
+    await interaction.followup.send(
+        f"已釘選玩家 ★ **{info['name']}**{alias_txt}，往後會優先顯示在 `/holdings` 下拉選單最上方。",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="user_remove", description="從下拉選單名冊移除玩家")
+@app_commands.describe(user="從下拉選單選取要移除的玩家")
+@app_commands.autocomplete(user=user_autocomplete)
+async def cmd_user_remove(interaction: discord.Interaction, user: str) -> None:
+    removed = bot.store.remove_user(user.strip())
+    if removed:
+        await interaction.response.send_message(f"已從選單名冊移除玩家 `{user}`。", ephemeral=True)
+    else:
+        await interaction.response.send_message("名冊中找不到該玩家。", ephemeral=True)
+
+
+@bot.tree.command(name="sync_rank_users", description="從最新一季財富排行榜批次匯入玩家至下拉選單")
+@app_commands.describe(limit="匯入前幾名玩家（10~100，預設 100）")
+@app_commands.checks.cooldown(1, 60.0)
+async def cmd_sync_rank_users(
+    interaction: discord.Interaction,
+    limit: app_commands.Range[int, 10, 100] = 100,
+) -> None:
+    await interaction.response.defer(ephemeral=True)
+    try:
+        season_id, rank_users = await bot.api.get_latest_wealth_rank_users(
+            limit=limit,
+            use_cache=False,
+        )
+        count = bot.store.bulk_upsert_rank_users(rank_users)
+    except Exception as exc:
+        await interaction.followup.send(f"匯入財富排行榜失敗：{exc}", ephemeral=True)
+        return
+
+    if count == 0:
+        await interaction.followup.send("目前查無可匯入的財富排行榜資料。", ephemeral=True)
+        return
+
+    await interaction.followup.send(
+        f"已成功從財富排行榜（季度 `{season_id}`）匯入 **{count}** 位玩家至選單名冊，"
+        "現在可直接在 `/bind`、`/holdings`、`/dividends` 與 `/user_add` 下拉選單中點選。",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="sub_schedule", description="從選單選取公司，訂閱此頻道的定時推播通知（會 @通知你）")
+@app_commands.describe(
+    company="從下拉選單選取公司（可輸入關鍵字篩選）",
+    interval_minutes="推播間隔分鐘數（1~1440，預設 60 分鐘）",
+)
+@app_commands.autocomplete(company=company_autocomplete)
+async def cmd_sub_schedule(
+    interaction: discord.Interaction,
+    company: str,
+    interval_minutes: app_commands.Range[int, 1, 1440] = 60,
+) -> None:
+    await interaction.response.defer()
+    comp = await bot.api.resolve_company(company)
+    if not comp:
+        await interaction.followup.send(f"找不到符合「{company}」的公司。")
+        return
+
+    bot.store.upsert_scheduled_sub(
+        channel_id=interaction.channel_id,
+        user_id=interaction.user.id,
+        company_id=comp["_id"],
+        company_name=comp.get("companyName", comp["_id"]),
+        interval_minutes=interval_minutes,
+    )
+    await bot.sync_realtime_watchers()
+    await interaction.followup.send(
+        f"已為 {interaction.user.mention} 訂閱 **{comp.get('companyName')}** 定時推播：每 `{interval_minutes}` 分鐘在本頻道 @通知。"
+    )
+
+
+@bot.tree.command(name="unsub_schedule", description="取消你的定時推播通知（留空將彈出互動多選選單）")
+@app_commands.describe(company="選填：從下拉選單選取公司；留空則彈出互動多選選單")
+@app_commands.autocomplete(company=channel_schedule_autocomplete)
+async def cmd_unsub_schedule(interaction: discord.Interaction, company: str | None = None) -> None:
+    if not company:
+        options = build_unsubscribe_options(
+            bot.store, interaction.channel_id, interaction.user.id, category="sched"
+        )
+        if not options:
+            await interaction.response.send_message("你在本頻道沒有任何定時推播訂閱。", ephemeral=True)
+            return
+        view = UnsubscribeView(interaction.channel_id, interaction.user.id, options, category="sched")
+        await interaction.response.send_message("請從下方選單勾選要取消的定時推播：", view=view, ephemeral=True)
+        return
+
+    await interaction.response.defer()
+    comp = await bot.api.resolve_company(company)
+    cid = comp["_id"] if comp else company.strip()
+    removed = bot.store.remove_scheduled_sub(interaction.channel_id, interaction.user.id, cid)
+    if removed:
+        await bot.sync_realtime_watchers()
+        await interaction.followup.send(f"已取消你的 **{comp.get('companyName') if comp else cid}** 定時推播。")
+    else:
+        await interaction.followup.send("你在本頻道未訂閱該公司的定時推播。")
+
+
+@bot.tree.command(name="sub_price", description="從選單選取公司，訂閱股價更新通知（變動時會 @通知你）")
+@app_commands.describe(company="從下拉選單選取公司（可輸入關鍵字篩選）")
+@app_commands.autocomplete(company=company_autocomplete)
+async def cmd_sub_price(interaction: discord.Interaction, company: str) -> None:
+    await interaction.response.defer()
+    comp = await bot.api.resolve_company(company, use_cache=False)
+    if not comp:
+        await interaction.followup.send(f"找不到符合「{company}」的公司。")
+        return
+
+    bot.store.upsert_price_alert(
+        channel_id=interaction.channel_id,
+        user_id=interaction.user.id,
+        company_id=comp["_id"],
+        company_name=comp.get("companyName", comp["_id"]),
+        last_price=comp.get("lastPrice"),
+        list_price=comp.get("listPrice"),
+    )
+    await bot.sync_realtime_watchers()
+    await interaction.followup.send(
+        f"已為 {interaction.user.mention} 開啟 **{comp.get('companyName')}** 股價更新通知"
+        f"（目前最後價 `${fmt_num(comp.get('lastPrice'))}` / 參考價 `${fmt_num(comp.get('listPrice'))}`），變動時將 @通知。"
+    )
+
+
+@bot.tree.command(name="unsub_price", description="取消你的股價更新通知（留空將彈出互動多選選單）")
+@app_commands.describe(company="選填：從下拉選單選取公司；留空則彈出互動多選選單")
+@app_commands.autocomplete(company=channel_price_alert_autocomplete)
+async def cmd_unsub_price(interaction: discord.Interaction, company: str | None = None) -> None:
+    if not company:
+        options = build_unsubscribe_options(
+            bot.store, interaction.channel_id, interaction.user.id, category="price"
+        )
+        if not options:
+            await interaction.response.send_message("你在本頻道沒有任何股價更新通知訂閱。", ephemeral=True)
+            return
+        view = UnsubscribeView(interaction.channel_id, interaction.user.id, options, category="price")
+        await interaction.response.send_message("請從下方選單勾選要取消的股價更新通知：", view=view, ephemeral=True)
+        return
+
+    await interaction.response.defer()
+    comp = await bot.api.resolve_company(company)
+    cid = comp["_id"] if comp else company.strip()
+    removed = bot.store.remove_price_alert(interaction.channel_id, interaction.user.id, cid)
+    if removed:
+        await bot.sync_realtime_watchers()
+        await interaction.followup.send(f"已取消你的 **{comp.get('companyName') if comp else cid}** 股價更新通知。")
+    else:
+        await interaction.followup.send("你在本頻道未訂閱該公司的股價更新通知。")
+
+
+@bot.tree.command(name="sub_target", description="從選單選取公司，訂閱指定價位通知（達標時會 @通知你）")
+@app_commands.describe(
+    company="從下拉選單選取公司（可輸入關鍵字篩選）",
+    direction="觸發方向（高於等於 / 低於等於）",
+    target_price="目標價格（正整數）",
+    price_type="監控價格欄位（預設為最後價格）",
+    one_shot="觸發一次後是否自動取消（預設為是）",
+)
+@app_commands.autocomplete(company=company_autocomplete)
+@app_commands.choices(
+    direction=[
+        app_commands.Choice(name="高於等於 (≥)", value="above"),
+        app_commands.Choice(name="低於等於 (≤)", value="below"),
+    ],
+    price_type=[
+        app_commands.Choice(name="最後價格 (lastPrice)", value="lastPrice"),
+        app_commands.Choice(name="參考價格 (listPrice)", value="listPrice"),
+    ],
+)
+async def cmd_sub_target(
+    interaction: discord.Interaction,
+    company: str,
+    direction: app_commands.Choice[str],
+    target_price: app_commands.Range[int, 1, 100000000],
+    price_type: app_commands.Choice[str] | None = None,
+    one_shot: bool = True,
+) -> None:
+    await interaction.response.defer()
+    comp = await bot.api.resolve_company(company, use_cache=False)
+    if not comp:
+        await interaction.followup.send(f"找不到符合「{company}」的公司。")
+        return
+
+    field_val = price_type.value if price_type else "lastPrice"
+    alert_id = bot.store.add_target_price_alert(
+        channel_id=interaction.channel_id,
+        user_id=interaction.user.id,
+        company_id=comp["_id"],
+        company_name=comp.get("companyName", comp["_id"]),
+        price_field=field_val,
+        direction=direction.value,
+        target_price=target_price,
+        one_shot=one_shot,
+    )
+    await bot.sync_realtime_watchers()
+    mode_text = "單次觸發" if one_shot else "持續監控"
+    await interaction.followup.send(
+        f"已為 {interaction.user.mention} 建立指定價位通知（編號 `#{alert_id}`）：**{comp.get('companyName')}** "
+        f"{PRICE_FIELD_LABEL[field_val]} **{DIRECTION_LABEL[direction.value]} `${fmt_num(target_price)}`**（{mode_text}），達標時將 @通知。"
+    )
+
+
+@bot.tree.command(name="unsub_target", description="取消你的指定價位通知（留空將彈出互動多選選單）")
+@app_commands.describe(alert_id="選填：從下拉選單選取通知；留空則彈出互動多選選單")
+@app_commands.autocomplete(alert_id=channel_target_alert_autocomplete)
+async def cmd_unsub_target(interaction: discord.Interaction, alert_id: int | None = None) -> None:
+    if alert_id is None:
+        options = build_unsubscribe_options(
+            bot.store, interaction.channel_id, interaction.user.id, category="target"
+        )
+        if not options:
+            await interaction.response.send_message("你在本頻道沒有任何指定價位通知。", ephemeral=True)
+            return
+        view = UnsubscribeView(interaction.channel_id, interaction.user.id, options, category="target")
+        await interaction.response.send_message("請從下方選單勾選要取消的指定價位通知：", view=view, ephemeral=True)
+        return
+
+    removed = bot.store.remove_target_price_alert(interaction.channel_id, interaction.user.id, alert_id)
+    if removed:
+        await bot.sync_realtime_watchers()
+        await interaction.response.send_message(f"已取消你的指定價位通知 `#{alert_id}`。")
+    else:
+        await interaction.response.send_message(f"本頻道找不到屬於你的編號 `#{alert_id}` 通知。")
+
+
+@bot.tree.command(name="sub_orders", description="從選單選取公司，追蹤新掛出的買單／賣單通知（會 @通知你）")
+@app_commands.describe(
+    company="從下拉選單選取公司（可輸入關鍵字篩選）",
+    order_type="要追蹤的掛單類型（預設同時追蹤買單與賣單）",
+)
+@app_commands.autocomplete(company=company_autocomplete)
+@app_commands.choices(
+    order_type=[
+        app_commands.Choice(name="買單與賣單", value="both"),
+        app_commands.Choice(name="僅買單", value="buy"),
+        app_commands.Choice(name="僅賣單", value="sell"),
+    ]
+)
+async def cmd_sub_orders(
+    interaction: discord.Interaction,
+    company: str,
+    order_type: app_commands.Choice[str] | None = None,
+) -> None:
+    await interaction.response.defer()
+    comp = await bot.api.resolve_company(company, use_cache=False)
+    if not comp:
+        await interaction.followup.send(f"找不到符合「{company}」的公司。")
+        return
+
+    cid = comp["_id"]
+    wtype = order_type.value if order_type else "both"
+
+    # 先取得目前盤面掛單作為基準快照，避免既有舊單立即洗版
+    try:
+        buy_orders, sell_orders = await asyncio.gather(
+            bot.api.get_company_orders(cid, "buy", offset=0, use_cache=False),
+            bot.api.get_company_orders(cid, "sell", offset=0, use_cache=False),
+        )
+        seen_ids = [str(o["_id"]) for o in (buy_orders + sell_orders) if o.get("_id")]
+    except Exception:
+        seen_ids = []
+
+    bot.store.upsert_order_alert(
+        channel_id=interaction.channel_id,
+        user_id=interaction.user.id,
+        company_id=cid,
+        company_name=comp.get("companyName", cid),
+        watch_type=wtype,
+        seen_order_ids=seen_ids,
+    )
+    await bot.sync_realtime_watchers()
+    await interaction.followup.send(
+        f"已為 {interaction.user.mention} 開啟 **{comp.get('companyName')}** 新買賣單追蹤"
+        f"（追蹤類型：**{ORDER_WATCH_LABEL[wtype]}**），有新掛單時將在本頻道 @通知。"
+    )
+
+
+@bot.tree.command(name="unsub_orders", description="取消你的新買賣單追蹤通知（留空將彈出互動多選選單）")
+@app_commands.describe(company="選填：從下拉選單選取公司；留空則彈出互動多選選單")
+@app_commands.autocomplete(company=channel_order_alert_autocomplete)
+async def cmd_unsub_orders(interaction: discord.Interaction, company: str | None = None) -> None:
+    if not company:
+        options = build_unsubscribe_options(
+            bot.store, interaction.channel_id, interaction.user.id, category="order"
+        )
+        if not options:
+            await interaction.response.send_message("你在本頻道沒有任何新買賣單追蹤訂閱。", ephemeral=True)
+            return
+        view = UnsubscribeView(interaction.channel_id, interaction.user.id, options, category="order")
+        await interaction.response.send_message("請從下方選單勾選要取消的新買賣單追蹤：", view=view, ephemeral=True)
+        return
+
+    await interaction.response.defer()
+    comp = await bot.api.resolve_company(company)
+    cid = comp["_id"] if comp else company.strip()
+    removed = bot.store.remove_order_alert(interaction.channel_id, interaction.user.id, cid)
+    if removed:
+        await bot.sync_realtime_watchers()
+        await interaction.followup.send(f"已取消你的 **{comp.get('companyName') if comp else cid}** 新買賣單追蹤通知。")
+    else:
+        await interaction.followup.send("你在本頻道未訂閱該公司的新買賣單追蹤。")
+
+
+@bot.tree.command(name="foundations", description="查看目前所有進行中的新創計畫清單")
+@app_commands.checks.cooldown(1, 5.0)
+async def cmd_foundations(interaction: discord.Interaction) -> None:
+    await interaction.response.defer()
+    try:
+        items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=False)
+    except Exception as exc:
+        await interaction.followup.send(f"查詢新創計畫失敗：{exc}")
+        return
+
+    if not items:
+        await interaction.followup.send("目前沒有進行中的新創計畫。")
+        return
+
+    uids = {str(f["founder"]) for f in items[:10] if f.get("founder")}
+    founder_map: dict[str, str] = {}
+    if uids:
+        infos = await asyncio.gather(*(bot.api.get_user_info_http(u) for u in uids))
+        for u, info in zip(uids, infos):
+            founder_map[u] = (info or {}).get("name") or u[:8]
+
+    lines = []
+    for idx, f in enumerate(items[:10], start=1):
+        fid = str(f.get("_id") or "")
+        cname = f.get("companyName") or fid
+        founder = founder_map.get(str(f.get("founder") or ""), "未知")
+        invest_list = f.get("invest") or []
+        total_invest = sum(int(i.get("amount") or 0) for i in invest_list)
+        lines.append(
+            f"{idx}. [{cname}]({BASE_URL}/foundation/view/{fid})｜"
+            f"創立人：{founder}｜`{len(invest_list)}` 人／`${fmt_num(total_invest)}`"
+        )
+
+    embed = discord.Embed(
+        title=f"🌱 目前進行中的新創計畫（共 {len(items)} 筆）",
+        url=f"{BASE_URL}/foundation/list",
+        description="\n".join(lines),
+        color=discord.Color.brand_green(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    await interaction.followup.send(embed=embed)
+
+
+@bot.tree.command(name="sub_foundation", description="訂閱本頻道的新創計畫通知（有新公司發起新創時自動 @通知你）")
+async def cmd_sub_foundation(interaction: discord.Interaction) -> None:
+    await interaction.response.defer()
+    try:
+        items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=False)
+        seen_ids = [str(f["_id"]) for f in items if f.get("_id")]
+    except Exception:
+        items = []
+        seen_ids = []
+
+    bot.store.upsert_foundation_alert(
+        channel_id=interaction.channel_id,
+        user_id=interaction.user.id,
+        seen_foundation_ids=seen_ids,
+    )
+    await bot.sync_realtime_watchers()
+    await interaction.followup.send(
+        f"已為 {interaction.user.mention} 開啟本頻道的**新創計畫通知**（目前盤面已有 `{len(items)}` 筆進行中新創計畫），"
+        "之後有新公司發起新創時將自動 @通知。"
+    )
+
+
+@bot.tree.command(name="unsub_foundation", description="取消本頻道的新創計畫通知")
+async def cmd_unsub_foundation(interaction: discord.Interaction) -> None:
+    removed = bot.store.remove_foundation_alert(interaction.channel_id, interaction.user.id)
+    if removed:
+        await bot.sync_realtime_watchers()
+        await interaction.response.send_message("已取消你在本頻道的新創計畫通知。")
+    else:
+        await interaction.response.send_message("你在本頻道尚未訂閱新創計畫通知。", ephemeral=True)
+
+
+@bot.tree.command(name="sub_trades", description="從選單選取公司，即時追蹤每一筆實際成交紀錄（會 @通知你）")
+@app_commands.describe(
+    company="從下拉選單選取公司（可輸入關鍵字篩選）",
+    min_total="選填：最低成交總金額門檻（預設 0＝全部成交皆通知；可設例如 100000 只追大單）",
+)
+@app_commands.autocomplete(company=company_autocomplete)
+async def cmd_sub_trades(
+    interaction: discord.Interaction,
+    company: str,
+    min_total: app_commands.Range[int, 0, 1000000000] = 0,
+) -> None:
+    await interaction.response.defer()
+    comp = await bot.api.resolve_company(company)
+    if not comp:
+        await interaction.followup.send(f"找不到符合「{company}」的公司。")
+        return
+
+    cid = comp["_id"]
+    bot.store.upsert_trade_alert(
+        channel_id=interaction.channel_id,
+        user_id=interaction.user.id,
+        company_id=cid,
+        company_name=comp.get("companyName", cid),
+        min_total=min_total,
+    )
+    await bot.sync_realtime_watchers()
+    cond_txt = f"成交總額 ≥ `${fmt_num(min_total)}`" if min_total > 0 else "全部成交"
+    await interaction.followup.send(
+        f"已為 {interaction.user.mention} 開啟 **{comp.get('companyName')}** 即時成交追蹤（條件：**{cond_txt}**），"
+        "有新成交時將透過長連線即時 @通知。"
+    )
+
+
+@bot.tree.command(name="unsub_trades", description="取消你的即時成交追蹤通知（留空將彈出互動多選選單）")
+@app_commands.describe(company="選填：從下拉選單選取公司；留空則彈出互動多選選單")
+@app_commands.autocomplete(company=channel_trade_alert_autocomplete)
+async def cmd_unsub_trades(interaction: discord.Interaction, company: str | None = None) -> None:
+    if not company:
+        options = build_unsubscribe_options(
+            bot.store, interaction.channel_id, interaction.user.id, category="trade"
+        )
+        if not options:
+            await interaction.response.send_message("你在本頻道沒有任何即時成交追蹤訂閱。", ephemeral=True)
+            return
+        view = UnsubscribeView(interaction.channel_id, interaction.user.id, options, category="trade")
+        await interaction.response.send_message("請從下方選單勾選要取消的即時成交追蹤：", view=view, ephemeral=True)
+        return
+
+    await interaction.response.defer()
+    comp = await bot.api.resolve_company(company)
+    cid = comp["_id"] if comp else company.strip()
+    removed = bot.store.remove_trade_alert(interaction.channel_id, interaction.user.id, cid)
+    if removed:
+        await bot.sync_realtime_watchers()
+        await interaction.followup.send(f"已取消你的 **{comp.get('companyName') if comp else cid}** 即時成交追蹤。")
+    else:
+        await interaction.followup.send("你在本頻道未訂閱該公司的即時成交追蹤。")
+
+
+@bot.tree.command(name="unsubscribe", description="開啟互動多選選單，一次勾選取消你在本頻道的定時／股價／指定價位訂閱")
+async def cmd_unsubscribe(interaction: discord.Interaction) -> None:
+    options = build_unsubscribe_options(
+        bot.store, interaction.channel_id, interaction.user.id, category="all"
+    )
+    if not options:
+        await interaction.response.send_message("你在本頻道目前沒有任何訂閱項目。", ephemeral=True)
+        return
+
+    view = UnsubscribeView(interaction.channel_id, interaction.user.id, options, category="all")
+    await interaction.response.send_message(
+        "請從下方選單勾選要取消的訂閱項目（支援一次多選）：",
+        view=view,
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="subscriptions", description="列出本頻道所有訂閱，並附互動選單可直接取消自己的訂閱")
+async def cmd_subscriptions(interaction: discord.Interaction) -> None:
+    embed = build_subscriptions_embed(bot.store, interaction.channel_id)
+    options = build_unsubscribe_options(
+        bot.store, interaction.channel_id, interaction.user.id, category="all"
+    )
+    if options:
+        view = UnsubscribeView(
+            interaction.channel_id,
+            interaction.user.id,
+            options,
+            category="all",
+            refresh_channel_embed=True,
+        )
+        await interaction.response.send_message(embed=embed, view=view)
+    else:
+        await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(
+    name="set_intervals",
+    description="查看或即時調整全部四項定時背景排程週期（免重啟，設定自動保存）",
+)
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.describe(
+    schedule_check_sec="定時推播檢查間隔（秒，15~300，預設 30）",
+    round_watch_min="新賽季切換與博物館排程偵測間隔（分鐘，5~120，預設 10）",
+    catalog_refresh_min="公司下拉選單快取更新間隔（分鐘，5~120，預設 15）",
+    rank_sync_hours="財富排行榜玩家名冊同步間隔（小時，1~48，預設 6）",
+)
+async def cmd_set_intervals(
+    interaction: discord.Interaction,
+    schedule_check_sec: app_commands.Range[int, 15, 300] | None = None,
+    round_watch_min: app_commands.Range[int, 5, 120] | None = None,
+    catalog_refresh_min: app_commands.Range[int, 5, 120] | None = None,
+    rank_sync_hours: app_commands.Range[int, 1, 48] | None = None,
+) -> None:
+    changed = any(
+        v is not None
+        for v in (schedule_check_sec, round_watch_min, catalog_refresh_min, rank_sync_hours)
+    )
+    if changed:
+        cfg = bot.apply_intervals(
+            schedule_check_sec=schedule_check_sec,
+            round_watch_min=round_watch_min,
+            catalog_refresh_min=catalog_refresh_min,
+            rank_sync_hours=rank_sync_hours,
+        )
+        title = "✅ 已即時更新背景排程週期"
+        color = discord.Color.green()
+    else:
+        cfg = bot.get_current_intervals()
+        title = "⏱️ 目前排程與串流設定"
+        color = discord.Color.blurple()
+
+    embed = discord.Embed(title=title, color=color, timestamp=datetime.now(timezone.utc))
+    embed.add_field(name="股價／指定價／買賣單／新創", value="⚡ **DDP 長連線即時推播（0 次/分）**", inline=False)
+    embed.add_field(name="定時推播檢查", value=f"每 `{cfg['schedule_check_sec']}` 秒", inline=True)
+    embed.add_field(name="新賽季與博物館偵測", value=f"每 `{cfg['round_watch_min']}` 分鐘", inline=True)
+    embed.add_field(name="公司選單快取更新", value=f"每 `{cfg['catalog_refresh_min']}` 分鐘", inline=True)
+    embed.add_field(name="排行榜玩家同步", value=f"每 `{cfg['rank_sync_hours']}` 小時", inline=True)
+    embed.set_footer(text="設定已保存至資料庫，重啟 Bot 仍會自動套用。")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+def _get_memory_mb() -> float | None:
+    """讀取目前 Python 程序實際佔用記憶體 (RSS, MB)，支援 Linux / macOS。"""
+    try:
+        status_file = Path("/proc/self/status")
+        if status_file.exists():
+            for line in status_file.read_text(encoding="utf-8").splitlines():
+                if line.startswith("VmRSS:"):
+                    kb = int(line.split()[1])
+                    return kb / 1024.0
+    except Exception:
+        pass
+    try:
+        import resource
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return (rss / (1024.0 * 1024.0)) if os.uname().sysname == "Darwin" else (rss / 1024.0)
+    except Exception:
+        return None
+
+
+def _fmt_uptime(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    days, rem = divmod(sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    parts = []
+    if days:
+        parts.append(f"{days} 天")
+    if hours:
+        parts.append(f"{hours} 小時")
+    if mins:
+        parts.append(f"{mins} 分")
+    if not parts or secs:
+        parts.append(f"{secs} 秒")
+    return " ".join(parts)
+
+
+@bot.tree.command(name="status", description="查看 Bot 連線狀態、記憶體、背景排程健康度與資料庫統計")
+async def cmd_status(interaction: discord.Interaction) -> None:
+    now = time.time()
+    uptime_txt = _fmt_uptime(now - bot.started_at)
+    start_unix = int(bot.started_at)
+    latency_ms = round(bot.latency * 1000) if bot.latency is not None else -1
+    mem_mb = _get_memory_mb()
+    mem_txt = f"`{mem_mb:.1f} MB`" if mem_mb is not None else "`N/A`"
+
+    cfg = bot.get_current_intervals()
+    round_id = bot.store.get_meta("current_round_id") or "尚未記錄"
+
+    # 讀取資料庫各表筆數與檔案大小
+    db_counts = {}
+    with bot.store._connect() as conn:
+        for tbl in (
+            "user_bindings",
+            "saved_users",
+            "scheduled_subs",
+            "price_alerts",
+            "target_price_alerts",
+            "order_alerts",
+            "foundation_alerts",
+            "trade_alerts",
+        ):
+            db_counts[tbl] = int(conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()["c"])
+
+    db_size_kb = (
+        os.path.getsize(bot.store.db_path) / 1024.0
+        if os.path.exists(bot.store.db_path)
+        else 0.0
+    )
+
+    def loop_state(loop_obj: tasks.Loop, label: str) -> str:
+        icon = "🟢" if loop_obj.is_running() else "🔴"
+        return f"{icon} {label}"
+
+    rt_icon = "🟢" if bot.realtime.is_connected else "🟡"
+    rt_state = "連線中" if bot.realtime.is_connected else "重連中"
+    tasks_text = "\n".join(
+        [
+            f"{rt_icon} DDP 常駐長連線即時推播（{rt_state}｜常駐訂閱 `{bot.realtime.active_sub_count}` 項｜0 次/分）",
+            loop_state(bot.scheduled_push_loop, f"定時推播排程（每 `{cfg['schedule_check_sec']}` 秒）"),
+            loop_state(bot.round_watch_loop, f"新賽季偵測（每 `{cfg['round_watch_min']}` 分鐘）"),
+            loop_state(bot.refresh_company_catalog_loop, f"公司選單快取（每 `{cfg['catalog_refresh_min']}` 分鐘）"),
+            loop_state(bot.refresh_rank_users_loop, f"排行榜玩家同步（每 `{cfg['rank_sync_hours']}` 小時）"),
+        ]
+    )
+
+    all_running = bot.realtime.is_connected and all(
+        lp.is_running()
+        for lp in (
+            bot.scheduled_push_loop,
+            bot.round_watch_loop,
+            bot.refresh_company_catalog_loop,
+            bot.refresh_rank_users_loop,
+        )
+    )
+
+    embed = discord.Embed(
+        title="🤖 ACGN Stock Bot 運行狀態",
+        color=discord.Color.green() if all_running else discord.Color.orange(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.add_field(name="Discord 延遲", value=f"`{latency_ms} ms`", inline=True)
+    embed.add_field(name="記憶體佔用", value=mem_txt, inline=True)
+    embed.add_field(name="所在伺服器數", value=f"`{len(bot.guilds)}` 個", inline=True)
+
+    embed.add_field(
+        name="連續運行時間",
+        value=f"`{uptime_txt}`（啟動於 <t:{start_unix}:f>）",
+        inline=False,
+    )
+    embed.add_field(name="背景排程狀態", value=tasks_text, inline=False)
+    embed.add_field(
+        name="快取與資料庫統計",
+        value=(
+            f"• 當前賽季 ID：`{round_id}`\n"
+            f"• 預載公司選單：`{len(bot.company_catalog)}` 家｜金管會名單：`{len(bot.fsc_member_ids)}` 位｜DDP/HTTP 快取：`{len(bot.api._cache)}` 筆\n"
+            f"• 帳號綁定：`{db_counts['user_bindings']}`｜玩家名冊：`{db_counts['saved_users']}`\n"
+            f"• 訂閱數：定時 `{db_counts['scheduled_subs']}`｜股價 `{db_counts['price_alerts']}`｜"
+            f"指定價 `{db_counts['target_price_alerts']}`｜買賣單 `{db_counts['order_alerts']}`｜成交 `{db_counts['trade_alerts']}`｜新創 `{db_counts['foundation_alerts']}`\n"
+            f"• 資料庫大小：`{db_size_kb:.1f} KB`\n"
+            + (
+                f"• 下次博物館自動更新：<t:{int(float(museum_due))}:f>（<t:{int(float(museum_due))}:R>）"
+                if (museum_due := bot.store.get_meta("museum_refresh_due_ts"))
+                else "• 下次博物館自動更新：待新賽季開始後自動排定"
+            )
+        ),
+        inline=False,
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+SEASON_REPORT_TABS = {
+    "profit": ("💰 公司營利排行", discord.Color.gold()),
+    "price": ("🔥 熱門交易排行", discord.Color.blue()),
+    "value": ("🏢 公司市值排行", discord.Color.teal()),
+    "capital": ("🏦 公司資本額排行", discord.Color.purple()),
+    "wealth": ("👑 玩家財富排行", discord.Color.orange()),
+}
+
+
+def build_season_report_embed(
+    season_doc: dict,
+    report: dict[str, list[dict]],
+    company_names: dict[str, str],
+    user_names: dict[str, str],
+    tab: str = "profit",
+    page: int = 0,
+    page_size: int = 10,
+) -> discord.Embed:
+    sid = season_doc.get("_id", "")
+    begin_sec = _ejson_unix_sec(season_doc.get("beginDate"))
+    end_sec = _ejson_unix_sec(season_doc.get("endDate"))
+    period_txt = (
+        f"<t:{begin_sec}:d> ～ <t:{end_sec}:d>"
+        if (begin_sec and end_sec)
+        else f"季度 `{sid}`"
+    )
+
+    tab_title, tab_color = SEASON_REPORT_TABS.get(tab, SEASON_REPORT_TABS["profit"])
+    all_rows = report.get(tab, [])
+    total_rows = len(all_rows)
+    total_pages = max(1, (total_rows + page_size - 1) // page_size)
+    page = max(0, min(page, total_pages - 1))
+    start_idx = page * page_size
+    rows = all_rows[start_idx : start_idx + page_size]
+
+    lines = []
+    if tab == "wealth":
+        for idx, r in enumerate(rows, start=start_idx + 1):
+            uid = r.get("userId", "")
+            uname = format_user_display(
+                uid,
+                user_names.get(uid),
+                fsc_member_ids=bot.fsc_member_ids,
+                user_roles_map=bot.user_roles_map,
+            )
+            money = int(r.get("money") or 0)
+            stocks_val = int(r.get("stocksValue") or 0)
+            total = money + stocks_val
+            lines.append(
+                f"{idx}. [{uname}]({BASE_URL}/accountInfo/{uid}) — 總財富 **`${fmt_num(total)}`**"
+                f"（現金 `${fmt_num(money)}`｜持股 `${fmt_num(stocks_val)}`）"
+            )
+    elif tab == "profit":
+        for idx, r in enumerate(rows, start=start_idx + 1):
+            cid = r.get("companyId", "")
+            cname = company_names.get(cid) or cid[:8]
+            profit = float(r.get("profit") or 0)
+            rel = int(r.get("totalRelease") or 0)
+            eps = (profit / rel) if rel > 0 else 0.0
+            avg_p = r.get("avgPrice")
+            p2e = r.get("priceToEarn")
+            extra = f"｜均價 `${fmt_num(avg_p, 1)}`" if avg_p is not None else ""
+            if p2e is not None:
+                extra += f"｜益本比 `{float(p2e) * 100:.1f}%`"
+            lines.append(
+                f"{idx}. [{cname}]({BASE_URL}/company/detail/{cid}) — 營利 **`${fmt_num(profit)}`**"
+                f"（每股 `{fmt_num(eps, 2)}`{extra}）"
+            )
+    elif tab == "price":
+        for idx, r in enumerate(rows, start=start_idx + 1):
+            cid = r.get("companyId", "")
+            cname = company_names.get(cid) or cid[:8]
+            deal_money = int(r.get("totalDealMoney") or 0)
+            deal_amt = int(r.get("totalDealAmount") or 0)
+            prod_profit = int(r.get("productProfit") or 0)
+            total_money = deal_money + prod_profit
+            lines.append(
+                f"{idx}. [{cname}]({BASE_URL}/company/detail/{cid}) — 總金額 **`${fmt_num(total_money)}`**"
+                f"（成交 `${fmt_num(deal_money)}`／`{fmt_num(deal_amt)}` 股｜產品營利 `${fmt_num(prod_profit)}`）"
+            )
+    elif tab == "value":
+        for idx, r in enumerate(rows, start=start_idx + 1):
+            cid = r.get("companyId", "")
+            cname = company_names.get(cid) or cid[:8]
+            last_p = int(r.get("lastPrice") or 0)
+            rel = int(r.get("totalRelease") or 0)
+            total_val = int(r.get("totalValue") or 0) or (last_p * rel)
+            lines.append(
+                f"{idx}. [{cname}]({BASE_URL}/company/detail/{cid}) — 總市值 **`${fmt_num(total_val)}`**"
+                f"（最後價 `${fmt_num(last_p)}` × `{fmt_num(rel)}` 股）"
+            )
+    elif tab == "capital":
+        for idx, r in enumerate(rows, start=start_idx + 1):
+            cid = r.get("companyId", "")
+            cname = company_names.get(cid) or cid[:8]
+            lines.append(
+                f"{idx}. [{cname}]({BASE_URL}/company/detail/{cid}) — 資本額 **`${fmt_num(r.get('capital'))}`**"
+                f"（總市值 `${fmt_num(r.get('totalValue'))}`）"
+            )
+
+    body = "\n".join(lines) if lines else "本季度尚無此排行榜資料"
+    if len(body) > 4000:
+        body = body[:3990] + "\n…"
+
+    rank_range = (
+        f"第 {start_idx + 1}～{start_idx + len(rows)} 名／共 {total_rows} 筆"
+        if rows
+        else "無資料"
+    )
+    embed = discord.Embed(
+        title=f"📊 商業季度報告 — {tab_title}",
+        url=f"{BASE_URL}/seasonalReport/{sid}" if sid else BASE_URL,
+        description=f"季度區間：{period_txt}（{rank_range}）\n\n{body}",
+        color=tab_color,
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_footer(text=f"Season ID: {sid}｜第 {page + 1} / {total_pages} 頁")
+    return embed
+
+
+class SeasonReportView(discord.ui.View):
+    """商業季度報告五合一互動分頁面板（支援五榜切換＋上下頁翻閱全部排名）。"""
+
+    def __init__(
+        self,
+        season_doc: dict,
+        report: dict[str, list[dict]],
+        company_names: dict[str, str],
+        user_names: dict[str, str],
+        active_tab: str = "profit",
+        page: int = 0,
+        page_size: int = 10,
+    ) -> None:
+        super().__init__(timeout=300)
+        self.season_doc = season_doc
+        self.report = report
+        self.company_names = company_names
+        self.user_names = user_names
+        self.active_tab = active_tab
+        self.page_size = page_size
+
+        total_rows = len(report.get(active_tab, []))
+        self.total_pages = max(1, (total_rows + page_size - 1) // page_size)
+        self.page = max(0, min(page, self.total_pages - 1))
+
+        # Row 0：五張排行榜切換按鈕
+        btn_specs = [
+            ("profit", "營利排行"),
+            ("price", "熱門排行"),
+            ("value", "市值排行"),
+            ("capital", "資本額排行"),
+            ("wealth", "大富翁排行"),
+        ]
+        for key, label in btn_specs:
+            btn = discord.ui.Button(
+                label=label,
+                style=discord.ButtonStyle.primary if key == active_tab else discord.ButtonStyle.secondary,
+                row=0,
+            )
+            btn.callback = self._make_tab_callback(key)
+            self.add_item(btn)
+
+        # Row 1：上下頁翻閱後續排名按鈕
+        btn_prev = discord.ui.Button(
+            label="◀️ 上一頁",
+            style=discord.ButtonStyle.secondary,
+            disabled=(self.page <= 0),
+            row=1,
+        )
+        btn_prev.callback = self._make_page_callback(self.page - 1)
+        self.add_item(btn_prev)
+
+        btn_indicator = discord.ui.Button(
+            label=f"第 {self.page + 1} / {self.total_pages} 頁",
+            style=discord.ButtonStyle.secondary,
+            disabled=True,
+            row=1,
+        )
+        self.add_item(btn_indicator)
+
+        btn_next = discord.ui.Button(
+            label="下一頁 ▶️",
+            style=discord.ButtonStyle.secondary,
+            disabled=(self.page >= self.total_pages - 1),
+            row=1,
+        )
+        btn_next.callback = self._make_page_callback(self.page + 1)
+        self.add_item(btn_next)
+
+    async def _ensure_page_names(self, tab: str, page: int) -> None:
+        """翻到後面頁面時自動補查尚未解析的公司或玩家名稱。"""
+        start = page * self.page_size
+        slice_rows = self.report.get(tab, [])[start : start + self.page_size]
+        if tab == "wealth":
+            missing_uids = [
+                r["userId"]
+                for r in slice_rows
+                if r.get("userId")
+                and r["userId"] not in self.user_names
+                and not is_special_account_id(r["userId"])
+            ]
+            if missing_uids:
+                infos = await asyncio.gather(*(bot.api.get_user_info_http(u) for u in missing_uids))
+                for u, info in zip(missing_uids, infos):
+                    uname = (info or {}).get("name")
+                    self.user_names[u] = uname or u[:8]
+                    if uname:
+                        bot.store.upsert_user(user_id=u, name=uname, pinned=False)
+        else:
+            missing_cids = [
+                r["companyId"]
+                for r in slice_rows
+                if r.get("companyId") and r["companyId"] not in self.company_names
+            ]
+            if missing_cids:
+                infos = await asyncio.gather(*(bot.api.get_company_info_http(c) for c in missing_cids))
+                for c, info in zip(missing_cids, infos):
+                    self.company_names[c] = (info or {}).get("companyName") or c[:8]
+
+    def _make_tab_callback(self, target_tab: str):
+        async def _callback(interaction: discord.Interaction) -> None:
+            await interaction.response.defer()
+            await self._ensure_page_names(target_tab, 0)
+            embed = build_season_report_embed(
+                self.season_doc,
+                self.report,
+                self.company_names,
+                self.user_names,
+                tab=target_tab,
+                page=0,
+                page_size=self.page_size,
+            )
+            view = SeasonReportView(
+                self.season_doc,
+                self.report,
+                self.company_names,
+                self.user_names,
+                active_tab=target_tab,
+                page=0,
+                page_size=self.page_size,
+            )
+            await interaction.edit_original_response(embed=embed, view=view)
+
+        return _callback
+
+    def _make_page_callback(self, target_page: int):
+        async def _callback(interaction: discord.Interaction) -> None:
+            await interaction.response.defer()
+            await self._ensure_page_names(self.active_tab, target_page)
+            embed = build_season_report_embed(
+                self.season_doc,
+                self.report,
+                self.company_names,
+                self.user_names,
+                tab=self.active_tab,
+                page=target_page,
+                page_size=self.page_size,
+            )
+            view = SeasonReportView(
+                self.season_doc,
+                self.report,
+                self.company_names,
+                self.user_names,
+                active_tab=self.active_tab,
+                page=target_page,
+                page_size=self.page_size,
+            )
+            await interaction.edit_original_response(embed=embed, view=view)
+
+        return _callback
+
+
+@bot.tree.command(
+    name="season_report",
+    description="查看最新一期商業季度報告（營利、股價、市值、資本額與大富翁五榜切換）",
+)
+@app_commands.describe(board="選填：預設開啟哪一張排行榜（預設為營利排行）")
+@app_commands.choices(
+    board=[
+        app_commands.Choice(name="公司營利排行", value="profit"),
+        app_commands.Choice(name="熱門交易排行", value="price"),
+        app_commands.Choice(name="公司市值排行", value="value"),
+        app_commands.Choice(name="公司資本額排行", value="capital"),
+        app_commands.Choice(name="玩家財富排行（大富翁）", value="wealth"),
+    ]
+)
+@app_commands.checks.cooldown(1, 10.0)
+async def cmd_season_report(
+    interaction: discord.Interaction,
+    board: app_commands.Choice[str] | None = None,
+) -> None:
+    await interaction.response.defer()
+    try:
+        season_doc, report = await bot.api.get_latest_season_report(use_cache=True)
+        if not season_doc or not any(report.values()):
+            await interaction.followup.send("目前查無可顯示的商業季度報告資料。")
+            return
+
+        # 批次解析前 10 名涉及的公司名稱與玩家名稱
+        cids = {
+            r["companyId"]
+            for key in ("price", "profit", "value", "capital")
+            for r in report.get(key, [])[:10]
+            if r.get("companyId")
+        }
+        uids = {
+            r["userId"]
+            for r in report.get("wealth", [])[:10]
+            if r.get("userId")
+        }
+
+        c_infos, u_infos = await asyncio.gather(
+            asyncio.gather(*(bot.api.get_company_info_http(cid) for cid in cids)),
+            asyncio.gather(*(bot.api.get_user_info_http(uid) for uid in uids)),
+        )
+        company_names = {
+            cid: (info or {}).get("companyName") or cid[:8]
+            for cid, info in zip(cids, c_infos)
+        }
+        user_names = {}
+        for uid, info in zip(uids, u_infos):
+            uname = (info or {}).get("name")
+            user_names[uid] = uname or uid[:8]
+            if uname:
+                bot.store.upsert_user(user_id=uid, name=uname, pinned=False)
+    except Exception as exc:
+        await interaction.followup.send(f"查詢商業季度報告失敗：{exc}")
+        return
+
+    initial_tab = board.value if board else "profit"
+    embed = build_season_report_embed(
+        season_doc,
+        report,
+        company_names,
+        user_names,
+        tab=initial_tab,
+    )
+    view = SeasonReportView(
+        season_doc,
+        report,
+        company_names,
+        user_names,
+        active_tab=initial_tab,
+    )
+    await interaction.followup.send(embed=embed, view=view)
+
+
+MUSEUM_TOP3_TABS = {
+    "totalValue": ("🏆 總市值前 3", discord.Color.gold()),
+    "lastPrice": ("📈 股價前 3", discord.Color.blue()),
+    "profit": ("💰 營利前 3", discord.Color.green()),
+    "capital": ("🏦 資本額前 3", discord.Color.purple()),
+}
+
+
+def build_museum_top3_embed(
+    round_info: dict,
+    companies: list[dict],
+    sort_key: str = "totalValue",
+) -> discord.Embed:
+    rkey = round_info["round"]
+    rtitle = round_info["title"]
+    tab_title, tab_color = MUSEUM_TOP3_TABS.get(sort_key, MUSEUM_TOP3_TABS["totalValue"])
+
+    # 排除查封公司（若有標記）並依指定欄位取前 3 名
+    valid = [c for c in companies if not c.get("isSeal")]
+    ranked = sorted(
+        valid,
+        key=lambda c: float(c.get(sort_key) or 0),
+        reverse=True,
+    )[:3]
+
+    medals = ["🥇 第 1 名", "🥈 第 2 名", "🥉 第 3 名"]
+    embed = discord.Embed(
+        title=f"🏛️ 歷史博物館 {rtitle} — {tab_title}",
+        url=f"{MUSEUM_BASE_URL}/{rkey}/",
+        color=tab_color,
+        timestamp=datetime.now(timezone.utc),
+    )
+
+    if not ranked:
+        embed.description = "本賽季查無可顯示的公司資料。"
+    else:
+        for idx, c in enumerate(ranked):
+            cid = c.get("_id", "")
+            cname = c.get("companyName") or cid
+            url = f"{MUSEUM_BASE_URL}/{rkey}/company/detail/{cid}"
+            total_val = c.get("totalValue")
+            last_price = c.get("lastPrice")
+            list_price = c.get("listPrice")
+            profit = c.get("profit")
+            capital = c.get("capital")
+            release = c.get("totalRelease")
+
+            embed.add_field(
+                name=f"{medals[idx]}：{cname}",
+                value=(
+                    f"• 總市值：**`${fmt_num(total_val)}`**｜資本額：`${fmt_num(capital)}`\n"
+                    f"• 最後價：`${fmt_num(last_price)}`｜參考價：`${fmt_num(list_price)}`\n"
+                    f"• 當季營利：`${fmt_num(profit)}`｜釋股數：`{fmt_num(release)}`\n"
+                    f"• [前往博物館詳情頁]({url})"
+                ),
+                inline=False,
+            )
+
+    embed.set_footer(text=f"資料來源：museum.acgn-stock.com ({rkey})｜共 {len(valid)} 家公司")
+    return embed
+
+
+class MuseumTop3View(discord.ui.View):
+    """歷史博物館前 3 名四榜即時切換面板。"""
+
+    def __init__(
+        self,
+        round_info: dict,
+        companies: list[dict],
+        active_tab: str = "totalValue",
+    ) -> None:
+        super().__init__(timeout=300)
+        self.round_info = round_info
+        self.companies = companies
+        self.active_tab = active_tab
+
+        btn_specs = [
+            ("totalValue", "總市值前 3"),
+            ("lastPrice", "股價前 3"),
+            ("profit", "營利前 3"),
+            ("capital", "資本額前 3"),
+        ]
+        for key, label in btn_specs:
+            btn = discord.ui.Button(
+                label=label,
+                style=discord.ButtonStyle.primary if key == active_tab else discord.ButtonStyle.secondary,
+                row=0,
+            )
+            btn.callback = self._make_callback(key)
+            self.add_item(btn)
+
+    def _make_callback(self, target_tab: str):
+        async def _callback(interaction: discord.Interaction) -> None:
+            embed = build_museum_top3_embed(self.round_info, self.companies, sort_key=target_tab)
+            view = MuseumTop3View(self.round_info, self.companies, active_tab=target_tab)
+            await interaction.response.edit_message(embed=embed, view=view)
+
+        return _callback
+
+
+@bot.tree.command(
+    name="museum_top3",
+    description="查看 ACGN 股市歷史博物館各賽季歷史前 3 名（總市值／股價／營利／資本額）",
+)
+@app_commands.describe(
+    round="選填：從下拉選單選取歷史賽季（留空預設顯示最新一期歷史賽季）",
+)
+@app_commands.autocomplete(round=museum_round_autocomplete)
+@app_commands.checks.cooldown(1, 5.0)
+async def cmd_museum_top3(
+    interaction: discord.Interaction,
+    round: str | None = None,
+) -> None:
+    await interaction.response.defer()
+    try:
+        rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
+        bot.museum_rounds = rounds
+        if not rounds:
+            await interaction.followup.send("無法取得歷史博物館賽季清單。")
+            return
+
+        if round:
+            rkey = round.strip()
+            round_info = next((r for r in rounds if r["round"] == rkey), None)
+            if not round_info:
+                await interaction.followup.send(f"找不到歷史賽季 `{rkey}`，請從下拉選單選取。")
+                return
+        else:
+            round_info = rounds[0]
+
+        companies = await bot.api.get_museum_round_companies(round_info["round"], use_cache=True)
+    except Exception as exc:
+        await interaction.followup.send(f"查詢歷史博物館失敗：{exc}")
+        return
+
+    embed = build_museum_top3_embed(round_info, companies, sort_key="totalValue")
+    view = MuseumTop3View(round_info, companies, active_tab="totalValue")
+    await interaction.followup.send(embed=embed, view=view)
+
+
+@bot.tree.error
+async def on_app_command_error(
+    interaction: discord.Interaction,
+    error: app_commands.AppCommandError,
+) -> None:
+    if isinstance(error, app_commands.CommandOnCooldown):
+        msg = f"指令冷卻中，請在 `{error.retry_after:.1f}` 秒後再試。"
+    else:
+        log.exception("Slash command error: %s", error)
+        msg = f"執行指令時發生錯誤：{error}"
+
+    if interaction.response.is_done():
+        await interaction.followup.send(msg, ephemeral=True)
+    else:
+        await interaction.response.send_message(msg, ephemeral=True)
+
+
+if __name__ == "__main__":
+    token = os.getenv("DISCORD_BOT_TOKEN")
+    if not token:
+        raise SystemExit("請先設定環境變數 DISCORD_BOT_TOKEN（或在 .env 中填入）。")
+    bot.run(token)
