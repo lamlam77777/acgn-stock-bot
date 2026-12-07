@@ -708,8 +708,18 @@ async def build_portfolio_dividends_embed(
     return embed, ""
 
 
+def _fmt_interval_label(minutes: int) -> str:
+    mins = max(1, int(minutes))
+    if mins % 60 == 0:
+        return f"{mins // 60} 小時"
+    if mins > 60:
+        h, m = divmod(mins, 60)
+        return f"{h} 小時 {m} 分"
+    return f"{mins} 分鐘"
+
+
 def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> discord.Embed:
-    """建立本頻道訂閱清單（依即時行情→盤口成交→定時→全市場邏輯順序排列，並顯示各類筆數）。"""
+    """建立本頻道訂閱清單（手機友善精簡排版，依即時行情→盤口成交→定時→新創排列）。"""
     alerts = sorted(
         store.list_channel_price_alerts(channel_id),
         key=lambda a: (a.company_name, a.user_id),
@@ -736,55 +746,83 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
     )
 
     def who(uid: int) -> str:
-        return f"（<@{uid}>）" if uid > 0 else ""
+        return f" · <@{uid}>" if uid > 0 else ""
 
     def clamp(lines: list[str]) -> str:
-        if not lines:
-            return "無"
         txt = "\n".join(lines)
         return txt if len(txt) <= 1020 else txt[:1015] + "\n…"
 
-    alert_text = clamp([
-        f"{i}. **{a.company_name}**（最後價 `{fmt_num(a.last_price)}` / 參考價 `{fmt_num(a.list_price)}`）{who(a.user_id)}"
-        for i, a in enumerate(alerts, 1)
-    ])
-    target_text = clamp([
-        f"{i}. `#{t.id}` **{t.company_name}** — {PRICE_FIELD_LABEL.get(t.price_field, t.price_field)} "
-        f"{DIRECTION_LABEL.get(t.direction, t.direction)} `${fmt_num(t.target_price)}`"
-        f"（{'單次' if t.one_shot else '持續'}）{who(t.user_id)}"
-        for i, t in enumerate(targets, 1)
-    ])
-    order_text = clamp([
-        f"{i}. **{o.company_name}**（{ORDER_WATCH_LABEL.get(o.watch_type, o.watch_type)}）{who(o.user_id)}"
-        for i, o in enumerate(order_subs, 1)
-    ])
-    trade_text = clamp([
-        f"{i}. **{t.company_name}**"
-        + (f"（門檻 `${fmt_num(t.min_total)}`）" if t.min_total > 0 else "（全部成交）")
-        + f" {who(t.user_id)}"
-        for i, t in enumerate(trade_subs, 1)
-    ])
-    sched_text = clamp([
-        f"{i}. **{s.company_name}** 每 `{s.interval_minutes}` 分鐘 {who(s.user_id)}"
-        for i, s in enumerate(sched, 1)
-    ])
-    found_text = (
-        "、".join(f"<@{f.user_id}>" if f.user_id > 0 else "全頻道" for f in found_subs)
-        if found_subs
-        else "無"
-    )
+    short_price_field = {"lastPrice": "最後價", "listPrice": "參考價"}
+    short_dir = {"above": "≥", "below": "≤"}
+    short_order = {"both": "買/賣", "buy": "買單", "sell": "賣單"}
 
     total_count = len(alerts) + len(targets) + len(order_subs) + len(trade_subs) + len(sched) + len(found_subs)
     embed = discord.Embed(
         title=f"📋 本頻道訂閱清單（共 {total_count} 筆）",
         color=discord.Color.blurple(),
+        timestamp=datetime.now(timezone.utc),
     )
-    embed.add_field(name=f"1. 📈 股價更新通知（{len(alerts)}）", value=alert_text, inline=False)
-    embed.add_field(name=f"2. 🎯 指定價位通知（{len(targets)}）", value=target_text, inline=False)
-    embed.add_field(name=f"3. 📋 新買賣單追蹤（{len(order_subs)}）", value=order_text, inline=False)
-    embed.add_field(name=f"4. 🤝 即時成交追蹤（{len(trade_subs)}）", value=trade_text, inline=False)
-    embed.add_field(name=f"5. ⏰ 定時推播通知（{len(sched)}）", value=sched_text, inline=False)
-    embed.add_field(name=f"6. 🌱 新創計畫通知（{len(found_subs)}）", value=found_text, inline=False)
+
+    if total_count == 0:
+        embed.description = "目前本頻道尚未設定任何訂閱。"
+        return embed
+
+    sections: list[tuple[str, list[str]]] = [
+        (
+            f"📈 股價更新通知（{len(alerts)}）",
+            [
+                f"• **{a.company_name}**｜`${fmt_num(a.last_price)}` / `${fmt_num(a.list_price)}`{who(a.user_id)}"
+                for a in alerts
+            ],
+        ),
+        (
+            f"🎯 指定價位通知（{len(targets)}）",
+            [
+                f"• `#{t.id}` **{t.company_name}**｜"
+                f"{short_price_field.get(t.price_field, t.price_field)} "
+                f"{short_dir.get(t.direction, t.direction)} `${fmt_num(t.target_price)}`"
+                f"（{'單次' if t.one_shot else '持續'}）{who(t.user_id)}"
+                for t in targets
+            ],
+        ),
+        (
+            f"📋 新買賣單追蹤（{len(order_subs)}）",
+            [
+                f"• **{o.company_name}**｜{short_order.get(o.watch_type, o.watch_type)}{who(o.user_id)}"
+                for o in order_subs
+            ],
+        ),
+        (
+            f"🤝 即時成交追蹤（{len(trade_subs)}）",
+            [
+                f"• **{t.company_name}**｜"
+                + (f"≥ `${fmt_num(t.min_total)}`" if t.min_total > 0 else "全部成交")
+                + who(t.user_id)
+                for t in trade_subs
+            ],
+        ),
+        (
+            f"⏰ 定時推播通知（{len(sched)}）",
+            [
+                f"• **{s.company_name}**｜每 `{_fmt_interval_label(s.interval_minutes)}`{who(s.user_id)}"
+                for s in sched
+            ],
+        ),
+        (
+            f"🌱 新創計畫通知（{len(found_subs)}）",
+            [
+                "• " + "、".join(f"<@{f.user_id}>" if f.user_id > 0 else "全頻道" for f in found_subs)
+            ]
+            if found_subs
+            else [],
+        ),
+    ]
+
+    for sec_name, sec_lines in sections:
+        if sec_lines:
+            embed.add_field(name=sec_name, value=clamp(sec_lines), inline=False)
+
+    embed.set_footer(text="點選下方選單可一次勾選取消自己的訂閱")
     return embed
 
 
