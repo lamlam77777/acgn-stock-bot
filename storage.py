@@ -222,6 +222,7 @@ class SubscriptionStore:
                 )
                 """
             )
+            self._ensure_indexes(conn)
 
             # 向下相容舊版資料庫自動遷移
             if "user_id" not in self._table_columns(conn, "scheduled_subs"):
@@ -1075,3 +1076,196 @@ class SubscriptionStore:
                     (int(channel_id),),
                 ).fetchall()
         return [TradeAlertSub(**dict(r)) for r in rows]
+
+
+    # ---------- 資料庫索引與維護優化（限 Bot 擁有者 /db_optimize） ----------
+    def _ensure_indexes(self, conn: sqlite3.Connection) -> int:
+        index_ddls = [
+            "CREATE INDEX IF NOT EXISTS idx_saved_users_name ON saved_users(name COLLATE NOCASE)",
+            "CREATE INDEX IF NOT EXISTS idx_saved_users_rank ON saved_users(pinned DESC, rank_pos)",
+            "CREATE INDEX IF NOT EXISTS idx_target_company_trig ON target_price_alerts(company_id, triggered)",
+            "CREATE INDEX IF NOT EXISTS idx_target_channel_user ON target_price_alerts(channel_id, user_id)",
+        ]
+        for ddl in index_ddls:
+            conn.execute(ddl)
+        return len(index_ddls)
+
+    def list_all_subscribed_channel_ids(self) -> set[int]:
+        tables = (
+            "scheduled_subs",
+            "price_alerts",
+            "target_price_alerts",
+            "order_alerts",
+            "trade_alerts",
+            "foundation_alerts",
+        )
+        ch_ids: set[int] = set()
+        with self._connect() as conn:
+            for tbl in tables:
+                rows = conn.execute(f"SELECT DISTINCT channel_id FROM {tbl}").fetchall()
+                for r in rows:
+                    ch_ids.add(int(r["channel_id"]))
+        return ch_ids
+
+    def optimize_database(
+        self,
+        dead_channel_ids: set[int] | None = None,
+        dry_run: bool = False,
+        max_seen_ids: int = 200,
+    ) -> dict[str, object]:
+        """
+        執行資料庫健康檢查、過期／無效資料清理、索引補齊、ANALYZE 與 VACUUM 壓縮。
+        支援 dry_run=True 僅預覽可清理筆數而不寫入資料庫。
+        """
+        t0 = time.perf_counter()
+        db_file = Path(self.db_path)
+        size_before = db_file.stat().st_size if db_file.exists() else 0
+
+        deprecated_meta_keys = (
+            "interval_round_watch_min",
+            "interval_price_watch_sec",
+            "interval_order_watch_sec",
+            "interval_foundation_watch_sec",
+        )
+        sub_tables = (
+            "scheduled_subs",
+            "price_alerts",
+            "target_price_alerts",
+            "order_alerts",
+            "trade_alerts",
+            "foundation_alerts",
+        )
+        dead_chs = sorted(dead_channel_ids or set())
+
+        deleted_triggered_targets = 0
+        deleted_deprecated_meta = 0
+        deleted_stale_foundations = 0
+        trimmed_seen_rows = 0
+        deleted_dead_channel_subs = 0
+        indexes_ensured = 0
+        integrity = "ok"
+        freelist_before = 0
+        freelist_after = 0
+
+        with self._connect() as conn:
+            chk_row = conn.execute("PRAGMA quick_check").fetchone()
+            integrity = str(chk_row[0]) if chk_row else "unknown"
+            fl_row = conn.execute("PRAGMA freelist_count").fetchone()
+            freelist_before = int(fl_row[0]) if fl_row else 0
+
+            # 1) 已觸發的一次性目標價
+            deleted_triggered_targets = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM target_price_alerts WHERE one_shot = 1 AND triggered = 1"
+                ).fetchone()[0]
+            )
+            if not dry_run and deleted_triggered_targets > 0:
+                conn.execute("DELETE FROM target_price_alerts WHERE one_shot = 1 AND triggered = 1")
+
+            # 2) 舊版已棄用的 bot_meta 鍵
+            qmarks = ",".join("?" for _ in deprecated_meta_keys)
+            deleted_deprecated_meta = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM bot_meta WHERE key IN ({qmarks})",
+                    deprecated_meta_keys,
+                ).fetchone()[0]
+            )
+            if not dry_run and deleted_deprecated_meta > 0:
+                conn.execute(f"DELETE FROM bot_meta WHERE key IN ({qmarks})", deprecated_meta_keys)
+
+            # 3) 清理超過 24 小時未結算的過期 tracked_foundations
+            tf_row = conn.execute("SELECT value FROM bot_meta WHERE key = 'tracked_foundations'").fetchone()
+            if tf_row and tf_row["value"]:
+                try:
+                    tracked = json.loads(tf_row["value"])
+                    if isinstance(tracked, dict):
+                        now_ts = time.time()
+                        kept = {
+                            k: v
+                            for k, v in tracked.items()
+                            if isinstance(v, dict)
+                            and int(v.get("end_ts") or 0) > 0
+                            and (now_ts - int(v.get("end_ts") or 0)) <= 86400
+                        }
+                        deleted_stale_foundations = len(tracked) - len(kept)
+                        if not dry_run and deleted_stale_foundations > 0:
+                            conn.execute(
+                                "UPDATE bot_meta SET value = ? WHERE key = 'tracked_foundations'",
+                                (json.dumps(kept, ensure_ascii=False),),
+                            )
+                except Exception:
+                    pass
+
+            # 4) 修剪過長的 seen_order_ids / seen_foundation_ids
+            for tbl, col, pk_cols in (
+                ("order_alerts", "seen_order_ids", ("channel_id", "user_id", "company_id")),
+                ("foundation_alerts", "seen_foundation_ids", ("channel_id", "user_id")),
+            ):
+                pk_sql = ", ".join(pk_cols)
+                rows = conn.execute(f"SELECT {pk_sql}, {col} FROM {tbl}").fetchall()
+                for r in rows:
+                    try:
+                        ids = json.loads(r[col] or "[]")
+                    except Exception:
+                        ids = []
+                    if isinstance(ids, list) and len(ids) > max_seen_ids:
+                        trimmed_seen_rows += 1
+                        if not dry_run:
+                            trimmed_json = json.dumps(ids[-max_seen_ids:], ensure_ascii=False)
+                            where_sql = " AND ".join(f"{c} = ?" for c in pk_cols)
+                            params = [trimmed_json] + [r[c] for c in pk_cols]
+                            conn.execute(f"UPDATE {tbl} SET {col} = ? WHERE {where_sql}", params)
+
+            # 5) 清理已失效頻道的幽靈訂閱
+            if dead_chs:
+                ch_qmarks = ",".join("?" for _ in dead_chs)
+                for tbl in sub_tables:
+                    cnt = int(
+                        conn.execute(
+                            f"SELECT COUNT(*) FROM {tbl} WHERE channel_id IN ({ch_qmarks})",
+                            dead_chs,
+                        ).fetchone()[0]
+                    )
+                    deleted_dead_channel_subs += cnt
+                    if not dry_run and cnt > 0:
+                        conn.execute(
+                            f"DELETE FROM {tbl} WHERE channel_id IN ({ch_qmarks})",
+                            dead_chs,
+                        )
+
+            if not dry_run:
+                indexes_ensured = self._ensure_indexes(conn)
+
+        # 6) 獨立 autocommit 連線執行 ANALYZE / PRAGMA optimize / VACUUM（避免交易內執行 VACUUM 報錯）
+        if not dry_run:
+            vconn = sqlite3.connect(self.db_path, isolation_level=None)
+            try:
+                vconn.execute("ANALYZE")
+                vconn.execute("PRAGMA optimize")
+                vconn.execute("VACUUM")
+                fl2 = vconn.execute("PRAGMA freelist_count").fetchone()
+                freelist_after = int(fl2[0]) if fl2 else 0
+            finally:
+                vconn.close()
+        else:
+            freelist_after = freelist_before
+
+        size_after = db_file.stat().st_size if db_file.exists() else 0
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+        return {
+            "dry_run": dry_run,
+            "integrity": integrity,
+            "size_before_kb": size_before / 1024.0,
+            "size_after_kb": size_after / 1024.0,
+            "freelist_before": freelist_before,
+            "freelist_after": freelist_after,
+            "deleted_triggered_targets": deleted_triggered_targets,
+            "deleted_deprecated_meta": deleted_deprecated_meta,
+            "deleted_stale_foundations": deleted_stale_foundations,
+            "trimmed_seen_rows": trimmed_seen_rows,
+            "deleted_dead_channel_subs": deleted_dead_channel_subs,
+            "dead_channels_count": len(dead_chs),
+            "indexes_ensured": indexes_ensured,
+            "elapsed_ms": elapsed_ms,
+        }

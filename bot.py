@@ -30,7 +30,7 @@ VIP 加權分紅試算、商業季度排行、系統／金管會帳號徽章標�
 [玩家名冊與系統維運]
 - /user_add / /user_remove            : 管理玩家下拉選單名冊與自訂別稱
 - /sync_rank_users                    : 批次匯入最新大富翁排行至選單（全域 10 分鐘冷卻，Bot 擁有者豁免）
-- /set_intervals / /status            : 調整三項背景排程週期與檢視運行狀態、賽季實時倒數（限 Bot 擁有者）
+- /set_intervals / /status / /db_optimize : 排程週期、運行狀態與賽季倒數、資料庫清理壓縮優化（限 Bot 擁有者）
 """
 
 from __future__ import annotations
@@ -3638,6 +3638,102 @@ async def cmd_status(interaction: discord.Interaction) -> None:
         )
         return
     await interaction.response.send_message(embed=build_status_embed(), view=StatusRefreshView())
+
+
+@bot.tree.command(
+    name="db_optimize",
+    description="清理過期資料、補齊索引並執行 SQLite VACUUM 壓縮優化（限 Bot 擁有者）",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(
+    dry_run="設為 True 僅預覽可清理筆數，不實際修改資料庫（預設 False）",
+    prune_dead_channels="是否順便掃描並移除已無法存取（404/403）頻道的幽靈訂閱（預設 False）",
+)
+async def cmd_db_optimize(
+    interaction: discord.Interaction,
+    dry_run: bool = False,
+    prune_dead_channels: bool = False,
+) -> None:
+    if not await bot.is_bot_owner(interaction.user.id):
+        await interaction.response.send_message(
+            "⛔ 此指令僅限 Bot 擁有者使用。", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+
+    dead_chs: set[int] = set()
+    if prune_dead_channels:
+        for ch_id in bot.store.list_all_subscribed_channel_ids():
+            if bot.get_channel(ch_id) is not None:
+                continue
+            try:
+                await bot.fetch_channel(ch_id)
+            except (discord.NotFound, discord.Forbidden):
+                dead_chs.add(ch_id)
+            except Exception:
+                # 暫時性網路錯誤不視為失效頻道
+                pass
+
+    try:
+        stats = await asyncio.to_thread(
+            bot.store.optimize_database,
+            dead_channel_ids=dead_chs,
+            dry_run=dry_run,
+        )
+        if not dry_run and int(stats["deleted_dead_channel_subs"]) > 0:
+            await bot.sync_realtime_watchers()
+    except Exception as exc:
+        await interaction.followup.send(f"資料庫優化失敗：{exc}", ephemeral=True)
+        return
+
+    before_kb = float(stats["size_before_kb"])
+    after_kb = float(stats["size_after_kb"])
+    saved_kb = max(0.0, before_kb - after_kb)
+    saved_pct = (saved_kb / before_kb * 100.0) if before_kb > 0 else 0.0
+    mode_tag = "🔍 [預覽模式 — 未寫入]" if dry_run else "✅ [資料庫優化完成]"
+
+    embed = discord.Embed(
+        title=f"🧹 {mode_tag}",
+        color=discord.Color.blurple() if dry_run else discord.Color.green(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.add_field(
+        name="健康度與耗時",
+        value=(
+            f"• 完整性檢查（`quick_check`）：`{stats['integrity']}`\n"
+            f"• 執行耗時：`{stats['elapsed_ms']} ms`"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="檔案空間與壓縮",
+        value=(
+            f"• 檔案大小：`{before_kb:.1f} KB` → **`{after_kb:.1f} KB`**"
+            + (f"（節省 `{saved_kb:.1f} KB` / `{saved_pct:.1f}%`）\n" if not dry_run else "（預覽未執行 VACUUM）\n")
+            + f"• 空白頁（freelist）：`{stats['freelist_before']}` → `{stats['freelist_after']}`"
+            + (f"｜已確保 `{stats['indexes_ensured']}` 組查詢索引" if not dry_run else "")
+        ),
+        inline=False,
+    )
+    action_word = "預計清理" if dry_run else "已清理"
+    embed.add_field(
+        name=f"{action_word}項目",
+        value=(
+            f"• 已觸發一次性目標價：`{stats['deleted_triggered_targets']}` 筆\n"
+            f"• 過期舊版系統設定鍵：`{stats['deleted_deprecated_meta']}` 筆\n"
+            f"• 過期未結算新創快取：`{stats['deleted_stale_foundations']}` 筆\n"
+            f"• 修剪過長歷史 ID 快照：`{stats['trimmed_seen_rows']}` 筆\n"
+            + (
+                f"• 失效頻道幽靈訂閱：`{stats['deleted_dead_channel_subs']}` 筆（`{stats['dead_channels_count']}` 個頻道）"
+                if prune_dead_channels
+                else "• 失效頻道幽靈訂閱：未啟用掃描（可設 `prune_dead_channels:True`）"
+            )
+        ),
+        inline=False,
+    )
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 SEASON_REPORT_TABS = {
