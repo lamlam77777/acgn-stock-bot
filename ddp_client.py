@@ -1303,9 +1303,12 @@ class DDPRealtimeWatcher:
                     ltype = fields.get("logType")
                     if ltype == "交易紀錄" and self.on_trade_added:
                         asyncio.create_task(self.on_trade_added(dict(fields)))
-                    elif ltype in ("購買下單", "販賣下單") and self.on_order_added:
-                        raw_uids = fields.get("userId")
-                        uid = raw_uids[0] if isinstance(raw_uids, list) and raw_uids else (str(raw_uids or ""))
+                    elif ltype in ("購買下單", "販賣下單", "公司釋股") and self.on_order_added:
+                        if ltype == "公司釋股":
+                            uid = "!system"
+                        else:
+                            raw_uids = fields.get("userId")
+                            uid = raw_uids[0] if isinstance(raw_uids, list) and raw_uids else (str(raw_uids or ""))
                         data = fields.get("data") or {}
                         synth_order = {
                             "_id": f"log:{doc_id}",
