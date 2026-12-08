@@ -11,7 +11,7 @@ VIP 加權分紅試算、商業季度排行、系統／金管會帳號徽章標�
 - /bind <user> / /unbind              : 綁定或解除自己的 ACGN 帳號
 - /me                                 : 快速查看自己已綁定帳號的財富、餘額、消費券與持股
 - /dividends [user]                   : 一次統計所有持股公司的本季預估總分紅（含個人 VIP 加權）
-- /holdings [user]                    : 查詢指定玩家（或自己）的財富、稅務、餘額、消費券與持股（含董事長／經理標註）
+- /user [user]                        : 查詢指定玩家（或自己）的財富、稅務、餘額、消費券與持股（含董事長／經理標註）
 - /foundations                        : 查看目前所有進行中的新創計畫清單與 12 小時截止倒數
 - /market_events                      : 查看股價更新／高價釋股／低量釋股區間倒數與高低價門檻
 
@@ -3048,7 +3048,7 @@ async def cmd_dividends(
 
 
 @bot.tree.command(
-    name="holdings",
+    name="user",
     description="從選單選取玩家，查詢上季度財富、帳號餘額、剩餘消費券與持股清單",
 )
 @app_commands.allowed_installs(guilds=True, users=True)
@@ -3059,7 +3059,7 @@ async def cmd_dividends(
 )
 @app_commands.autocomplete(user=user_autocomplete)
 @app_commands.checks.cooldown(1, 5.0)
-async def cmd_holdings(
+async def cmd_user(
     interaction: discord.Interaction,
     user: str | None = None,
     limit: app_commands.Range[int, 1, 20] = 10,
@@ -3114,7 +3114,7 @@ async def cmd_user_add(
     bot.store.upsert_user(user_id=uid, name=info["name"], alias=alias, pinned=True)
     alias_txt = f"（別稱：`{alias}`）" if alias.strip() else ""
     await interaction.followup.send(
-        f"已釘選玩家 ★ **{info['name']}**{alias_txt}，往後會優先顯示在 `/holdings` 下拉選單最上方。",
+        f"已釘選玩家 ★ **{info['name']}**{alias_txt}，往後會優先顯示在 `/user` 下拉選單最上方。",
         ephemeral=True,
     )
 
@@ -3183,7 +3183,7 @@ async def cmd_sync_rank_users(
 
     await interaction.followup.send(
         f"已成功從財富排行榜（季度 `{season_id}`）匯入 **{count}** 位玩家至選單名冊，"
-        "現在可直接在 `/bind`、`/holdings`、`/dividends` 與 `/user_add` 下拉選單中點選。",
+        "現在可直接在 `/bind`、`/user`、`/dividends` 與 `/user_add` 下拉選單中點選。",
         ephemeral=True,
     )
 
