@@ -1175,7 +1175,7 @@ def format_tax_summary(taxes: list[dict], not_pay_tax: bool = False) -> str:
         breakdown = "＋".join(parts) if parts else "稅額 `$0`"
 
         exp_sec = _ejson_unix_sec(t.get("expireDate"))
-        exp_txt = f"｜期限 <t:{exp_sec}:f>（<t:{exp_sec}:R>）" if exp_sec else ""
+        exp_txt = f"｜期限 <t:{exp_sec}:d> <t:{exp_sec}:T>（<t:{exp_sec}:R>）" if exp_sec else ""
         lines.append(
             f"{idx}. 尚欠 **`${fmt_num(unpaid)}`**（已繳 `${fmt_num(paid)}`／總計 `${fmt_num(total_due)}`）\n"
             f"   明細：{breakdown}{exp_txt}"
@@ -1730,7 +1730,7 @@ class ACGNStockBot(discord.Client):
         )
 
         period_txt = (
-            f"<t:{begin_sec}:f> ～ <t:{end_sec}:f>"
+            f"<t:{begin_sec}:d> <t:{begin_sec}:T> ～ <t:{end_sec}:d> <t:{end_sec}:T>"
             if (begin_sec and end_sec)
             else "已開始"
         )
@@ -1740,7 +1740,7 @@ class ACGNStockBot(discord.Client):
             description=(
                 f"偵測到賽季切換：`{saved_round_id}` → **`{new_round_id}`**\n"
                 f"賽季時間：{period_txt}\n"
-                f"博物館自動更新排程：<t:{due_ts}:f>（<t:{due_ts}:R>）"
+                f"博物館自動更新排程：<t:{due_ts}:d> <t:{due_ts}:T>（<t:{due_ts}:R>）"
             ),
             color=discord.Color.green(),
             timestamp=datetime.now(timezone.utc),
@@ -2286,7 +2286,7 @@ class ACGNStockBot(discord.Client):
                     if picture:
                         embed.set_thumbnail(url=picture)
                     embed.add_field(name="創立人", value=founder_name, inline=True)
-                    embed.add_field(name="原定截止時間", value=f"<t:{end_ts}:f>", inline=True)
+                    embed.add_field(name="原定截止時間", value=f"<t:{end_ts}:d> <t:{end_ts}:T>", inline=True)
                     embed.set_footer(text=f"Foundation ID: {fid}")
 
                 by_channel: dict[int, list] = defaultdict(list)
@@ -2347,7 +2347,7 @@ class ACGNStockBot(discord.Client):
             if len(desc) > 200:
                 desc = desc[:197] + "…"
             created_sec = _ejson_unix_sec(foundation.get("createdAt"))
-            created_txt = f"<t:{created_sec}:f>（<t:{created_sec}:R>）" if created_sec else "剛剛"
+            created_txt = f"<t:{created_sec}:d> <t:{created_sec}:T>（<t:{created_sec}:R>）" if created_sec else "剛剛"
 
             embed = discord.Embed(
                 title=f"🌱 [即時新創通知] {cname}",
@@ -2364,7 +2364,7 @@ class ACGNStockBot(discord.Client):
             embed.add_field(name="標籤", value=truncate_label(tags, 200), inline=False)
             embed.add_field(name="發起時間", value=created_txt, inline=True)
             if end_ts:
-                embed.add_field(name="預計截止（12 小時）", value=f"<t:{end_ts}:f>（<t:{end_ts}:R>）", inline=True)
+                embed.add_field(name="預計截止（12 小時）", value=f"<t:{end_ts}:d> <t:{end_ts}:T>（<t:{end_ts}:R>）", inline=True)
             embed.set_footer(text=f"Foundation ID: {fid}")
 
             by_channel: dict[int, list] = defaultdict(list)
@@ -2504,7 +2504,7 @@ class ACGNStockBot(discord.Client):
         thresh_val = snapshot.get(thresh_key) if thresh_key else None
 
         window_txt = (
-            f"<t:{begin_sec}:f> ～ <t:{end_sec}:f>"
+            f"<t:{begin_sec}:d> <t:{begin_sec}:T> ～ <t:{end_sec}:d> <t:{end_sec}:T>"
             if (begin_sec and end_sec)
             else "待官方更新"
         )
@@ -3646,7 +3646,7 @@ async def cmd_market_events(interaction: discord.Interaction) -> None:
                 state = f"🟢 **已進入隨機觸發區間**（<t:{e_sec}:R>截止）"
             else:
                 state = "🔄 等待官方結算更新"
-            val = f"<t:{b_sec}:f> ～ <t:{e_sec}:f>\n{state}"
+            val = f"<t:{b_sec}:d> <t:{b_sec}:T> ～ <t:{e_sec}:d> <t:{e_sec}:T>\n{state}"
         else:
             val = "尚未取得資料"
         embed.add_field(name=str(meta["label"]), value=val, inline=False)
@@ -3886,7 +3886,7 @@ def _build_round_countdown_text(now: float) -> str:
 
     lines = [f"• 當前賽季 ID：`{round_id}`"]
     if begin_ts and end_ts:
-        lines.append(f"• 賽季期間：<t:{begin_ts}:f> ～ <t:{end_ts}:f>")
+        lines.append(f"• 賽季期間：<t:{begin_ts}:d> <t:{begin_ts}:T> ～ <t:{end_ts}:d> <t:{end_ts}:T>")
         remaining = end_ts - now
         if remaining > 0:
             total = max(1.0, float(end_ts - begin_ts))
@@ -3943,7 +3943,7 @@ def build_status_embed() -> discord.Embed:
     rs_running = bot.is_round_scheduler_running()
     rs_icon = "🟢" if rs_running else "🔴"
     rs_detail = (
-        f"下次：<t:{int(bot._round_next_wake_ts)}:f>（<t:{int(bot._round_next_wake_ts)}:R>）｜{bot._round_next_event_label}"
+        f"下次：<t:{int(bot._round_next_wake_ts)}:d> <t:{int(bot._round_next_wake_ts)}:T>（<t:{int(bot._round_next_wake_ts)}:R>）｜{bot._round_next_event_label}"
         if bot._round_next_wake_ts
         else bot._round_next_event_label
     )
@@ -3977,7 +3977,7 @@ def build_status_embed() -> discord.Embed:
 
     embed.add_field(
         name="連續運行時間",
-        value=f"`{uptime_txt}`（啟動於 <t:{start_unix}:f>）",
+        value=f"`{uptime_txt}`（啟動於 <t:{start_unix}:d> <t:{start_unix}:T>）",
         inline=False,
     )
     embed.add_field(
@@ -3995,7 +3995,7 @@ def build_status_embed() -> discord.Embed:
             f"指定價 `{db_counts['target_price_alerts']}`｜買賣單 `{db_counts['order_alerts']}`｜成交 `{db_counts['trade_alerts']}`｜系統事件 `{db_counts['market_event_alerts']}`｜新創 `{db_counts['foundation_alerts']}`\n"
             f"• 資料庫大小：`{db_size_kb:.1f} KB`\n"
             + (
-                f"• 下次博物館自動更新：<t:{int(float(museum_due))}:f>（<t:{int(float(museum_due))}:R>）"
+                f"• 下次博物館自動更新：<t:{int(float(museum_due))}:d> <t:{int(float(museum_due))}:T>（<t:{int(float(museum_due))}:R>）"
                 if (museum_due := bot.store.get_meta("museum_refresh_due_ts"))
                 else "• 下次博物館自動更新：待新賽季開始後自動排定"
             )
@@ -4149,7 +4149,7 @@ def build_season_report_embed(
     begin_sec = _ejson_unix_sec(season_doc.get("beginDate"))
     end_sec = _ejson_unix_sec(season_doc.get("endDate"))
     period_txt = (
-        f"<t:{begin_sec}:d> ～ <t:{end_sec}:d>"
+        f"<t:{begin_sec}:d> <t:{begin_sec}:T> ～ <t:{end_sec}:d> <t:{end_sec}:T>"
         if (begin_sec and end_sec)
         else f"季度 `{sid}`"
     )
