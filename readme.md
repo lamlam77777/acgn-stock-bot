@@ -51,7 +51,7 @@
 | `/sub_target` / `/unsub_target` | 訂閱或取消指定價位達標通知（可選高於／低於、一次性或重複觸發） | 
 | `/sub_orders` / `/unsub_orders` | 訂閱或取消公司新掛出的買單／賣單即時通知 | 
 | `/sub_trades` / `/unsub_trades` | 訂閱或取消公司即時成交紀錄追蹤（可設最低成交金額門檻） | 
-| `/sub_market_events` / `/unsub_market_events` | 訂閱或取消股價更新、高價釋股與低量釋股通知（支援剛觸發＋進入區間提醒） |
+| `/sub_market_events` / `/unsub_market_events` | 訂閱或取消股價更新、高價釋股與低量釋股通知（支援剛觸發＋進區間提早 0～60 分鐘預警） |
 | `/sub_foundation` / `/unsub_foundation` | 訂閱或取消新創計畫發起與結果通知 | 
 | `/subscriptions` | 列出本頻道所有訂閱，並附互動選單可直接取消自己的訂閱 | 
 | `/unsubscribe` | 開啟互動多選選單，一次勾選取消你在本頻道的各項訂閱 | 
