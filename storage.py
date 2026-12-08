@@ -81,8 +81,9 @@ class TradeAlertSub:
 class MarketEventAlertSub:
     channel_id: int
     user_id: int
-    event_type: str   # 'price_update' | 'high_release' | 'low_release'
-    notify_mode: str  # 'both' | 'triggered' | 'window_start'
+    event_type: str       # 'price_update' | 'high_release' | 'low_release'
+    notify_mode: str      # 'both' | 'triggered' | 'window_start'
+    lead_minutes: int = 0 # 進入區間前提前提醒分鐘數（0 = 準時進入區間時提醒）
 
 
 @dataclass
@@ -229,6 +230,7 @@ class SubscriptionStore:
                     user_id INTEGER NOT NULL DEFAULT 0,
                     event_type TEXT NOT NULL,
                     notify_mode TEXT NOT NULL DEFAULT 'both',
+                    lead_minutes INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (channel_id, user_id, event_type)
                 )
                 """
@@ -241,6 +243,10 @@ class SubscriptionStore:
                 )
                 """
             )
+            if "lead_minutes" not in self._table_columns(conn, "market_event_alerts"):
+                conn.execute(
+                    "ALTER TABLE market_event_alerts ADD COLUMN lead_minutes INTEGER NOT NULL DEFAULT 0"
+                )
             self._ensure_indexes(conn)
 
             # 向下相容舊版資料庫自動遷移
@@ -1104,16 +1110,19 @@ class SubscriptionStore:
         user_id: int,
         event_type: str,
         notify_mode: str = "both",
+        lead_minutes: int = 0,
     ) -> None:
+        lead = max(0, min(60, int(lead_minutes)))
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO market_event_alerts (channel_id, user_id, event_type, notify_mode)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO market_event_alerts (channel_id, user_id, event_type, notify_mode, lead_minutes)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(channel_id, user_id, event_type) DO UPDATE SET
-                    notify_mode = excluded.notify_mode
+                    notify_mode = excluded.notify_mode,
+                    lead_minutes = excluded.lead_minutes
                 """,
-                (channel_id, user_id, event_type, notify_mode),
+                (channel_id, user_id, event_type, notify_mode, lead),
             )
 
     def remove_market_event_alert(self, channel_id: int, user_id: int, event_type: str) -> bool:
@@ -1157,6 +1166,7 @@ class SubscriptionStore:
                 user_id=int(r["user_id"]),
                 event_type=str(r["event_type"]),
                 notify_mode=str(r["notify_mode"]),
+                lead_minutes=int(r["lead_minutes"] or 0),
             )
             for r in rows
         ]
@@ -1179,6 +1189,7 @@ class SubscriptionStore:
                 user_id=int(r["user_id"]),
                 event_type=str(r["event_type"]),
                 notify_mode=str(r["notify_mode"]),
+                lead_minutes=int(r["lead_minutes"] or 0),
             )
             for r in rows
         ]

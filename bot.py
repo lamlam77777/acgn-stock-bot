@@ -878,7 +878,13 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
             f"⚡ 系統市場事件（{len(market_subs)}）",
             [
                 f"• **{MARKET_EVENT_META.get(m.event_type, {}).get('short', m.event_type)}**｜"
-                f"{MARKET_NOTIFY_MODE_LABEL.get(m.notify_mode, m.notify_mode)}{who(m.user_id)}"
+                f"{MARKET_NOTIFY_MODE_LABEL.get(m.notify_mode, m.notify_mode)}"
+                + (
+                    f"（提早 `{m.lead_minutes}` 分）"
+                    if (m.lead_minutes > 0 and m.notify_mode in ("both", "window_start"))
+                    else ""
+                )
+                + f"{who(m.user_id)}"
                 for m in market_subs
             ],
         ),
@@ -992,10 +998,11 @@ def build_unsubscribe_options(
         for m in market_subs:
             ev_short = MARKET_EVENT_META.get(m.event_type, {}).get("short", m.event_type)
             mode_lbl = MARKET_NOTIFY_MODE_LABEL.get(m.notify_mode, m.notify_mode)
+            lead_txt = f"（提早 {m.lead_minutes} 分）" if (m.lead_minutes > 0 and m.notify_mode in ("both", "window_start")) else ""
             options.append(
                 discord.SelectOption(
                     label=truncate_label(f"[系統事件] {ev_short}"),
-                    description=truncate_label(f"目前模式：{mode_lbl}"),
+                    description=truncate_label(f"目前模式：{mode_lbl}{lead_txt}"),
                     value=f"mkt:{m.event_type}",
                 )
             )
@@ -1330,7 +1337,7 @@ class ACGNStockBot(discord.Client):
         self._foundation_end_tasks: dict[str, asyncio.Task] = {}
         # 跨來源新單指紋去重 {(cid, t_key, uid, price, remain): (ts, source)}
         self._recent_order_fingerprints: dict[tuple, tuple[float, str]] = {}
-        self._market_window_tasks: dict[str, asyncio.Task] = {}
+        self._market_window_tasks: dict[tuple[str, int], asyncio.Task] = {}
         self._last_notified_market_begin: dict[str, int] = {}
         self.realtime = DDPRealtimeWatcher(
             on_company_changed=self._on_realtime_company_changed,
@@ -2491,11 +2498,13 @@ class ACGNStockBot(discord.Client):
         begin_sec: int | None,
         end_sec: int | None,
         snapshot: dict,
+        lead_minutes: int | None = None,
     ) -> None:
         subs = [
             s
             for s in self.store.list_all_market_event_alerts(event_type=event_type)
             if s.notify_mode in ("both", trigger_kind)
+            and (trigger_kind != "window_start" or lead_minutes is None or s.lead_minutes == lead_minutes)
         ]
         if not subs:
             return
@@ -2521,6 +2530,18 @@ class ACGNStockBot(discord.Client):
             )
             embed.add_field(
                 name="下一輪預計區間",
+                value=f"{window_txt}" + (f"\n距離開始：<t:{begin_sec}:R>" if begin_sec else ""),
+                inline=False,
+            )
+        elif lead_minutes and lead_minutes > 0:
+            embed = discord.Embed(
+                title=f"⏰ [提早 {lead_minutes} 分鐘預警] {ev_label}區間即將開始",
+                url=BASE_URL,
+                description=f"距離進入隨機觸發區間還有 **{lead_minutes} 分鐘**，可提前準備掛單或留意盤面。",
+                color=discord.Color.orange(),
+            )
+            embed.add_field(
+                name="即將開始的區間",
                 value=f"{window_txt}" + (f"\n距離開始：<t:{begin_sec}:R>" if begin_sec else ""),
                 inline=False,
             )
@@ -2564,41 +2585,69 @@ class ACGNStockBot(discord.Client):
         begin_sec: int | None,
         end_sec: int | None,
     ) -> None:
-        old_task = self._market_window_tasks.get(event_type)
-        if old_task and not old_task.done():
-            old_task.cancel()
-        if not begin_sec or begin_sec <= time.time():
+        # 取消此事件舊的所有提早分鐘排程，依目前實際訂閱的 lead_minutes 重新建立
+        for key in [k for k in list(self._market_window_tasks.keys()) if k[0] == event_type]:
+            t = self._market_window_tasks.pop(key, None)
+            if t and not t.done():
+                t.cancel()
+        if not begin_sec:
             return
 
-        async def _runner() -> None:
-            try:
-                while not self.is_closed():
-                    rem = float(begin_sec) - time.time()
-                    if rem <= 0:
-                        break
-                    await asyncio.sleep(min(rem, 1800.0))
-                if self.is_closed():
-                    return
-                snap = self.realtime.get_variables_snapshot()
-                meta = MARKET_EVENT_META[event_type]
-                cur_begin = _var_unix_sec(snap.get(meta["begin_key"])) or begin_sec
-                cur_end = _var_unix_sec(snap.get(meta["end_key"])) or end_sec
-                # 若在休眠期間已被更新為更新的區間，交由新任務處理
-                if cur_begin != begin_sec:
-                    return
-                await self._dispatch_market_event_notice(
-                    event_type=event_type,
-                    trigger_kind="window_start",
-                    begin_sec=cur_begin,
-                    end_sec=cur_end,
-                    snapshot=snap,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                log.warning("系統市場事件進入區間提醒失敗 (%s): %s", event_type, exc)
+        lead_set = {
+            s.lead_minutes
+            for s in self.store.list_all_market_event_alerts(event_type=event_type)
+            if s.notify_mode in ("both", "window_start")
+        }
+        now = time.time()
+        for lead_min in sorted(lead_set):
+            wake_ts = float(begin_sec) - float(lead_min) * 60.0
+            if wake_ts <= now:
+                continue
 
-        self._market_window_tasks[event_type] = asyncio.create_task(_runner())
+            async def _runner(lm: int = lead_min, target_wake: float = wake_ts) -> None:
+                try:
+                    while not self.is_closed():
+                        rem = target_wake - time.time()
+                        if rem <= 0:
+                            break
+                        await asyncio.sleep(min(rem, 1800.0))
+                    if self.is_closed():
+                        return
+                    snap = self.realtime.get_variables_snapshot()
+                    meta = MARKET_EVENT_META[event_type]
+                    cur_begin = _var_unix_sec(snap.get(meta["begin_key"])) or begin_sec
+                    cur_end = _var_unix_sec(snap.get(meta["end_key"])) or end_sec
+                    if cur_begin != begin_sec:
+                        return
+                    await self._dispatch_market_event_notice(
+                        event_type=event_type,
+                        trigger_kind="window_start",
+                        begin_sec=cur_begin,
+                        end_sec=cur_end,
+                        snapshot=snap,
+                        lead_minutes=lm,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.warning("系統市場事件進入區間提醒失敗 (%s, -%dm): %s", event_type, lm, exc)
+                finally:
+                    self._market_window_tasks.pop((event_type, lm), None)
+
+            self._market_window_tasks[(event_type, lead_min)] = asyncio.create_task(_runner())
+
+    def reschedule_market_window_reminders(self, event_types: list[str] | None = None) -> None:
+        """訂閱或取消系統市場事件後，立即依目前快取的官方變數重整提早提醒排程。"""
+        snap = self.realtime.get_variables_snapshot()
+        if not snap:
+            return
+        for ev_key in (event_types or list(MARKET_EVENT_ORDER)):
+            meta = MARKET_EVENT_META.get(ev_key)
+            if not meta:
+                continue
+            b_sec = _var_unix_sec(snap.get(meta["begin_key"]))
+            e_sec = _var_unix_sec(snap.get(meta["end_key"]))
+            self._schedule_market_window_reminder(ev_key, b_sec, e_sec)
 
     async def _on_realtime_variable_changed(
         self,
@@ -3668,6 +3717,7 @@ async def cmd_market_events(interaction: discord.Interaction) -> None:
 @app_commands.describe(
     event="選擇要訂閱的系統市場事件",
     notify_mode="選擇通知時機（預設：剛觸發＋進入區間皆通知）",
+    lead_minutes="選填：進入區間前提前幾分鐘預警（0～60，預設 0＝準時進入區間時提醒）",
 )
 @app_commands.choices(
     event=[
@@ -3679,15 +3729,17 @@ async def cmd_market_events(interaction: discord.Interaction) -> None:
     notify_mode=[
         app_commands.Choice(name="觸發＋進區間（兩者皆通知）", value="both"),
         app_commands.Choice(name="僅剛觸發（完成結算／釋股並回報下次區間）", value="triggered"),
-        app_commands.Choice(name="僅進區間提醒（剛進入隨機區間時提醒）", value="window_start"),
+        app_commands.Choice(name="僅進區間提醒（進入區間前／開始時提醒）", value="window_start"),
     ],
 )
 async def cmd_sub_market_events(
     interaction: discord.Interaction,
     event: app_commands.Choice[str],
     notify_mode: app_commands.Choice[str] | None = None,
+    lead_minutes: app_commands.Range[int, 0, 60] = 0,
 ) -> None:
     mode_val = notify_mode.value if notify_mode else "both"
+    eff_lead = int(lead_minutes) if mode_val in ("both", "window_start") else 0
     target_events = list(MARKET_EVENT_ORDER) if event.value == "all" else [event.value]
     for ev_key in target_events:
         bot.store.upsert_market_event_alert(
@@ -3695,11 +3747,14 @@ async def cmd_sub_market_events(
             user_id=interaction.user.id,
             event_type=ev_key,
             notify_mode=mode_val,
+            lead_minutes=eff_lead,
         )
+    bot.reschedule_market_window_reminders(target_events)
     ev_names = "、".join(str(MARKET_EVENT_META[k]["short"]) for k in target_events)
     mode_lbl = MARKET_NOTIFY_MODE_LABEL.get(mode_val, mode_val)
+    lead_note = f"，進區間前 **提早 `{eff_lead}` 分鐘** 預警" if eff_lead > 0 else ""
     await interaction.response.send_message(
-        f"已為 {interaction.user.mention} 開啟本頻道的系統市場事件通知：**{ev_names}**（模式：`{mode_lbl}`）。"
+        f"已為 {interaction.user.mention} 開啟本頻道的系統市場事件通知：**{ev_names}**（模式：`{mode_lbl}`{lead_note}）。"
     )
 
 
@@ -3740,6 +3795,7 @@ async def cmd_unsub_market_events(
         if bot.store.remove_market_event_alert(interaction.channel_id, interaction.user.id, ev_key)
     )
     if removed:
+        bot.reschedule_market_window_reminders(targets)
         await interaction.response.send_message(
             f"已為 {interaction.user.mention} 取消 **{removed}** 筆系統市場事件通知。"
         )
