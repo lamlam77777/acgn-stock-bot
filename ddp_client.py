@@ -626,6 +626,22 @@ class ACGNStockClient:
             "items": items,
         }
 
+    async def get_system_variables(self, use_cache: bool = True) -> dict[str, Any]:
+        """訂閱官方 variables 取得股價更新／高價釋股／低量釋股區間與高低價門檻。"""
+        cache_key = "system:variables"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return dict(cached)
+        data = await self._ddp_subscribe("variables", [], {"variables"})
+        result = {
+            str(doc["_id"]): doc.get("value")
+            for doc in data["variables"]
+            if doc.get("_id")
+        }
+        self._set_cached(cache_key, result, ttl=30.0)
+        return dict(result)
+
     async def get_current_round(self, use_cache: bool = True) -> dict[str, Any] | None:
         """
         訂閱 currentRound 取得當前賽季資訊（_id, beginDate, endDate）。
@@ -1106,11 +1122,13 @@ class DDPRealtimeWatcher:
         on_order_added: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_foundation_added: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_trade_added: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_variable_changed: Callable[[str, Any, Any, dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         self.on_company_changed = on_company_changed
         self.on_order_added = on_order_added
         self.on_foundation_added = on_foundation_added
         self.on_trade_added = on_trade_added
+        self.on_variable_changed = on_variable_changed
         self._log = logging.getLogger("acgn-ddp-realtime")
 
         # desired_subs: logical_key -> (pub_name, params)
@@ -1128,6 +1146,7 @@ class DDPRealtimeWatcher:
             "orders": {},
             "foundations": {},
             "log": {},
+            "variables": {},
         }
 
         self._ws: Any = None
@@ -1147,6 +1166,12 @@ class DDPRealtimeWatcher:
     def get_company_snapshot(self, company_id: str) -> dict[str, Any] | None:
         doc = self.docs["companies"].get(company_id)
         return dict(doc) if doc else None
+
+    def get_variables_snapshot(self) -> dict[str, Any]:
+        return {
+            str(k): v.get("value")
+            for k, v in self.docs["variables"].items()
+        }
 
     def start(self) -> None:
         if self._task is None or self._task.done():
@@ -1204,6 +1229,8 @@ class DDPRealtimeWatcher:
         log_company_ids = set(trade_company_ids or set()) | set(order_watches.keys())
         for cid in sorted(log_company_ids):
             desired[f"log:{cid}"] = ("companyLog", [cid, False, 0])
+        # 常駐訂閱系統變數（股價更新／高價釋股／低量釋股區間與門檻，單一連線 0 次/分）
+        desired["variables"] = ("variables", [])
 
         self._desired_subs = desired
         if not self._connected or self._ws is None:
@@ -1263,6 +1290,10 @@ class DDPRealtimeWatcher:
                 key = self._id_to_key.get(sid)
                 if key:
                     self._ready_keys.add(key)
+                    if key == "variables" and self.on_variable_changed:
+                        asyncio.create_task(
+                            self.on_variable_changed("__ready__", None, None, self.get_variables_snapshot())
+                        )
             return
 
         if mtype == "nosub":
@@ -1326,6 +1357,12 @@ class DDPRealtimeWatcher:
                 # 首次 added 也觸發一次比對（用來補通知斷線期間發生的股價變動或達標）
                 asyncio.create_task(self.on_company_changed(dict(fields), None, None))
 
+            elif col == "variables" and self.on_variable_changed:
+                if "variables" in self._ready_keys:
+                    asyncio.create_task(
+                        self.on_variable_changed(str(doc_id), None, fields.get("value"), self.get_variables_snapshot())
+                    )
+
         elif mtype == "changed":
             existing = self.docs[col].get(doc_id)
             if existing is None:
@@ -1334,6 +1371,7 @@ class DDPRealtimeWatcher:
 
             old_last = existing.get("lastPrice")
             old_list = existing.get("listPrice")
+            old_val = existing.get("value")
 
             for k, v in (msg.get("fields") or {}).items():
                 existing[k] = v
@@ -1345,6 +1383,12 @@ class DDPRealtimeWatcher:
                 new_list = existing.get("listPrice")
                 if new_last != old_last or new_list != old_list:
                     asyncio.create_task(self.on_company_changed(dict(existing), old_last, old_list))
+            elif col == "variables" and self.on_variable_changed:
+                new_val = existing.get("value")
+                if new_val != old_val:
+                    asyncio.create_task(
+                        self.on_variable_changed(str(doc_id), old_val, new_val, self.get_variables_snapshot())
+                    )
 
         elif mtype == "removed":
             self.docs[col].pop(doc_id, None)

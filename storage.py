@@ -78,6 +78,14 @@ class TradeAlertSub:
 
 
 @dataclass
+class MarketEventAlertSub:
+    channel_id: int
+    user_id: int
+    event_type: str   # 'price_update' | 'high_release' | 'low_release'
+    notify_mode: str  # 'both' | 'triggered' | 'window_start'
+
+
+@dataclass
 class SavedUser:
     user_id: str
     name: str
@@ -211,6 +219,17 @@ class SubscriptionStore:
                     company_name TEXT NOT NULL,
                     min_total INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (channel_id, user_id, company_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS market_event_alerts (
+                    channel_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL DEFAULT 0,
+                    event_type TEXT NOT NULL,
+                    notify_mode TEXT NOT NULL DEFAULT 'both',
+                    PRIMARY KEY (channel_id, user_id, event_type)
                 )
                 """
             )
@@ -1078,6 +1097,92 @@ class SubscriptionStore:
         return [TradeAlertSub(**dict(r)) for r in rows]
 
 
+    # ---------- 系統市場事件通知（股價更新／高價釋股／低量釋股，跨賽季保留） ----------
+    def upsert_market_event_alert(
+        self,
+        channel_id: int,
+        user_id: int,
+        event_type: str,
+        notify_mode: str = "both",
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO market_event_alerts (channel_id, user_id, event_type, notify_mode)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(channel_id, user_id, event_type) DO UPDATE SET
+                    notify_mode = excluded.notify_mode
+                """,
+                (channel_id, user_id, event_type, notify_mode),
+            )
+
+    def remove_market_event_alert(self, channel_id: int, user_id: int, event_type: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM market_event_alerts
+                WHERE channel_id = ? AND user_id = ? AND event_type = ?
+                """,
+                (channel_id, user_id, event_type),
+            )
+            return cur.rowcount > 0
+
+    def list_channel_market_event_alerts(
+        self,
+        channel_id: int,
+        user_id: int | None = None,
+    ) -> list[MarketEventAlertSub]:
+        with self._connect() as conn:
+            if user_id is None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM market_event_alerts
+                    WHERE channel_id = ?
+                    ORDER BY event_type, user_id
+                    """,
+                    (channel_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM market_event_alerts
+                    WHERE channel_id = ? AND user_id = ?
+                    ORDER BY event_type
+                    """,
+                    (channel_id, user_id),
+                ).fetchall()
+        return [
+            MarketEventAlertSub(
+                channel_id=int(r["channel_id"]),
+                user_id=int(r["user_id"]),
+                event_type=str(r["event_type"]),
+                notify_mode=str(r["notify_mode"]),
+            )
+            for r in rows
+        ]
+
+    def list_all_market_event_alerts(
+        self,
+        event_type: str | None = None,
+    ) -> list[MarketEventAlertSub]:
+        with self._connect() as conn:
+            if event_type is None:
+                rows = conn.execute("SELECT * FROM market_event_alerts").fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM market_event_alerts WHERE event_type = ?",
+                    (event_type,),
+                ).fetchall()
+        return [
+            MarketEventAlertSub(
+                channel_id=int(r["channel_id"]),
+                user_id=int(r["user_id"]),
+                event_type=str(r["event_type"]),
+                notify_mode=str(r["notify_mode"]),
+            )
+            for r in rows
+        ]
+
     # ---------- 資料庫索引與維護優化（限 Bot 擁有者 /db_optimize） ----------
     def _ensure_indexes(self, conn: sqlite3.Connection) -> int:
         index_ddls = [
@@ -1098,6 +1203,7 @@ class SubscriptionStore:
             "order_alerts",
             "trade_alerts",
             "foundation_alerts",
+            "market_event_alerts",
         )
         ch_ids: set[int] = set()
         with self._connect() as conn:
@@ -1134,6 +1240,7 @@ class SubscriptionStore:
             "order_alerts",
             "trade_alerts",
             "foundation_alerts",
+            "market_event_alerts",
         )
         dead_chs = sorted(dead_channel_ids or set())
 

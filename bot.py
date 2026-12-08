@@ -13,6 +13,7 @@ VIP 加權分紅試算、商業季度排行、系統／金管會帳號徽章標�
 - /dividends [user]                   : 一次統計所有持股公司的本季預估總分紅（含個人 VIP 加權）
 - /holdings [user]                    : 查詢指定玩家（或自己）的財富、稅務、餘額、消費券與持股（含董事長／經理標註）
 - /foundations                        : 查看目前所有進行中的新創計畫清單與 12 小時截止倒數
+- /market_events                      : 查看股價更新／高價釋股／低量釋股區間倒數與高低價門檻
 
 [商業季報與歷史博物館（支援公會／使用者安裝）]
 - /season_report                      : 最新商業季度五大排行榜（營利／熱門／市值／資本額／大富翁）與分頁瀏覽
@@ -25,6 +26,7 @@ VIP 加權分紅試算、商業季度排行、系統／金管會帳號徽章標�
 - /sub_orders / /unsub_orders         : 新掛出買單／賣單雙軌即時追蹤（companyOrders＋companyLog 去重互補）
 - /sub_trades / /unsub_trades         : 實際成交紀錄即時追蹤（支援最低成交額門檻）
 - /sub_foundation / /unsub_foundation : 新創發起與 12 小時到期結算結果通知（成功上市自動補查新股快取）
+- /sub_market_events / /unsub_market_events : 股價更新／高價釋股／低量釋股通知（支援剛觸發＋進入區間提醒）
 - /subscriptions / /unsubscribe       : 查看本頻道所有訂閱並透過互動多選選單一鍵取消
 
 [玩家名冊與系統維運]
@@ -73,6 +75,53 @@ PRICE_FIELD_LABEL = {
     "lastPrice": "最後價格",
     "listPrice": "參考價格",
 }
+MARKET_EVENT_META: dict[str, dict[str, str | None]] = {
+    "price_update": {
+        "label": "📈 股價更新",
+        "short": "股價更新",
+        "begin_key": "recordListPriceBegin",
+        "end_key": "recordListPriceEnd",
+        "threshold_key": None,
+        "threshold_label": None,
+    },
+    "high_release": {
+        "label": "⬆️ 高價釋股",
+        "short": "高價釋股",
+        "begin_key": "releaseStocksForHighPriceBegin",
+        "end_key": "releaseStocksForHighPriceEnd",
+        "threshold_key": "highPriceThreshold",
+        "threshold_label": "高價公司價格下限",
+    },
+    "low_release": {
+        "label": "⬇️ 低量釋股",
+        "short": "低量釋股",
+        "begin_key": "releaseStocksForNoDealBegin",
+        "end_key": "releaseStocksForNoDealEnd",
+        "threshold_key": "lowPriceThreshold",
+        "threshold_label": "低價公司價格上限",
+    },
+}
+MARKET_EVENT_ORDER = ("price_update", "high_release", "low_release")
+MARKET_BEGIN_KEY_TO_EVENT = {
+    str(meta["begin_key"]): ev_key for ev_key, meta in MARKET_EVENT_META.items()
+}
+MARKET_NOTIFY_MODE_LABEL = {
+    "both": "觸發＋進區間",
+    "triggered": "僅剛觸發",
+    "window_start": "僅進區間提醒",
+}
+
+
+def _var_unix_sec(val: object) -> int | None:
+    """將 dbVariables 時間值（EJSON $date、毫秒或秒數）統一轉為 Unix 秒數。"""
+    sec = _ejson_unix_sec(val)
+    if sec:
+        return sec
+    if isinstance(val, (int, float)) and val > 0:
+        return int(val / 1000) if val > 1e12 else int(val)
+    return None
+
+
 DIRECTION_LABEL = {
     "above": "高於等於 (≥)",
     "below": "低於等於 (≤)",
@@ -744,6 +793,13 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
         store.list_channel_foundation_alerts(channel_id),
         key=lambda f: f.user_id,
     )
+    market_subs = sorted(
+        store.list_channel_market_event_alerts(channel_id),
+        key=lambda m: (
+            MARKET_EVENT_ORDER.index(m.event_type) if m.event_type in MARKET_EVENT_ORDER else 99,
+            m.user_id,
+        ),
+    )
 
     def who(uid: int) -> str:
         return f" · <@{uid}>" if uid > 0 else ""
@@ -756,7 +812,7 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
     short_dir = {"above": "≥", "below": "≤"}
     short_order = {"both": "買/賣", "buy": "買單", "sell": "賣單"}
 
-    total_count = len(alerts) + len(targets) + len(order_subs) + len(trade_subs) + len(sched) + len(found_subs)
+    total_count = len(alerts) + len(targets) + len(order_subs) + len(trade_subs) + len(sched) + len(market_subs) + len(found_subs)
     embed = discord.Embed(
         title=f"📋 本頻道訂閱清單（共 {total_count} 筆）",
         color=discord.Color.blurple(),
@@ -806,6 +862,14 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
             [
                 f"• **{s.company_name}**｜每 `{_fmt_interval_label(s.interval_minutes)}`{who(s.user_id)}"
                 for s in sched
+            ],
+        ),
+        (
+            f"⚡ 系統市場事件（{len(market_subs)}）",
+            [
+                f"• **{MARKET_EVENT_META.get(m.event_type, {}).get('short', m.event_type)}**｜"
+                f"{MARKET_NOTIFY_MODE_LABEL.get(m.notify_mode, m.notify_mode)}{who(m.user_id)}"
+                for m in market_subs
             ],
         ),
         (
@@ -910,6 +974,22 @@ def build_unsubscribe_options(
                 )
             )
 
+    if category in ("all", "market"):
+        market_subs = sorted(
+            store.list_channel_market_event_alerts(channel_id, user_id=user_id),
+            key=lambda m: MARKET_EVENT_ORDER.index(m.event_type) if m.event_type in MARKET_EVENT_ORDER else 99,
+        )
+        for m in market_subs:
+            ev_short = MARKET_EVENT_META.get(m.event_type, {}).get("short", m.event_type)
+            mode_lbl = MARKET_NOTIFY_MODE_LABEL.get(m.notify_mode, m.notify_mode)
+            options.append(
+                discord.SelectOption(
+                    label=truncate_label(f"[系統事件] {ev_short}"),
+                    description=truncate_label(f"目前模式：{mode_lbl}"),
+                    value=f"mkt:{m.event_type}",
+                )
+            )
+
     if category in ("all", "foundation"):
         if store.list_channel_foundation_alerts(channel_id, user_id=user_id):
             options.append(
@@ -945,6 +1025,7 @@ class UnsubscribeView(discord.ui.View):
             "target": "選取要取消的指定價位通知（可多選）…",
             "order": "選取要取消的新買賣單追蹤通知（可多選）…",
             "trade": "選取要取消的即時成交追蹤通知（可多選）…",
+            "market": "選取要取消的系統市場事件通知（可多選）…",
         }
         select = discord.ui.Select(
             placeholder=placeholder_map.get(category, "選取要取消的訂閱（可多選）…"),
@@ -982,6 +1063,9 @@ class UnsubscribeView(discord.ui.View):
                     removed_count += 1
             elif kind == "trade":
                 if bot.store.remove_trade_alert(self.channel_id, self.owner_id, key):
+                    removed_count += 1
+            elif kind == "mkt":
+                if bot.store.remove_market_event_alert(self.channel_id, self.owner_id, key):
                     removed_count += 1
             elif kind == "foundation":
                 if bot.store.remove_foundation_alert(self.channel_id, self.owner_id):
@@ -1237,11 +1321,14 @@ class ACGNStockBot(discord.Client):
         self._foundation_end_tasks: dict[str, asyncio.Task] = {}
         # 跨來源新單指紋去重 {(cid, t_key, uid, price, remain): (ts, source)}
         self._recent_order_fingerprints: dict[tuple, tuple[float, str]] = {}
+        self._market_window_tasks: dict[str, asyncio.Task] = {}
+        self._last_notified_market_begin: dict[str, int] = {}
         self.realtime = DDPRealtimeWatcher(
             on_company_changed=self._on_realtime_company_changed,
             on_order_added=self._on_realtime_order_added,
             on_foundation_added=self._on_realtime_foundation_added,
             on_trade_added=self._on_realtime_trade_added,
+            on_variable_changed=self._on_realtime_variable_changed,
         )
 
     async def is_bot_owner(self, user_id: int) -> bool:
@@ -1385,6 +1472,10 @@ class ACGNStockBot(discord.Client):
             if not t.done():
                 t.cancel()
         self._foundation_end_tasks.clear()
+        for t in list(self._market_window_tasks.values()):
+            if not t.done():
+                t.cancel()
+        self._market_window_tasks.clear()
         self.scheduled_push_loop.cancel()
         await self.api.close()
         await super().close()
@@ -2389,6 +2480,169 @@ class ACGNStockBot(discord.Client):
             log.warning("處理即時成交事件失敗 (%s): %s", cid, exc)
 
 
+    # ---------- 即時長連線回呼 5：系統市場事件（股價更新／高價釋股／低量釋股） ----------
+    async def _dispatch_market_event_notice(
+        self,
+        event_type: str,
+        trigger_kind: str,  # 'triggered' | 'window_start'
+        begin_sec: int | None,
+        end_sec: int | None,
+        snapshot: dict,
+    ) -> None:
+        subs = [
+            s
+            for s in self.store.list_all_market_event_alerts(event_type=event_type)
+            if s.notify_mode in ("both", trigger_kind)
+        ]
+        if not subs:
+            return
+
+        meta = MARKET_EVENT_META[event_type]
+        ev_label = str(meta["label"])
+        thresh_key = meta["threshold_key"]
+        thresh_label = meta["threshold_label"]
+        thresh_val = snapshot.get(thresh_key) if thresh_key else None
+
+        window_txt = (
+            f"<t:{begin_sec}:f> ～ <t:{end_sec}:f>"
+            if (begin_sec and end_sec)
+            else "待官方更新"
+        )
+
+        if trigger_kind == "triggered":
+            embed = discord.Embed(
+                title=f"✅ [系統事件觸發] {ev_label}已執行",
+                url=BASE_URL,
+                description="官方剛剛完成本次結算／釋股作業，並已更新下一輪隨機區間。",
+                color=discord.Color.green(),
+                timestamp=datetime.now(timezone.utc),
+            )
+            embed.add_field(
+                name="下一輪預計區間",
+                value=f"{window_txt}" + (f"\n距離開始：<t:{begin_sec}:R>" if begin_sec else ""),
+                inline=False,
+            )
+        else:
+            embed = discord.Embed(
+                title=f"🔔 [進入區間提醒] {ev_label}區間已開始",
+                url=BASE_URL,
+                description="目前已進入隨機觸發區間，系統將於本區間內隨時執行，請留意盤面與掛單。",
+                color=discord.Color.gold(),
+                timestamp=datetime.now(timezone.utc),
+            )
+            embed.add_field(
+                name="本次預計區間",
+                value=f"{window_txt}" + (f"\n區間截止：<t:{end_sec}:R>" if end_sec else ""),
+                inline=False,
+            )
+
+        if thresh_label and thresh_val is not None:
+            embed.add_field(name=str(thresh_label), value=f"`${fmt_num(thresh_val)}`", inline=True)
+        embed.set_footer(text="可使用 /market_events 查看全部系統區間與門檻")
+
+        by_channel: dict[int, list] = defaultdict(list)
+        for s in subs:
+            by_channel[s.channel_id].append(s)
+
+        for ch_id, ch_subs in by_channel.items():
+            try:
+                channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
+                mentions = format_mentions([s.user_id for s in ch_subs])
+                if isinstance(channel, discord.abc.Messageable):
+                    await channel.send(
+                        content=mentions,
+                        embed=embed,
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    )
+            except Exception as ch_exc:
+                log.warning("系統市場事件通知發送至頻道 %s 失敗 (%s): %s", ch_id, event_type, ch_exc)
+
+    def _schedule_market_window_reminder(
+        self,
+        event_type: str,
+        begin_sec: int | None,
+        end_sec: int | None,
+    ) -> None:
+        old_task = self._market_window_tasks.get(event_type)
+        if old_task and not old_task.done():
+            old_task.cancel()
+        if not begin_sec or begin_sec <= time.time():
+            return
+
+        async def _runner() -> None:
+            try:
+                while not self.is_closed():
+                    rem = float(begin_sec) - time.time()
+                    if rem <= 0:
+                        break
+                    await asyncio.sleep(min(rem, 1800.0))
+                if self.is_closed():
+                    return
+                snap = self.realtime.get_variables_snapshot()
+                meta = MARKET_EVENT_META[event_type]
+                cur_begin = _var_unix_sec(snap.get(meta["begin_key"])) or begin_sec
+                cur_end = _var_unix_sec(snap.get(meta["end_key"])) or end_sec
+                # 若在休眠期間已被更新為更新的區間，交由新任務處理
+                if cur_begin != begin_sec:
+                    return
+                await self._dispatch_market_event_notice(
+                    event_type=event_type,
+                    trigger_kind="window_start",
+                    begin_sec=cur_begin,
+                    end_sec=cur_end,
+                    snapshot=snap,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("系統市場事件進入區間提醒失敗 (%s): %s", event_type, exc)
+
+        self._market_window_tasks[event_type] = asyncio.create_task(_runner())
+
+    async def _on_realtime_variable_changed(
+        self,
+        var_id: str,
+        old_val: object,
+        new_val: object,
+        snapshot: dict,
+    ) -> None:
+        try:
+            if var_id == "__ready__":
+                for ev_key, meta in MARKET_EVENT_META.items():
+                    b_sec = _var_unix_sec(snapshot.get(meta["begin_key"]))
+                    e_sec = _var_unix_sec(snapshot.get(meta["end_key"]))
+                    self._schedule_market_window_reminder(ev_key, b_sec, e_sec)
+                return
+
+            ev_key = MARKET_BEGIN_KEY_TO_EVENT.get(var_id)
+            if not ev_key:
+                return
+
+            meta = MARKET_EVENT_META[ev_key]
+            new_begin = _var_unix_sec(new_val)
+            if not new_begin:
+                return
+
+            # 稍等 1 秒讓同批更新的 End / Threshold 變數也同步到位
+            await asyncio.sleep(1.0)
+            latest_snap = self.realtime.get_variables_snapshot() or snapshot
+            new_end = _var_unix_sec(latest_snap.get(meta["end_key"]))
+            self._schedule_market_window_reminder(ev_key, new_begin, new_end)
+
+            if self._last_notified_market_begin.get(ev_key) == new_begin:
+                return
+            self._last_notified_market_begin[ev_key] = new_begin
+
+            await self._dispatch_market_event_notice(
+                event_type=ev_key,
+                trigger_kind="triggered",
+                begin_sec=new_begin,
+                end_sec=new_end,
+                snapshot=latest_snap,
+            )
+        except Exception as exc:
+            log.warning("處理系統市場事件變動失敗 (%s): %s", var_id, exc)
+
 bot = ACGNStockBot()
 
 
@@ -3357,6 +3611,142 @@ async def cmd_unsub_trades(interaction: discord.Interaction, company: str | None
         await interaction.followup.send("你在本頻道未訂閱該公司的即時成交追蹤。")
 
 
+@bot.tree.command(
+    name="market_events",
+    description="查看目前股價更新、高價釋股與低量釋股區間倒數及高低價門檻",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+async def cmd_market_events(interaction: discord.Interaction) -> None:
+    await interaction.response.defer()
+    snap = bot.realtime.get_variables_snapshot()
+    if not snap or "recordListPriceBegin" not in snap:
+        try:
+            snap = await bot.api.get_system_variables(use_cache=True)
+        except Exception as exc:
+            await interaction.followup.send(f"查詢系統市場排程失敗：{exc}")
+            return
+
+    now = time.time()
+    embed = discord.Embed(
+        title="⚡ ACGN 股市系統排程與門檻",
+        url=BASE_URL,
+        color=discord.Color.teal(),
+        timestamp=datetime.now(timezone.utc),
+    )
+
+    for ev_key in MARKET_EVENT_ORDER:
+        meta = MARKET_EVENT_META[ev_key]
+        b_sec = _var_unix_sec(snap.get(meta["begin_key"]))
+        e_sec = _var_unix_sec(snap.get(meta["end_key"]))
+        if b_sec and e_sec:
+            if now < b_sec:
+                state = f"⏳ 尚未進入區間（<t:{b_sec}:R>開始）"
+            elif now <= e_sec:
+                state = f"🟢 **已進入隨機觸發區間**（<t:{e_sec}:R>截止）"
+            else:
+                state = "🔄 等待官方結算更新"
+            val = f"<t:{b_sec}:f> ～ <t:{e_sec}:f>\n{state}"
+        else:
+            val = "尚未取得資料"
+        embed.add_field(name=str(meta["label"]), value=val, inline=False)
+
+    high_th = snap.get("highPriceThreshold")
+    low_th = snap.get("lowPriceThreshold")
+    embed.add_field(name="高價公司價格下限", value=f"`${fmt_num(high_th)}`", inline=True)
+    embed.add_field(name="低價公司價格上限", value=f"`${fmt_num(low_th)}`", inline=True)
+    embed.set_footer(text="可使用 /sub_market_events 在伺服器頻道開啟即時通知")
+    await interaction.followup.send(embed=embed)
+
+
+@bot.tree.command(
+    name="sub_market_events",
+    description="訂閱股價更新、高價釋股或低量釋股通知（支援剛觸發通知與進入區間提醒）",
+)
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+@app_commands.describe(
+    event="選擇要訂閱的系統市場事件",
+    notify_mode="選擇通知時機（預設：剛觸發＋進入區間皆通知）",
+)
+@app_commands.choices(
+    event=[
+        app_commands.Choice(name="全部（股價更新＋高價釋股＋低量釋股）", value="all"),
+        app_commands.Choice(name="📈 股價更新（參考價結算）", value="price_update"),
+        app_commands.Choice(name="⬆️ 高價釋股", value="high_release"),
+        app_commands.Choice(name="⬇️ 低量釋股", value="low_release"),
+    ],
+    notify_mode=[
+        app_commands.Choice(name="觸發＋進區間（兩者皆通知）", value="both"),
+        app_commands.Choice(name="僅剛觸發（完成結算／釋股並回報下次區間）", value="triggered"),
+        app_commands.Choice(name="僅進區間提醒（剛進入隨機區間時提醒）", value="window_start"),
+    ],
+)
+async def cmd_sub_market_events(
+    interaction: discord.Interaction,
+    event: app_commands.Choice[str],
+    notify_mode: app_commands.Choice[str] | None = None,
+) -> None:
+    mode_val = notify_mode.value if notify_mode else "both"
+    target_events = list(MARKET_EVENT_ORDER) if event.value == "all" else [event.value]
+    for ev_key in target_events:
+        bot.store.upsert_market_event_alert(
+            channel_id=interaction.channel_id,
+            user_id=interaction.user.id,
+            event_type=ev_key,
+            notify_mode=mode_val,
+        )
+    ev_names = "、".join(str(MARKET_EVENT_META[k]["short"]) for k in target_events)
+    mode_lbl = MARKET_NOTIFY_MODE_LABEL.get(mode_val, mode_val)
+    await interaction.response.send_message(
+        f"已為 {interaction.user.mention} 開啟本頻道的系統市場事件通知：**{ev_names}**（模式：`{mode_lbl}`）。"
+    )
+
+
+@bot.tree.command(
+    name="unsub_market_events",
+    description="取消你的系統市場事件通知（留空將彈出互動多選選單）",
+)
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+@app_commands.describe(event="選填：指定要取消的事件（留空開啟互動選單）")
+@app_commands.choices(
+    event=[
+        app_commands.Choice(name="全部系統市場事件", value="all"),
+        app_commands.Choice(name="📈 股價更新", value="price_update"),
+        app_commands.Choice(name="⬆️ 高價釋股", value="high_release"),
+        app_commands.Choice(name="⬇️ 低量釋股", value="low_release"),
+    ],
+)
+async def cmd_unsub_market_events(
+    interaction: discord.Interaction,
+    event: app_commands.Choice[str] | None = None,
+) -> None:
+    if event is None:
+        options = build_unsubscribe_options(
+            bot.store, interaction.channel_id, interaction.user.id, category="market"
+        )
+        if not options:
+            await interaction.response.send_message("你在這個頻道目前沒有任何系統市場事件訂閱。", ephemeral=True)
+            return
+        view = UnsubscribeView(interaction.channel_id, interaction.user.id, options, category="market")
+        await interaction.response.send_message("請從下方選單勾選要取消的系統市場事件通知：", view=view, ephemeral=True)
+        return
+
+    targets = list(MARKET_EVENT_ORDER) if event.value == "all" else [event.value]
+    removed = sum(
+        1
+        for ev_key in targets
+        if bot.store.remove_market_event_alert(interaction.channel_id, interaction.user.id, ev_key)
+    )
+    if removed:
+        await interaction.response.send_message(
+            f"已為 {interaction.user.mention} 取消 **{removed}** 筆系統市場事件通知。"
+        )
+    else:
+        await interaction.response.send_message("你在這個頻道沒有對應的系統市場事件訂閱。", ephemeral=True)
+
+
 @bot.tree.command(name="unsubscribe", description="開啟互動多選選單，一次勾選取消你在本頻道的各項訂閱")
 @app_commands.allowed_installs(guilds=True, users=False)
 @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
@@ -3534,6 +3924,7 @@ def build_status_embed() -> discord.Embed:
             "order_alerts",
             "foundation_alerts",
             "trade_alerts",
+            "market_event_alerts",
         ):
             db_counts[tbl] = int(conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()["c"])
 
@@ -3601,7 +3992,7 @@ def build_status_embed() -> discord.Embed:
             f"• 預載公司選單：`{len(bot.company_catalog)}` 家｜金管會名單：`{len(bot.fsc_member_ids)}` 位｜待結算新創排程：`{len(bot._foundation_end_tasks)}` 筆｜快取：`{len(bot.api._cache)}` 筆\n"
             f"• 帳號綁定：`{db_counts['user_bindings']}`｜玩家名冊：`{db_counts['saved_users']}`\n"
             f"• 訂閱數：定時 `{db_counts['scheduled_subs']}`｜股價 `{db_counts['price_alerts']}`｜"
-            f"指定價 `{db_counts['target_price_alerts']}`｜買賣單 `{db_counts['order_alerts']}`｜成交 `{db_counts['trade_alerts']}`｜新創 `{db_counts['foundation_alerts']}`\n"
+            f"指定價 `{db_counts['target_price_alerts']}`｜買賣單 `{db_counts['order_alerts']}`｜成交 `{db_counts['trade_alerts']}`｜系統事件 `{db_counts['market_event_alerts']}`｜新創 `{db_counts['foundation_alerts']}`\n"
             f"• 資料庫大小：`{db_size_kb:.1f} KB`\n"
             + (
                 f"• 下次博物館自動更新：<t:{int(float(museum_due))}:f>（<t:{int(float(museum_due))}:R>）"
