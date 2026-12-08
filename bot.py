@@ -870,7 +870,15 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
         (
             f"⏰ 定時推播通知（{len(sched)}）",
             [
-                f"• **{s.company_name}**｜每 `{_fmt_interval_label(s.interval_minutes)}`{who(s.user_id)}"
+                f"• **{s.company_name}**｜每 `{_fmt_interval_label(s.interval_minutes)}`"
+                + (
+                    f"｜下次 <t:{int(s.last_sent_ts + s.interval_minutes * 60)}:d> "
+                    f"<t:{int(s.last_sent_ts + s.interval_minutes * 60)}:T>"
+                    f"（<t:{int(s.last_sent_ts + s.interval_minutes * 60)}:R>）"
+                    if (s.last_sent_ts > 0 and (s.last_sent_ts + s.interval_minutes * 60) > time.time())
+                    else "｜下次 `即將推播`"
+                )
+                + f"{who(s.user_id)}"
                 for s in sched
             ],
         ),
@@ -1914,38 +1922,57 @@ class ACGNStockBot(discord.Client):
             if not price_subs and not target_subs:
                 return
 
-            try:
-                vip_extra = await self.api.get_company_vip_extra_shares(cid, use_cache=True)
-            except Exception:
-                vip_extra = 0.0
-
-            # 1) 股價變動通知
+            # 1) 股價變動通知（精簡卡片：只顯示價格變動與漲跌幅，不重複輸出完整公司資料）
             changed_subs = [
                 s for s in price_subs if (s.last_price != new_last or s.list_price != new_list)
             ]
             if changed_subs:
                 ref = changed_subs[0]
+                cname = company.get("companyName") or ref.company_name or cid
+
+                def _fmt_price_delta(old_v: int | None, new_v: int | None) -> str:
+                    if old_v is None or new_v is None or old_v == new_v:
+                        return ""
+                    diff = new_v - old_v
+                    sign = "+" if diff > 0 else ""
+                    if old_v > 0:
+                        pct = diff / old_v * 100.0
+                        return f"（`{sign}{fmt_num(diff)}` / `{sign}{pct:.1f}%`）"
+                    return f"（`{sign}{fmt_num(diff)}`）"
+
                 diff_last = (
                     (new_last - ref.last_price)
                     if (new_last is not None and ref.last_price is not None)
                     else 0
                 )
-                color = (
-                    discord.Color.green()
-                    if diff_last > 0
-                    else (discord.Color.red() if diff_last < 0 else discord.Color.gold())
+                diff_list = (
+                    (new_list - ref.list_price)
+                    if (new_list is not None and ref.list_price is not None)
+                    else 0
                 )
-                embed = build_company_embed(
-                    company,
-                    title_prefix="[股價即時更新] ",
-                    vip_level=0,
-                    vip_extra_shares=vip_extra,
+                trend = diff_last if diff_last != 0 else diff_list
+                if trend > 0:
+                    icon, color = "📈", discord.Color.green()
+                elif trend < 0:
+                    icon, color = "📉", discord.Color.red()
+                else:
+                    icon, color = "📊", discord.Color.gold()
+
+                embed = discord.Embed(
+                    title=f"{icon} [股價即時更新] {cname}",
+                    url=f"{BASE_URL}/company/detail/{cid}",
+                    description=(
+                        f"• 最後價格：`${fmt_num(ref.last_price)}` → **`${fmt_num(new_last)}`**"
+                        f"{_fmt_price_delta(ref.last_price, new_last)}\n"
+                        f"• 參考價格：`${fmt_num(ref.list_price)}` → **`${fmt_num(new_list)}`**"
+                        f"{_fmt_price_delta(ref.list_price, new_list)}"
+                    ),
+                    color=color,
                 )
-                embed.color = color
-                embed.description = (
-                    f"最後價格：`{fmt_num(ref.last_price)}` → **`{fmt_num(new_last)}`**\n"
-                    f"參考價格：`{fmt_num(ref.list_price)}` → **`{fmt_num(new_list)}`**"
-                )
+                pic = company.get("pictureSmall") or company.get("pictureBig")
+                if pic:
+                    embed.set_thumbnail(url=pic)
+                _set_timed_footer(embed, f"Company ID: {cid}")
 
                 by_channel: dict[int, list] = defaultdict(list)
                 for sub in changed_subs:
@@ -1968,6 +1995,7 @@ class ACGNStockBot(discord.Client):
 
             # 2) 指定價位達標通知
             need_resync = False
+            vip_extra: float | None = None
             for alert in target_subs:
                 current_val = new_last if alert.price_field == "lastPrice" else new_list
                 if current_val is None:
@@ -1980,6 +2008,11 @@ class ACGNStockBot(discord.Client):
                 )
 
                 if hit and not alert.triggered:
+                    if vip_extra is None:
+                        try:
+                            vip_extra = await self.api.get_company_vip_extra_shares(cid, use_cache=True)
+                        except Exception:
+                            vip_extra = 0.0
                     field_name = PRICE_FIELD_LABEL.get(alert.price_field, alert.price_field)
                     dir_name = DIRECTION_LABEL.get(alert.direction, alert.direction)
                     embed = build_company_embed(
