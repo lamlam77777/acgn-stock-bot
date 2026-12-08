@@ -43,7 +43,7 @@ import logging
 import os
 import time
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import discord
@@ -110,6 +110,20 @@ MARKET_NOTIFY_MODE_LABEL = {
     "triggered": "僅剛觸發",
     "window_start": "僅進區間提醒",
 }
+
+
+TZ_HKT = timezone(timedelta(hours=8))
+
+
+def _now_sec_str() -> str:
+    """回傳 UTC+8（台灣／香港時間）精確到秒的字串，供 Embed 底部 Footer 顯示。"""
+    return datetime.now(TZ_HKT).strftime("%Y/%m/%d %H:%M:%S")
+
+
+def _set_timed_footer(embed: discord.Embed, text: str = "") -> None:
+    """在 Embed 底部 Footer 統一附上精確到秒的時間（取代 Discord 僅顯示到分鐘的原生 timestamp）。"""
+    ts = _now_sec_str()
+    embed.set_footer(text=f"{text}｜{ts}" if text else ts)
 
 
 def _var_unix_sec(val: object) -> int | None:
@@ -290,7 +304,6 @@ def build_company_embed(
         title=f"{title_prefix}{name}（評等 {grade}）",
         url=url,
         color=discord.Color.blue(),
-        timestamp=datetime.now(timezone.utc),
     )
 
     if company.get("pictureBig"):
@@ -347,7 +360,7 @@ def build_company_embed(
             inline=False,
         )
 
-    embed.set_footer(text=f"Company ID: {cid}")
+    _set_timed_footer(embed, f"Company ID: {cid}")
     return embed
 
 
@@ -392,7 +405,6 @@ async def build_orders_embed(
         title=f"{comp.get('companyName')} — 即時買賣單",
         url=f"{BASE_URL}/company/detail/{cid}",
         color=discord.Color.teal(),
-        timestamp=datetime.now(timezone.utc),
     )
     if comp.get("pictureBig"):
         embed.set_thumbnail(url=comp["pictureBig"])
@@ -402,7 +414,7 @@ async def build_orders_embed(
     )
     embed.add_field(name="買單 (高→低)", value=format_orders(buy_orders), inline=True)
     embed.add_field(name="賣單 (低→高)", value=format_orders(sell_orders), inline=True)
-    embed.set_footer(text=f"Company ID: {cid}")
+    _set_timed_footer(embed, f"Company ID: {cid}")
     return embed
 
 
@@ -474,12 +486,11 @@ async def build_directors_embed_and_options(
         url=f"{BASE_URL}/company/detail/{cid}",
         description="\n".join(lines) if lines else empty_msg,
         color=discord.Color.purple(),
-        timestamp=datetime.now(timezone.utc),
     )
     if comp.get("pictureBig"):
         embed.set_thumbnail(url=comp["pictureBig"])
     range_txt = f"第 {start_rank}～{end_rank} 名" if page_items else "無資料"
-    embed.set_footer(text=f"Company ID: {cid}｜{range_txt}｜可點下方翻頁或下拉選取股東")
+    _set_timed_footer(embed, f"Company ID: {cid}｜{range_txt}｜可點下方翻頁或下拉選取股東")
     return embed, select_options, has_next
 
 
@@ -716,7 +727,6 @@ async def build_portfolio_dividends_embed(
         title=f"{player_name} — 本季持股預估總分紅",
         url=f"{BASE_URL}/accountInfo/{user_id}",
         color=discord.Color.gold(),
-        timestamp=datetime.now(timezone.utc),
     )
     embed.add_field(name="本季預估總分紅", value=f"**`${fmt_num(total_div)}`**", inline=True)
     embed.add_field(name="持股參考總市值", value=f"`${fmt_num(total_val)}`", inline=True)
@@ -753,7 +763,7 @@ async def build_portfolio_dividends_embed(
     if summary["failedCount"] > 0:
         notes.append(f"{summary['failedCount']} 家因連線或限速略過")
 
-    embed.set_footer(text="｜".join(notes))
+    _set_timed_footer(embed, "｜".join(notes))
     return embed, ""
 
 
@@ -816,11 +826,11 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
     embed = discord.Embed(
         title=f"📋 本頻道訂閱清單（共 {total_count} 筆）",
         color=discord.Color.blurple(),
-        timestamp=datetime.now(timezone.utc),
     )
 
     if total_count == 0:
         embed.description = "目前本頻道尚未設定任何訂閱。"
+        _set_timed_footer(embed)
         return embed
 
     sections: list[tuple[str, list[str]]] = [
@@ -886,7 +896,7 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
         if sec_lines:
             embed.add_field(name=sec_name, value=clamp(sec_lines), inline=False)
 
-    embed.set_footer(text="點選下方選單可一次勾選取消自己的訂閱")
+    _set_timed_footer(embed, "點選下方選單可一次勾選取消自己的訂閱")
     return embed
 
 
@@ -1243,7 +1253,6 @@ async def build_holdings_embed(
         url=f"{BASE_URL}/accountInfo/{user_id}",
         description=role_desc,
         color=discord.Color.red() if not_pay_tax else discord.Color.orange(),
-        timestamp=datetime.now(timezone.utc),
     )
     embed.add_field(name="上季度財富統計", value=f"`${fmt_num(last_wealth)}`", inline=True)
     embed.add_field(name="帳號當前餘額", value=f"`${fmt_num(money)}`", inline=True)
@@ -1297,7 +1306,7 @@ async def build_holdings_embed(
         holdings_text = "目前無持股"
 
     embed.add_field(name=f"持股清單（前 {len(stocks)} 筆）", value=holdings_text, inline=False)
-    embed.set_footer(text=f"User ID: {user_id}")
+    _set_timed_footer(embed, f"User ID: {user_id}")
     return embed, ""
 
 
@@ -1743,7 +1752,6 @@ class ACGNStockBot(discord.Client):
                 f"博物館自動更新排程：<t:{due_ts}:d> <t:{due_ts}:T>（<t:{due_ts}:R>）"
             ),
             color=discord.Color.green(),
-            timestamp=datetime.now(timezone.utc),
         )
         embed.add_field(
             name="已自動清理項目",
@@ -1765,7 +1773,7 @@ class ACGNStockBot(discord.Client):
             ),
             inline=False,
         )
-        embed.set_footer(text="請於新賽季公司上市後重新訂閱所需通知。")
+        _set_timed_footer(embed, "請於新賽季公司上市後重新訂閱所需通知。")
 
         if not ROUND_NOTIFY_CHANNEL_ID:
             log.info("未設定 ROUND_NOTIFY_CHANNEL_ID，略過發送換賽季公告")
@@ -2075,14 +2083,13 @@ class ACGNStockBot(discord.Client):
                 title=f"[即時新單通知] {cname}",
                 url=f"{BASE_URL}/company/detail/{cid}",
                 color=discord.Color.green() if t_key == "buy" else discord.Color.red(),
-                timestamp=datetime.now(timezone.utc),
             )
             embed.add_field(
                 name=label,
                 value=f"`${fmt_num(price)}` × `{fmt_num(remain)}` 股（{uname}）",
                 inline=False,
             )
-            embed.set_footer(text=f"Company ID: {cid}")
+            _set_timed_footer(embed, f"Company ID: {cid}")
 
             for ch_id, ch_subs in by_channel.items():
                 try:
@@ -2267,7 +2274,6 @@ class ACGNStockBot(discord.Client):
                         url=f"{BASE_URL}/company/detail/{fid}",
                         description="新創計畫已成功通過募資並正式上市！系統已同步更新 `/stock` 下拉選單快取。",
                         color=discord.Color.green(),
-                        timestamp=datetime.now(timezone.utc),
                     )
                     if company.get("pictureBig") or company.get("pictureSmall") or picture:
                         embed.set_thumbnail(url=company.get("pictureBig") or company.get("pictureSmall") or picture)
@@ -2275,19 +2281,18 @@ class ACGNStockBot(discord.Client):
                     embed.add_field(name="初始股價", value=f"`${fmt_num(init_price)}`", inline=True)
                     embed.add_field(name="初始釋股", value=f"`{fmt_num(total_release)}` 股", inline=True)
                     embed.add_field(name="公司資本額", value=f"`${fmt_num(capital)}`", inline=True)
-                    embed.set_footer(text=f"Company ID: {fid}｜現在可直接用 /stock 查詢")
+                    _set_timed_footer(embed, f"Company ID: {fid}｜現在可直接用 /stock 查詢")
                 else:
                     embed = discord.Embed(
                         title=f"❌ [新創失敗] {cname}",
                         description="此新創計畫已達 12 小時截止時間，因投資人數未達門檻或已撤回而未能成立。",
                         color=discord.Color.red(),
-                        timestamp=datetime.now(timezone.utc),
                     )
                     if picture:
                         embed.set_thumbnail(url=picture)
                     embed.add_field(name="創立人", value=founder_name, inline=True)
                     embed.add_field(name="原定截止時間", value=f"<t:{end_ts}:d> <t:{end_ts}:T>", inline=True)
-                    embed.set_footer(text=f"Foundation ID: {fid}")
+                    _set_timed_footer(embed, f"Foundation ID: {fid}")
 
                 by_channel: dict[int, list] = defaultdict(list)
                 for s in subs:
@@ -2354,7 +2359,6 @@ class ACGNStockBot(discord.Client):
                 url=f"{BASE_URL}/foundation/view/{fid}",
                 description=desc or "無簡介",
                 color=discord.Color.brand_green(),
-                timestamp=datetime.now(timezone.utc),
             )
             if foundation.get("pictureBig") or foundation.get("pictureSmall"):
                 embed.set_thumbnail(url=foundation.get("pictureBig") or foundation.get("pictureSmall"))
@@ -2365,7 +2369,7 @@ class ACGNStockBot(discord.Client):
             embed.add_field(name="發起時間", value=created_txt, inline=True)
             if end_ts:
                 embed.add_field(name="預計截止（12 小時）", value=f"<t:{end_ts}:d> <t:{end_ts}:T>（<t:{end_ts}:R>）", inline=True)
-            embed.set_footer(text=f"Foundation ID: {fid}")
+            _set_timed_footer(embed, f"Foundation ID: {fid}")
 
             by_channel: dict[int, list] = defaultdict(list)
             for s in subs:
@@ -2450,7 +2454,6 @@ class ACGNStockBot(discord.Client):
                 title=f"🤝 [即時成交] {cname}",
                 url=f"{BASE_URL}/company/detail/{cid}",
                 color=discord.Color.gold(),
-                timestamp=datetime.now(timezone.utc),
             )
             embed.add_field(name="成交單價", value=f"`${fmt_num(price)}`", inline=True)
             embed.add_field(name="成交股數", value=f"`{fmt_num(amount)}` 股", inline=True)
@@ -2458,7 +2461,7 @@ class ACGNStockBot(discord.Client):
             embed.add_field(name="買方", value=buyer_name, inline=True)
             embed.add_field(name="賣方", value=seller_name, inline=True)
             embed.add_field(name="成交時間", value=time_txt, inline=True)
-            embed.set_footer(text=f"Company ID: {cid}")
+            _set_timed_footer(embed, f"Company ID: {cid}")
 
             by_channel: dict[int, list] = defaultdict(list)
             for s in subs:
@@ -2515,7 +2518,6 @@ class ACGNStockBot(discord.Client):
                 url=BASE_URL,
                 description="官方剛剛完成本次結算／釋股作業，並已更新下一輪隨機區間。",
                 color=discord.Color.green(),
-                timestamp=datetime.now(timezone.utc),
             )
             embed.add_field(
                 name="下一輪預計區間",
@@ -2528,7 +2530,6 @@ class ACGNStockBot(discord.Client):
                 url=BASE_URL,
                 description="目前已進入隨機觸發區間，系統將於本區間內隨時執行，請留意盤面與掛單。",
                 color=discord.Color.gold(),
-                timestamp=datetime.now(timezone.utc),
             )
             embed.add_field(
                 name="本次預計區間",
@@ -2538,7 +2539,7 @@ class ACGNStockBot(discord.Client):
 
         if thresh_label and thresh_val is not None:
             embed.add_field(name=str(thresh_label), value=f"`${fmt_num(thresh_val)}`", inline=True)
-        embed.set_footer(text="可使用 /market_events 查看全部系統區間與門檻")
+        _set_timed_footer(embed, "可使用 /market_events 查看全部系統區間與門檻")
 
         by_channel: dict[int, list] = defaultdict(list)
         for s in subs:
@@ -3505,8 +3506,8 @@ async def cmd_foundations(interaction: discord.Interaction) -> None:
         url=f"{BASE_URL}/foundation/list",
         description="\n".join(lines),
         color=discord.Color.brand_green(),
-        timestamp=datetime.now(timezone.utc),
     )
+    _set_timed_footer(embed)
     await interaction.followup.send(embed=embed)
 
 
@@ -3632,7 +3633,6 @@ async def cmd_market_events(interaction: discord.Interaction) -> None:
         title="⚡ ACGN 股市系統排程與門檻",
         url=BASE_URL,
         color=discord.Color.teal(),
-        timestamp=datetime.now(timezone.utc),
     )
 
     for ev_key in MARKET_EVENT_ORDER:
@@ -3655,7 +3655,7 @@ async def cmd_market_events(interaction: discord.Interaction) -> None:
     low_th = snap.get("lowPriceThreshold")
     embed.add_field(name="高價公司價格下限", value=f"`${fmt_num(high_th)}`", inline=True)
     embed.add_field(name="低價公司價格上限", value=f"`${fmt_num(low_th)}`", inline=True)
-    embed.set_footer(text="可使用 /sub_market_events 在伺服器頻道開啟即時通知")
+    _set_timed_footer(embed, "可使用 /sub_market_events 在伺服器頻道開啟即時通知")
     await interaction.followup.send(embed=embed)
 
 
@@ -3831,13 +3831,13 @@ async def cmd_set_intervals(
         if bot._round_next_wake_ts
         else "📅 依官方賽季時間自動排程"
     )
-    embed = discord.Embed(title=title, color=color, timestamp=datetime.now(timezone.utc))
+    embed = discord.Embed(title=title, color=color)
     embed.add_field(name="股價／指定價／買賣單／成交／新創", value="⚡ **DDP 長連線即時推播（0 次/分）**", inline=False)
     embed.add_field(name="新賽季與博物館偵測", value=next_wake_txt, inline=False)
     embed.add_field(name="定時推播檢查", value=f"每 `{cfg['schedule_check_sec']}` 秒", inline=True)
     embed.add_field(name="公司選單快取更新", value=f"每 `{cfg['catalog_refresh_min']}` 分鐘", inline=True)
     embed.add_field(name="排行榜玩家同步", value=f"每 `{cfg['rank_sync_hours']}` 小時", inline=True)
-    embed.set_footer(text="設定已保存至資料庫，重啟 Bot 仍會自動套用。")
+    _set_timed_footer(embed, "設定已保存至資料庫，重啟 Bot 仍會自動套用。")
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
@@ -3969,7 +3969,6 @@ def build_status_embed() -> discord.Embed:
     embed = discord.Embed(
         title="🤖 ACGN Stock Bot 運行狀態",
         color=discord.Color.green() if all_running else discord.Color.orange(),
-        timestamp=datetime.now(timezone.utc),
     )
     embed.add_field(name="Discord 延遲", value=f"`{latency_ms} ms`", inline=True)
     embed.add_field(name="記憶體佔用", value=mem_txt, inline=True)
@@ -4002,6 +4001,7 @@ def build_status_embed() -> discord.Embed:
         ),
         inline=False,
     )
+    _set_timed_footer(embed)
     return embed
 
 
@@ -4088,7 +4088,6 @@ async def cmd_db_optimize(
     embed = discord.Embed(
         title=f"🧹 {mode_tag}",
         color=discord.Color.blurple() if dry_run else discord.Color.green(),
-        timestamp=datetime.now(timezone.utc),
     )
     embed.add_field(
         name="健康度與耗時",
@@ -4124,6 +4123,7 @@ async def cmd_db_optimize(
         ),
         inline=False,
     )
+    _set_timed_footer(embed)
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
@@ -4241,9 +4241,8 @@ def build_season_report_embed(
         url=f"{BASE_URL}/seasonalReport/{sid}" if sid else BASE_URL,
         description=f"季度區間：{period_txt}（{rank_range}）\n\n{body}",
         color=tab_color,
-        timestamp=datetime.now(timezone.utc),
     )
-    embed.set_footer(text=f"Season ID: {sid}｜第 {page + 1} / {total_pages} 頁")
+    _set_timed_footer(embed, f"Season ID: {sid}｜第 {page + 1} / {total_pages} 頁")
     return embed
 
 
@@ -4539,7 +4538,7 @@ def build_museum_top3_embeds(
 
     if not ranked:
         header.description = "本賽季查無可顯示的公司資料。"
-        header.timestamp = datetime.now(timezone.utc)
+        _set_timed_footer(header)
         return [header]
 
     medals = ["🥇 第 1 名", "🥈 第 2 名", "🥉 第 3 名"]
@@ -4579,9 +4578,8 @@ def build_museum_top3_embeds(
 
     footer_card = discord.Embed(
         color=tab_color,
-        timestamp=datetime.now(timezone.utc),
     )
-    footer_card.set_footer(text="點擊公司名稱可開啟博物館詳情頁｜點擊下方按鈕即時切換四榜")
+    _set_timed_footer(footer_card, "點擊公司名稱可開啟博物館詳情頁｜點擊下方按鈕即時切換四榜")
     embeds.append(footer_card)
 
     return embeds
