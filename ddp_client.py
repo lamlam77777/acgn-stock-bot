@@ -5,7 +5,7 @@ ACGN Stock Meteor DDP 與 HTTP 非同步客戶端模組。
 - ACGNStockClient   : 透過 Meteor DDP / HTTP 查詢公司詳情（含經理人競選票數）、即時買賣單、股東持股、
                       個人資產／稅務／VIP 頭銜、本季已購產品（userOwnedProducts）與購買消費明細（accountInfoLog）、
                       董事長／經理職位、商業季報排行、系統市場事件變數、金管會／系統權限身分，
-                      以及歷史博物館（museum.acgn-stock.com）賽季清單、公司清單、玩家對照表、最終季報大富翁排行、角色簡介（Discord Markdown 還原）與快取統計／清除。
+                      以及歷史博物館（museum.acgn-stock.com）賽季清單、公司清單、玩家對照表、最終季報大富翁排行、歷史持股明細、角色簡介（Discord Markdown 還原）與記憶體／本地漸進式磁碟快取。
 - DDPRealtimeWatcher: 維持單一持久 WebSocket 長連線，即時監聽股價、雙軌掛單（companyOrders＋companyLog）、
                       成交紀錄、新創計畫與系統市場事件（variables）變動，避免重複訂閱觸發伺服器限流。
 - 連結擷取與估算工具: extract_acgn_links / extract_museum_company_link 網址解析、calculate_pe_ratios VIP 加權分紅估算，
@@ -19,14 +19,17 @@ ACGN Stock Meteor DDP 與 HTTP 非同步客戶端模組。
 from __future__ import annotations
 
 import asyncio
+import gzip
 import html
 import json
 import logging
 import math
+import os
 import re
 import time
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import aiohttp
@@ -425,12 +428,21 @@ class ACGNStockClient:
     避免觸發伺服器的 limitSubscription（多數訂閱為每分鐘最多 20 次）。
     """
 
-    def __init__(self, cache_ttl: float = 45.0, timeout: float = 12.0) -> None:
+    def __init__(
+        self,
+        cache_ttl: float = 45.0,
+        timeout: float = 12.0,
+        museum_cache_dir: str | os.PathLike[str] | None = None,
+    ) -> None:
         self.cache_ttl = cache_ttl
         self.timeout = timeout
         self._cache: dict[str, tuple[float, Any]] = {}
         self._ddp_sem = asyncio.Semaphore(2)
         self._http_session: aiohttp.ClientSession | None = None
+        self.museum_cache_dir: Path | None = (
+            Path(museum_cache_dir).expanduser() if museum_cache_dir else None
+        )
+        self._log = logging.getLogger("acgn-ddp-client")
 
     async def _get_http(self) -> aiohttp.ClientSession:
         if self._http_session is None or self._http_session.closed:
@@ -473,6 +485,7 @@ class ACGNStockClient:
             ("museum:users:", 8),
             ("museum:companies:", 10),
             ("museum:wealth:", 10),
+            ("museum:player_stocks:", 30),
         )
         for prefix, cap in museum_limits:
             if key.startswith(prefix):
@@ -485,8 +498,88 @@ class ACGNStockClient:
                 break
         self._cache[key] = (time.monotonic() + (ttl if ttl is not None else self.cache_ttl), value)
 
+    @staticmethod
+    def _safe_cache_part(part: str) -> str:
+        """將快取鍵片段正規化為安全的檔案／資料夾名稱。"""
+        cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", str(part or ""))[:120]
+        return cleaned or "_"
+
+    def _museum_disk_path(self, key: str) -> Path | None:
+        """將 museum:* 快取鍵對應至本地 gzip JSON 檔案路徑。"""
+        if not self.museum_cache_dir or not key.startswith("museum:"):
+            return None
+        parts = key.split(":")
+        base = self.museum_cache_dir
+        if key == "museum:rounds":
+            return base / "rounds.json.gz"
+        if len(parts) == 3 and parts[1] in ("companies", "users", "wealth"):
+            return base / parts[1] / f"{self._safe_cache_part(parts[2])}.json.gz"
+        if len(parts) >= 4 and parts[1] in ("player_stocks", "profile"):
+            rk = self._safe_cache_part(parts[2])
+            item_id = self._safe_cache_part(":".join(parts[3:]))
+            return base / parts[1] / rk / f"{item_id}.json.gz"
+        return None
+
+    def _read_museum_disk_sync(self, key: str, max_age_sec: float | None = None) -> Any | None:
+        """同步讀取本地壓縮博物館快取；檔案損毀或逾期時靜默回傳 None。"""
+        path = self._museum_disk_path(key)
+        if not path or not path.is_file():
+            return None
+        try:
+            if max_age_sec is not None:
+                if (time.time() - path.stat().st_mtime) > max_age_sec:
+                    return None
+            with gzip.open(path, "rt", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as exc:
+            self._log.debug("讀取本地博物館快取失敗 (%s): %s", key, exc)
+            return None
+
+    def _write_museum_disk_sync(self, key: str, value: Any) -> None:
+        """以原子寫入（暫存檔 + os.replace）將博物館資料壓縮存至本地磁碟。"""
+        path = self._museum_disk_path(key)
+        if not path:
+            return
+        tmp_path: Path | None = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+            with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=5) as f:
+                json.dump(value, f, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp_path, path)
+        except Exception as exc:
+            self._log.warning("寫入本地博物館快取失敗 (%s): %s", key, exc)
+            if tmp_path and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    async def _get_museum_cached(
+        self,
+        key: str,
+        ttl: float,
+        disk_max_age: float | None = None,
+    ) -> Any | None:
+        """雙層博物館快取讀取：先查記憶體 LRU，未命中再於背景執行緒讀取本地磁碟並回填記憶體。"""
+        cached = self._get_cached(key)
+        if cached is not None:
+            return cached
+        if self.museum_cache_dir:
+            disk_val = await asyncio.to_thread(self._read_museum_disk_sync, key, disk_max_age)
+            if disk_val is not None:
+                self._set_cached(key, disk_val, ttl=ttl)
+                return disk_val
+        return None
+
+    async def _set_museum_cached(self, key: str, value: Any, ttl: float) -> None:
+        """同時寫入記憶體 LRU 與本地壓縮磁碟快取（漸進式持久化，背景執行緒不阻塞事件迴圈）。"""
+        self._set_cached(key, value, ttl=ttl)
+        if self.museum_cache_dir:
+            await asyncio.to_thread(self._write_museum_disk_sync, key, value)
+
     def get_museum_cache_stats(self) -> dict[str, Any]:
-        """統計目前記憶體中尚未過期的博物館快取分佈（先順手清理已過期鍵）。"""
+        """統計目前記憶體與本地磁碟中的博物館快取分佈（先順手清理已過期記憶體鍵）。"""
         now = time.monotonic()
         expired = [k for k, (exp, _) in self._cache.items() if exp <= now]
         for k in expired:
@@ -495,6 +588,7 @@ class ACGNStockClient:
         company_rounds: list[str] = []
         user_rounds: list[str] = []
         wealth_rounds: list[str] = []
+        player_stocks_count = 0
         profile_count = 0
         has_rounds = False
         total_museum = 0
@@ -511,6 +605,8 @@ class ACGNStockClient:
                 user_rounds.append(k.split(":", 2)[2])
             elif k.startswith("museum:wealth:"):
                 wealth_rounds.append(k.split(":", 2)[2])
+            elif k.startswith("museum:player_stocks:"):
+                player_stocks_count += 1
             elif k.startswith("museum:profile:"):
                 profile_count += 1
 
@@ -521,22 +617,89 @@ class ACGNStockClient:
         user_rounds.sort(key=_rnum, reverse=True)
         wealth_rounds.sort(key=_rnum, reverse=True)
 
+        # 統計本地漸進式磁碟快取
+        disk_files = 0
+        disk_size_bytes = 0
+        disk_company_rounds = 0
+        disk_user_rounds = 0
+        disk_wealth_rounds = 0
+        disk_player_stocks_count = 0
+        disk_profile_count = 0
+        if self.museum_cache_dir and self.museum_cache_dir.is_dir():
+            for p in self.museum_cache_dir.rglob("*.json.gz"):
+                if not p.is_file():
+                    continue
+                disk_files += 1
+                try:
+                    disk_size_bytes += p.stat().st_size
+                except OSError:
+                    pass
+                try:
+                    rel = p.relative_to(self.museum_cache_dir).parts
+                except ValueError:
+                    continue
+                if len(rel) >= 2:
+                    cat = rel[0]
+                    if cat == "companies":
+                        disk_company_rounds += 1
+                    elif cat == "users":
+                        disk_user_rounds += 1
+                    elif cat == "wealth":
+                        disk_wealth_rounds += 1
+                    elif cat == "player_stocks":
+                        disk_player_stocks_count += 1
+                    elif cat == "profile":
+                        disk_profile_count += 1
+
         return {
             "has_rounds": has_rounds,
             "company_rounds": company_rounds,
             "user_rounds": user_rounds,
             "wealth_rounds": wealth_rounds,
+            "player_stocks_count": player_stocks_count,
             "profile_count": profile_count,
             "total_museum_entries": total_museum,
             "total_cache_entries": len(self._cache),
+            "disk_dir": str(self.museum_cache_dir) if self.museum_cache_dir else "",
+            "disk_files": disk_files,
+            "disk_size_bytes": disk_size_bytes,
+            "disk_company_rounds": disk_company_rounds,
+            "disk_user_rounds": disk_user_rounds,
+            "disk_wealth_rounds": disk_wealth_rounds,
+            "disk_player_stocks_count": disk_player_stocks_count,
+            "disk_profile_count": disk_profile_count,
         }
 
-    def clear_museum_cache(self) -> int:
-        """清除所有記憶體中的博物館快取（museum:*），回傳清除筆數。"""
+    def clear_museum_disk_cache(self) -> int:
+        """清除本地磁碟中的所有博物館快取檔案（*.json.gz），回傳清除檔案數。"""
+        if not self.museum_cache_dir or not self.museum_cache_dir.is_dir():
+            return 0
+        removed = 0
+        for p in list(self.museum_cache_dir.rglob("*.json.gz")):
+            try:
+                if p.is_file():
+                    p.unlink()
+                    removed += 1
+            except OSError:
+                pass
+        # 清理殘留的空子目錄（保留根目錄本身）
+        for d in sorted(self.museum_cache_dir.rglob("*"), key=lambda x: len(x.parts), reverse=True):
+            if d.is_dir():
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass
+        return removed
+
+    def clear_museum_cache(self, include_disk: bool = False) -> int:
+        """清除記憶體中的博物館快取（museum:*），可選同步清空本地磁碟快取，回傳清除筆數。"""
         keys = [k for k in self._cache if k.startswith("museum:")]
         for k in keys:
             self._cache.pop(k, None)
-        return len(keys)
+        removed = len(keys)
+        if include_disk:
+            removed += self.clear_museum_disk_cache()
+        return removed
 
     async def _ddp_subscribe(
         self,
@@ -1565,7 +1728,7 @@ class ACGNStockClient:
         """
         cache_key = "museum:rounds"
         if use_cache:
-            cached = self._get_cached(cache_key)
+            cached = await self._get_museum_cached(cache_key, ttl=21600.0, disk_max_age=86400.0)
             if cached is not None:
                 return cached
 
@@ -1600,7 +1763,7 @@ class ACGNStockClient:
             )
 
         rounds.sort(key=lambda r: r["num"], reverse=True)
-        self._set_cached(cache_key, rounds, ttl=21600.0)
+        await self._set_museum_cached(cache_key, rounds, ttl=21600.0)
         return rounds
 
     async def get_museum_round_companies(
@@ -1613,7 +1776,7 @@ class ACGNStockClient:
         """
         cache_key = f"museum:companies:{round_key}"
         if use_cache:
-            cached = self._get_cached(cache_key)
+            cached = await self._get_museum_cached(cache_key, ttl=21600.0)
             if cached is not None:
                 return cached
 
@@ -1633,7 +1796,7 @@ class ACGNStockClient:
         if not isinstance(companies, list):
             raise RuntimeError(f"博物館資料非清單格式 ({round_key})")
 
-        self._set_cached(cache_key, companies, ttl=21600.0)
+        await self._set_museum_cached(cache_key, companies, ttl=21600.0)
         return companies
 
     async def get_museum_round_users(
@@ -1647,7 +1810,7 @@ class ACGNStockClient:
         """
         cache_key = f"museum:users:{round_key}"
         if use_cache:
-            cached = self._get_cached(cache_key)
+            cached = await self._get_museum_cached(cache_key, ttl=21600.0)
             if cached is not None:
                 return cached
 
@@ -1670,7 +1833,7 @@ class ACGNStockClient:
                 for u in items
                 if isinstance(u, dict) and u.get("i") and u.get("n")
             }
-            self._set_cached(cache_key, mapping, ttl=21600.0)
+            await self._set_museum_cached(cache_key, mapping, ttl=21600.0)
             return mapping
         except Exception:
             return {}
@@ -1686,7 +1849,7 @@ class ACGNStockClient:
         """
         cache_key = f"museum:wealth:{round_key}"
         if use_cache:
-            cached = self._get_cached(cache_key)
+            cached = await self._get_museum_cached(cache_key, ttl=21600.0)
             if cached is not None:
                 return cached
 
@@ -1736,10 +1899,78 @@ class ACGNStockClient:
                     break
 
             result = {"seasonId": season_id, "url": target_url, "rows": rows}
-            self._set_cached(cache_key, result, ttl=21600.0)
+            await self._set_museum_cached(cache_key, result, ttl=21600.0)
             return result
         except Exception:
             return empty
+
+    async def get_museum_player_stocks(
+        self,
+        round_key: str,
+        user_id: str,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        """
+        從 museum.acgn-stock.com/<round>/accountInfo/<userId>/ 解析 StockList Astro island，
+        取得該歷史賽季玩家的完整持股清單（companyId, companyName, stocks, isSeal）。
+        """
+        cache_key = f"museum:player_stocks:{round_key}:{user_id}"
+        if use_cache:
+            cached = await self._get_museum_cached(cache_key, ttl=10800.0)
+            if cached is not None:
+                return cached
+
+        url = f"{MUSEUM_BASE_URL}/{round_key}/accountInfo/{user_id}/"
+        session = await self._get_http()
+        stocks: list[dict[str, Any]] = []
+        try:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    return []
+                page_html = await resp.text()
+
+            # 優先匹配 component-url 含 StockList 的 astro-island，再退回掃描所有含 stocks 鍵的 props
+            island_matches = re.findall(
+                r'<astro-island[^>]*component-url="([^"]*)"[^>]*props="([^"]+)"',
+                page_html,
+            )
+            candidates: list[str] = [
+                props_raw for comp_url, props_raw in island_matches if "stocklist" in comp_url.lower()
+            ]
+            if not candidates:
+                candidates = re.findall(r'props="([^"]+)"', page_html)
+
+            for raw_props in candidates:
+                decoded_str = html.unescape(raw_props)
+                if '"stocks"' not in decoded_str or '"companyId"' not in decoded_str:
+                    continue
+                obj = _decode_astro_props(json.loads(decoded_str))
+                data_list = obj.get("data")
+                if not isinstance(data_list, list):
+                    continue
+                parsed: list[dict[str, Any]] = []
+                for item in data_list:
+                    if not isinstance(item, dict) or not item.get("companyId"):
+                        continue
+                    qty = int(item.get("stocks") or 0)
+                    if qty <= 0:
+                        continue
+                    parsed.append(
+                        {
+                            "companyId": str(item.get("companyId") or ""),
+                            "companyName": str(item.get("companyName") or item.get("companyId") or ""),
+                            "stocks": qty,
+                            "isSeal": bool(item.get("isSeal", False)),
+                        }
+                    )
+                if parsed or "stocklist" in (candidates[0] if candidates else "").lower():
+                    stocks = parsed
+                    break
+
+            await self._set_museum_cached(cache_key, stocks, ttl=10800.0)
+            return stocks
+        except Exception:
+            return []
 
     async def get_museum_company_profile(
         self,
@@ -1753,7 +1984,7 @@ class ACGNStockClient:
         """
         cache_key = f"museum:profile:{round_key}:{company_id}"
         if use_cache:
-            cached = self._get_cached(cache_key)
+            cached = await self._get_museum_cached(cache_key, ttl=21600.0)
             if cached is not None:
                 return cached
 
@@ -1798,7 +2029,7 @@ class ACGNStockClient:
                     description = html.unescape(m_og.group(1)).strip()
 
             result = {"description": description, "pictureBig": pic_big}
-            self._set_cached(cache_key, result, ttl=21600.0)
+            await self._set_museum_cached(cache_key, result, ttl=21600.0)
             return result
         except Exception:
             return empty
