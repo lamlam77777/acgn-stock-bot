@@ -88,6 +88,16 @@ ROUND_NOTIFY_CHANNEL_ID: int | None = int(_raw_round_notify_ch) if _raw_round_no
 SCHEDULE_CHECK_SECONDS = max(15, int(os.getenv("SCHEDULE_CHECK_SECONDS", "30")))
 CATALOG_REFRESH_MINUTES = max(5, int(os.getenv("CATALOG_REFRESH_MINUTES", "15")))
 RANK_SYNC_HOURS = max(1, int(os.getenv("RANK_SYNC_HOURS", "6")))
+MUSEUM_PREFETCH_ENABLED = os.getenv("MUSEUM_PREFETCH_ENABLED", "true").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+try:
+    MUSEUM_PREFETCH_DELAY_SEC = max(0.5, float(os.getenv("MUSEUM_PREFETCH_DELAY_SEC", "2.0")))
+except ValueError:
+    MUSEUM_PREFETCH_DELAY_SEC = 2.0
 FOUNDATION_EXPIRE_SECONDS = 43200  # 官方 config.js foundExpireTime = 43,200,000 ms（12 小時）
 
 PRICE_FIELD_LABEL = {
@@ -3282,6 +3292,8 @@ class ACGNStockBot(discord.Client):
         self._round_scheduler_task: asyncio.Task | None = None
         self._round_next_wake_ts: float | None = None
         self._round_next_event_label: str = "啟動同步中"
+        self._museum_prefetch_task: asyncio.Task | None = None
+        self._museum_prefetch_state: str = "排程待啟動" if MUSEUM_PREFETCH_ENABLED else "已停用"
         self._foundation_end_tasks: dict[str, asyncio.Task] = {}
         # 跨來源新單指紋去重 {(cid, t_key, uid, price, remain): (ts, source)}
         self._recent_order_fingerprints: dict[tuple, tuple[float, str]] = {}
@@ -3423,6 +3435,8 @@ class ACGNStockBot(discord.Client):
         asyncio.create_task(self._preload_museum_rounds())
         asyncio.create_task(self._preload_fsc_members())
         asyncio.create_task(self._bootstrap_foundation_schedules())
+        if MUSEUM_PREFETCH_ENABLED:
+            self.start_museum_prefetch(initial_delay=20.0)
         log.info("Slash commands synced, realtime DDP watcher & background tasks started. intervals=%s", cfg)
 
     async def _preload_fsc_members(self, force: bool = False) -> set[str]:
@@ -3441,6 +3455,78 @@ class ACGNStockBot(discord.Client):
             log.info("已載入歷史博物館賽季清單，共 %d 期。", len(self.museum_rounds))
         except Exception as exc:
             log.warning("預載歷史博物館賽季清單失敗: %s", exc)
+
+    def is_museum_prefetch_running(self) -> bool:
+        return bool(self._museum_prefetch_task and not self._museum_prefetch_task.done())
+
+    def start_museum_prefetch(self, initial_delay: float = 20.0) -> bool:
+        """啟動博物館本地磁碟快取背景預熱任務（若已在執行中則回傳 False）。"""
+        if self.is_museum_prefetch_running():
+            return False
+        self._museum_prefetch_state = f"準備中（{int(initial_delay)} 秒後開始）"
+        self._museum_prefetch_task = asyncio.create_task(
+            self._run_museum_disk_prefetch(initial_delay=initial_delay)
+        )
+        return True
+
+    async def _run_museum_disk_prefetch(self, initial_delay: float = 20.0) -> None:
+        """
+        背景低速預熱所有歷史賽季的本地壓縮快取（companies / users / wealth）：
+        - 由最新賽季往舊賽季逐期檢查，已存於本地磁碟的檔案直接跳過（重啟自動續傳）
+        - 單執行緒限流＋寫入磁碟後即時釋放 RAM，確保 1GB RAM VM 零卡頓
+        """
+        try:
+            if initial_delay > 0:
+                await asyncio.sleep(initial_delay)
+            rounds = self.museum_rounds or await self.api.get_museum_rounds(use_cache=True)
+            if not rounds:
+                self._museum_prefetch_state = "查無賽季清單"
+                return
+            self.museum_rounds = rounds
+            total = len(rounds)
+            done_rounds = 0
+            fetched_files = 0
+            failed_files = 0
+
+            for r in rounds:
+                rkey = str(r.get("round") or "")
+                if not rkey:
+                    continue
+                all_cached = (
+                    self.api.has_museum_disk_cache(f"museum:companies:{rkey}")
+                    and self.api.has_museum_disk_cache(f"museum:users:{rkey}")
+                    and self.api.has_museum_disk_cache(f"museum:wealth:{rkey}")
+                )
+                if all_cached:
+                    done_rounds += 1
+                    continue
+
+                self._museum_prefetch_state = f"進行中（已完成 {done_rounds}/{total} 期｜目前 {rkey}）"
+                res = await self.api.prefetch_museum_round(
+                    rkey, delay_sec=MUSEUM_PREFETCH_DELAY_SEC
+                )
+                for st in res.values():
+                    if st == "fetched":
+                        fetched_files += 1
+                    elif st == "failed":
+                        failed_files += 1
+                done_rounds += 1
+
+            suffix = f"｜略過失敗 {failed_files} 檔" if failed_files else ""
+            self._museum_prefetch_state = f"已完成（{done_rounds}/{total} 期已本地快取{suffix}）"
+            log.info(
+                "博物館本地快取背景預熱結束：共 %d/%d 期（本次新下載 %d 檔，失敗 %d 檔）。",
+                done_rounds,
+                total,
+                fetched_files,
+                failed_files,
+            )
+        except asyncio.CancelledError:
+            self._museum_prefetch_state = "已停止"
+            raise
+        except Exception as exc:
+            self._museum_prefetch_state = f"異常中止：{exc}"
+            log.warning("博物館本地快取背景預熱發生例外: %s", exc)
 
     async def on_message(self, message: discord.Message) -> None:
         """收到 @Bot 提及或私訊時，內含 ACGN／博物館連結則回覆預覽卡片，否則回覆 Bot 使用說明（免 Message Content Intent）。"""
@@ -3507,6 +3593,8 @@ class ACGNStockBot(discord.Client):
         self.refresh_rank_users_loop.cancel()
         if self._round_scheduler_task and not self._round_scheduler_task.done():
             self._round_scheduler_task.cancel()
+        if self._museum_prefetch_task and not self._museum_prefetch_task.done():
+            self._museum_prefetch_task.cancel()
         for t in list(self._foundation_end_tasks.values()):
             if not t.done():
                 t.cancel()
@@ -3665,6 +3753,8 @@ class ACGNStockBot(discord.Client):
             self.api.get_museum_round_users(latest["round"], use_cache=False),
         )
         log.info("已自動更新歷史博物館清單（共 %d 期），最新一期：%s", len(rounds), latest["round"])
+        if MUSEUM_PREFETCH_ENABLED:
+            self.start_museum_prefetch(initial_delay=5.0)
 
         embeds = build_museum_top3_embeds(
             latest,
@@ -6582,6 +6672,7 @@ def build_status_embed() -> discord.Embed:
         [
             f"{rt_icon} DDP 常駐長連線即時推播（{rt_state}｜常駐訂閱 `{bot.realtime.active_sub_count}` 項｜0 次/分）",
             f"{rs_icon} 新賽季與博物館自動排程（{rs_detail}）",
+            f"{'🟢' if (bot.is_museum_prefetch_running() or bot._museum_prefetch_state.startswith('已完成')) else '⚪'} 博物館本地快取背景預熱（{bot._museum_prefetch_state}）",
             loop_state(bot.scheduled_push_loop, f"定時推播排程（每 `{cfg['schedule_check_sec']}` 秒）"),
             loop_state(bot.refresh_company_catalog_loop, f"公司選單快取（每 `{cfg['catalog_refresh_min']}` 分鐘）"),
             loop_state(bot.refresh_rank_users_loop, f"排行榜玩家同步（每 `{cfg['rank_sync_hours']}` 小時）"),
@@ -6677,14 +6768,39 @@ class StatusRefreshView(discord.ui.View):
                 "⛔ 僅限 Bot 擁有者可清除快取。", ephemeral=True
             )
             return
+        if bot._museum_prefetch_task and not bot._museum_prefetch_task.done():
+            bot._museum_prefetch_task.cancel()
         mem_removed = bot.api.clear_museum_cache(include_disk=False)
         disk_removed = await asyncio.to_thread(bot.api.clear_museum_disk_cache)
+        bot._museum_prefetch_state = "已清空（可點「立即背景預熱」重建）"
         gc.collect()
         await interaction.response.edit_message(embed=build_status_embed(), view=self)
         await interaction.followup.send(
             f"已清除 `{mem_removed}` 筆記憶體快取與 `{disk_removed}` 個本地博物館快取檔案，並執行記憶體回收。",
             ephemeral=True,
         )
+
+    @discord.ui.button(label="📥 立即背景預熱", style=discord.ButtonStyle.primary)
+    async def start_museum_prefetch_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await bot.is_bot_owner(interaction.user.id):
+            await interaction.response.send_message(
+                "⛔ 僅限 Bot 擁有者可啟動背景預熱。", ephemeral=True
+            )
+            return
+        started = bot.start_museum_prefetch(initial_delay=1.0)
+        await interaction.response.edit_message(embed=build_status_embed(), view=self)
+        if started:
+            await interaction.followup.send(
+                "已啟動博物館本地快取背景預熱（自動跳過已存在的賽季檔案，低速限流不影響正常指令）。",
+                ephemeral=True,
+            )
+        else:
+            await interaction.followup.send(
+                f"博物館本地快取背景預熱目前已在執行中：{bot._museum_prefetch_state}",
+                ephemeral=True,
+            )
 
 
 @bot.tree.command(name="status", description="查看 Bot 連線狀態、記憶體、背景排程健康度與資料庫統計（限 Bot 擁有者）")

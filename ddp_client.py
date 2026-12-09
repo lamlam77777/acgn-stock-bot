@@ -578,6 +578,56 @@ class ACGNStockClient:
         if self.museum_cache_dir:
             await asyncio.to_thread(self._write_museum_disk_sync, key, value)
 
+    def has_museum_disk_cache(self, key: str, max_age_sec: float | None = None) -> bool:
+        """快速檢查本地磁碟是否已存在指定 museum:* 快取檔（O(1) stat，不載入記憶體）。"""
+        path = self._museum_disk_path(key)
+        if not path or not path.is_file():
+            return False
+        if max_age_sec is not None:
+            try:
+                if (time.time() - path.stat().st_mtime) > max_age_sec:
+                    return False
+            except OSError:
+                return False
+        return True
+
+    async def prefetch_museum_round(
+        self,
+        round_key: str,
+        delay_sec: float = 2.0,
+    ) -> dict[str, str]:
+        """
+        背景預熱單一歷史賽季的本地磁碟快取（companies / users / wealth）：
+        - 已存在本地磁碟的項目直接略過（零網路、零記憶體、零等待）
+        - 新下載項目寫入本地 .json.gz 後若原本不在記憶體中則立即釋放 RAM，避免 e2-micro 記憶體上升
+        - 每次網路請求間自動休眠 delay_sec 秒，對官方靜態站保持友善限流
+        """
+        results: dict[str, str] = {}
+        tasks_spec = (
+            ("companies", f"museum:companies:{round_key}", self.get_museum_round_companies),
+            ("users", f"museum:users:{round_key}", self.get_museum_round_users),
+            ("wealth", f"museum:wealth:{round_key}", self.get_museum_round_wealth_rank),
+        )
+        for name, cache_key, fetcher in tasks_spec:
+            if self.has_museum_disk_cache(cache_key):
+                results[name] = "skipped"
+                continue
+            was_in_ram = cache_key in self._cache
+            try:
+                await fetcher(round_key, use_cache=True)
+                results[name] = "fetched" if self.has_museum_disk_cache(cache_key) else "empty"
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._log.debug("背景預熱博物館 %s (%s) 失敗: %s", name, round_key, exc)
+                results[name] = "failed"
+            finally:
+                if not was_in_ram:
+                    self._cache.pop(cache_key, None)
+            if delay_sec > 0:
+                await asyncio.sleep(delay_sec)
+        return results
+
     def get_museum_cache_stats(self) -> dict[str, Any]:
         """統計目前記憶體與本地磁碟中的博物館快取分佈（先順手清理已過期記憶體鍵）。"""
         now = time.monotonic()
