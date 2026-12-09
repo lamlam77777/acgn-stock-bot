@@ -75,6 +75,7 @@ from ddp_client import (
     extract_acgn_user_id,
     extract_museum_company_link,
     get_vip_thresholds,
+    normalize_museum_round_title,
     round_vip_score,
 )
 from storage import SavedUser, SubscriptionStore
@@ -3283,6 +3284,9 @@ class ACGNStockBot(discord.Client):
         self.store = SubscriptionStore(db_path)
         self.company_catalog: list[dict] = self._load_json_meta("cache_company_catalog")
         self.museum_rounds: list[dict] = self._load_json_meta("cache_museum_rounds")
+        for _r in self.museum_rounds:
+            if isinstance(_r, dict) and _r.get("title"):
+                _r["title"] = normalize_museum_round_title(str(_r["title"]), _r.get("num"))
         self.fsc_member_ids: set[str] = set()
         self.user_roles_map: dict[str, list[str]] = self.store.get_all_user_roles()
         self.started_at: float = time.time()

@@ -277,6 +277,26 @@ def _html_to_discord_markdown(raw_html: str) -> str:
     cleaned = "\n".join(lines).strip()
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned
+def normalize_museum_round_title(title: str, round_num: int | None = None) -> str:
+    """
+    將博物館賽季標題開頭的十六進制期數前綴（如 (0F)、(11)、(24)）自動轉為十進制（如 (15)、(17)、(36)）。
+    具冪等性：若前綴已為對應的十進制數字則保持不變。
+    """
+    if not title:
+        return title
+    m = re.match(r"^\(([0-9A-Fa-f]{1,3})\)(\s*.*)$", title.strip())
+    if not m:
+        return title
+    raw_code, rest = m.group(1), m.group(2)
+    if round_num is not None and raw_code.isdigit() and int(raw_code) == round_num:
+        return f"({round_num:02d}){rest}"
+    try:
+        dec = int(raw_code, 16)
+    except ValueError:
+        return title
+    return f"({dec:02d}){rest}"
+
+
 MUSEUM_SITES_TS_URL = "https://raw.githubusercontent.com/erase2004/acgn-stock-museum/main/src/configs/sites.ts"
 
 # 對應 config.js 中的預設營利分配與 VIP 加權參數
@@ -1821,6 +1841,9 @@ class ACGNStockClient:
         if use_cache:
             cached = await self._get_museum_cached(cache_key, ttl=21600.0, disk_max_age=86400.0)
             if cached is not None:
+                for r in cached:
+                    if isinstance(r, dict) and r.get("title"):
+                        r["title"] = normalize_museum_round_title(str(r["title"]), r.get("num"))
                 return cached
 
         session = await self._get_http()
@@ -1844,12 +1867,13 @@ class ACGNStockClient:
             year_m = re.search(r"year\s*:\s*(\d+)", body)
             if not title_m:
                 continue
+            rnum = int(rkey.replace("round", ""))
             rounds.append(
                 {
                     "round": rkey,
-                    "num": int(rkey.replace("round", "")),
+                    "num": rnum,
                     "year": int(year_m.group(1)) if year_m else 0,
-                    "title": title_m.group(1),
+                    "title": normalize_museum_round_title(title_m.group(1), rnum),
                 }
             )
 
