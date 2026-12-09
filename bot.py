@@ -12,7 +12,7 @@ VIP 加權分紅試算、VIP 產品消費規劃與本季購買明細（含超額
 - /bind <user> / /unbind              : 綁定或解除自己的 ACGN 帳號
 - /me                                 : 快速查看自己已綁定帳號的財富、餘額、消費券與持股
 - /dividends [user]                   : 一次統計所有持股公司的本季預估總分紅（含個人 VIP 加權）
-- /vip_plan [user] [mode]             : 查看本季產品已購明細、單季 10% 剩餘額度、VIP 分數超額／缺額與下季消費預估
+- /vip_plan [user] [company] [mode]   : 查看本季產品已購明細、10% 剩餘額度、VIP 超額／缺額與下季預估（無 VIP 自動改以持股試算；可指定單一公司查 Lv.1～5 全門檻）
 - /player [user]                      : 查詢指定玩家（或自己）的財富、稅務、餘額、消費券與持股（含董事長／經理標註）
 - /foundations [foundation]           : 查看進行中新創清單，或點選／指定查詢單一新創詳情（簡介、大圖、前 10 大投資人）
 - /market_events                      : 查看股價更新／高價釋股／低量釋股區間倒數與高低價門檻
@@ -1363,11 +1363,18 @@ def build_vip_plan_embed(
             f"　本季已購：`${fmt_num(r['curSpent'])}` / 上限 `${fmt_num(r['curQuota'])}`（剩 `${fmt_num(r['curRemQuota'])}`）｜下季：{next_part}"
         )
 
-    header_notes: list[str] = [
-        f"統計 `{len(rows)}` 家有效 VIP 公司（共查得 `{total_vip_count}` 筆"
-        + (f"，略過 `{sealed_skipped}` 家查封" if sealed_skipped else "")
-        + "）；補購金額為 1.2×(高價品)～1.0×(低價品)"
-    ]
+    if plan_context.get("fallbackFromHoldings"):
+        header_notes: list[str] = [
+            f"查無現有 VIP，已自動載入 `{len(rows)}` 家持股公司以 `Lv.0→Lv.1` 試算"
+            + (f"（略過 `{sealed_skipped}` 家查封）" if sealed_skipped else "")
+            + "；補購金額為 1.2×(高價品)～1.0×(低價品)"
+        ]
+    else:
+        header_notes = [
+            f"統計 `{len(rows)}` 家有效 VIP 公司（共查得 `{total_vip_count}` 筆"
+            + (f"，略過 `{sealed_skipped}` 家查封" if sealed_skipped else "")
+            + "）；補購金額為 1.2×(高價品)～1.0×(低價品)"
+        ]
     if calc["hasLv5"]:
         header_notes.append("註：Lv.5 除達分數門檻外，實際仍須名列該公司前 7 名。")
 
@@ -1504,10 +1511,32 @@ async def fetch_vip_plan_context(
     owned_by_co: dict[str, dict] = owned_res.get("byCompany") or {}
     logs_by_co: dict[str, dict] = logs_res.get("byCompany") or {}
 
-    if not vip_rows and not owned_by_co and not logs_by_co:
-        return None, f"玩家 **{player_name}** 目前查無 VIP 資格或本季產品購買紀錄。"
+    fallback_from_holdings = False
+    if not vip_rows:
+        holdings = await api.get_account_own_stocks(
+            user_id,
+            offset=0,
+            limit=max_companies,
+            include_seal=False,
+        )
+        if holdings:
+            fallback_from_holdings = True
+            target_vips = [
+                {"companyId": str(h.get("companyId") or ""), "level": 0, "score": 0.0}
+                for h in holdings[:max_companies]
+                if h.get("companyId")
+            ]
+        else:
+            target_vips = []
+    else:
+        target_vips = vip_rows[:max_companies]
 
-    target_vips = vip_rows[:max_companies]
+    if not target_vips and not owned_by_co and not logs_by_co:
+        return (
+            None,
+            f"玩家 **{player_name}** 目前查無 VIP 資格、持股或本季產品購買紀錄（可搭配 `company` 參數直接試算指定公司 Lv.1～5 門檻）。",
+        )
+
     vip_level_map = {str(v.get("companyId") or ""): int(v.get("level") or 0) for v in vip_rows if v.get("companyId")}
 
     # 收集需要查詢公司詳情的 companyId（VIP 公司 + 本季有消費的非 VIP 公司，總計最多 30 家）
@@ -1610,6 +1639,7 @@ async def fetch_vip_plan_context(
             "vouchers": profile.get("vouchers"),
             "money": profile.get("money"),
             "totalVipCount": len(vip_rows),
+            "fallbackFromHoldings": fallback_from_holdings,
             "sealedSkipped": sealed_skipped,
             "entries": entries,
             "seasonPurchases": {
@@ -1626,6 +1656,159 @@ async def fetch_vip_plan_context(
         },
         "",
     )
+
+
+async def build_single_company_vip_embed(
+    api: ACGNStockClient,
+    store: SubscriptionStore,
+    company_query: str,
+    user_id: str | None = None,
+) -> tuple[discord.Embed | None, str]:
+    """針對單一公司建立 Lv.1～Lv.5 完整 VIP 門檻、本季已購／剩餘額度、超額／缺額與下季預估 Embed。"""
+    comp = await api.resolve_company(company_query)
+    if not comp:
+        return None, f"找不到符合「{company_query}」的公司。"
+
+    cid = str(comp.get("_id") or "")
+    cname = comp.get("companyName") or cid
+    capital = int(comp.get("capital") or 0)
+    next_capital = estimate_next_season_capital(comp)
+    cur_quota = math.ceil(capital * 0.1) if capital > 0 else 0
+    next_quota = math.ceil(next_capital * 0.1) if next_capital > 0 else 0
+
+    cur_level = 0
+    cur_score = 0.0
+    spent = 0
+    voucher_spent = 0
+    money_spent = 0
+    amount_bought = 0
+    vouchers = None
+    money = None
+    player_name = None
+
+    if user_id:
+        seasons, account_doc, user_http, vip_rows = await asyncio.gather(
+            api.get_recent_seasons(),
+            api.get_account_info(user_id),
+            api.get_user_info_http(user_id),
+            api.get_user_vip_titles(user_id, max_pages=5),
+        )
+        profile = (account_doc or {}).get("profile") or {}
+        player_name = profile.get("name") or (user_http or {}).get("name") or user_id
+        vouchers = profile.get("vouchers")
+        money = profile.get("money")
+        if profile.get("name") or (user_http or {}).get("name"):
+            store.upsert_user(user_id=user_id, name=player_name, pinned=False)
+
+        for v in vip_rows:
+            if str(v.get("companyId") or "") == cid:
+                cur_level = int(v.get("level") or 0)
+                cur_score = float(v.get("score") or 0.0)
+                break
+
+        cur_season = seasons[0] if seasons else {}
+        season_id = str(cur_season.get("_id") or "")
+        begin_sec = _ejson_unix_sec(cur_season.get("beginDate"))
+        season_begin_ms = (begin_sec * 1000) if begin_sec else 0
+        if season_id:
+            owned_res, logs_res = await asyncio.gather(
+                api.get_user_current_season_owned_products(user_id, season_id),
+                api.get_user_current_season_product_logs(user_id, season_begin_ms),
+            )
+            o_info = (owned_res.get("byCompany") or {}).get(cid) or {}
+            l_info = (logs_res.get("byCompany") or {}).get(cid) or {}
+            spent = int(o_info.get("spent") or l_info.get("totalCost") or 0)
+            voucher_spent = int(l_info.get("voucherCost") or 0)
+            money_spent = int(l_info.get("moneyCost") or 0)
+            amount_bought = int(o_info.get("totalAmount") or l_info.get("totalAmount") or 0)
+
+    rem_quota = max(0, cur_quota - spent)
+    cur_thresholds = get_vip_thresholds(capital)
+    next_thresholds = get_vip_thresholds(next_capital)
+
+    title_who = f"{player_name} × {cname}" if player_name else cname
+    embed = discord.Embed(
+        title=f"🛍️ {title_who} — VIP Lv.1～5 消費門檻試算",
+        url=f"{BASE_URL}/company/detail/{cid}",
+        color=discord.Color.teal(),
+    )
+
+    cap_note = f"資本額 `${fmt_num(capital)}`"
+    if next_capital != capital:
+        cap_note += f"\n預估下季 `${fmt_num(next_capital)}`"
+    vip_field_val = (
+        f"目前：`Lv.{cur_level}`（分數 `{cur_score:,.1f}`）\n{cap_note}"
+        if player_name
+        else f"未綁定／未指定玩家（以 `Lv.0` 試算）\n{cap_note}"
+    )
+    embed.add_field(name="目前 VIP 與資本額", value=vip_field_val, inline=True)
+
+    quota_lines = [
+        f"單季 10% 上限 `${fmt_num(cur_quota)}`",
+        f"本季已購 `${fmt_num(spent)}`" + (f"（`{fmt_num(amount_bought)}` 件）" if amount_bought else ""),
+        f"剩餘額度 `${fmt_num(rem_quota)}`",
+    ]
+    if voucher_spent or money_spent:
+        quota_lines.append(f"券 `${fmt_num(voucher_spent)}`｜現 `${fmt_num(money_spent)}`")
+    embed.add_field(name="本季購買與額度", value="\n".join(quota_lines), inline=True)
+
+    if vouchers is not None or money is not None:
+        w_lines = []
+        if vouchers is not None:
+            w_lines.append(f"消費券 `${fmt_num(vouchers)}`")
+        if money is not None:
+            w_lines.append(f"現金 `${fmt_num(money)}`")
+        embed.add_field(name="帳號餘額參考", value="\n".join(w_lines), inline=True)
+
+    lines: list[str] = []
+    if comp.get("isSeal"):
+        lines.append("⚠️ **此公司目前處於查封狀態**，以下數值僅供參考。\n")
+
+    for lv in range(1, 6):
+        c_th = cur_thresholds[lv]
+        n_th = next_thresholds[lv]
+        diff = round_vip_score(cur_score - c_th)
+        if diff >= 0:
+            cur_str = f"✅ 超額 `+{diff:,.1f}` 分"
+            need_min = 0
+            need_max = 0
+        else:
+            need = abs(diff)
+            need_min = math.ceil(need / VIP_MAX_SCORE_FACTOR)
+            need_max = math.ceil(need)
+            cur_str = f"❌ 缺額 `-{need:,.1f}` 分｜需補 {_fmt_cost_range(need_min, need_max)}"
+            if need_min > rem_quota:
+                cur_str += f" ⚠️超剩餘額度(缺口 `${fmt_num(need_min - rem_quota)}`)"
+            elif need_max > rem_quota:
+                cur_str += " ⚡需買1.2×高價品"
+
+        end_score = max(cur_score, c_th)
+        next_start = round_vip_score(end_score * VIP_PREVIOUS_SEASON_SCORE_WEIGHT)
+        n_diff = round_vip_score(next_start - n_th)
+        if n_diff >= 0:
+            next_str = f"已達標(`+{n_diff:,.1f}`分)"
+        else:
+            n_need = abs(n_diff)
+            n_min = math.ceil(n_need / VIP_MAX_SCORE_FACTOR)
+            n_max = math.ceil(n_need)
+            next_str = _fmt_cost_range(n_min, n_max)
+            if n_min > next_quota:
+                next_str += " ⚠️超下季上限"
+
+        lv_tag = f"**Lv.{lv}**" + ("（另須前7名）" if lv == 5 else "")
+        if player_name and lv == cur_level:
+            lv_tag += " ◀ 目前"
+        lines.append(
+            f"{lv_tag}｜門檻 `{c_th:,.1f}` 分\n"
+            f"　本季：{cur_str}\n"
+            f"　下季預估（門檻 `{n_th:,.1f}`）：{next_str}"
+        )
+
+    embed.description = "\n".join(lines)
+    embed.set_footer(
+        text="補購金額區間＝1.2×(最高價產品)～1.0×(最低價產品)｜下季預測＝本季達標後 ×0.80 衰減並依本季營利增資預估"
+    )
+    return embed, ""
 
 
 async def build_portfolio_dividends_embed(
@@ -4348,9 +4531,10 @@ async def cmd_dividends(
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
-    user="選填：從下拉選單選取玩家、貼上玩家網址／User ID（留空則試算已綁定帳號）",
-    mode="試算目標模式：保級（預設）或升下一級",
-    max_companies="最多統計前幾家 VIP 公司（1~30，預設 15，避免觸發限速）",
+    user="選填：選取玩家、貼上玩家網址／User ID（留空則試算已綁定帳號）",
+    company="選填：指定單一公司（關鍵字／ID／網址），直接試算該公司 Lv.1～5 完整門檻與超額／缺額",
+    mode="試算目標模式：保級（預設）、升下一級或本季購買明細（未指定 company 時適用）",
+    max_companies="最多統計前幾家 VIP／持股公司（1~30，預設 15，避免觸發限速）",
 )
 @app_commands.choices(
     mode=[
@@ -4359,24 +4543,44 @@ async def cmd_dividends(
         app_commands.Choice(name="🧾 本季購買明細（已購清單＋券／現金分拆）", value="purchases"),
     ]
 )
-@app_commands.autocomplete(user=user_autocomplete)
+@app_commands.autocomplete(user=user_autocomplete, company=company_autocomplete)
 @app_commands.checks.cooldown(1, 10.0)
 async def cmd_vip_plan(
     interaction: discord.Interaction,
     user: str | None = None,
+    company: str | None = None,
     mode: app_commands.Choice[str] | None = None,
     max_companies: app_commands.Range[int, 1, 30] = 15,
 ) -> None:
     target_uid = _normalize_user_id_input(user) if user else None
     if not target_uid:
         bound = bot.store.get_bound_account(interaction.user.id)
-        if not bound:
-            await interaction.response.send_message(
-                "請從選單選取玩家，或先使用 `/bind` 綁定自己的 ACGN 帳號。",
-                ephemeral=True,
+        target_uid = bound.acgn_user_id if bound else None
+
+    if company:
+        await interaction.response.defer()
+        try:
+            embed, err = await build_single_company_vip_embed(
+                bot.api,
+                bot.store,
+                company,
+                user_id=target_uid,
             )
+        except Exception as exc:
+            await interaction.followup.send(f"試算單一公司 VIP 門檻失敗：{exc}")
             return
-        target_uid = bound.acgn_user_id
+        if not embed:
+            await interaction.followup.send(err)
+            return
+        await interaction.followup.send(embed=embed)
+        return
+
+    if not target_uid:
+        await interaction.response.send_message(
+            "請從選單選取玩家、指定 `company` 試算單一公司，或先使用 `/bind` 綁定自己的 ACGN 帳號。",
+            ephemeral=True,
+        )
+        return
 
     chosen_mode = mode.value if mode else "maintain"
     await interaction.response.defer()
