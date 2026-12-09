@@ -4,7 +4,7 @@ ACGN Stock Meteor DDP 與 HTTP 非同步客戶端模組。
 主要功能：
 - ACGNStockClient   : 透過 Meteor DDP / HTTP 查詢公司詳情（含經理人競選票數）、即時買賣單、股東持股、
                       個人資產／稅務與董事長／經理職位、商業季報排行、系統市場事件變數、金管會／系統權限身分，
-                      以及歷史博物館（museum.acgn-stock.com）賽季清單、公司清單、玩家對照表與最終季報大富翁排行。
+                      以及歷史博物館（museum.acgn-stock.com）賽季清單、公司清單、玩家對照表、最終季報大富翁排行、角色簡介（Discord Markdown 還原）與快取統計／清除。
 - DDPRealtimeWatcher: 維持單一持久 WebSocket 長連線，即時監聽股價、雙軌掛單（companyOrders＋companyLog）、
                       成交紀錄、新創計畫與系統市場事件（variables）變動，避免重複訂閱觸發伺服器限流。
 - 連結擷取與估算工具: extract_acgn_links / extract_museum_company_link 網址解析，以及 calculate_pe_ratios VIP 加權分紅估算。
@@ -110,16 +110,95 @@ def _decode_astro_props(val: Any) -> Any:
     return val
 
 
-def _html_to_plain_text(raw_html: str) -> str:
-    """將博物館角色簡介的 Markdown 渲染 HTML 轉為乾淨純文字。"""
+def _html_to_discord_markdown(raw_html: str) -> str:
+    """將博物館角色簡介的 Markdown 渲染 HTML 還原為 Discord 原生支援的 Markdown 格式。"""
     if not raw_html:
         return ""
-    text = re.sub(r"<br\s*/?>", "\n", raw_html, flags=re.IGNORECASE)
+    text = raw_html
+
+    # 1. 程式碼區塊 <pre><code>...</code></pre>
+    text = re.sub(
+        r"<pre[^>]*>\s*<code[^>]*>([\s\S]*?)</code>\s*</pre>",
+        lambda m: f"\n```\n{m.group(1).strip()}\n```\n",
+        text,
+        flags=re.IGNORECASE,
+    )
+    # 2. 行內程式碼 <code>...</code>
+    text = re.sub(
+        r"<code[^>]*>(.*?)</code>",
+        lambda m: f"`{m.group(1)}`" if m.group(1).strip() else "",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    # 3. 標題 <h1>~<h6>（Discord 支援 #、##、###）
+    for lvl, hashes in ((1, "#"), (2, "##"), (3, "###"), (4, "###"), (5, "###"), (6, "###")):
+        text = re.sub(
+            rf"<h{lvl}[^>]*>(.*?)</h{lvl}>",
+            lambda m, h=hashes: f"\n{h} {m.group(1).strip()}\n",
+            text,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+    # 4. 粗體、斜體、刪除線
+    text = re.sub(
+        r"<(?:strong|b)[^>]*>(.*?)</(?:strong|b)>",
+        lambda m: f"**{m.group(1).strip()}**" if m.group(1).strip() else "",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    text = re.sub(
+        r"<(?:em|i)[^>]*>(.*?)</(?:em|i)>",
+        lambda m: f"*{m.group(1).strip()}*" if m.group(1).strip() else "",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    text = re.sub(
+        r"<(?:del|s)[^>]*>(.*?)</(?:del|s)>",
+        lambda m: f"~~{m.group(1).strip()}~~" if m.group(1).strip() else "",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    # 5. 超連結與圖片
+    def _repl_link(m: re.Match) -> str:
+        href = html.unescape(m.group(1)).strip()
+        label = re.sub(r"<[^>]+>", "", m.group(2)).strip() or href
+        if href.startswith(("http://", "https://")):
+            return f"[{label}]({href})"
+        return label
+
+    text = re.sub(
+        r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+        _repl_link,
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    text = re.sub(
+        r'<img[^>]+src="([^"]+)"[^>]*>',
+        lambda m: f"[🖼️ 圖片]({html.unescape(m.group(1)).strip()})" if m.group(1).startswith(("http://", "https://")) else "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    # 6. 引言 <blockquote>
+    def _repl_quote(m: re.Match) -> str:
+        inner = re.sub(r"<br\s*/?>", "\n", m.group(1), flags=re.IGNORECASE)
+        inner = re.sub(r"</?p[^>]*>", "\n", inner, flags=re.IGNORECASE)
+        inner = re.sub(r"<[^>]+>", "", inner)
+        qlines = [f"> {ln.strip()}" for ln in inner.splitlines() if ln.strip()]
+        return "\n" + "\n".join(qlines) + "\n" if qlines else ""
+
+    text = re.sub(
+        r"<blockquote[^>]*>([\s\S]*?)</blockquote>",
+        _repl_quote,
+        text,
+        flags=re.IGNORECASE,
+    )
+    # 7. 分隔線、清單與換行
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
     text = re.sub(r"<hr\s*/?>", "\n──────────\n", text, flags=re.IGNORECASE)
-    text = re.sub(r"</(?:p|div|li|h[1-6]|blockquote|tr)>", "\n", text, flags=re.IGNORECASE)
-    text = re.sub(r"<li[^>]*>", "• ", text, flags=re.IGNORECASE)
+    text = re.sub(r"<li[^>]*>", "- ", text, flags=re.IGNORECASE)
+    text = re.sub(r"</(?:p|div|li|tr)>", "\n", text, flags=re.IGNORECASE)
     text = re.sub(r"<[^>]+>", "", text)
     text = html.unescape(text)
+
     lines = [line.rstrip() for line in text.splitlines()]
     cleaned = "\n".join(lines).strip()
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
@@ -328,6 +407,59 @@ class ACGNStockClient:
         if len(self._cache) >= 500:
             self._prune_cache(max_entries=450)
         self._cache[key] = (time.monotonic() + (ttl if ttl is not None else self.cache_ttl), value)
+
+    def get_museum_cache_stats(self) -> dict[str, Any]:
+        """統計目前記憶體中尚未過期的博物館快取分佈（先順手清理已過期鍵）。"""
+        now = time.monotonic()
+        expired = [k for k, (exp, _) in self._cache.items() if exp <= now]
+        for k in expired:
+            self._cache.pop(k, None)
+
+        company_rounds: list[str] = []
+        user_rounds: list[str] = []
+        wealth_rounds: list[str] = []
+        profile_count = 0
+        has_rounds = False
+        total_museum = 0
+
+        for k in self._cache:
+            if not k.startswith("museum:"):
+                continue
+            total_museum += 1
+            if k == "museum:rounds":
+                has_rounds = True
+            elif k.startswith("museum:companies:"):
+                company_rounds.append(k.split(":", 2)[2])
+            elif k.startswith("museum:users:"):
+                user_rounds.append(k.split(":", 2)[2])
+            elif k.startswith("museum:wealth:"):
+                wealth_rounds.append(k.split(":", 2)[2])
+            elif k.startswith("museum:profile:"):
+                profile_count += 1
+
+        def _rnum(rk: str) -> int:
+            return int(rk[5:]) if rk.startswith("round") and rk[5:].isdigit() else 0
+
+        company_rounds.sort(key=_rnum, reverse=True)
+        user_rounds.sort(key=_rnum, reverse=True)
+        wealth_rounds.sort(key=_rnum, reverse=True)
+
+        return {
+            "has_rounds": has_rounds,
+            "company_rounds": company_rounds,
+            "user_rounds": user_rounds,
+            "wealth_rounds": wealth_rounds,
+            "profile_count": profile_count,
+            "total_museum_entries": total_museum,
+            "total_cache_entries": len(self._cache),
+        }
+
+    def clear_museum_cache(self) -> int:
+        """清除所有記憶體中的博物館快取（museum:*），回傳清除筆數。"""
+        keys = [k for k in self._cache if k.startswith("museum:")]
+        for k in keys:
+            self._cache.pop(k, None)
+        return len(keys)
 
     async def _ddp_subscribe(
         self,
@@ -1317,7 +1449,7 @@ class ACGNStockClient:
                     re.IGNORECASE | re.DOTALL,
                 )
             if m_desc:
-                description = _html_to_plain_text(m_desc.group(1))
+                description = _html_to_discord_markdown(m_desc.group(1))
             else:
                 m_og = re.search(
                     r'<meta[^>]+property="og:description"[^>]+content="([^"]*)"',

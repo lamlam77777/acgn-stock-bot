@@ -8,7 +8,7 @@ VIP 加權分紅試算、商業季度排行、連結即時預覽（免特權意�
 
 支援指令：
 [市場、帳號與持股查詢（支援公會／使用者安裝，皆支援直接貼網址查詢）]
-- /stock <company> [vip_level]        : 五頁互動儀表板（總覽與本益比／即時買賣單／股東持股排行分頁／角色簡介／經理人競選）
+- /stock <company> [vip_level]        : 五頁互動儀表板（總覽與本益比／即時買賣單／股東持股排行分頁／Markdown 角色簡介＋百科搜尋／經理人競選）
 - /bind <user> / /unbind              : 綁定或解除自己的 ACGN 帳號
 - /me                                 : 快速查看自己已綁定帳號的財富、餘額、消費券與持股
 - /dividends [user]                   : 一次統計所有持股公司的本季預估總分紅（含個人 VIP 加權）
@@ -20,7 +20,7 @@ VIP 加權分紅試算、商業季度排行、連結即時預覽（免特權意�
 [商業季報與歷史博物館（支援公會／使用者安裝）]
 - /season_report                      : 最新商業季度五大排行榜（營利／熱門／市值／資本額／大富翁）與分頁瀏覽
 - /museum_top3 [round]                : 歷史博物館各賽季五榜前三名多卡片（公司四榜＋最終季報玩家財富前 3）
-- /museum_stock <company> [round]     : 歷史博物館公司模糊查詢（名稱／別名標籤／跳字／錯字容錯、多筆切換與貼網址）
+- /museum_stock <company> [round]     : 歷史博物館公司模糊查詢（名稱／別名標籤／跳字／錯字容錯、總覽＋Markdown 角色簡介雙頁、多筆切換與貼網址）
 
 [即時推播與訂閱管理（僅限公會安裝，皆自動 @訂閱者）]
 - /sub_schedule / /unsub_schedule     : 公司定時推播通知（1～1440 分鐘，於 /subscriptions 顯示下次推播時間）
@@ -35,16 +35,18 @@ VIP 加權分紅試算、商業季度排行、連結即時預覽（免特權意�
 [玩家名冊與系統維運]
 - /user_add / /user_remove            : 管理玩家下拉選單名冊與自訂別稱
 - /sync_rank_users                    : 批次匯入最新大富翁排行至選單（全域 10 分鐘冷卻，Bot 擁有者豁免）
-- /set_intervals / /status / /db_optimize : 排程週期、運行狀態與賽季實時倒數、資料庫清理壓縮優化（限 Bot 擁有者）
+- /set_intervals / /status / /db_optimize : 排程週期、運行狀態與賽季實時倒數（含博物館快取統計與一鍵清除）、資料庫壓縮優化（限團隊 Owner／Admin）
 """
 
 from __future__ import annotations
 
 import asyncio
 import difflib
+import gc
 import json
 import logging
 import os
+import re
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -144,6 +146,27 @@ def _moegirl_search_link(name: str) -> str:
     moegirl_url = f"https://zh.moegirl.org.cn/index.php?search={q}&variant=zh-hant"
     wiki_url = f"https://zh.wikipedia.org/w/index.php?search={q}&variant=zh-hant"
     return f"[🔍 萌娘百科]({moegirl_url})｜[🌐 維基百科]({wiki_url})（搜尋「{label}」）"
+
+
+def _format_discord_markdown(raw: str, max_len: int = 3800, empty_text: str = "") -> str:
+    """整理角色／新創簡介的原始 Markdown，讓 Discord Embed 完整正確渲染。"""
+    text = str(raw or "").replace("\r\n", "\n").strip()
+    if not text:
+        return empty_text
+    # 將 Discord 不渲染的四級以上標題轉為三級標題
+    text = re.sub(r"(?m)^#{4,6}\s+", "### ", text)
+    # 將 Markdown 水平分隔線轉為清晰視覺分隔線
+    text = re.sub(r"(?m)^\s*(?:[-*_]\s*){3,}$", "──────────", text)
+    # 將 Discord Embed 不支援的行內圖片語法轉為可點擊連結
+    text = re.sub(
+        r"!\[([^\]]*)\]\((https?://[^)\s]+)\)",
+        lambda m: f"[🖼️ {m.group(1).strip() or '圖片'}]({m.group(2)})",
+        text,
+    )
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if len(text) > max_len:
+        text = text[: max_len - 1].rstrip() + "…"
+    return text
 
 
 def _var_unix_sec(val: object) -> int | None:
@@ -304,11 +327,11 @@ async def build_company_profile_embed(
     grade = company.get("grade", "-")
     url = f"{BASE_URL}/company/detail/{cid}"
 
-    desc = str(company.get("description") or "").strip()
-    if not desc:
-        desc = "（此公司尚未填寫角色簡介）"
-    elif len(desc) > 3800:
-        desc = desc[:3797] + "…"
+    desc = _format_discord_markdown(
+        company.get("description") or "",
+        max_len=3800,
+        empty_text="（此公司尚未填寫角色簡介）",
+    )
 
     # 並行解析董事長、經理與創立人
     async def _fmt_founder(uid_raw: str | None) -> str:
@@ -1630,9 +1653,11 @@ def build_foundation_preview_embed(foundation: dict, founder_name: str) -> disco
     invest_list = foundation.get("invest") or []
     total_invest = sum(int(i.get("amount") or 0) for i in invest_list)
     tags = ", ".join(foundation.get("tags") or []) or "無"
-    desc = (foundation.get("description") or "").strip()
-    if len(desc) > 200:
-        desc = desc[:197] + "…"
+    desc = _format_discord_markdown(
+        foundation.get("description") or "",
+        max_len=300,
+        empty_text="無簡介",
+    )
     created_sec = _ejson_unix_sec(foundation.get("createdAt"))
     created_txt = f"<t:{created_sec}:d> <t:{created_sec}:T>（<t:{created_sec}:R>）" if created_sec else "未知"
     end_ts = (created_sec + FOUNDATION_EXPIRE_SECONDS) if created_sec else None
@@ -4170,11 +4195,11 @@ async def build_foundation_detail_embed(foundation: dict) -> discord.Embed:
             uids.add(str(inv["userId"]))
     name_map = await _resolve_foundation_user_names(uids)
 
-    desc = str(foundation.get("description") or "").strip()
-    if not desc:
-        desc = "（此新創計畫尚未填寫角色簡介）"
-    elif len(desc) > 3200:
-        desc = desc[:3197] + "…"
+    desc = _format_discord_markdown(
+        foundation.get("description") or "",
+        max_len=3200,
+        empty_text="（此新創計畫尚未填寫角色簡介）",
+    )
 
     embed = discord.Embed(
         title=f"🌱 新創詳情｜{cname}",
@@ -4849,6 +4874,13 @@ def build_status_embed() -> discord.Embed:
     mem_txt = f"`{mem_mb:.1f} MB`" if mem_mb is not None else "`N/A`"
 
     cfg = bot.get_current_intervals()
+    m_stats = bot.api.get_museum_cache_stats()
+    _cr = m_stats['company_rounds']
+    m_rounds_suffix = (
+        f"；已載入 {', '.join(_cr[:5])}{'…' if len(_cr) > 5 else ''}"
+        if _cr
+        else ""
+    )
 
     # 讀取資料庫各表筆數與檔案大小
     db_counts = {}
@@ -4926,7 +4958,8 @@ def build_status_embed() -> discord.Embed:
     embed.add_field(
         name="快取與資料庫統計",
         value=(
-            f"• 預載公司選單：`{len(bot.company_catalog)}` 家｜金管會名單：`{len(bot.fsc_member_ids)}` 位｜待結算新創排程：`{len(bot._foundation_end_tasks)}` 筆｜快取：`{len(bot.api._cache)}` 筆\n"
+            f"• 預載公司選單：`{len(bot.company_catalog)}` 家｜金管會名單：`{len(bot.fsc_member_ids)}` 位｜待結算新創排程：`{len(bot._foundation_end_tasks)}` 筆｜總快取：`{m_stats['total_cache_entries']}` 筆\n"
+            f"• 博物館記憶體快取：`{m_stats['total_museum_entries']}` 筆（公司 `{len(m_stats['company_rounds'])}` 期｜玩家 `{len(m_stats['user_rounds'])}` 期｜財富 `{len(m_stats['wealth_rounds'])}` 期｜簡介 `{m_stats['profile_count']}` 筆{m_rounds_suffix}；賽季清單 `{len(bot.museum_rounds)}` 期）\n"
             f"• 帳號綁定：`{db_counts['user_bindings']}`｜玩家名冊：`{db_counts['saved_users']}`\n"
             f"• 訂閱數：定時 `{db_counts['scheduled_subs']}`｜股價 `{db_counts['price_alerts']}`｜"
             f"指定價 `{db_counts['target_price_alerts']}`｜買賣單 `{db_counts['order_alerts']}`｜成交 `{db_counts['trade_alerts']}`｜系統事件 `{db_counts['market_event_alerts']}`｜新創 `{db_counts['foundation_alerts']}`\n"
@@ -4955,6 +4988,23 @@ class StatusRefreshView(discord.ui.View):
             )
             return
         await interaction.response.edit_message(embed=build_status_embed(), view=self)
+
+    @discord.ui.button(label="🧹 清除博物館快取", style=discord.ButtonStyle.danger)
+    async def clear_museum_cache_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await bot.is_bot_owner(interaction.user.id):
+            await interaction.response.send_message(
+                "⛔ 僅限 Bot 擁有者可清除快取。", ephemeral=True
+            )
+            return
+        removed = bot.api.clear_museum_cache()
+        gc.collect()
+        await interaction.response.edit_message(embed=build_status_embed(), view=self)
+        await interaction.followup.send(
+            f"已清除 `{removed}` 筆博物館記憶體快取並執行記憶體回收。",
+            ephemeral=True,
+        )
 
 
 @bot.tree.command(name="status", description="查看 Bot 連線狀態、記憶體、背景排程健康度與資料庫統計（限 Bot 擁有者）")
@@ -5880,11 +5930,11 @@ def build_museum_company_profile_embed(
     cname = str(company.get("companyName") or cid)
     url = f"{MUSEUM_BASE_URL}/{rkey}/company/detail/{cid}"
 
-    desc = str(profile.get("description") or "").strip()
-    if not desc:
-        desc = "（博物館頁面未提供此公司的角色簡介）"
-    elif len(desc) > 3800:
-        desc = desc[:3797] + "…"
+    desc = _format_discord_markdown(
+        profile.get("description") or "",
+        max_len=3800,
+        empty_text="（博物館頁面未提供此公司的角色簡介）",
+    )
 
     embed = discord.Embed(
         title=f"📖 {rtitle}｜{cname} — 角色簡介",
