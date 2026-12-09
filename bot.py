@@ -135,12 +135,15 @@ def _set_timed_footer(embed: discord.Embed, text: str = "") -> None:
 
 
 def _moegirl_search_link(name: str) -> str:
-    """產生萌娘百科繁體搜尋連結（若有同名條目會自動跳轉）。"""
+    """產生萌娘百科與維基百科繁體搜尋連結（若有同名條目會自動跳轉）。"""
     clean = str(name or "").strip()
     if not clean:
         return ""
-    url = f"https://zh.moegirl.org.cn/index.php?search={url_quote(clean, safe='')}&variant=zh-hant"
-    return f"[🔍 在萌娘百科搜尋「{truncate_label(clean, 40)}」]({url})"
+    q = url_quote(clean, safe="")
+    label = truncate_label(clean, 30)
+    moegirl_url = f"https://zh.moegirl.org.cn/index.php?search={q}&variant=zh-hant"
+    wiki_url = f"https://zh.wikipedia.org/w/index.php?search={q}&variant=zh-hant"
+    return f"[🔍 萌娘百科]({moegirl_url})｜[🌐 維基百科]({wiki_url})（搜尋「{label}」）"
 
 
 def _var_unix_sec(val: object) -> int | None:
