@@ -2705,7 +2705,7 @@ class HoldingsActionView(discord.ui.View):
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ) -> None:
-        await interaction.response.defer()
+        await interaction.response.defer(thinking=True)
         try:
             embed, err = await build_portfolio_dividends_embed(
                 bot.api,
@@ -2729,7 +2729,7 @@ class HoldingsActionView(discord.ui.View):
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ) -> None:
-        await interaction.response.defer()
+        await interaction.response.defer(thinking=True)
         try:
             rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
             bot.museum_rounds = rounds
@@ -2737,8 +2737,11 @@ class HoldingsActionView(discord.ui.View):
                 await interaction.followup.send("無法取得歷史博物館賽季清單。", ephemeral=True)
                 return
 
-            matches = await search_museum_players_across_rounds(rounds, self.user_id, limit=None)
-            # 若精確 User ID 在歷屆博物館查無資料，嘗試以本地名冊名稱做跨賽季補查
+            # 1) 先用 O(1) 精確 User ID 跨全部歷史賽季比對（毫秒級、絕不誤配無關玩家）
+            matches = await search_museum_players_across_rounds(
+                rounds, self.user_id, limit=None, exact_id_only=True
+            )
+            # 2) 若該 User ID 在歷屆博物館查無紀錄，改以本地名冊名稱做快速精確／子字串補查（不做高耗時 difflib 模糊亂配）
             fallback_name: str | None = None
             if not matches:
                 try:
@@ -2752,7 +2755,9 @@ class HoldingsActionView(discord.ui.View):
                 except Exception:
                     fallback_name = None
                 if fallback_name:
-                    matches = await search_museum_players_across_rounds(rounds, fallback_name, limit=None)
+                    matches = await search_museum_players_across_rounds(
+                        rounds, fallback_name, limit=None, allow_fuzzy=False
+                    )
 
             if not matches:
                 await interaction.followup.send(
@@ -8449,7 +8454,7 @@ async def search_museum_companies_across_rounds(
     limit: int | None = None,
 ) -> list[dict]:
     """跨所有歷史賽季串流模糊搜尋公司（上限隨本地可快取賽季數自動擴展，不設固定 100 筆截斷）。"""
-    sem = asyncio.Semaphore(4)
+    sem = asyncio.Semaphore(2)
     kw = query.strip()
     total_rounds = len(rounds)
     per_round_cap = min(limit, 10) if limit is not None else 10
@@ -8472,9 +8477,9 @@ async def search_museum_companies_across_rounds(
                 cos = await bot.api.get_museum_round_companies(rinfo["round"], use_cache=True)
             except Exception:
                 return []
-        if not cos:
-            return []
-        return await asyncio.to_thread(_score_round, rinfo, recency, cos)
+            if not cos:
+                return []
+            return await asyncio.to_thread(_score_round, rinfo, recency, cos)
 
     per_round_hits = await asyncio.gather(*(_scan_one(i, r) for i, r in enumerate(rounds)))
     merged: list[tuple[float, int, float, dict]] = []
@@ -9297,20 +9302,28 @@ async def search_museum_players_across_rounds(
     rounds: list[dict],
     query: str,
     limit: int | None = None,
+    *,
+    exact_id_only: bool = False,
+    allow_fuzzy: bool = True,
 ) -> list[tuple[dict, str, str]]:
     """
-    跨所有歷史賽季串流搜尋玩家（O(1) 精確 ID 優先＋背景執行緒快速比對，
-    每季比對完即釋放大型字典，避免阻塞 Discord 事件迴圈或撐爆記憶體）。
+    跨所有歷史賽季串流搜尋玩家（低記憶體、不卡住事件迴圈）：
+    - 第一階段（快速掃描）：O(1) 精確 User ID 與純字串子字串比對；全程包在 Semaphore 內避免同時載入多份大型字典。
+    - 第二階段（低優先容錯補查）：僅在所有賽季皆無任何快速命中、且查詢字詞並非 17 碼 Meteor User ID 時，
+      以單執行緒分季執行 difflib 容錯比對，徹底避免在 0.25 vCPU 環境下搶佔 GIL 造成 Discord／DDP 逾時斷線。
     """
-    sem = asyncio.Semaphore(4)
     kw = query.strip()
     kw_l = kw.lower()
     total_rounds = len(rounds)
+    is_meteor_id = (len(kw) == 17 and kw.isalnum()) or kw.startswith("!")
+    effective_fuzzy = allow_fuzzy and (not exact_id_only) and (not is_meteor_id)
 
-    def _scan_round_sync(rinfo: dict, recency: int, umap: dict[str, str]) -> list[tuple[float, int, dict, str, str]]:
-        # 1. O(1) 精確 User ID 命中（如 /bind 帳號查詢，毫秒級完成）
+    def _scan_fast_sync(rinfo: dict, recency: int, umap: dict[str, str]) -> list[tuple[float, int, dict, str, str]]:
+        # 1. O(1) 精確 User ID 命中（毫秒級完成）
         if kw in umap:
             return [(100.0, recency, rinfo, kw, umap[kw])]
+        if exact_id_only:
+            return []
 
         # 2. 快速 C 層級字串比對（無 difflib）
         fast_hits: list[tuple[float, int, dict, str, str]] = []
@@ -9325,8 +9338,9 @@ async def search_museum_players_across_rounds(
         if fast_hits:
             fast_hits.sort(key=lambda x: x[0], reverse=True)
             return fast_hits[:5]
+        return []
 
-        # 3. 若完全無快速命中，才對長度相近項目做容錯比對
+    def _scan_fuzzy_sync(rinfo: dict, recency: int, umap: dict[str, str]) -> list[tuple[float, int, dict, str, str]]:
         fuzzy_hits: list[tuple[float, int, dict, str, str]] = []
         for uid, uname in umap.items():
             sc = _score_museum_player_match(uid, uname, kw, allow_fuzzy=True)
@@ -9335,21 +9349,40 @@ async def search_museum_players_across_rounds(
         fuzzy_hits.sort(key=lambda x: x[0], reverse=True)
         return fuzzy_hits[:3]
 
-    async def _scan_one(r_idx: int, rinfo: dict) -> list[tuple[float, int, dict, str, str]]:
+    # 第一階段：控制在 Semaphore(2) 內逐批讀取與快速比對，兼顧速度與 1 GB RAM／0.25 vCPU 穩定度
+    sem = asyncio.Semaphore(2)
+
+    async def _scan_one_fast(r_idx: int, rinfo: dict) -> list[tuple[float, int, dict, str, str]]:
         recency = total_rounds - r_idx
         async with sem:
             try:
                 umap = await bot.api.get_museum_round_users(rinfo["round"], use_cache=True)
             except Exception:
                 return []
-        if not umap:
-            return []
-        return await asyncio.to_thread(_scan_round_sync, rinfo, recency, umap)
+            if not umap:
+                return []
+            return await asyncio.to_thread(_scan_fast_sync, rinfo, recency, umap)
 
-    per_round_hits = await asyncio.gather(*(_scan_one(i, r) for i, r in enumerate(rounds)))
+    per_round_hits = await asyncio.gather(*(_scan_one_fast(i, r) for i, r in enumerate(rounds)))
     merged: list[tuple[float, int, dict, str, str]] = []
     for hits in per_round_hits:
         merged.extend(hits)
+
+    # 第二階段：僅在全部賽季皆無任何快速命中、且允許容錯搜尋時，逐季單線低負載補查（每季讓出事件迴圈）
+    if not merged and effective_fuzzy:
+        for r_idx, rinfo in enumerate(rounds):
+            recency = total_rounds - r_idx
+            try:
+                umap = await bot.api.get_museum_round_users(rinfo["round"], use_cache=True)
+            except Exception:
+                continue
+            if not umap:
+                continue
+            hits = await asyncio.to_thread(_scan_fuzzy_sync, rinfo, recency, umap)
+            if hits:
+                merged.extend(hits)
+            await asyncio.sleep(0.02)
+
     merged.sort(key=lambda item: (item[0], item[1]), reverse=True)
     final_items = merged[:limit] if limit is not None else merged
     return [(rinfo, uid, uname) for _, _, rinfo, uid, uname in final_items]
