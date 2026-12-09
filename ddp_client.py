@@ -190,23 +190,64 @@ def _html_to_discord_markdown(raw_html: str) -> str:
         text,
         flags=re.IGNORECASE | re.DOTALL,
     )
-    # 5. 超連結與圖片
+    # 5. 圖片與超連結（Discord 禁止 [http...](http...) 偽裝連結，且 URL 含未編碼括號／全形符號會破壞渲染）
+    def _clean_md_url(raw_url: str) -> tuple[str, str]:
+        """分離誤併入 URL 尾端的全形標點／中文文字，並對括號與空白做安全編碼。"""
+        u = html.unescape(raw_url).strip()
+        tail = ""
+        m_tail = re.search(r"([\s\u3000-\u303f\uff00-\uffef【】《》「」『』，。！？；：、（）].*)$", u)
+        if m_tail:
+            tail = m_tail.group(1)
+            u = u[: m_tail.start()]
+        u = (
+            u.replace(" ", "%20")
+            .replace("(", "%28")
+            .replace(")", "%29")
+            .replace("<", "%3C")
+            .replace(">", "%3E")
+        )
+        return u, tail
+
+    def _repl_img(m: re.Match) -> str:
+        raw_src = m.group(1)
+        clean_url, _ = _clean_md_url(raw_src)
+        if clean_url.startswith(("http://", "https://")):
+            return f"[🖼️ 圖片]({clean_url})"
+        return ""
+
     def _repl_link(m: re.Match) -> str:
-        href = html.unescape(m.group(1)).strip()
-        label = re.sub(r"<[^>]+>", "", m.group(2)).strip() or href
-        if href.startswith(("http://", "https://")):
-            return f"[{label}]({href})"
-        return label
+        raw_href = m.group(1)
+        inner_html = m.group(2)
+        clean_href, tail = _clean_md_url(raw_href)
+        has_img = bool(re.search(r"<img\b", inner_html, re.IGNORECASE))
+        label = html.unescape(re.sub(r"<[^>]+>", "", inner_html)).strip()
+
+        if not clean_href.startswith(("http://", "https://")):
+            return label or ""
+
+        # 若連結文字本身就是網址（或與 href 相同），直接輸出裸網址讓 Discord 原生自動連結
+        if not label:
+            if has_img:
+                return f"[🖼️ 圖片]({clean_href}){tail}"
+            return f"{clean_href}{tail}"
+
+        clean_label_url, label_tail = _clean_md_url(label) if label.startswith(("http://", "https://")) else ("", "")
+        if label.startswith(("http://", "https://")):
+            # Discord 封鎖 [http...](http...) 語法，改回裸網址並保留被誤併的尾端文字
+            return f"{clean_href}{label_tail or tail}"
+
+        safe_label = re.sub(r"[\r\n]+", " ", label).replace("[", "［").replace("]", "］").strip()
+        return f"[{safe_label}]({clean_href}){tail}"
 
     text = re.sub(
-        r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+        r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
         _repl_link,
         text,
         flags=re.IGNORECASE | re.DOTALL,
     )
     text = re.sub(
-        r'<img[^>]+src="([^"]+)"[^>]*>',
-        lambda m: f"[🖼️ 圖片]({html.unescape(m.group(1)).strip()})" if m.group(1).startswith(("http://", "https://")) else "",
+        r'<img[^>]+src=["\']([^"\']+)["\'][^>]*>',
+        _repl_img,
         text,
         flags=re.IGNORECASE,
     )
@@ -2035,7 +2076,7 @@ class ACGNStockClient:
         cache_key = f"museum:profile:{round_key}:{company_id}"
         if use_cache:
             cached = await self._get_museum_cached(cache_key, ttl=21600.0)
-            if cached is not None:
+            if cached is not None and not re.search(r"\[https?://[^\]]+\]\(https?://", str(cached.get("description") or "")):
                 return cached
 
         url = f"{MUSEUM_BASE_URL}/{round_key}/company/detail/{company_id}/"
