@@ -3091,7 +3091,7 @@ async def build_acgn_link_previews(
                 rkey, cid = item_id.split(":", 1)
                 rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
                 bot.museum_rounds = rounds
-                round_info = next((r for r in rounds if r["round"] == rkey), None)
+                round_info = _resolve_museum_round(rounds, rkey)
                 if not round_info:
                     notes.append(f"找不到博物館歷史賽季 `{rkey}`。")
                     continue
@@ -5081,6 +5081,32 @@ async def channel_order_alert_autocomplete(
     except Exception as exc:
         log.warning("channel_order_alert_autocomplete 發生例外: %s", exc)
         return []
+
+
+def _resolve_museum_round(rounds: list[dict], raw: str | None) -> dict | None:
+    """彈性解析使用者輸入的歷史賽季（支援 round17、17、01、r17、第17期、(17)、年份／日期片段）。"""
+    q = (raw or "").strip()
+    if not q:
+        return None
+    q_low = q.lower()
+    if q_low in ("all", "全部", "跨賽季", "*"):
+        return None
+
+    # 1. 精確比對 round key（如 round17）
+    hit = next((r for r in rounds if str(r.get("round") or "").lower() == q_low), None)
+    if hit:
+        return hit
+
+    # 2. 純數字或常見簡寫（如 17、01、r17、round 17、第17期、(17)）
+    m_num = re.fullmatch(r"(?:round|r|第|\()?\s*0*(\d{1,3})\s*(?:期|季|\))?", q_low)
+    if m_num:
+        target_num = int(m_num.group(1))
+        hit = next((r for r in rounds if int(r.get("num") or 0) == target_num), None)
+        if hit:
+            return hit
+
+    # 3. 標題／年份子字串比對（由最新往舊回傳第一筆符合）
+    return next((r for r in rounds if q_low in str(r.get("title") or "").lower()), None)
 
 
 async def museum_round_autocomplete(
@@ -8163,7 +8189,7 @@ async def museum_company_autocomplete(
         return []
     ns_round = getattr(interaction.namespace, "round", None)
     r_raw = str(ns_round).strip().lower() if ns_round else ""
-    specific = next((r for r in rounds if r["round"] == r_raw), None)
+    specific = _resolve_museum_round(rounds, r_raw)
 
     if specific:
         try:
@@ -8303,7 +8329,7 @@ async def cmd_museum_stock(
 
         # 單一賽季查詢模式
         if target_rkey:
-            round_info = next((r for r in rounds if r["round"] == target_rkey), None)
+            round_info = _resolve_museum_round(rounds, target_rkey)
             if not round_info:
                 await interaction.followup.send(f"找不到歷史賽季 `{target_rkey}`，請從下拉選單選取。")
                 return
@@ -8954,7 +8980,7 @@ async def museum_player_autocomplete(
             return []
         ns_round = getattr(interaction.namespace, "round", None)
         r_raw = str(ns_round).strip().lower() if ns_round else ""
-        specific = next((r for r in rounds if r["round"] == r_raw), None)
+        specific = _resolve_museum_round(rounds, r_raw)
 
         if specific:
             user_map = await bot.api.get_museum_round_users(specific["round"], use_cache=True)
@@ -9093,7 +9119,7 @@ async def cmd_museum_player(
 
         # 單一賽季查詢模式
         if target_rkey:
-            round_info = next((r for r in rounds if r["round"] == target_rkey), None)
+            round_info = _resolve_museum_round(rounds, target_rkey)
             if not round_info:
                 await interaction.followup.send(f"找不到歷史賽季 `{target_rkey}`，請從下拉選單選取。")
                 return
