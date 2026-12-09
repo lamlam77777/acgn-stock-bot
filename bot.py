@@ -2,42 +2,46 @@
 ACGN Stock Discord Bot 主程式。
 
 提供 ACGN 股票交易市場（acgn-stock.com）與歷史博物館（museum.acgn-stock.com）的即時查詢、
-VIP 加權分紅試算、商業季度排行、系統／金管會帳號徽章標示、單一 Meteor DDP WebSocket 長連線即時推播，
-以及依據官方賽季起訖時間與新創 12 小時規則運作的零輪詢自動排程（支援公會安裝＋使用者安裝分流）。
+VIP 加權分紅試算、商業季度排行、連結即時預覽（免特權意圖）、系統／金管會帳號徽章標示、
+單一 Meteor DDP WebSocket 長連線即時推播，以及依據官方賽季起訖時間與新創 12 小時規則運作的
+零輪詢自動排程（支援公會安裝＋使用者安裝分流，所有時間戳皆精確至秒）。
 
 支援指令：
-[市場、帳號與持股查詢（支援公會／使用者安裝）]
-- /stock <company> [vip_level]        : 整合查詢面板（總覽、董事長／經理、本益比、即時買賣單、股東持股排行分頁）
+[市場、帳號與持股查詢（支援公會／使用者安裝，皆支援直接貼網址查詢）]
+- /stock <company> [vip_level]        : 五頁互動儀表板（總覽與本益比／即時買賣單／股東持股排行分頁／角色簡介／經理人競選）
 - /bind <user> / /unbind              : 綁定或解除自己的 ACGN 帳號
 - /me                                 : 快速查看自己已綁定帳號的財富、餘額、消費券與持股
 - /dividends [user]                   : 一次統計所有持股公司的本季預估總分紅（含個人 VIP 加權）
 - /player [user]                      : 查詢指定玩家（或自己）的財富、稅務、餘額、消費券與持股（含董事長／經理標註）
-- /foundations                        : 查看目前所有進行中的新創計畫清單與 12 小時截止倒數
+- /foundations [foundation]           : 查看進行中新創清單，或點選／指定查詢單一新創詳情（簡介、大圖、前 10 大投資人）
 - /market_events                      : 查看股價更新／高價釋股／低量釋股區間倒數與高低價門檻
+- 右鍵「解析 ACGN 連結」 / @Bot + 網址  : 免 Message Content Intent 解析公司／玩家／新創連結並即時回覆預覽卡片
 
 [商業季報與歷史博物館（支援公會／使用者安裝）]
 - /season_report                      : 最新商業季度五大排行榜（營利／熱門／市值／資本額／大富翁）與分頁瀏覽
-- /museum_top3                        : 歷史博物館各賽季前三名多卡片（含角色圖像、股價、董事長與經理）
+- /museum_top3 [round]                : 歷史博物館各賽季五榜前三名多卡片（公司四榜＋最終季報玩家財富前 3）
+- /museum_stock <company> [round]     : 歷史博物館公司模糊查詢（名稱／別名標籤／跳字／錯字容錯、多筆切換與貼網址）
 
 [即時推播與訂閱管理（僅限公會安裝，皆自動 @訂閱者）]
-- /sub_schedule / /unsub_schedule     : 公司定時推播通知（1～1440 分鐘）
-- /sub_price / /unsub_price           : 公司股價更新即時通知
+- /sub_schedule / /unsub_schedule     : 公司定時推播通知（1～1440 分鐘，於 /subscriptions 顯示下次推播時間）
+- /sub_price / /unsub_price           : 公司股價更新精簡即時通知
 - /sub_target / /unsub_target         : 指定價位達標通知（支援高於／低於、單次／重複）
 - /sub_orders / /unsub_orders         : 新掛出買單／賣單雙軌即時追蹤（companyOrders＋companyLog 去重互補）
 - /sub_trades / /unsub_trades         : 實際成交紀錄即時追蹤（支援最低成交額門檻）
 - /sub_foundation / /unsub_foundation : 新創發起與 12 小時到期結算結果通知（成功上市自動補查新股快取）
-- /sub_market_events / /unsub_market_events : 股價更新／高價釋股／低量釋股通知（支援剛觸發＋進入區間提醒）
+- /sub_market_events / /unsub_market_events : 股價更新／高價釋股／低量釋股通知（支援剛觸發＋提早 0～60 分鐘進區間預警）
 - /subscriptions / /unsubscribe       : 查看本頻道所有訂閱並透過互動多選選單一鍵取消
 
 [玩家名冊與系統維運]
 - /user_add / /user_remove            : 管理玩家下拉選單名冊與自訂別稱
 - /sync_rank_users                    : 批次匯入最新大富翁排行至選單（全域 10 分鐘冷卻，Bot 擁有者豁免）
-- /set_intervals / /status / /db_optimize : 排程週期、運行狀態與賽季倒數、資料庫清理壓縮優化（限 Bot 擁有者）
+- /set_intervals / /status / /db_optimize : 排程週期、運行狀態與賽季實時倒數、資料庫清理壓縮優化（限 Bot 擁有者）
 """
 
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 import logging
 import os
@@ -692,10 +696,12 @@ async def build_directors_embed_and_options(
 
 class CompanyDashboardView(discord.ui.View):
     """
-    整合 /stock 的互動分頁面板：
+    整合 /stock 的五頁互動分頁面板：
     - 總覽與本益比（含董事長／經理與綁定帳號個人分紅試算）
     - 即時買賣單
     - 股東持股排行（支援前後翻頁與本頁股東下拉選單，點擊即可查看該股東資產與持股）
+    - 角色簡介（大圖、完整角色介紹、標籤、創立時間與經營團隊）
+    - 經理人競選（現任經理、投票率與各候選人支持股數／人數排行）
     """
 
     def __init__(
@@ -5728,6 +5734,149 @@ def build_museum_company_embed(
     return embed
 
 
+def _is_subsequence(needle: str, haystack: str) -> bool:
+    """檢查 needle 是否依字元順序出現在 haystack 中（跳字模糊比對）。"""
+    it = iter(haystack)
+    return all(ch in it for ch in needle)
+
+
+def _score_museum_company_match(company: dict, query: str) -> float:
+    """
+    計算博物館公司與查詢字串的模糊比對分數（0 表示不符）：
+    1000: 精確 ID
+     950: 精確公司名稱
+     850: 公司名稱前綴符合
+     700: 公司名稱包含關鍵字（或全部空白分詞皆命中公司名）
+     550: 標籤／別名包含關鍵字（或全部空白分詞命中公司名＋標籤）
+     400: 公司名稱跳字順序匹配（例如「春穹」→「春日野穹」）
+     100~350: SequenceMatcher 編輯相似度（處理錯字／漏字）
+    """
+    kw = query.strip().lower()
+    if not kw:
+        return 1.0
+
+    cid = str(company.get("_id") or "")
+    cid_low = cid.lower()
+    cname = str(company.get("companyName") or "")
+    cname_low = cname.lower()
+    tags_list = [str(t) for t in (company.get("tags") or []) if t]
+    tags_joined = " ".join(tags_list).lower()
+
+    if cid == query.strip() or cid_low == kw:
+        return 1000.0
+    if cname_low == kw:
+        return 950.0
+    if cname_low.startswith(kw):
+        return 850.0
+    if kw in cname_low or kw in cid_low:
+        return 700.0
+
+    tokens = [t for t in kw.split() if t]
+    if len(tokens) > 1 and all(t in cname_low for t in tokens):
+        return 700.0
+
+    if kw in tags_joined:
+        return 550.0
+    combined = f"{cname_low} {tags_joined}"
+    if len(tokens) > 1 and all(t in combined for t in tokens):
+        return 550.0
+
+    compact_kw = "".join(tokens)
+    if len(compact_kw) >= 2 and _is_subsequence(compact_kw, cname_low):
+        return 400.0
+
+    best_ratio = difflib.SequenceMatcher(None, kw, cname_low).ratio()
+    if best_ratio < 0.55 and tags_list:
+        for tag in tags_list[:30]:
+            for seg in str(tag).split("/"):
+                seg_low = seg.strip().lower()
+                if not seg_low:
+                    continue
+                r = difflib.SequenceMatcher(None, kw, seg_low).ratio()
+                if r > best_ratio:
+                    best_ratio = r
+    if best_ratio >= 0.55:
+        return 100.0 + best_ratio * 250.0
+
+    return 0.0
+
+
+def search_museum_companies_fuzzy(
+    companies: list[dict],
+    query: str,
+    limit: int = 25,
+) -> list[dict]:
+    """依模糊比對分數（同分依總市值由高到低）回傳符合的博物館公司清單。"""
+    kw = query.strip()
+    if not kw:
+        return sorted(companies, key=lambda c: float(c.get("totalValue") or 0), reverse=True)[:limit]
+
+    scored: list[tuple[float, float, dict]] = []
+    for c in companies:
+        sc = _score_museum_company_match(c, kw)
+        if sc > 0:
+            scored.append((sc, float(c.get("totalValue") or 0), c))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in scored[:limit]]
+
+
+class MuseumStockPickerView(discord.ui.View):
+    """當 /museum_stock 模糊搜尋命中多筆公司時，提供下拉選單即時切換查看其他符合公司。"""
+
+    def __init__(
+        self,
+        round_info: dict,
+        matches: list[dict],
+        user_map: dict[str, str],
+        selected_cid: str,
+    ) -> None:
+        super().__init__(timeout=300)
+        self.round_info = round_info
+        self.matches = matches[:25]
+        self.user_map = user_map
+        self.selected_cid = selected_cid
+
+        options: list[discord.SelectOption] = []
+        for c in self.matches:
+            cid = str(c.get("_id") or "")
+            if not cid:
+                continue
+            cname = str(c.get("companyName") or cid)
+            price = c.get("lastPrice") if c.get("lastPrice") is not None else c.get("listPrice")
+            total_val = c.get("totalValue")
+            seal_tag = " [查封]" if c.get("isSeal") else ""
+            options.append(
+                discord.SelectOption(
+                    label=truncate_label(f"{cname}{seal_tag}", 100),
+                    value=cid,
+                    description=truncate_label(f"股價 ${fmt_num(price)}｜市值 ${fmt_num(total_val)}", 100),
+                    default=(cid == selected_cid),
+                )
+            )
+
+        if options:
+            select = discord.ui.Select(
+                placeholder=f"找到 {len(self.matches)} 筆相似公司，點此切換查看其他結果…",
+                min_values=1,
+                max_values=1,
+                options=options,
+                row=0,
+            )
+            select.callback = self._on_select
+            self.add_item(select)
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        cid = interaction.data["values"][0]
+        target = next((c for c in self.matches if str(c.get("_id") or "") == cid), None)
+        if not target:
+            await interaction.response.send_message("找不到該筆公司資料。", ephemeral=True)
+            return
+        embed = build_museum_company_embed(self.round_info, target, user_map=self.user_map)
+        view = MuseumStockPickerView(self.round_info, self.matches, self.user_map, selected_cid=cid)
+        await interaction.response.edit_message(embed=embed, view=view)
+
+
 async def museum_company_autocomplete(
     interaction: discord.Interaction,
     current: str,
@@ -5745,18 +5894,9 @@ async def museum_company_autocomplete(
     except Exception:
         return []
 
-    kw = current.strip().lower()
-    matched: list[dict] = []
-    for c in companies:
-        cname = str(c.get("companyName") or "")
-        cid = str(c.get("_id") or "")
-        tags_str = " ".join(str(t) for t in (c.get("tags") or []))
-        if not kw or kw in cname.lower() or kw in cid.lower() or kw in tags_str.lower():
-            matched.append(c)
-
-    matched.sort(key=lambda c: float(c.get("totalValue") or 0), reverse=True)
+    matched = search_museum_companies_fuzzy(companies, current, limit=25)
     choices: list[app_commands.Choice[str]] = []
-    for c in matched[:25]:
+    for c in matched:
         cid = str(c.get("_id") or "")
         cname = str(c.get("companyName") or cid)
         price = c.get("lastPrice") if c.get("lastPrice") is not None else c.get("listPrice")
@@ -5768,12 +5908,12 @@ async def museum_company_autocomplete(
 
 @bot.tree.command(
     name="museum_stock",
-    description="查詢 ACGN 股市歷史博物館指定賽季的公司詳細資料（支援選單搜尋或貼上博物館網址）",
+    description="模糊查詢 ACGN 股市歷史博物館指定賽季的公司資料（支援名稱／別名／標籤／錯字或貼網址）",
 )
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
-    company="輸入公司名稱／ID、從下拉選單選取，或直接貼上博物館公司網址",
+    company="輸入公司名稱、別名／作品標籤、ID（支援模糊搜尋），或直接貼上博物館公司網址",
     round="選填：從下拉選單選取歷史賽季（留空預設為最新一期歷史賽季；貼網址會自動辨識賽季）",
 )
 @app_commands.autocomplete(round=museum_round_autocomplete, company=museum_company_autocomplete)
@@ -5813,28 +5953,31 @@ async def cmd_museum_stock(
         await interaction.followup.send(f"查詢歷史博物館公司失敗：{exc}")
         return
 
-    q_low = query.lower()
-    target = next((c for c in companies if str(c.get("_id") or "") == query), None)
-    if not target:
-        target = next((c for c in companies if str(c.get("companyName") or "").lower() == q_low), None)
-    if not target:
-        fuzzy = [
-            c for c in companies
-            if q_low in str(c.get("companyName") or "").lower()
-            or q_low in str(c.get("_id") or "").lower()
-        ]
-        if fuzzy:
-            fuzzy.sort(key=lambda c: float(c.get("totalValue") or 0), reverse=True)
-            target = fuzzy[0]
+    exact_by_id = next((c for c in companies if str(c.get("_id") or "") == query), None)
+    if exact_by_id:
+        embed = build_museum_company_embed(round_info, exact_by_id, user_map=user_map)
+        await interaction.followup.send(embed=embed)
+        return
 
-    if not target:
+    matches = search_museum_companies_fuzzy(companies, query, limit=25)
+    if not matches:
         await interaction.followup.send(
             f"在歷史博物館 **{round_info['title']}**（`{round_info['round']}`）中找不到符合「{query}」的公司。"
         )
         return
 
+    target = matches[0]
     embed = build_museum_company_embed(round_info, target, user_map=user_map)
-    await interaction.followup.send(embed=embed)
+    if len(matches) > 1:
+        view = MuseumStockPickerView(
+            round_info,
+            matches,
+            user_map=user_map,
+            selected_cid=str(target.get("_id") or ""),
+        )
+        await interaction.followup.send(embed=embed, view=view)
+    else:
+        await interaction.followup.send(embed=embed)
 
 
 @bot.tree.context_menu(name="解析 ACGN 連結")

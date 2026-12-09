@@ -1,11 +1,12 @@
 """
 SQLite 持久化儲存模組（SubscriptionStore）。
 
-管理以下資料表與換賽季自動清理邏輯：
+管理以下資料表、換賽季自動清理邏輯與 `/db_optimize` 壓縮維運：
 - 推播與追蹤訂閱：scheduled_subs（定時推播）、price_alerts（股價變動）、target_price_alerts（指定價位）、
-                  order_alerts（新掛單）、trade_alerts（即時成交）、foundation_alerts（新創計畫）
+                  order_alerts（新掛單）、trade_alerts（即時成交）、foundation_alerts（新創計畫）、
+                  market_event_alerts（系統市場事件，跨賽季保留，含提早預警分鐘數 lead_minutes）
 - 使用者與名冊  ：user_bindings（Discord ↔ ACGN 帳號綁定）、saved_users（玩家選單名冊與身分徽章快取）
-- 系統運作狀態  ：bot_meta（賽季 ID 與起訖時間、待結算新創排程、排程週期設定、公司選單與博物館更新時間快取）
+- 系統運作狀態  ：bot_meta（賽季 ID 與起訖時間、待結算新創排程、排程週期設定、公司選單與博物館快取）
 """
 
 from __future__ import annotations
