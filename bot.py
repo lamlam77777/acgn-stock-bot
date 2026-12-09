@@ -998,6 +998,58 @@ class CompanyDashboardView(discord.ui.View):
 
 
 
+def resolve_lv5_competition(
+    top_vips: list[dict] | None,
+    base_lv5_threshold: float,
+    user_id: str | None = None,
+) -> dict:
+    """
+    依該公司前 10 名 VIP（companyVips，按分數高到低、建立時間早到晚）計算實際 Lv.5 門檻：
+    - 若玩家已在前 7 名：安全線為 max(基礎門檻, 第 8 名分數)
+    - 若玩家未在前 7 名且第 7 名分數 >= 基礎門檻：須超越第 7 名（rank7 + 0.001）
+    - 否則無額外競爭，維持基礎門檻
+    """
+    vips = sorted(
+        top_vips or [],
+        key=lambda v: (-float(v.get("score") or 0.0), _ejson_unix_sec(v.get("createdAt")) or 0),
+    )
+    user_rank: int | None = None
+    if user_id:
+        for idx, v in enumerate(vips, start=1):
+            if str(v.get("userId") or "") == user_id:
+                user_rank = idx
+                break
+
+    rank7_score = round_vip_score(float(vips[6].get("score") or 0.0)) if len(vips) >= 7 else None
+    rank8_score = round_vip_score(float(vips[7].get("score") or 0.0)) if len(vips) >= 8 else None
+    in_top7 = user_rank is not None and user_rank <= 7
+
+    if in_top7:
+        if rank8_score is not None and rank8_score > base_lv5_threshold:
+            effective = rank8_score
+            is_comp = True
+        else:
+            effective = base_lv5_threshold
+            is_comp = False
+    else:
+        if rank7_score is not None and rank7_score >= base_lv5_threshold:
+            effective = round_vip_score(rank7_score + 0.001)
+            is_comp = True
+        else:
+            effective = base_lv5_threshold
+            is_comp = False
+
+    return {
+        "baseThreshold": base_lv5_threshold,
+        "effectiveThreshold": effective,
+        "rank7Score": rank7_score,
+        "rank8Score": rank8_score,
+        "userRank": user_rank,
+        "inTop7": in_top7,
+        "isCompetitive": is_comp,
+    }
+
+
 def compute_vip_plan_rows(
     vip_entries: list[dict],
     mode: str = "maintain",
@@ -1041,7 +1093,11 @@ def compute_vip_plan_rows(
         cur_thresholds = get_vip_thresholds(capital)
         next_thresholds = get_vip_thresholds(next_capital)
 
-        cur_target = cur_thresholds[target_level]
+        lv5_info = entry.get("lv5Info")
+        if target_level == 5 and isinstance(lv5_info, dict):
+            cur_target = float(lv5_info.get("effectiveThreshold") or cur_thresholds[5])
+        else:
+            cur_target = cur_thresholds[target_level]
         cur_diff_score = round_vip_score(score - cur_target)
         if cur_diff_score >= 0:
             cur_surplus_score = cur_diff_score
@@ -1125,6 +1181,7 @@ def compute_vip_plan_rows(
                 "nextCostMax": next_cost_max,
                 "nextQuota": next_quota,
                 "nextOverQuota": next_over_quota,
+                "lv5Info": lv5_info,
             }
         )
 
@@ -1254,8 +1311,8 @@ def build_vip_purchases_embed(
 
 def compute_vip_ladder_rows(vip_entries: list[dict]) -> dict:
     """
-    計算清單內每家公司從目前分數出發，逐階升級至 Lv.1～Lv.5 的每階需購金額（1.2×～1.0×）
-    與相鄰階級增量，並統計全清單各目標等級的累計需購總額。
+    計算清單內每家公司從目前分數出發，逐階升級至 Lv.1～Lv.5 的本季需購金額（1.2×～1.0×）、
+    下季保級預估、Lv.1～4 固定單階增量，以及 Lv.5 實時前 7 名競爭門檻。
     """
     rows: list[dict] = []
     totals_by_level: dict[int, dict[str, int]] = {
@@ -1267,17 +1324,33 @@ def compute_vip_ladder_rows(vip_entries: list[dict]) -> dict:
         capital = int(entry.get("capital") or 0)
         if capital <= 0:
             continue
+        next_capital = int(entry.get("nextCapital") or capital)
         level = int(entry.get("level") or 0)
         score = float(entry.get("score") or 0.0)
         cur_quota = math.ceil(capital * 0.1)
         cur_spent = int(entry.get("spentThisSeason") or 0)
         cur_rem_quota = max(0, cur_quota - cur_spent)
         thresholds = get_vip_thresholds(capital)
+        next_thresholds = get_vip_thresholds(next_capital)
+        lv5_info = entry.get("lv5Info") if isinstance(entry.get("lv5Info"), dict) else None
+
+        # Lv.1～4 等距線性單階增量（0.2 × base）
+        unit_step_score = thresholds[1]
+        unit_step_min = math.ceil(unit_step_score / VIP_MAX_SCORE_FACTOR) if unit_step_score > 0 else 0
+        unit_step_max = math.ceil(unit_step_score) if unit_step_score > 0 else 0
 
         steps: list[dict] = []
-        prev_th = 0.0
         for lv in range(1, 6):
-            th = thresholds[lv]
+            base_th = thresholds[lv]
+            is_lv5_comp = False
+            if lv == 5 and lv5_info:
+                th = float(lv5_info.get("effectiveThreshold") or base_th)
+                is_lv5_comp = bool(lv5_info.get("isCompetitive"))
+            else:
+                th = base_th
+
+            # Lv.4→Lv.5 實際增量（競爭時會高於前幾階）
+            prev_th = thresholds[lv - 1]
             step_delta_score = max(0.0, round_vip_score(th - prev_th))
             step_delta_min = math.ceil(step_delta_score / VIP_MAX_SCORE_FACTOR) if step_delta_score > 0 else 0
             step_delta_max = math.ceil(step_delta_score) if step_delta_score > 0 else 0
@@ -1304,21 +1377,32 @@ def compute_vip_ladder_rows(vip_entries: list[dict]) -> dict:
                 if over_rem:
                     totals_by_level[lv]["overRemQuotaCount"] += 1
 
+            # 假設本季達成該階門檻後，下季 ×0.80 衰減之基礎保級預估
+            end_score = max(score, th)
+            next_start = round_vip_score(end_score * VIP_PREVIOUS_SEASON_SCORE_WEIGHT)
+            next_th = next_thresholds[lv]
+            n_need = max(0.0, round_vip_score(next_th - next_start))
+            n_min = math.ceil(n_need / VIP_MAX_SCORE_FACTOR) if n_need > 0 else 0
+            n_max = math.ceil(n_need) if n_need > 0 else 0
+
             steps.append(
                 {
                     "targetLevel": lv,
+                    "baseThreshold": base_th,
                     "threshold": th,
+                    "isLv5Competitive": is_lv5_comp,
                     "surplusScore": surplus,
                     "needScore": need_score,
                     "costMin": cost_min,
                     "costMax": cost_max,
                     "stepDeltaMin": step_delta_min,
                     "stepDeltaMax": step_delta_max,
+                    "nextCostMin": n_min,
+                    "nextCostMax": n_max,
                     "overRemQuota": over_rem,
                     "tightRemQuota": tight_rem,
                 }
             )
-            prev_th = th
 
         rows.append(
             {
@@ -1330,6 +1414,9 @@ def compute_vip_ladder_rows(vip_entries: list[dict]) -> dict:
                 "curQuota": cur_quota,
                 "curSpent": cur_spent,
                 "curRemQuota": cur_rem_quota,
+                "unitStepMin": unit_step_min,
+                "unitStepMax": unit_step_max,
+                "lv5Info": lv5_info,
                 "steps": steps,
             }
         )
@@ -1345,7 +1432,7 @@ def build_vip_ladder_embed(
     page: int = 0,
     per_page: int = 3,
 ) -> tuple[discord.Embed, int]:
-    """組裝 /vip_plan 的「逐階升級試算（Lv.0→Lv.1→…→Lv.5）」分頁 Embed。"""
+    """組裝 /vip_plan 的「逐階升級試算（Lv.1～Lv.5）」分頁 Embed（含 Lv.5 實時前 7 名門檻）。"""
     calc = compute_vip_ladder_rows(plan_context["entries"])
     rows = calc["rows"]
     totals = calc["totalsByLevel"]
@@ -1360,7 +1447,6 @@ def build_vip_ladder_embed(
         color=discord.Color.orange(),
     )
 
-    # 頂部總覽：全清單各目標階級累計需補購總額
     lv1_3_lines = []
     for lv in (1, 2, 3):
         t = totals[lv]
@@ -1370,7 +1456,7 @@ def build_vip_ladder_embed(
     for lv in (4, 5):
         t = totals[lv]
         warn = f" ⚠️{t['overRemQuotaCount']}家超額度" if t["overRemQuotaCount"] else ""
-        tag = "（另須前7名）" if lv == 5 else ""
+        tag = "（含前7競爭）" if lv == 5 else ""
         lv4_5_lines.append(f"**Lv.{lv}**{tag}：{_fmt_cost_range(t['costMin'], t['costMax'])}{warn}")
 
     embed.add_field(name=f"全清單合計（共 {len(rows)} 家）", value="\n".join(lv1_3_lines), inline=True)
@@ -1394,34 +1480,51 @@ def build_vip_ladder_embed(
         blocks: list[str] = []
         for idx, r in enumerate(page_rows, start=start + 1):
             c_url = f"{BASE_URL}/company/detail/{r['companyId']}"
+            lv5_info = r.get("lv5Info") or {}
+            rank_tag = f"｜前7第 `{lv5_info['userRank']}` 名" if lv5_info.get("inTop7") else ""
             header = (
-                f"{idx}. **[{r['companyName']}]({c_url})** `Lv.{r['level']}`"
-                f"（分數 `{r['score']:,.1f}`｜已購 `${fmt_num(r['curSpent'])}` / 剩餘額度 `${fmt_num(r['curRemQuota'])}`）"
+                f"{idx}. **[{r['companyName']}]({c_url})** `Lv.{r['level']}`{rank_tag}\n"
+                f"　分數 `{r['score']:,.1f}`｜已購 `${fmt_num(r['curSpent'])}` / 剩餘額度 `${fmt_num(r['curRemQuota'])}`"
+                f"｜Lv.1～4 每階 `+{fmt_num(r['unitStepMin'])}`～`{fmt_num(r['unitStepMax'])}`"
             )
             step_lines = [header]
             for s in r["steps"]:
                 lv = s["targetLevel"]
-                lv_tag = f"`Lv.{lv}`" + ("(前7)" if lv == 5 else "")
-                delta_str = f"每階增量 `${fmt_num(s['stepDeltaMin'])}`～`${fmt_num(s['stepDeltaMax'])}`"
+                if lv == 5 and s["isLv5Competitive"]:
+                    th_label = (
+                        f"前7線 `{s['threshold']:,.1f}`(基礎`{s['baseThreshold']:,.1f}`)"
+                        if not lv5_info.get("inTop7")
+                        else f"守前7線 `{s['threshold']:,.1f}`"
+                    )
+                elif lv == 5:
+                    th_label = f"門檻 `{s['threshold']:,.1f}`(前7未滿)"
+                else:
+                    th_label = f"門檻 `{s['threshold']:,.1f}`"
+
                 if s["needScore"] <= 0:
                     st = f"✅ 已達標(`+{s['surplusScore']:,.1f}`分)"
                 else:
                     st = f"尚需 {_fmt_cost_range(s['costMin'], s['costMax'])}"
                     if s["overRemQuota"]:
-                        st += " ⚠️超剩餘額度"
+                        st += " ⚠️超額度"
                     elif s["tightRemQuota"]:
                         st += " ⚡需買1.2×"
-                step_lines.append(f"　• {lv_tag}（門檻 `{s['threshold']:,.1f}`）：{st}｜{delta_str}")
+
+                if lv == 5 and s["isLv5Competitive"]:
+                    tail = f"Lv.4→5 增量 `${fmt_num(s['stepDeltaMin'])}`～`${fmt_num(s['stepDeltaMax'])}`"
+                else:
+                    tail = f"下季保級 {_fmt_cost_range(s['nextCostMin'], s['nextCostMax'])}"
+                step_lines.append(f"　• `Lv.{lv}`（{th_label}）：{st}｜{tail}")
             blocks.append("\n".join(step_lines))
 
         desc = (
-            "以下列出每家公司從目前分數升至各階所需補購金額（1.2×～1.0×）及單階增量：\n\n"
+            "以下列出每家公司升至各階所需補購金額（1.2×～1.0×）；`Lv.5` 已即時納入前 7 名競爭分數線：\n\n"
             + "\n\n".join(blocks)
         )
         embed.description = desc if len(desc) <= 4090 else desc[:4085] + "\n…"
 
     embed.set_footer(
-        text=f"第 {page + 1}/{total_pages} 頁｜金額區間＝1.2×(高價品)～1.0×(低價品)｜每階增量為相鄰等級門檻差額"
+        text=f"第 {page + 1}/{total_pages} 頁｜Lv.1～4 為等距線性門檻；Lv.5 取 max(基礎門檻, 第7名競爭線)"
     )
     return embed, total_pages
 
@@ -1747,16 +1850,25 @@ async def fetch_vip_plan_context(
 
     sem = asyncio.Semaphore(4)
 
-    async def _load_company(cid: str) -> tuple[str, dict | None]:
+    vip_cid_set = set(vip_cids)
+
+    async def _load_company(cid: str) -> tuple[str, dict | None, list[dict] | None]:
         async with sem:
             try:
                 comp = await api.get_company_detail(cid)
             except Exception:
                 comp = None
-        return cid, comp
+            top_vips = None
+            if comp and not comp.get("isSeal") and cid in vip_cid_set:
+                try:
+                    top_vips = await api.get_company_vips(cid, level=None, offset=0)
+                except Exception:
+                    top_vips = None
+        return cid, comp, top_vips
 
-    comp_pairs = await asyncio.gather(*(_load_company(cid) for cid in all_cids_to_load))
-    comp_map: dict[str, dict] = {cid: comp for cid, comp in comp_pairs if comp}
+    comp_triples = await asyncio.gather(*(_load_company(cid) for cid in all_cids_to_load))
+    comp_map: dict[str, dict] = {cid: comp for cid, comp, _ in comp_triples if comp}
+    top_vips_map: dict[str, list[dict]] = {cid: tv for cid, _, tv in comp_triples if tv is not None}
 
     entries = []
     sealed_skipped = 0
@@ -1774,18 +1886,22 @@ async def fetch_vip_plan_context(
         o_info = owned_by_co.get(cid) or {}
         l_info = logs_by_co.get(cid) or {}
         spent = int(o_info.get("spent") or l_info.get("totalCost") or 0)
+        cap_val = int(comp.get("capital") or 0)
+        base_lv5 = get_vip_thresholds(cap_val)[5] if cap_val > 0 else 0.0
+        lv5_info = resolve_lv5_competition(top_vips_map.get(cid), base_lv5, user_id=user_id)
         entries.append(
             {
                 "companyId": cid,
                 "companyName": comp.get("companyName") or cid,
                 "level": int(v.get("level") or 0),
                 "score": float(v.get("score") or 0.0),
-                "capital": int(comp.get("capital") or 0),
+                "capital": cap_val,
                 "nextCapital": estimate_next_season_capital(comp),
                 "spentThisSeason": spent,
                 "voucherSpent": int(l_info.get("voucherCost") or 0),
                 "moneySpent": int(l_info.get("moneyCost") or 0),
                 "amountThisSeason": int(o_info.get("totalAmount") or l_info.get("totalAmount") or 0),
+                "lv5Info": lv5_info,
             }
         )
 
@@ -1924,9 +2040,15 @@ async def build_single_company_vip_embed(
             money_spent = int(l_info.get("moneyCost") or 0)
             amount_bought = int(o_info.get("totalAmount") or l_info.get("totalAmount") or 0)
 
+    try:
+        top_vips = await api.get_company_vips(cid, level=None, offset=0)
+    except Exception:
+        top_vips = None
+
     rem_quota = max(0, cur_quota - spent)
     cur_thresholds = get_vip_thresholds(capital)
     next_thresholds = get_vip_thresholds(next_capital)
+    lv5_info = resolve_lv5_competition(top_vips, cur_thresholds[5], user_id=user_id)
 
     title_who = f"{player_name} × {cname}" if player_name else cname
     embed = discord.Embed(
@@ -1967,7 +2089,7 @@ async def build_single_company_vip_embed(
         lines.append("⚠️ **此公司目前處於查封狀態**，以下數值僅供參考。\n")
 
     for lv in range(1, 6):
-        c_th = cur_thresholds[lv]
+        c_th = lv5_info["effectiveThreshold"] if lv == 5 else cur_thresholds[lv]
         n_th = next_thresholds[lv]
         diff = round_vip_score(cur_score - c_th)
         if diff >= 0:
@@ -1997,11 +2119,25 @@ async def build_single_company_vip_embed(
             if n_min > next_quota:
                 next_str += " ⚠️超下季上限"
 
-        lv_tag = f"**Lv.{lv}**" + ("（另須前7名）" if lv == 5 else "")
+        if lv == 5 and lv5_info["isCompetitive"]:
+            lv5_desc = (
+                f"前7競爭線 `{c_th:,.1f}` 分（基礎 `{cur_thresholds[5]:,.1f}`）"
+                if not lv5_info["inTop7"]
+                else f"守前7線 `{c_th:,.1f}` 分（目前第 `{lv5_info['userRank']}`/7 名）"
+            )
+            lv_tag = f"**Lv.5**"
+            th_txt = lv5_desc
+        elif lv == 5:
+            rank_note = f"目前第 `{lv5_info['userRank']}`/7 名" if lv5_info["inTop7"] else "前7名尚有空位"
+            lv_tag = f"**Lv.5**（{rank_note}）"
+            th_txt = f"門檻 `{c_th:,.1f}` 分"
+        else:
+            lv_tag = f"**Lv.{lv}**"
+            th_txt = f"門檻 `{c_th:,.1f}` 分"
         if player_name and lv == cur_level:
             lv_tag += " ◀ 目前"
         lines.append(
-            f"{lv_tag}｜門檻 `{c_th:,.1f}` 分\n"
+            f"{lv_tag}｜{th_txt}\n"
             f"　本季：{cur_str}\n"
             f"　下季預估（門檻 `{n_th:,.1f}`）：{next_str}"
         )
