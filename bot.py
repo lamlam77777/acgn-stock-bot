@@ -3361,6 +3361,7 @@ class ACGNStockBot(discord.Client):
         self._last_rate_limit_notice_ts: dict[str, float] = {}
         self._shutdown_notified: bool = False
         self._sigterm_triggered: bool = False
+        self._prev_alive_ts_raw: str | None = None
         self.realtime = DDPRealtimeWatcher(
             on_company_changed=self._on_realtime_company_changed,
             on_order_added=self._on_realtime_order_added,
@@ -3488,6 +3489,8 @@ class ACGNStockBot(discord.Client):
         )
 
     async def setup_hook(self) -> None:
+        # 先快照上一個進程留下的最後存活時間，避免 scheduled_push_loop 啟動後搶先覆寫 last_alive_ts
+        self._prev_alive_ts_raw = self.store.get_meta("last_alive_ts")
         await self.tree.sync()
         cfg = self.apply_intervals()
         await self.sync_realtime_watchers()
@@ -3730,7 +3733,7 @@ class ACGNStockBot(discord.Client):
         await self.wait_until_ready()
         await asyncio.sleep(2.0)
         now = time.time()
-        last_alive_raw = self.store.get_meta("last_alive_ts")
+        last_alive_raw = self._prev_alive_ts_raw
         self.store.set_meta("last_alive_ts", str(int(now)))
         if not self.get_system_notify_config():
             return
