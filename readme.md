@@ -123,10 +123,8 @@ DB_PATH=acgn_bot.db
 # MUSEUM_PREFETCH_ENABLED=true
 # MUSEUM_PREFETCH_DELAY_SEC=2.0
 
-# 選填：系統監控通知頻道 ID 備援（建議直接使用 /status 面板一鍵開關，涵蓋斷線／重啟／限流／換季清理／博物館更新）
+# 選填：系統監控通知頻道 ID （建議直接使用 /status 面板一鍵開關，涵蓋斷線／重啟／限流／換季清理／博物館更新）
 SYSTEM_NOTIFY_CHANNEL_ID=
-# 舊版相容備援（若未透過 /status 或 SYSTEM_NOTIFY_CHANNEL_ID 設定時使用）
-ROUND_NOTIFY_CHANNEL_ID=
 
 # 選填：額外指定的 Bot 擁有者 Discord User ID（多位可用逗號分隔；留空會自動讀取 Discord App 擁有者）
 BOT_OWNER_ID=
