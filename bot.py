@@ -4652,13 +4652,92 @@ bot = ACGNStockBot()
 
 # ==================== Autocomplete 下拉選單 ====================
 
+def _score_saved_user_match(u: SavedUser, query: str, allow_fuzzy: bool = True) -> float:
+    """
+    計算名冊玩家與查詢詞的模糊比對分數（0 表示不符）：
+    105: 精確 User ID
+    100: 精確名稱或別稱
+     90: 名稱或別稱前綴符合
+     80: 名稱、別稱或 ID 包含關鍵字
+     75: 空白分詞全部命中名稱＋別稱
+     62: 跳字順序匹配（長度 >= 2）
+     33~60: SequenceMatcher 編輯相似度（容錯錯字／漏字）
+    """
+    q = query.strip().lower()
+    if not q:
+        return 1.0
+    uid_l = (u.user_id or "").lower()
+    name_l = (u.name or "").lower()
+    alias_l = (u.alias or "").lower()
+
+    if q == uid_l:
+        return 105.0
+    if q == name_l or (alias_l and q == alias_l):
+        return 100.0
+    if name_l.startswith(q) or (alias_l and alias_l.startswith(q)):
+        return 90.0
+    if q in name_l or (alias_l and q in alias_l) or q in uid_l:
+        return 80.0
+
+    tokens = [t for t in q.split() if t]
+    combined = f"{name_l} {alias_l}".strip()
+    if len(tokens) > 1 and all(t in combined for t in tokens):
+        return 75.0
+
+    if not allow_fuzzy:
+        return 0.0
+
+    compact_q = "".join(tokens)
+    if len(compact_q) >= 2:
+        if _is_subsequence(compact_q, name_l) or (alias_l and _is_subsequence(compact_q, alias_l)):
+            return 62.0
+
+    best_ratio = 0.0
+    if name_l and abs(len(name_l) - len(q)) <= max(6, len(q)):
+        best_ratio = difflib.SequenceMatcher(None, q, name_l).ratio()
+    if alias_l and abs(len(alias_l) - len(q)) <= max(6, len(q)):
+        r_alias = difflib.SequenceMatcher(None, q, alias_l).ratio()
+        if r_alias > best_ratio:
+            best_ratio = r_alias
+    if best_ratio >= 0.55:
+        return round(best_ratio * 60.0, 2)
+    return 0.0
+
+
+def search_saved_users_fuzzy(
+    users: list[SavedUser],
+    query: str,
+    limit: int = 25,
+    allow_fuzzy: bool = True,
+) -> list[SavedUser]:
+    """對本地名冊玩家執行模糊搜尋（依分數、釘選、財富排名排序）。"""
+    q = query.strip()
+    if not q:
+        return users[:limit]
+    scored: list[tuple[float, int, int, float, SavedUser]] = []
+    for u in users:
+        sc = _score_saved_user_match(u, q, allow_fuzzy=allow_fuzzy)
+        if sc > 0:
+            scored.append(
+                (
+                    sc,
+                    1 if u.pinned else 0,
+                    -(u.rank_pos if u.rank_pos is not None else 999999),
+                    float(u.updated_at or 0.0),
+                    u,
+                )
+            )
+    scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+    return [item[4] for item in scored[:limit]]
+
+
 async def company_autocomplete(
     interaction: discord.Interaction,
     current: str,
 ) -> list[app_commands.Choice[str]]:
     """
-    公司下拉選單（零等待記憶體快取版）：
-    - 直接從已持久化載入的記憶體快取即時比對（支援公司名稱、標籤 Tags 與 ID），回應時間 < 1ms
+    公司下拉選單（零等待記憶體模糊搜尋版）：
+    - 直接從已持久化載入的記憶體快取即時模糊比對（支援公司名稱、標籤 Tags、多詞、跳字與錯字容錯），回應時間 < 5ms
     - 僅當快取已滿 60 家且本地完全無符合結果時，才以 1.2 秒超時向遠端補查，徹底消除手機端轉圈與載入失敗
     """
     try:
@@ -4667,14 +4746,7 @@ async def company_autocomplete(
         candidates: list[dict] = []
 
         if q:
-            q_lower = q.lower()
-            candidates = [
-                c
-                for c in catalog
-                if q_lower in (c.get("companyName") or "").lower()
-                or q_lower in (c.get("_id") or "").lower()
-                or any(q_lower in str(t).lower() for t in (c.get("tags") or []))
-            ]
+            candidates = search_museum_companies_fuzzy(catalog, q, limit=25)
             # 只有當市場公司數 >= 60（快取未涵蓋全市場）且本地查無結果時才發遠端搜尋
             if not candidates and len(catalog) >= 60:
                 try:
@@ -4707,7 +4779,14 @@ async def user_autocomplete(
     current: str,
 ) -> list[app_commands.Choice[str]]:
     try:
-        users = bot.store.search_users(current, limit=25)
+        q = current.strip()
+        if not q:
+            users = bot.store.search_users("", limit=25)
+        else:
+            all_users = bot.store.search_users("", limit=5000)
+            users = search_saved_users_fuzzy(
+                all_users, q, limit=25, allow_fuzzy=(len(all_users) <= 3000)
+            )
         choices: list[app_commands.Choice[str]] = []
         for u in users:
             uid = (u.user_id or "").strip()
@@ -4874,7 +4953,7 @@ async def channel_trade_alert_autocomplete(
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
-    company="從下拉選單選取公司（可輸入關鍵字、ID，或直接貼上公司網址）",
+    company="從下拉選單選取公司（支援模糊搜尋名稱／標籤／跳字／錯字容錯、ID 或貼上網址）",
     vip_level="選填：手動指定模擬 VIP 等級（0~5）；留空時自動讀取已綁定帳號的實際 VIP 等級",
 )
 @app_commands.autocomplete(company=company_autocomplete)
@@ -4885,8 +4964,29 @@ async def cmd_stock(
     vip_level: app_commands.Range[int, 0, 5] | None = None,
 ) -> None:
     await interaction.response.defer()
+    fuzzy_note: str | None = None
     try:
-        data = await bot.api.resolve_company(company)
+        raw_q = company.strip()
+        url_cid = extract_acgn_company_id(raw_q)
+        data = None
+        if url_cid or (len(raw_q) == 17 and raw_q.isalnum()):
+            data = await bot.api.resolve_company(raw_q)
+        else:
+            fuzzy_hits = search_museum_companies_fuzzy(bot.company_catalog, raw_q, limit=5) if bot.company_catalog else []
+            if fuzzy_hits:
+                top_score = _score_museum_company_match(fuzzy_hits[0], raw_q)
+                data = await bot.api.get_company_detail(str(fuzzy_hits[0]["_id"]), use_cache=True)
+                if data and top_score < 950.0:
+                    picked_name = str(data.get("companyName") or data.get("_id") or "")
+                    others = [
+                        str(c.get("companyName") or c.get("_id") or "")
+                        for c in fuzzy_hits[1:4]
+                        if c.get("_id") != data.get("_id")
+                    ]
+                    other_txt = f"（其他相近：{'、'.join(others)}）" if others else ""
+                    fuzzy_note = f"🔍 模糊搜尋「{raw_q}」→ **{picked_name}**{other_txt}"
+            if not data:
+                data = await bot.api.resolve_company(raw_q)
         if not data:
             await interaction.followup.send(f"找不到符合「{company}」的公司。")
             return
@@ -4932,7 +5032,7 @@ async def cmd_stock(
         manual_vip_level=vip_level,
         active_tab="overview",
     )
-    await interaction.followup.send(embed=embed, view=view)
+    await interaction.followup.send(content=fuzzy_note, embed=embed, view=view)
 
 
 @bot.tree.command(name="bind", description="綁定你的 ACGN 帳號，查詢 /stock 時自動帶入持股數、VIP 等級與分紅估算")
@@ -5139,12 +5239,12 @@ async def cmd_vip_plan(
 
 @bot.tree.command(
     name="player",
-    description="從選單選取玩家，查詢上季度財富、帳號餘額、剩餘消費券與持股清單",
+    description="查詢玩家上季度財富、帳號餘額、剩餘消費券與持股清單（支援模糊搜尋）",
 )
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
-    user="選填：從下拉選單選取玩家、貼上玩家網址／User ID（留空則查詢已綁定帳號）",
+    user="選填：從下拉選單選取玩家，或模糊搜尋名稱／別稱、貼上網址／User ID（留空查已綁定帳號）",
     limit="持股顯示筆數（1~20，預設 10）",
 )
 @app_commands.autocomplete(user=user_autocomplete)
@@ -5154,12 +5254,32 @@ async def cmd_player(
     user: str | None = None,
     limit: app_commands.Range[int, 1, 20] = 10,
 ) -> None:
-    target_uid = _normalize_user_id_input(user) if user else None
-    if not target_uid:
+    raw_q = user.strip() if user else ""
+    fuzzy_note: str | None = None
+    target_uid: str | None = None
+
+    if raw_q:
+        links = extract_acgn_links(raw_q)
+        norm_uid = _normalize_user_id_input(raw_q)
+        if links or (len(norm_uid) == 17 and norm_uid.isalnum()) or norm_uid.startswith("!"):
+            target_uid = norm_uid
+        else:
+            all_users = bot.store.search_users("", limit=5000)
+            matched_users = search_saved_users_fuzzy(all_users, raw_q, limit=5, allow_fuzzy=True)
+            if matched_users:
+                picked = matched_users[0]
+                target_uid = picked.user_id
+                if _score_saved_user_match(picked, raw_q) < 100.0:
+                    others = [u.name for u in matched_users[1:4] if u.user_id != picked.user_id]
+                    other_txt = f"（其他相近：{'、'.join(others)}）" if others else ""
+                    fuzzy_note = f"🔍 模糊搜尋「{raw_q}」→ **{picked.name}**{other_txt}"
+            else:
+                target_uid = norm_uid
+    else:
         bound = bot.store.get_bound_account(interaction.user.id)
         if not bound:
             await interaction.response.send_message(
-                "請從選單選取玩家，或先用 `/bind` 綁定自己的 ACGN 帳號。",
+                "請從選單選取玩家、輸入玩家名稱，或先用 `/bind` 綁定自己的 ACGN 帳號。",
                 ephemeral=True,
             )
             return
@@ -5175,7 +5295,7 @@ async def cmd_player(
     if not embed:
         await interaction.followup.send(err)
         return
-    await interaction.followup.send(embed=embed, view=HoldingsActionView(target_uid))
+    await interaction.followup.send(content=fuzzy_note, embed=embed, view=HoldingsActionView(target_uid))
 
 
 @bot.tree.command(name="user_add", description="從選單選取玩家並釘選置頂（可自訂別稱，亦支援直接貼上 User ID）")
@@ -5809,14 +5929,22 @@ async def foundation_autocomplete(
             docs = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=True)
         except Exception:
             docs = []
-    kw = current.strip().lower()
-    matched = []
-    for f in docs:
-        cname = str(f.get("companyName") or "")
-        fid = str(f.get("_id") or "")
-        if not kw or kw in cname.lower() or kw in fid.lower():
-            matched.append(f)
-    matched.sort(key=lambda f: sum(int(i.get("amount") or 0) for i in (f.get("invest") or [])), reverse=True)
+    kw = current.strip()
+    if not kw:
+        matched = sorted(
+            docs,
+            key=lambda f: sum(int(i.get("amount") or 0) for i in (f.get("invest") or [])),
+            reverse=True,
+        )
+    else:
+        scored = []
+        for f in docs:
+            sc = _score_museum_company_match(f, kw)
+            if sc > 0:
+                total_inv = sum(int(i.get("amount") or 0) for i in (f.get("invest") or []))
+                scored.append((sc, total_inv, f))
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        matched = [item[2] for item in scored]
     choices: list[app_commands.Choice[str]] = []
     for f in matched[:25]:
         fid = str(f.get("_id") or "")
@@ -5830,12 +5958,12 @@ async def foundation_autocomplete(
 
 @bot.tree.command(
     name="foundations",
-    description="查看進行中的新創計畫清單，或選取特定新創查看完整簡介與投資人明細",
+    description="查看進行中的新創計畫清單，或模糊搜尋特定新創查看完整簡介與投資人明細",
 )
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
-    foundation="選填：從下拉選單選取特定新創（或輸入名稱／ID／網址）查看詳細內容；留空顯示清單",
+    foundation="選填：從下拉選單選取特定新創（支援模糊搜尋名稱／標籤／跳字／錯字容錯、ID 或網址）；留空顯示清單",
 )
 @app_commands.autocomplete(foundation=foundation_autocomplete)
 @app_commands.checks.cooldown(1, 5.0)
@@ -5854,23 +5982,16 @@ async def cmd_foundations(
         raw_q = foundation.strip()
         links = extract_acgn_links(raw_q)
         q = links[0][1] if links else raw_q
-        q_low = q.lower()
 
-        target = next((f for f in items if str(f.get("_id") or "") == q), None)
-        if not target:
-            target = next((f for f in items if str(f.get("companyName") or "").lower() == q_low), None)
-        if not target:
-            target = next(
-                (
-                    f
-                    for f in items
-                    if q_low in str(f.get("companyName") or "").lower()
-                    or q_low in str(f.get("_id") or "").lower()
-                ),
-                None,
-            )
+        scored: list[tuple[float, int, dict]] = []
+        for f in items:
+            sc = _score_museum_company_match(f, q)
+            if sc > 0:
+                total_inv = sum(int(i.get("amount") or 0) for i in (f.get("invest") or []))
+                scored.append((sc, total_inv, f))
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
-        if not target:
+        if not scored:
             # 若該新創剛結算成功上市，自動提示已上市
             comp = await bot.api.get_company_detail(q, use_cache=True)
             if comp:
@@ -5882,11 +6003,23 @@ async def cmd_foundations(
             await interaction.followup.send(f"目前進行中的新創計畫中找不到符合「{raw_q}」的項目。")
             return
 
+        best_score, _, target = scored[0]
+        fuzzy_note: str | None = None
+        if not links and best_score < 950.0:
+            picked_name = str(target.get("companyName") or target.get("_id") or "")
+            others = [
+                str(f.get("companyName") or f.get("_id") or "")
+                for _, _, f in scored[1:4]
+                if f.get("_id") != target.get("_id")
+            ]
+            other_txt = f"（其他相近：{'、'.join(others)}）" if others else ""
+            fuzzy_note = f"🔍 模糊搜尋「{raw_q}」→ **{picked_name}**{other_txt}"
+
         uids = {str(f["founder"]) for f in items[:15] if f.get("founder")}
         founder_map = await _resolve_foundation_user_names(uids)
         embed = await build_foundation_detail_embed(target)
         view = FoundationBrowserView(items, founder_map, selected_fid=str(target.get("_id") or ""))
-        await interaction.followup.send(embed=embed, view=view)
+        await interaction.followup.send(content=fuzzy_note, embed=embed, view=view)
         return
 
     if not items:
