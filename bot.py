@@ -16,12 +16,13 @@ VIP 加權分紅試算、VIP 產品消費規劃與本季購買明細（含超額
 - /player [user]                      : 查詢指定玩家（或自己）的財富、稅務、餘額、消費券與持股（含董事長／經理標註）
 - /foundations [foundation]           : 查看進行中新創清單，或點選／指定查詢單一新創詳情（簡介、大圖、前 10 大投資人）
 - /market_events                      : 查看股價更新／高價釋股／低量釋股區間倒數與高低價門檻
-- 右鍵「解析 ACGN 連結」 / @Bot + 網址  : 免 Message Content Intent 解析公司／玩家／新創連結並即時回覆預覽卡片
+- 右鍵「解析 ACGN 連結」 / @Bot + 網址  : 免 Message Content Intent 解析主站與博物館連結並即時回覆預覽卡片（@Bot 未附連結時回覆使用說明）
 
 [商業季報與歷史博物館（支援公會／使用者安裝）]
 - /season_report                      : 最新商業季度五大排行榜（營利／熱門／市值／資本額／大富翁）與分頁瀏覽
 - /museum_top3 [round]                : 歷史博物館各賽季五榜前三名多卡片（公司四榜＋最終季報玩家財富前 3）
-- /museum_stock <company> [round]     : 歷史博物館公司模糊查詢（名稱／別名標籤／跳字／錯字容錯、總覽＋Markdown 角色簡介雙頁、多筆切換與貼網址）
+- /museum_stock <company> [round]     : 歷史博物館公司跨賽季模糊查詢（留空自動跨全賽季搜尋；名稱／別名標籤／跳字／錯字容錯、總覽＋Markdown 角色簡介雙頁、跨賽季多筆切換與貼網址）
+- /museum_player [player] [round]     : 歷史博物館玩家跨賽季模糊查詢（留空自動跨全賽季搜尋；名稱／ID／貼網址或自動帶入已綁定帳號，查最終季報財富排行與董事長／經理公司，支援跨賽季切換）
 
 [即時推播與訂閱管理（僅限公會安裝，皆自動 @訂閱者）]
 - /sub_schedule / /unsub_schedule     : 公司定時推播通知（1～1440 分鐘，於 /subscriptions 顯示下次推播時間）
@@ -2978,11 +2979,166 @@ async def build_acgn_link_previews(
                             )
                     else:
                         notes.append(f"找不到進行中的新創計畫 `{item_id}`（可能已結束或下架）。")
+            elif kind == "museum_company":
+                rkey, cid = item_id.split(":", 1)
+                rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
+                bot.museum_rounds = rounds
+                round_info = next((r for r in rounds if r["round"] == rkey), None)
+                if not round_info:
+                    notes.append(f"找不到博物館歷史賽季 `{rkey}`。")
+                    continue
+                companies, user_map = await asyncio.gather(
+                    bot.api.get_museum_round_companies(round_info["round"], use_cache=True),
+                    bot.api.get_museum_round_users(round_info["round"], use_cache=True),
+                )
+                comp = next((c for c in companies if str(c.get("_id") or "") == cid), None)
+                if not comp:
+                    notes.append(f"在博物館 `{round_info['title']}` 中找不到公司 `{cid}`。")
+                    continue
+                embeds.append(build_museum_company_embed(round_info, comp, user_map=user_map))
+                if single_mode:
+                    view = MuseumStockView(
+                        round_info,
+                        [comp],
+                        user_map=user_map,
+                        selected_cid=cid,
+                        active_tab="overview",
+                    )
+
+            elif kind == "museum_player":
+                rkey, uid = item_id.split(":", 1)
+                rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
+                bot.museum_rounds = rounds
+                round_info = next((r for r in rounds if r["round"] == rkey), None)
+                if not round_info:
+                    notes.append(f"找不到博物館歷史賽季 `{rkey}`。")
+                    continue
+                companies, user_map, wealth_data = await asyncio.gather(
+                    bot.api.get_museum_round_companies(round_info["round"], use_cache=True),
+                    bot.api.get_museum_round_users(round_info["round"], use_cache=True),
+                    bot.api.get_museum_round_wealth_rank(round_info["round"], use_cache=True),
+                )
+                embeds.append(
+                    build_museum_player_embed(
+                        round_info,
+                        uid,
+                        user_map=user_map,
+                        companies=companies,
+                        wealth_data=wealth_data,
+                    )
+                )
+
+            elif kind == "museum_round":
+                rkey = item_id
+                rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
+                bot.museum_rounds = rounds
+                round_info = next((r for r in rounds if r["round"] == rkey), None)
+                if not round_info:
+                    notes.append(f"找不到博物館歷史賽季 `{rkey}`。")
+                    continue
+                companies, user_map, wealth_data = await asyncio.gather(
+                    bot.api.get_museum_round_companies(round_info["round"], use_cache=True),
+                    bot.api.get_museum_round_users(round_info["round"], use_cache=True),
+                    bot.api.get_museum_round_wealth_rank(round_info["round"], use_cache=True),
+                )
+                if single_mode:
+                    embeds.extend(
+                        build_museum_top3_embeds(
+                            round_info,
+                            companies,
+                            sort_key="totalValue",
+                            user_map=user_map,
+                            wealth_data=wealth_data,
+                        )
+                    )
+                    view = MuseumTop3View(
+                        round_info,
+                        companies,
+                        active_tab="totalValue",
+                        user_map=user_map,
+                        wealth_data=wealth_data,
+                    )
+                else:
+                    top_co = max(companies, key=lambda c: int(c.get("totalValue") or 0), default=None)
+                    wealth_rows = (wealth_data or {}).get("rows") or []
+                    top_w = wealth_rows[0] if wealth_rows else None
+                    r_emb = discord.Embed(
+                        title=f"🏛️ 歷史博物館｜{round_info['title']} 賽季總覽",
+                        url=f"{MUSEUM_BASE_URL}/{round_info['round']}/seasonalReport/",
+                        color=discord.Color.blue(),
+                    )
+                    r_emb.add_field(name="收錄公司數", value=f"`{fmt_num(len(companies))}` 家", inline=True)
+                    if top_co:
+                        r_emb.add_field(
+                            name="總市值第 1 名",
+                            value=f"**{top_co.get('companyName')}** (`${fmt_num(top_co.get('totalValue', 0))}`)",
+                            inline=True,
+                        )
+                    if top_w:
+                        r_emb.add_field(
+                            name="最終季報大富翁第 1 名",
+                            value=f"**{top_w.get('name')}** (`${fmt_num(top_w.get('totalWealth', 0))}`)",
+                            inline=False,
+                        )
+                    _set_timed_footer(r_emb, f"Museum {round_info['round']}｜可使用 /museum_top3 查看完整五榜")
+                    embeds.append(r_emb)
+
         except Exception as exc:
             log.warning("解析 ACGN 連結 (%s:%s) 失敗: %s", kind, item_id, exc)
             notes.append(f"解析 `{item_id}` 時發生錯誤。")
 
     return embeds, view, notes
+
+
+def build_bot_help_embed(bot_user: discord.ClientUser | None = None) -> discord.Embed:
+    """建立 @Bot 提及（未附 ACGN／博物館連結）時回覆的精簡使用說明 Embed。"""
+    bot_name = bot_user.display_name if bot_user else "ACGN Bot"
+    embed = discord.Embed(
+        title=f"📘 {bot_name} 使用說明",
+        description=(
+            "提供 **ACGN 股票交易市場**（`acgn-stock.com`）與**歷史博物館**（`museum.acgn-stock.com`）"
+            "的即時查詢、VIP 產品規劃、連結預覽與即時推播。\n"
+            "輸入 `/` 即可瀏覽指令清單與自動補全。"
+        ),
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(
+        name="📊 市場、帳號與 VIP 查詢（伺服器／個人安裝皆可用）",
+        value=(
+            "• `/stock`：公司五頁儀表板（總覽／買賣單／股東／簡介／競選）\n"
+            "• `/bind` `/unbind` `/me`：綁定帳號與個人資產／持股總覽\n"
+            "• `/dividends` `/vip_plan`：本季分紅估算、VIP 保級／逐階試算與本季購買明細\n"
+            "• `/player` `/foundations` `/market_events`：玩家查詢、新創詳情與市場事件倒數"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="🏛️ 商業季報與歷史博物館（支援跨賽季模糊搜尋）",
+        value=(
+            "• `/season_report`：最新商業季報五大排行榜\n"
+            "• `/museum_top3`：各歷史賽季五榜前三名多卡片\n"
+            "• `/museum_stock` `/museum_player`：跨賽季模糊搜尋歷史公司與玩家"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="🔗 連結即時預覽",
+        value=(
+            "• 直接 `@Bot + 網址` 或對訊息右鍵「**解析 ACGN 連結**」\n"
+            "• 支援主站（公司／玩家／新創）與博物館（歷史公司／歷史玩家／賽季季報）"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="🔔 頻道即時推播訂閱（僅限伺服器）",
+        value=(
+            "• `/sub_schedule` `/sub_price` `/sub_target` `/sub_orders` `/sub_trades`\n"
+            "• `/sub_foundation` `/sub_market_events`｜管理：`/subscriptions` `/unsubscribe`"
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="提示：查詢指令多數可直接貼上 ACGN／博物館網址｜@Bot 內含網址將自動解析預覽")
+    return embed
 
 
 class ACGNStockBot(discord.Client):
@@ -3163,16 +3319,12 @@ class ACGNStockBot(discord.Client):
             log.warning("預載歷史博物館賽季清單失敗: %s", exc)
 
     async def on_message(self, message: discord.Message) -> None:
-        """收到 @Bot 提及或私訊時，若內含 acgn-stock.com 連結則自動回覆預覽卡片（免 Message Content Intent）。"""
+        """收到 @Bot 提及或私訊時，內含 ACGN／博物館連結則回覆預覽卡片，否則回覆 Bot 使用說明（免 Message Content Intent）。"""
         if message.author.bot or self.user is None or message.author.id == self.user.id:
             return
         is_dm = isinstance(message.channel, discord.DMChannel)
         is_mentioned = self.user in message.mentions
         if not (is_mentioned or is_dm):
-            return
-
-        links = extract_acgn_links(message.content or "")
-        if not links:
             return
 
         now = time.time()
@@ -3185,6 +3337,14 @@ class ACGNStockBot(discord.Client):
             self._mention_link_cooldowns = {
                 uid: ts for uid, ts in self._mention_link_cooldowns.items() if ts >= cutoff
             }
+
+        links = extract_acgn_links(message.content or "")
+        if not links:
+            try:
+                await message.reply(embed=build_bot_help_embed(self.user), mention_author=False)
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                log.debug("回覆 @Bot 使用說明失敗: %s", exc)
+            return
 
         try:
             async with message.channel.typing():
@@ -4641,6 +4801,11 @@ async def museum_round_autocomplete(
 
         q = current.strip().lower()
         choices: list[app_commands.Choice[str]] = []
+        cmd_name = getattr(getattr(interaction, "command", None), "name", "")
+        if cmd_name in ("museum_stock", "museum_player"):
+            all_label = "🌐 全部歷史賽季（跨賽季模糊搜尋） [all]"
+            if not q or q in all_label.lower() or q in "all 全部 跨賽季":
+                choices.append(app_commands.Choice(name=all_label, value="all"))
         for r in rounds:
             label = f"{r['title']} [{r['round']}]"
             if not q or q in label.lower():
@@ -7218,8 +7383,42 @@ def build_museum_company_profile_embed(
     return embed
 
 
+async def search_museum_companies_across_rounds(
+    rounds: list[dict],
+    query: str,
+    limit: int = 25,
+) -> list[dict]:
+    """跨所有歷史賽季並行模糊搜尋公司，回傳附帶 `_roundInfo` 的前 N 筆最佳結果（同分以較新賽季與高市值優先）。"""
+    sem = asyncio.Semaphore(8)
+
+    async def _fetch_one(rinfo: dict) -> tuple[dict, list[dict]]:
+        async with sem:
+            try:
+                cos = await bot.api.get_museum_round_companies(rinfo["round"], use_cache=True)
+                return rinfo, cos
+            except Exception:
+                return rinfo, []
+
+    fetched = await asyncio.gather(*(_fetch_one(r) for r in rounds))
+    kw = query.strip()
+    total_rounds = len(rounds)
+    scored: list[tuple[float, int, float, dict]] = []
+
+    for r_idx, (rinfo, cos) in enumerate(fetched):
+        recency = total_rounds - r_idx  # 越新賽季數值越大
+        for c in cos:
+            sc = _score_museum_company_match(c, kw) if kw else 1.0
+            if sc > 0:
+                tagged = dict(c)
+                tagged["_roundInfo"] = rinfo
+                scored.append((sc, recency, float(c.get("totalValue") or 0), tagged))
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return [item[3] for item in scored[:limit]]
+
+
 class MuseumStockView(discord.ui.View):
-    """歷史博物館公司雙頁切換面板（公司總覽／角色簡介），命中多筆模糊結果時附帶切換選單。"""
+    """歷史博物館公司雙頁切換面板（公司總覽／角色簡介），支援單賽季與跨賽季多筆模糊結果切換。"""
 
     def __init__(
         self,
@@ -7228,12 +7427,15 @@ class MuseumStockView(discord.ui.View):
         user_map: dict[str, str],
         selected_cid: str,
         active_tab: str = "overview",
+        selected_round: str | None = None,
     ) -> None:
         super().__init__(timeout=300)
         self.round_info = round_info
         self.matches = matches[:25]
         self.user_map = user_map
         self.selected_cid = selected_cid
+        self.selected_round = selected_round or round_info["round"]
+        self.selected_key = f"{self.selected_round}:{self.selected_cid}"
         self.active_tab = active_tab
 
         btn_overview = discord.ui.Button(
@@ -7253,27 +7455,42 @@ class MuseumStockView(discord.ui.View):
         self.add_item(btn_profile)
 
         if len(self.matches) > 1:
+            round_keys = {
+                (c.get("_roundInfo") or self.round_info)["round"]
+                for c in self.matches
+            }
+            cross_round = len(round_keys) > 1
             options: list[discord.SelectOption] = []
+            seen_vals: set[str] = set()
             for c in self.matches:
                 cid = str(c.get("_id") or "")
                 if not cid:
                     continue
+                rinfo = c.get("_roundInfo") or self.round_info
+                rkey = rinfo["round"]
+                opt_val = f"{rkey}:{cid}"
+                if opt_val in seen_vals:
+                    continue
+                seen_vals.add(opt_val)
                 cname = str(c.get("companyName") or cid)
                 price = c.get("lastPrice") if c.get("lastPrice") is not None else c.get("listPrice")
                 total_val = c.get("totalValue")
                 seal_tag = " [查封]" if c.get("isSeal") else ""
+                r_prefix = f"[{rinfo['title']}] " if cross_round else ""
                 options.append(
                     discord.SelectOption(
                         label=truncate_label(f"{cname}{seal_tag}", 100),
-                        value=cid,
-                        description=truncate_label(f"股價 ${fmt_num(price)}｜市值 ${fmt_num(total_val)}", 100),
-                        default=(cid == selected_cid),
+                        value=opt_val[:100],
+                        description=truncate_label(
+                            f"{r_prefix}股價 ${fmt_num(price)}｜市值 ${fmt_num(total_val)}", 100
+                        ),
+                        default=(opt_val == self.selected_key),
                     )
                 )
 
             if options:
                 select = discord.ui.Select(
-                    placeholder=f"找到 {len(self.matches)} 筆相似公司，點此切換查看其他結果…",
+                    placeholder=f"找到 {len(options)} 筆相似公司，點此切換查看其他結果…",
                     min_values=1,
                     max_values=1,
                     options=options,
@@ -7282,83 +7499,144 @@ class MuseumStockView(discord.ui.View):
                 select.callback = self._on_select
                 self.add_item(select)
 
-    def _current_company(self) -> dict | None:
-        return next((c for c in self.matches if str(c.get("_id") or "") == self.selected_cid), None)
+    def _find_match(self, key: str) -> tuple[dict, dict] | None:
+        for c in self.matches:
+            rinfo = c.get("_roundInfo") or self.round_info
+            cid = str(c.get("_id") or "")
+            if f"{rinfo['round']}:{cid}" == key or cid == key:
+                return rinfo, c
+        return None
 
-    async def _render(self, interaction: discord.Interaction, cid: str, tab: str) -> None:
-        target = next((c for c in self.matches if str(c.get("_id") or "") == cid), None)
-        if not target:
+    async def _render(self, interaction: discord.Interaction, key: str, tab: str) -> None:
+        found = self._find_match(key)
+        if not found:
             await interaction.response.send_message("找不到該筆公司資料。", ephemeral=True)
             return
+        rinfo, target = found
+        cid = str(target.get("_id") or "")
+        rkey = rinfo["round"]
+        need_defer = (tab == "profile") or (rkey != self.round_info["round"])
 
-        if tab == "profile":
+        if need_defer:
             await interaction.response.defer()
-            profile = await bot.api.get_museum_company_profile(
-                self.round_info["round"], cid, use_cache=True
+            umap = (
+                self.user_map
+                if rkey == self.round_info["round"]
+                else await bot.api.get_museum_round_users(rkey, use_cache=True)
             )
-            embed = build_museum_company_profile_embed(
-                self.round_info, target, profile, user_map=self.user_map
-            )
+            if tab == "profile":
+                profile = await bot.api.get_museum_company_profile(rkey, cid, use_cache=True)
+                embed = build_museum_company_profile_embed(rinfo, target, profile, user_map=umap)
+            else:
+                embed = build_museum_company_embed(rinfo, target, user_map=umap)
             view = MuseumStockView(
-                self.round_info, self.matches, self.user_map, selected_cid=cid, active_tab="profile"
+                rinfo,
+                self.matches,
+                umap,
+                selected_cid=cid,
+                active_tab=tab,
+                selected_round=rkey,
             )
             await interaction.edit_original_response(embed=embed, view=view)
         else:
-            embed = build_museum_company_embed(self.round_info, target, user_map=self.user_map)
+            embed = build_museum_company_embed(rinfo, target, user_map=self.user_map)
             view = MuseumStockView(
-                self.round_info, self.matches, self.user_map, selected_cid=cid, active_tab="overview"
+                rinfo,
+                self.matches,
+                self.user_map,
+                selected_cid=cid,
+                active_tab=tab,
+                selected_round=rkey,
             )
             await interaction.response.edit_message(embed=embed, view=view)
 
     async def _on_overview(self, interaction: discord.Interaction) -> None:
-        await self._render(interaction, self.selected_cid, "overview")
+        await self._render(interaction, self.selected_key, "overview")
 
     async def _on_profile(self, interaction: discord.Interaction) -> None:
-        await self._render(interaction, self.selected_cid, "profile")
+        await self._render(interaction, self.selected_key, "profile")
 
     async def _on_select(self, interaction: discord.Interaction) -> None:
-        cid = interaction.data["values"][0]
-        await self._render(interaction, cid, self.active_tab)
+        key = interaction.data["values"][0]
+        await self._render(interaction, key, self.active_tab)
 
 
 async def museum_company_autocomplete(
     interaction: discord.Interaction,
     current: str,
 ) -> list[app_commands.Choice[str]]:
+    """指定賽季時補全該季公司；留空或選 all 時於已快取的跨賽季清單即時補全（避免超時）。"""
     rounds = bot.museum_rounds
     if not rounds:
         return []
     ns_round = getattr(interaction.namespace, "round", None)
-    rkey = str(ns_round).strip() if ns_round else rounds[0]["round"]
-    if not any(r["round"] == rkey for r in rounds):
-        rkey = rounds[0]["round"]
+    r_raw = str(ns_round).strip().lower() if ns_round else ""
+    specific = next((r for r in rounds if r["round"] == r_raw), None)
 
-    try:
-        companies = await bot.api.get_museum_round_companies(rkey, use_cache=True)
-    except Exception:
-        return []
+    if specific:
+        try:
+            companies = await bot.api.get_museum_round_companies(specific["round"], use_cache=True)
+        except Exception:
+            return []
+        matched = search_museum_companies_fuzzy(companies, current, limit=25)
+        choices: list[app_commands.Choice[str]] = []
+        for c in matched:
+            cid = str(c.get("_id") or "")
+            cname = str(c.get("companyName") or cid)
+            price = c.get("lastPrice") if c.get("lastPrice") is not None else c.get("listPrice")
+            seal_tag = " [查封]" if c.get("isSeal") else ""
+            label = truncate_label(f"{cname}{seal_tag} (${fmt_num(price)})", 100)
+            choices.append(app_commands.Choice(name=label, value=cid))
+        return choices
 
-    matched = search_museum_companies_fuzzy(companies, current, limit=25)
-    choices: list[app_commands.Choice[str]] = []
-    for c in matched:
+    # 跨賽季即時補全：掃描所有已在記憶體快取的賽季（若皆未快取則先載入最新一季）
+    cached_rounds: list[tuple[dict, list[dict]]] = []
+    for r in rounds:
+        cached_cos = bot.api._get_cached(f"museum:companies:{r['round']}")
+        if cached_cos:
+            cached_rounds.append((r, cached_cos))
+    if not cached_rounds:
+        try:
+            latest_cos = await asyncio.wait_for(
+                bot.api.get_museum_round_companies(rounds[0]["round"], use_cache=True),
+                timeout=1.8,
+            )
+            cached_rounds.append((rounds[0], latest_cos))
+        except Exception:
+            return []
+
+    kw = current.strip()
+    scored: list[tuple[float, int, float, dict, dict]] = []
+    total_r = len(cached_rounds)
+    for idx_r, (rinfo, cos) in enumerate(cached_rounds):
+        rec = total_r - idx_r
+        for c in cos:
+            sc = _score_museum_company_match(c, kw) if kw else 1.0
+            if sc > 0:
+                scored.append((sc, rec, float(c.get("totalValue") or 0), rinfo, c))
+    scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+
+    choices = []
+    for _, _, _, rinfo, c in scored[:25]:
         cid = str(c.get("_id") or "")
         cname = str(c.get("companyName") or cid)
         price = c.get("lastPrice") if c.get("lastPrice") is not None else c.get("listPrice")
         seal_tag = " [查封]" if c.get("isSeal") else ""
-        label = truncate_label(f"{cname}{seal_tag} (${fmt_num(price)})", 100)
-        choices.append(app_commands.Choice(name=label, value=cid))
+        label = truncate_label(f"[{rinfo['round']}] {cname}{seal_tag} (${fmt_num(price)})", 100)
+        val = f"{MUSEUM_BASE_URL}/{rinfo['round']}/company/detail/{cid}"
+        choices.append(app_commands.Choice(name=label, value=val[:100]))
     return choices
 
 
 @bot.tree.command(
     name="museum_stock",
-    description="模糊查詢 ACGN 股市歷史博物館指定賽季的公司資料（支援名稱／別名／標籤／錯字或貼網址）",
+    description="跨賽季模糊查詢 ACGN 股市歷史博物館公司資料（支援名稱／別名／標籤／錯字或貼網址）",
 )
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
-    company="輸入公司名稱、別名／作品標籤、ID（支援模糊搜尋），或直接貼上博物館公司網址",
-    round="選填：從下拉選單選取歷史賽季（留空預設為最新一期歷史賽季；貼網址會自動辨識賽季）",
+    company="輸入公司名稱、別名／作品標籤、ID（支援跨賽季模糊搜尋），或直接貼上博物館公司網址",
+    round="選填：指定歷史賽季（留空或選 all 會自動跨全部歷史賽季搜尋；貼網址會自動辨識賽季）",
 )
 @app_commands.autocomplete(round=museum_round_autocomplete, company=museum_company_autocomplete)
 @app_commands.checks.cooldown(1, 5.0)
@@ -7377,58 +7655,594 @@ async def cmd_museum_stock(
 
         query = company.strip()
         url_parsed = extract_museum_company_link(query)
+        r_param = (round or "").strip().lower()
         if url_parsed:
             url_rkey, url_cid = url_parsed
-            target_rkey = round.strip() if round else url_rkey
+            target_rkey = r_param if (r_param and r_param != "all") else url_rkey
             query = url_cid
         else:
-            target_rkey = round.strip() if round else rounds[0]["round"]
+            target_rkey = r_param if (r_param and r_param != "all") else None
 
-        round_info = next((r for r in rounds if r["round"] == target_rkey), None)
-        if not round_info:
-            await interaction.followup.send(f"找不到歷史賽季 `{target_rkey}`，請從下拉選單選取。")
+        # 單一賽季查詢模式
+        if target_rkey:
+            round_info = next((r for r in rounds if r["round"] == target_rkey), None)
+            if not round_info:
+                await interaction.followup.send(f"找不到歷史賽季 `{target_rkey}`，請從下拉選單選取。")
+                return
+            companies, user_map = await asyncio.gather(
+                bot.api.get_museum_round_companies(round_info["round"], use_cache=True),
+                bot.api.get_museum_round_users(round_info["round"], use_cache=True),
+            )
+            exact_by_id = next((c for c in companies if str(c.get("_id") or "") == query), None)
+            if exact_by_id:
+                cid = str(exact_by_id.get("_id") or "")
+                embed = build_museum_company_embed(round_info, exact_by_id, user_map=user_map)
+                view = MuseumStockView(
+                    round_info,
+                    [exact_by_id],
+                    user_map=user_map,
+                    selected_cid=cid,
+                    active_tab="overview",
+                )
+                await interaction.followup.send(embed=embed, view=view)
+                return
+
+            matches = search_museum_companies_fuzzy(companies, query, limit=25)
+            if not matches:
+                await interaction.followup.send(
+                    f"在歷史博物館 **{round_info['title']}**（`{round_info['round']}`）中找不到符合「{query}」的公司。"
+                )
+                return
+
+            target = matches[0]
+            embed = build_museum_company_embed(round_info, target, user_map=user_map)
+            view = MuseumStockView(
+                round_info,
+                matches,
+                user_map=user_map,
+                selected_cid=str(target.get("_id") or ""),
+                active_tab="overview",
+            )
+            await interaction.followup.send(embed=embed, view=view)
             return
 
-        companies, user_map = await asyncio.gather(
-            bot.api.get_museum_round_companies(round_info["round"], use_cache=True),
-            bot.api.get_museum_round_users(round_info["round"], use_cache=True),
+        # 跨全部歷史賽季模糊搜尋模式
+        matches = await search_museum_companies_across_rounds(rounds, query, limit=25)
+        if not matches:
+            await interaction.followup.send(
+                f"在歷史博物館全部 `{len(rounds)}` 個賽季中皆找不到符合「{query}」的公司。"
+            )
+            return
+
+        target = matches[0]
+        first_round = target["_roundInfo"]
+        user_map = await bot.api.get_museum_round_users(first_round["round"], use_cache=True)
+        embed = build_museum_company_embed(first_round, target, user_map=user_map)
+        view = MuseumStockView(
+            first_round,
+            matches,
+            user_map=user_map,
+            selected_cid=str(target.get("_id") or ""),
+            active_tab="overview",
+            selected_round=first_round["round"],
         )
+        matched_rounds_cnt = len({m["_roundInfo"]["round"] for m in matches})
+        content = (
+            f"跨賽季共找到 `{len(matches)}` 筆相似公司（涵蓋 `{matched_rounds_cnt}` 個歷史賽季），已顯示最新／最接近結果："
+            if len(matches) > 1
+            else None
+        )
+        await interaction.followup.send(content=content, embed=embed, view=view)
     except Exception as exc:
         await interaction.followup.send(f"查詢歷史博物館公司失敗：{exc}")
         return
 
-    exact_by_id = next((c for c in companies if str(c.get("_id") or "") == query), None)
-    if exact_by_id:
-        cid = str(exact_by_id.get("_id") or "")
-        embed = build_museum_company_embed(round_info, exact_by_id, user_map=user_map)
-        view = MuseumStockView(
-            round_info,
-            [exact_by_id],
-            user_map=user_map,
-            selected_cid=cid,
-            active_tab="overview",
-        )
-        await interaction.followup.send(embed=embed, view=view)
-        return
 
-    matches = search_museum_companies_fuzzy(companies, query, limit=25)
-    if not matches:
-        await interaction.followup.send(
-            f"在歷史博物館 **{round_info['title']}**（`{round_info['round']}`）中找不到符合「{query}」的公司。"
-        )
-        return
+def _score_museum_player_match(uid: str, name: str, kw: str) -> float:
+    """分層計算博物館玩家名稱／ID 與查詢詞的模糊比對分數。"""
+    q = kw.strip().lower()
+    if not q:
+        return 0.0
+    uid_l = uid.lower()
+    name_l = name.lower()
+    if q == uid_l or q == name_l:
+        return 100.0
+    if name_l.startswith(q):
+        return 90.0
+    if q in name_l:
+        return 80.0
+    tokens = [t for t in re.split(r"\s+", q) if t]
+    if len(tokens) > 1 and all(t in name_l for t in tokens):
+        return 75.0
+    it = iter(name_l)
+    if all(ch in it for ch in q):
+        return 62.0
+    ratio = difflib.SequenceMatcher(None, q, name_l).ratio()
+    if ratio >= 0.55:
+        return round(ratio * 60.0, 2)
+    return 0.0
 
-    target = matches[0]
-    embed = build_museum_company_embed(round_info, target, user_map=user_map)
-    view = MuseumStockView(
-        round_info,
-        matches,
-        user_map=user_map,
-        selected_cid=str(target.get("_id") or ""),
-        active_tab="overview",
+
+def search_museum_players_fuzzy(
+    user_map: dict[str, str],
+    query: str,
+    wealth_rows: list[dict] | None = None,
+    limit: int = 25,
+) -> list[tuple[str, str]]:
+    """依模糊比對分數（同分依最終季報財富由高到低）回傳 [(user_id, name), ...]。"""
+    wealth_map = {str(w.get("userId") or ""): float(w.get("totalWealth") or 0) for w in (wealth_rows or [])}
+    kw = query.strip()
+    if not kw:
+        ordered: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for w in (wealth_rows or [])[:limit]:
+            uid = str(w.get("userId") or "")
+            if uid and uid not in seen:
+                seen.add(uid)
+                ordered.append((uid, str(w.get("name") or user_map.get(uid) or uid)))
+        if len(ordered) < limit:
+            for uid, uname in user_map.items():
+                if uid not in seen:
+                    seen.add(uid)
+                    ordered.append((uid, uname))
+                    if len(ordered) >= limit:
+                        break
+        return ordered
+
+    scored: list[tuple[float, float, str, str]] = []
+    for uid, uname in user_map.items():
+        sc = _score_museum_player_match(uid, uname, kw)
+        if sc > 0:
+            scored.append((sc, wealth_map.get(uid, 0.0), uid, uname))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [(uid, uname) for _, _, uid, uname in scored[:limit]]
+
+
+def build_museum_player_embed(
+    round_info: dict,
+    user_id: str,
+    user_map: dict[str, str],
+    companies: list[dict],
+    wealth_data: dict | None = None,
+) -> discord.Embed:
+    """建立歷史博物館玩家詳情 Embed（最終季報財富排行＋擔任董事長／經理公司清單）。"""
+    rkey = round_info["round"]
+    rtitle = round_info["title"]
+    uname = user_map.get(user_id) or user_id
+
+    wealth_rows = (wealth_data or {}).get("rows") or []
+    w_rank = None
+    w_row = None
+    for idx_w, wr in enumerate(wealth_rows, start=1):
+        if str(wr.get("userId") or "") == user_id:
+            w_rank = idx_w
+            w_row = wr
+            if uname == user_id and wr.get("name"):
+                uname = str(wr["name"])
+            break
+
+    chair_cos = sorted(
+        [c for c in companies if str(c.get("chairman") or "") == user_id],
+        key=lambda c: float(c.get("totalValue") or 0),
+        reverse=True,
     )
-    await interaction.followup.send(embed=embed, view=view)
+    mgr_cos = sorted(
+        [c for c in companies if str(c.get("manager") or "") == user_id],
+        key=lambda c: float(c.get("totalValue") or 0),
+        reverse=True,
+    )
 
+    embed = discord.Embed(
+        title=f"🏛️ 歷史博物館｜{rtitle} 玩家：{uname}",
+        url=f"{MUSEUM_BASE_URL}/{rkey}/accountInfo/{user_id}/",
+        color=discord.Color.gold(),
+    )
+
+    if w_row:
+        embed.add_field(
+            name="最終季報財富排行",
+            value=f"第 **`#{w_rank}`** 名｜總財富 **`${fmt_num(w_row.get('totalWealth', 0))}`**",
+            inline=False,
+        )
+        embed.add_field(name="現金", value=f"`${fmt_num(w_row.get('money', 0))}`", inline=True)
+        embed.add_field(name="持股總值", value=f"`${fmt_num(w_row.get('stocksValue', 0))}`", inline=True)
+    else:
+        embed.add_field(
+            name="最終季報財富排行",
+            value="未進入最終季報大富翁前段榜單（或該季無季報財富資料）",
+            inline=False,
+        )
+
+    def _fmt_company_list(cos: list[dict], limit: int = 8) -> str:
+        if not cos:
+            return "無"
+        lines = []
+        for c in cos[:limit]:
+            cid = str(c.get("_id") or "")
+            cname = str(c.get("companyName") or cid)
+            val = int(c.get("totalValue") or 0)
+            c_url = f"{MUSEUM_BASE_URL}/{rkey}/company/detail/{cid}"
+            lines.append(f"• [{cname}]({c_url})（市值 `${fmt_num(val)}`）")
+        if len(cos) > limit:
+            lines.append(f"…其餘 `{len(cos) - limit}` 家")
+        txt = "\n".join(lines)
+        return txt if len(txt) <= 1020 else txt[:1015] + "\n…"
+
+    embed.add_field(
+        name=f"擔任董事長（{len(chair_cos)} 家）",
+        value=_fmt_company_list(chair_cos),
+        inline=False,
+    )
+    embed.add_field(
+        name=f"擔任經理（{len(mgr_cos)} 家）",
+        value=_fmt_company_list(mgr_cos),
+        inline=False,
+    )
+    _set_timed_footer(embed, f"Museum {rkey}｜User ID: {user_id}")
+    return embed
+
+
+async def search_museum_players_across_rounds(
+    rounds: list[dict],
+    query: str,
+    limit: int = 25,
+) -> list[tuple[dict, str, str]]:
+    """跨所有歷史賽季並行模糊搜尋玩家，回傳 [(round_info, user_id, name), ...]（同分以較新賽季優先）。"""
+    sem = asyncio.Semaphore(8)
+
+    async def _fetch_one(rinfo: dict) -> tuple[dict, dict[str, str]]:
+        async with sem:
+            try:
+                umap = await bot.api.get_museum_round_users(rinfo["round"], use_cache=True)
+                return rinfo, umap
+            except Exception:
+                return rinfo, {}
+
+    fetched = await asyncio.gather(*(_fetch_one(r) for r in rounds))
+    kw = query.strip()
+    total_rounds = len(rounds)
+    scored: list[tuple[float, int, dict, str, str]] = []
+
+    for r_idx, (rinfo, umap) in enumerate(fetched):
+        recency = total_rounds - r_idx
+        for uid, uname in umap.items():
+            sc = _score_museum_player_match(uid, uname, kw) if kw else 1.0
+            if sc > 0:
+                scored.append((sc, recency, rinfo, uid, uname))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [(rinfo, uid, uname) for _, _, rinfo, uid, uname in scored[:limit]]
+
+
+class MuseumPlayerView(discord.ui.View):
+    """歷史博物館玩家多筆模糊命中切換面板（支援單賽季與跨賽季切換，切換不同賽季時按需載入該季資料）。"""
+
+    def __init__(
+        self,
+        round_info: dict,
+        matches: list[tuple[dict, str, str]],
+        user_map: dict[str, str],
+        companies: list[dict],
+        wealth_data: dict | None,
+        selected_uid: str,
+        selected_round: str | None = None,
+    ) -> None:
+        super().__init__(timeout=300)
+        self.round_info = round_info
+        self.matches = matches[:25]
+        self.user_map = user_map
+        self.companies = companies
+        self.wealth_data = wealth_data
+        self.selected_uid = selected_uid
+        self.selected_round = selected_round or round_info["round"]
+        self.selected_key = f"{self.selected_round}:{self.selected_uid}"
+
+        if len(self.matches) > 1:
+            round_keys = {rinfo["round"] for rinfo, _, _ in self.matches}
+            cross_round = len(round_keys) > 1
+            wealth_rank_map = {
+                str(w.get("userId") or ""): idx
+                for idx, w in enumerate((wealth_data or {}).get("rows") or [], start=1)
+            }
+            options: list[discord.SelectOption] = []
+            seen_vals: set[str] = set()
+            for rinfo, uid, uname in self.matches:
+                rkey = rinfo["round"]
+                opt_val = f"{rkey}:{uid}"
+                if opt_val in seen_vals:
+                    continue
+                seen_vals.add(opt_val)
+                rk = wealth_rank_map.get(uid) if rkey == self.round_info["round"] else None
+                if cross_round:
+                    desc = f"[{rinfo['title']}] " + (f"財富榜 #{rk}｜ID: {uid}" if rk else f"ID: {uid}")
+                else:
+                    desc = f"財富榜 #{rk}｜ID: {uid}" if rk else f"ID: {uid}"
+                options.append(
+                    discord.SelectOption(
+                        label=truncate_label(uname, 95),
+                        value=opt_val[:100],
+                        description=truncate_label(desc, 95),
+                        default=(opt_val == self.selected_key),
+                    )
+                )
+            if options:
+                sel = discord.ui.Select(
+                    placeholder="切換其他符合的歷史玩家...",
+                    options=options,
+                    min_values=1,
+                    max_values=1,
+                    row=0,
+                )
+                sel.callback = self._on_select
+                self.add_item(sel)
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        picked_key = interaction.data["values"][0]
+        picked_rkey, picked_uid = picked_key.split(":", 1)
+        picked_rinfo = next(
+            (rinfo for rinfo, uid, _ in self.matches if rinfo["round"] == picked_rkey and uid == picked_uid),
+            self.round_info,
+        )
+
+        if picked_rkey != self.round_info["round"]:
+            await interaction.response.defer()
+            companies, user_map, wealth_data = await asyncio.gather(
+                bot.api.get_museum_round_companies(picked_rkey, use_cache=True),
+                bot.api.get_museum_round_users(picked_rkey, use_cache=True),
+                bot.api.get_museum_round_wealth_rank(picked_rkey, use_cache=True),
+            )
+            embed = build_museum_player_embed(
+                picked_rinfo,
+                picked_uid,
+                user_map=user_map,
+                companies=companies,
+                wealth_data=wealth_data,
+            )
+            new_view = MuseumPlayerView(
+                picked_rinfo,
+                self.matches,
+                user_map=user_map,
+                companies=companies,
+                wealth_data=wealth_data,
+                selected_uid=picked_uid,
+                selected_round=picked_rkey,
+            )
+            await interaction.edit_original_response(embed=embed, view=new_view)
+        else:
+            embed = build_museum_player_embed(
+                self.round_info,
+                picked_uid,
+                user_map=self.user_map,
+                companies=self.companies,
+                wealth_data=self.wealth_data,
+            )
+            new_view = MuseumPlayerView(
+                self.round_info,
+                self.matches,
+                user_map=self.user_map,
+                companies=self.companies,
+                wealth_data=self.wealth_data,
+                selected_uid=picked_uid,
+                selected_round=picked_rkey,
+            )
+            await interaction.response.edit_message(embed=embed, view=new_view)
+
+    async def on_timeout(self) -> None:
+        for child in self.children:
+            if hasattr(child, "disabled"):
+                child.disabled = True
+
+
+async def museum_player_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    """指定賽季時補全該季玩家；留空或選 all 時於已快取的跨賽季名單即時補全（避免超時）。"""
+    try:
+        rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
+        bot.museum_rounds = rounds
+        if not rounds:
+            return []
+        ns_round = getattr(interaction.namespace, "round", None)
+        r_raw = str(ns_round).strip().lower() if ns_round else ""
+        specific = next((r for r in rounds if r["round"] == r_raw), None)
+
+        if specific:
+            user_map = await bot.api.get_museum_round_users(specific["round"], use_cache=True)
+            if not user_map:
+                return []
+            matches = search_museum_players_fuzzy(user_map, current, limit=25)
+            return [
+                app_commands.Choice(
+                    name=truncate_label(f"{uname} ({uid})", 100),
+                    value=uid,
+                )
+                for uid, uname in matches[:25]
+            ]
+
+        cached_rounds: list[tuple[dict, dict[str, str]]] = []
+        for r in rounds:
+            cached_u = bot.api._get_cached(f"museum:users:{r['round']}")
+            if cached_u:
+                cached_rounds.append((r, cached_u))
+        if not cached_rounds:
+            latest_u = await asyncio.wait_for(
+                bot.api.get_museum_round_users(rounds[0]["round"], use_cache=True),
+                timeout=1.8,
+            )
+            if latest_u:
+                cached_rounds.append((rounds[0], latest_u))
+
+        kw = current.strip()
+        scored: list[tuple[float, int, dict, str, str]] = []
+        total_r = len(cached_rounds)
+        for idx_r, (rinfo, umap) in enumerate(cached_rounds):
+            rec = total_r - idx_r
+            for uid, uname in umap.items():
+                sc = _score_museum_player_match(uid, uname, kw) if kw else 1.0
+                if sc > 0:
+                    scored.append((sc, rec, rinfo, uid, uname))
+        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        return [
+            app_commands.Choice(
+                name=truncate_label(f"[{rinfo['round']}] {uname} ({uid})", 100),
+                value=f"{MUSEUM_BASE_URL}/{rinfo['round']}/accountInfo/{uid}"[:100],
+            )
+            for _, _, rinfo, uid, uname in scored[:25]
+        ]
+    except Exception:
+        return []
+
+
+@bot.tree.command(
+    name="museum_player",
+    description="跨賽季模糊查詢 ACGN 股市歷史博物館玩家資料（財富排行、董事長／經理紀錄）",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(
+    player="選填：輸入玩家名稱、User ID 或貼上玩家網址（留空則查詢已綁定帳號）",
+    round="選填：指定歷史賽季（留空或選 all 會自動跨全部歷史賽季搜尋；貼博物館網址會自動辨識賽季）",
+)
+@app_commands.autocomplete(round=museum_round_autocomplete, player=museum_player_autocomplete)
+@app_commands.checks.cooldown(1, 5.0)
+async def cmd_museum_player(
+    interaction: discord.Interaction,
+    player: str | None = None,
+    round: str | None = None,
+) -> None:
+    raw_query = (player or "").strip()
+    url_rkey: str | None = None
+    bound_fallback_name: str | None = None
+    if raw_query:
+        parsed_links = extract_acgn_links(raw_query)
+        for kind, val in parsed_links:
+            if kind == "museum_player":
+                url_rkey, raw_query = val.split(":", 1)
+                break
+            if kind == "player":
+                raw_query = val
+                break
+    else:
+        bound = bot.store.get_bound_account(interaction.user.id)
+        if not bound:
+            await interaction.response.send_message(
+                "請輸入歷史玩家名稱／User ID，或先使用 `/bind` 綁定自己的 ACGN 帳號。",
+                ephemeral=True,
+            )
+            return
+        raw_query = bound.acgn_user_id
+        bound_fallback_name = bound.acgn_user_name
+
+    await interaction.response.defer()
+    try:
+        rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
+        bot.museum_rounds = rounds
+        if not rounds:
+            await interaction.followup.send("無法取得歷史博物館賽季清單。")
+            return
+
+        r_param = (round or "").strip().lower()
+        target_rkey = r_param if (r_param and r_param != "all") else url_rkey
+
+        # 單一賽季查詢模式
+        if target_rkey:
+            round_info = next((r for r in rounds if r["round"] == target_rkey), None)
+            if not round_info:
+                await interaction.followup.send(f"找不到歷史賽季 `{target_rkey}`，請從下拉選單選取。")
+                return
+            companies, user_map, wealth_data = await asyncio.gather(
+                bot.api.get_museum_round_companies(round_info["round"], use_cache=True),
+                bot.api.get_museum_round_users(round_info["round"], use_cache=True),
+                bot.api.get_museum_round_wealth_rank(round_info["round"], use_cache=True),
+            )
+            wealth_rows = (wealth_data or {}).get("rows") or []
+            if raw_query in user_map:
+                raw_matches = [(raw_query, user_map[raw_query])]
+            else:
+                raw_matches = search_museum_players_fuzzy(user_map, raw_query, wealth_rows=wealth_rows, limit=25)
+                if not raw_matches and bound_fallback_name:
+                    raw_matches = search_museum_players_fuzzy(
+                        user_map, bound_fallback_name, wealth_rows=wealth_rows, limit=25
+                    )
+            if not raw_matches:
+                await interaction.followup.send(
+                    f"在歷史博物館 **{round_info['title']}** 中找不到符合「`{raw_query}`」的玩家。"
+                )
+                return
+
+            matches = [(round_info, uid, uname) for uid, uname in raw_matches]
+            first_uid = matches[0][1]
+            embed = build_museum_player_embed(
+                round_info,
+                first_uid,
+                user_map=user_map,
+                companies=companies,
+                wealth_data=wealth_data,
+            )
+            if len(matches) > 1:
+                view = MuseumPlayerView(
+                    round_info,
+                    matches,
+                    user_map=user_map,
+                    companies=companies,
+                    wealth_data=wealth_data,
+                    selected_uid=first_uid,
+                )
+                await interaction.followup.send(
+                    content=f"共找到 `{len(matches)}` 位相近歷史玩家，已顯示最接近結果（可用下方選單切換）：",
+                    embed=embed,
+                    view=view,
+                )
+            else:
+                await interaction.followup.send(embed=embed)
+            return
+
+        # 跨全部歷史賽季模糊搜尋模式
+        matches = await search_museum_players_across_rounds(rounds, raw_query, limit=25)
+        if not matches and bound_fallback_name:
+            matches = await search_museum_players_across_rounds(rounds, bound_fallback_name, limit=25)
+        if not matches:
+            await interaction.followup.send(
+                f"在歷史博物館全部 `{len(rounds)}` 個賽季中皆找不到符合「`{raw_query}`」的玩家。"
+            )
+            return
+
+        first_round, first_uid, _ = matches[0]
+        companies, user_map, wealth_data = await asyncio.gather(
+            bot.api.get_museum_round_companies(first_round["round"], use_cache=True),
+            bot.api.get_museum_round_users(first_round["round"], use_cache=True),
+            bot.api.get_museum_round_wealth_rank(first_round["round"], use_cache=True),
+        )
+        embed = build_museum_player_embed(
+            first_round,
+            first_uid,
+            user_map=user_map,
+            companies=companies,
+            wealth_data=wealth_data,
+        )
+        if len(matches) > 1:
+            matched_rounds_cnt = len({rinfo["round"] for rinfo, _, _ in matches})
+            view = MuseumPlayerView(
+                first_round,
+                matches,
+                user_map=user_map,
+                companies=companies,
+                wealth_data=wealth_data,
+                selected_uid=first_uid,
+                selected_round=first_round["round"],
+            )
+            await interaction.followup.send(
+                content=f"跨賽季共找到 `{len(matches)}` 筆相近歷史玩家（涵蓋 `{matched_rounds_cnt}` 個歷史賽季），已顯示最新／最接近結果：",
+                embed=embed,
+                view=view,
+            )
+        else:
+            await interaction.followup.send(embed=embed)
+    except Exception as exc:
+        await interaction.followup.send(f"查詢歷史博物館玩家失敗：{exc}")
+        return
 
 @bot.tree.context_menu(name="解析 ACGN 連結")
 @app_commands.allowed_installs(guilds=True, users=True)
@@ -7441,7 +8255,7 @@ async def ctx_parse_acgn_links(
     links = _extract_links_from_message(message)
     if not links:
         await interaction.response.send_message(
-            "這則訊息中找不到可解析的 `acgn-stock.com` 連結（支援公司、玩家與新創頁面）。",
+            "這則訊息中找不到可解析的 `acgn-stock.com` 或 `museum.acgn-stock.com` 連結（支援主站公司／玩家／新創，以及博物館歷史公司／玩家／賽季頁面）。",
             ephemeral=True,
         )
         return

@@ -42,13 +42,23 @@ ACGN_LINK_RE = re.compile(
     re.IGNORECASE,
 )
 
+MUSEUM_LINK_RE = re.compile(
+    r"https?://museum\.acgn-stock\.com/(round\d+)"
+    r"(?:/(company/detail|accountInfo)/([A-Za-z0-9_-]{6,32})"
+    r"|/(seasonalReport)(?:/[^\s<>)\]]*)?"
+    r"|/?(?=$|[\s<>)\]#?]))",
+    re.IGNORECASE,
+)
+
 
 def extract_acgn_links(text: str) -> list[tuple[str, str]]:
-    """從文字中擷取 acgn-stock.com 公司／玩家／新創連結，回傳去重後的 (kind, item_id) 清單。"""
+    """
+    從文字中擷取 acgn-stock.com（公司／玩家／新創）與 museum.acgn-stock.com（歷史公司／歷史玩家／賽季季報）連結，
+    依出現順序回傳去重後的 (kind, item_id) 清單。
+    """
     if not text:
         return []
-    seen: set[tuple[str, str]] = set()
-    results: list[tuple[str, str]] = []
+    raw_matches: list[tuple[int, str, str]] = []
     for match in ACGN_LINK_RE.finditer(text):
         path = match.group(1).lower()
         item_id = match.group(2)
@@ -58,6 +68,23 @@ def extract_acgn_links(text: str) -> list[tuple[str, str]]:
             kind = "player"
         else:
             kind = "foundation"
+        raw_matches.append((match.start(), kind, item_id))
+
+    for match in MUSEUM_LINK_RE.finditer(text):
+        rkey = match.group(1).lower()
+        sub = (match.group(2) or "").lower()
+        sub_id = match.group(3) or ""
+        if sub == "company/detail" and sub_id:
+            raw_matches.append((match.start(), "museum_company", f"{rkey}:{sub_id}"))
+        elif sub == "accountinfo" and sub_id:
+            raw_matches.append((match.start(), "museum_player", f"{rkey}:{sub_id}"))
+        else:
+            raw_matches.append((match.start(), "museum_round", rkey))
+
+    raw_matches.sort(key=lambda x: x[0])
+    seen: set[tuple[str, str]] = set()
+    results: list[tuple[str, str]] = []
+    for _, kind, item_id in raw_matches:
         pair = (kind, item_id)
         if pair not in seen:
             seen.add(pair)
