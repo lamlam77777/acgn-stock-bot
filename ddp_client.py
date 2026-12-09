@@ -498,6 +498,7 @@ class ACGNStockClient:
         self.cache_ttl = cache_ttl
         self.timeout = timeout
         self._cache: dict[str, tuple[float, Any]] = {}
+        self._picture_small_map: dict[str, str] = {}
         self._ddp_sem = asyncio.Semaphore(2)
         self._http_session: aiohttp.ClientSession | None = None
         self.museum_cache_dir: Path | None = (
@@ -902,8 +903,17 @@ class ACGNStockClient:
             {"companies"},
         )
         companies = data["companies"]
+        self.register_company_thumbnails(companies)
         self._set_cached(cache_key, companies, ttl=30.0)
         return companies
+
+    def register_company_thumbnails(self, companies: list[dict[str, Any]]) -> None:
+        """記錄 companyList 回傳的 pictureSmall（因 companyDetail 訂閱固定排除 pictureSmall）。"""
+        for c in companies:
+            cid = str(c.get("_id") or "").strip()
+            pic = str(c.get("pictureSmall") or "").strip()
+            if cid and pic:
+                self._picture_small_map[cid] = pic
 
     async def get_foundation_list(
         self,
@@ -930,15 +940,33 @@ class ACGNStockClient:
 
     async def get_company_detail(self, company_id: str, use_cache: bool = True) -> dict[str, Any] | None:
         cache_key = f"companyDetail:{company_id}"
+        company: dict[str, Any] | None = None
         if use_cache:
             cached = self._get_cached(cache_key)
             if cached is not None:
-                return cached
+                company = cached
 
-        data = await self._ddp_subscribe("companyDetail", [company_id], {"companies"})
-        company = data["companies"][0] if data["companies"] else None
-        if company is not None:
-            self._set_cached(cache_key, company)
+        if company is None:
+            data = await self._ddp_subscribe("companyDetail", [company_id], {"companies"})
+            company = data["companies"][0] if data["companies"] else None
+            if company is not None:
+                self._set_cached(cache_key, company)
+
+        if company is not None and not company.get("pictureSmall"):
+            pic_small = self._picture_small_map.get(company_id)
+            if not pic_small and company.get("companyName"):
+                try:
+                    hits = await self.search_companies(
+                        str(company["companyName"]),
+                        match_type="exact",
+                        use_cache=True,
+                    )
+                    self.register_company_thumbnails(hits)
+                    pic_small = self._picture_small_map.get(company_id)
+                except Exception:
+                    pic_small = None
+            if pic_small:
+                company["pictureSmall"] = pic_small
         return company
 
     async def resolve_company(self, query: str, use_cache: bool = True) -> dict[str, Any] | None:

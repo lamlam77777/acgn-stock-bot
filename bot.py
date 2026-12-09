@@ -437,6 +437,19 @@ async def build_company_profile_embed(
     return embed
 
 
+def _resolve_company_thumbnail(company: dict) -> str | None:
+    """解析公司縮圖網址（優先 pictureSmall，若 companyDetail 省略則查快取對照表，最後退回 pictureBig）。"""
+    pic = str(company.get("pictureSmall") or "").strip()
+    if pic:
+        return pic
+    cid = str(company.get("_id") or "").strip()
+    if cid:
+        cached_pic = bot.api._picture_small_map.get(cid)
+        if cached_pic:
+            return cached_pic
+    return str(company.get("pictureBig") or "").strip() or None
+
+
 async def build_company_election_embed(
     api: ACGNStockClient,
     store: SubscriptionStore,
@@ -486,7 +499,7 @@ async def build_company_election_embed(
         url=url,
         color=discord.Color.orange(),
     )
-    thumb_url = company.get("pictureSmall") or company.get("pictureBig")
+    thumb_url = _resolve_company_thumbnail(company)
     if thumb_url:
         embed.set_thumbnail(url=thumb_url)
 
@@ -567,7 +580,7 @@ def build_company_embed(
         color=discord.Color.blue(),
     )
 
-    thumb_url = company.get("pictureSmall") or company.get("pictureBig")
+    thumb_url = _resolve_company_thumbnail(company)
     if thumb_url:
         embed.set_thumbnail(url=thumb_url)
 
@@ -668,7 +681,7 @@ async def build_orders_embed(
         url=f"{BASE_URL}/company/detail/{cid}",
         color=discord.Color.teal(),
     )
-    thumb_url = comp.get("pictureSmall") or comp.get("pictureBig")
+    thumb_url = _resolve_company_thumbnail(comp)
     if thumb_url:
         embed.set_thumbnail(url=thumb_url)
     embed.description = (
@@ -750,7 +763,7 @@ async def build_directors_embed_and_options(
         description="\n".join(lines) if lines else empty_msg,
         color=discord.Color.purple(),
     )
-    thumb_url = comp.get("pictureSmall") or comp.get("pictureBig")
+    thumb_url = _resolve_company_thumbnail(comp)
     if thumb_url:
         embed.set_thumbnail(url=thumb_url)
     range_txt = f"第 {start_rank}～{end_rank} 名" if page_items else "無資料"
@@ -3308,6 +3321,7 @@ class ACGNStockBot(discord.Client):
         )
         self.store = SubscriptionStore(db_path)
         self.company_catalog: list[dict] = self._load_json_meta("cache_company_catalog")
+        self.api.register_company_thumbnails(self.company_catalog)
         self.museum_rounds: list[dict] = self._load_json_meta("cache_museum_rounds")
         for _r in self.museum_rounds:
             if isinstance(_r, dict) and _r.get("title"):
@@ -3658,6 +3672,7 @@ class ACGNStockBot(discord.Client):
                         "listPrice": c.get("listPrice"),
                         "totalValue": c.get("totalValue") or 0,
                         "tags": (c.get("tags") or [])[:10],
+                        "pictureSmall": c.get("pictureSmall") or "",
                     }
             # 不足一頁（12 家）表示已抓完所有上市公司，直接結束省去多餘 DDP 呼叫
             if len(batch) < 12:
