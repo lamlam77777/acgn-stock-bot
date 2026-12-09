@@ -3355,6 +3355,7 @@ class ACGNStockBot(discord.Client):
         self._market_window_tasks: dict[tuple[str, int], asyncio.Task] = {}
         self._last_notified_market_begin: dict[str, int] = {}
         self._mention_link_cooldowns: dict[int, float] = {}
+        self._last_ddp_disconnect_notice_ts: float = 0.0
         self.realtime = DDPRealtimeWatcher(
             on_company_changed=self._on_realtime_company_changed,
             on_order_added=self._on_realtime_order_added,
@@ -3362,6 +3363,7 @@ class ACGNStockBot(discord.Client):
             on_trade_added=self._on_realtime_trade_added,
             on_variable_changed=self._on_realtime_variable_changed,
             on_log_ready=self._on_realtime_log_ready,
+            on_connection_state=self._on_realtime_connection_state,
         )
 
     async def is_bot_owner(self, user_id: int) -> bool:
@@ -3493,6 +3495,7 @@ class ACGNStockBot(discord.Client):
         asyncio.create_task(self._bootstrap_foundation_schedules())
         if MUSEUM_PREFETCH_ENABLED:
             self.start_museum_prefetch(initial_delay=20.0)
+        asyncio.create_task(self._notify_startup_ready())
         log.info("Slash commands synced, realtime DDP watcher & background tasks started. intervals=%s", cfg)
 
     async def _preload_fsc_members(self, force: bool = False) -> set[str]:
@@ -3643,7 +3646,137 @@ class ACGNStockBot(discord.Client):
         except (discord.Forbidden, discord.HTTPException) as exc:
             log.debug("回覆 @Bot 連結預覽失敗: %s", exc)
 
+    # ---------- 系統斷線／重啟通知（可於 /status 一鍵開關） ----------
+    def get_system_notify_config(self) -> dict | None:
+        raw = self.store.get_meta("system_status_notify")
+        if raw:
+            try:
+                cfg = json.loads(raw)
+                if isinstance(cfg, dict) and int(cfg.get("channel_id") or 0) > 0:
+                    return {
+                        "channel_id": int(cfg["channel_id"]),
+                        "user_id": int(cfg.get("user_id") or 0),
+                    }
+            except Exception:
+                pass
+        env_ch = (os.getenv("SYSTEM_NOTIFY_CHANNEL_ID") or "").strip()
+        if env_ch.isdigit():
+            return {"channel_id": int(env_ch), "user_id": 0}
+        return None
+
+    def set_system_notify_config(self, channel_id: int | None, user_id: int | None = None) -> None:
+        if not channel_id:
+            self.store.set_meta("system_status_notify", "")
+        else:
+            self.store.set_meta(
+                "system_status_notify",
+                json.dumps(
+                    {"channel_id": int(channel_id), "user_id": int(user_id or 0)},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+            )
+
+    async def _send_system_status_notice(self, embed: discord.Embed, timeout: float = 8.0) -> None:
+        cfg = self.get_system_notify_config()
+        if not cfg:
+            return
+        ch_id = cfg["channel_id"]
+        uid = cfg.get("user_id") or 0
+        mentions = format_mentions([uid]) if uid else None
+        try:
+            channel = self.get_channel(ch_id) or await asyncio.wait_for(
+                self.fetch_channel(ch_id), timeout=timeout
+            )
+            if isinstance(channel, discord.abc.Messageable):
+                await asyncio.wait_for(
+                    channel.send(
+                        content=mentions,
+                        embed=embed,
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    ),
+                    timeout=timeout,
+                )
+        except Exception as exc:
+            log.warning("發送系統狀態通知至頻道 %s 失敗: %s", ch_id, exc)
+
+    async def _notify_startup_ready(self) -> None:
+        await self.wait_until_ready()
+        await asyncio.sleep(2.0)
+        now = time.time()
+        last_alive_raw = self.store.get_meta("last_alive_ts")
+        self.store.set_meta("last_alive_ts", str(int(now)))
+        if not self.get_system_notify_config():
+            return
+
+        downtime_txt = "首次啟動（尚無上次運行紀錄）"
+        if last_alive_raw:
+            try:
+                prev_ts = float(last_alive_raw)
+                gap = max(0.0, now - prev_ts)
+                downtime_txt = f"約 `{_fmt_uptime(gap)}`（上次心跳 <t:{int(prev_ts)}:T>）"
+            except Exception:
+                pass
+
+        embed = discord.Embed(
+            title="🚀 [系統通知] Bot 已啟動／重啟完成",
+            color=discord.Color.green(),
+            description="服務已恢復上線，常駐 DDP 即時推播與斷線期間通知補回檢查已自動啟動。",
+        )
+        embed.add_field(name="推估離線時間", value=downtime_txt, inline=True)
+        embed.add_field(name="常駐訂閱數", value=f"`{len(self.realtime._desired_subs)}` 項", inline=True)
+        _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
+        await self._send_system_status_notice(embed)
+
+    async def _on_realtime_connection_state(
+        self,
+        state: str,
+        reason: str | None,
+        metric_sec: float,
+    ) -> None:
+        if not self.get_system_notify_config():
+            return
+        if state == "disconnected":
+            now = time.time()
+            # 60 秒內不重複洗版，避免網路抖動連續推播
+            if (now - self._last_ddp_disconnect_notice_ts) < 60.0:
+                return
+            self._last_ddp_disconnect_notice_ts = now
+            short_reason = truncate_label(str(reason or "連線異常"), 200)
+            embed = discord.Embed(
+                title="⚠️ [系統警報] DDP 即時長連線中斷",
+                color=discord.Color.orange(),
+                description="與 ACGN Stock 伺服器的 WebSocket 即時連線已中斷，系統將自動重連並在恢復後補回遺漏通知。",
+            )
+            embed.add_field(name="斷線原因", value=f"`{short_reason}`", inline=False)
+            embed.add_field(name="預計重連", value=f"約 `{int(round(metric_sec))}` 秒後重試", inline=True)
+            _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
+            await self._send_system_status_notice(embed)
+        elif state == "reconnected":
+            self._last_ddp_disconnect_notice_ts = 0.0
+            embed = discord.Embed(
+                title="✅ [系統恢復] DDP 即時長連線已恢復",
+                color=discord.Color.green(),
+                description="已重新連線至 ACGN Stock 並恢復所有即時訂閱，同時觸發斷線期間通知補回檢查。",
+            )
+            embed.add_field(name="斷線持續時間", value=f"`{_fmt_uptime(metric_sec)}`", inline=True)
+            embed.add_field(name="已同步訂閱", value=f"`{len(self.realtime._desired_subs)}` 項", inline=True)
+            _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
+            await self._send_system_status_notice(embed)
+
     async def close(self) -> None:
+        try:
+            self.store.set_meta("last_alive_ts", str(int(time.time())))
+            if not self.is_closed() and self.get_system_notify_config():
+                embed = discord.Embed(
+                    title="🛑 [系統通知] Bot 正在關閉／重啟",
+                    color=discord.Color.red(),
+                    description="服務收到停止或重啟訊號（例如自動部署更新），恢復上線後將自動通知並補回期間遺漏訊息。",
+                )
+                _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
+                await self._send_system_status_notice(embed, timeout=3.0)
+        except Exception:
+            pass
         await self.realtime.stop()
         self.refresh_company_catalog_loop.cancel()
         self.refresh_rank_users_loop.cancel()
@@ -3992,6 +4125,7 @@ class ACGNStockBot(discord.Client):
     @tasks.loop(seconds=SCHEDULE_CHECK_SECONDS)
     async def scheduled_push_loop(self) -> None:
         try:
+            self.store.set_meta("last_alive_ts", str(int(time.time())))
             due_subs = self.store.list_due_scheduled_subs()
             if not due_subs:
                 return
@@ -7015,9 +7149,14 @@ def build_status_embed() -> discord.Embed:
             f"指定價 `{db_counts['target_price_alerts']}`｜買賣單 `{db_counts['order_alerts']}`｜成交 `{db_counts['trade_alerts']}`｜系統事件 `{db_counts['market_event_alerts']}`｜新創 `{db_counts['foundation_alerts']}`\n"
             f"• 資料庫大小：`{db_size_kb:.1f} KB`\n"
             + (
-                f"• 下次博物館自動更新：<t:{int(float(museum_due))}:d> <t:{int(float(museum_due))}:T>（<t:{int(float(museum_due))}:R>）"
+                f"• 下次博物館自動更新：<t:{int(float(museum_due))}:d> <t:{int(float(museum_due))}:T>（<t:{int(float(museum_due))}:R>）\n"
                 if (museum_due := bot.store.get_meta("museum_refresh_due_ts"))
-                else "• 下次博物館自動更新：待新賽季開始後自動排定"
+                else "• 下次博物館自動更新：待新賽季開始後自動排定\n"
+            )
+            + (
+                f"• 系統斷線／重啟通知：🟢 已開啟（<#{sys_cfg['channel_id']}>）"
+                if (sys_cfg := bot.get_system_notify_config())
+                else "• 系統斷線／重啟通知：⚪ 未開啟（可點下方按鈕於此頻道一鍵開啟）"
             )
         ),
         inline=False,
@@ -7029,6 +7168,16 @@ def build_status_embed() -> discord.Embed:
 class StatusRefreshView(discord.ui.View):
     def __init__(self) -> None:
         super().__init__(timeout=600)
+        self._sync_sys_notify_btn()
+
+    def _sync_sys_notify_btn(self) -> None:
+        cfg = bot.get_system_notify_config()
+        if cfg:
+            self.toggle_sys_notify_btn.label = "🔕 關閉斷線/重啟通知"
+            self.toggle_sys_notify_btn.style = discord.ButtonStyle.secondary
+        else:
+            self.toggle_sys_notify_btn.label = "🔔 開啟此頻道斷線/重啟通知"
+            self.toggle_sys_notify_btn.style = discord.ButtonStyle.success
 
     @discord.ui.button(label="🔄 重新整理倒數與狀態", style=discord.ButtonStyle.secondary)
     async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -7098,6 +7247,29 @@ class StatusRefreshView(discord.ui.View):
                 f"博物館本地快取背景預熱目前已在執行中：{bot._museum_prefetch_state}",
                 ephemeral=True,
             )
+
+    @discord.ui.button(label="🔔 開啟此頻道斷線/重啟通知", style=discord.ButtonStyle.success, row=1)
+    async def toggle_sys_notify_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await bot.is_bot_owner(interaction.user.id):
+            await interaction.response.send_message(
+                "⛔ 僅限 Bot 擁有者可設定系統斷線／重啟通知。", ephemeral=True
+            )
+            return
+        cur = bot.get_system_notify_config()
+        if cur:
+            bot.set_system_notify_config(None)
+            msg = "已關閉系統斷線／重啟通知。"
+        else:
+            if not interaction.channel_id:
+                await interaction.response.send_message("無法取得目前頻道 ID。", ephemeral=True)
+                return
+            bot.set_system_notify_config(interaction.channel_id, interaction.user.id)
+            msg = f"已開啟系統斷線／重啟通知，後續 Bot 啟動、重啟、關閉與 DDP 斷線／恢復將通知於 <#{interaction.channel_id}>。"
+        self._sync_sys_notify_btn()
+        await interaction.response.edit_message(embed=build_status_embed(), view=self)
+        await interaction.followup.send(msg, ephemeral=True)
 
 
 @bot.tree.command(name="status", description="查看 Bot 連線狀態、記憶體、背景排程健康度與資料庫統計（限 Bot 擁有者）")

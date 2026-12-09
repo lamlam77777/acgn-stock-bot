@@ -2286,6 +2286,7 @@ class DDPRealtimeWatcher:
         on_trade_added: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_variable_changed: Callable[[str, Any, Any, dict[str, Any]], Awaitable[None]] | None = None,
         on_log_ready: Callable[[str, list[dict[str, Any]]], Awaitable[None]] | None = None,
+        on_connection_state: Callable[[str, str | None, float], Awaitable[None]] | None = None,
     ) -> None:
         self.on_company_changed = on_company_changed
         self.on_order_added = on_order_added
@@ -2293,6 +2294,9 @@ class DDPRealtimeWatcher:
         self.on_trade_added = on_trade_added
         self.on_variable_changed = on_variable_changed
         self.on_log_ready = on_log_ready
+        self.on_connection_state = on_connection_state
+        self._has_connected_once: bool = False
+        self._disconnected_at: float | None = None
         self._log = logging.getLogger("acgn-ddp-realtime")
 
         # desired_subs: logical_key -> (pub_name, params)
@@ -2613,6 +2617,13 @@ class DDPRealtimeWatcher:
                     backoff = 2.0
                     self._log.info("Meteor DDP 常駐長連線已建立，開始同步 %d 項訂閱。", len(self._desired_subs))
                     await self._resubscribe_all()
+                    if self._has_connected_once:
+                        downtime = max(0.0, time.time() - (self._disconnected_at or time.time()))
+                        self._disconnected_at = None
+                        if self.on_connection_state:
+                            asyncio.create_task(self.on_connection_state("reconnected", None, downtime))
+                    else:
+                        self._has_connected_once = True
 
                     async for raw in ws:
                         if not self._running:
@@ -2626,6 +2637,10 @@ class DDPRealtimeWatcher:
                 break
             except Exception as exc:
                 self._log.warning("DDP 常駐長連線中斷，%.0f 秒後自動重連: %s", backoff, exc)
+                if self._disconnected_at is None:
+                    self._disconnected_at = time.time()
+                if self.on_connection_state and self._running:
+                    asyncio.create_task(self.on_connection_state("disconnected", str(exc), backoff))
             finally:
                 self._connected = False
                 self._ws = None
