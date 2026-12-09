@@ -486,8 +486,9 @@ async def build_company_election_embed(
         url=url,
         color=discord.Color.orange(),
     )
-    if company.get("pictureBig"):
-        embed.set_thumbnail(url=company["pictureBig"])
+    thumb_url = company.get("pictureSmall") or company.get("pictureBig")
+    if thumb_url:
+        embed.set_thumbnail(url=thumb_url)
 
     embed.add_field(name="📋 現任經理", value=mgr_disp, inline=True)
     embed.add_field(name="👥 候選人數", value=f"`{len(rows)}` 位", inline=True)
@@ -566,14 +567,15 @@ def build_company_embed(
         color=discord.Color.blue(),
     )
 
-    if company.get("pictureBig"):
-        embed.set_thumbnail(url=company["pictureBig"])
+    thumb_url = company.get("pictureSmall") or company.get("pictureBig")
+    if thumb_url:
+        embed.set_thumbnail(url=thumb_url)
 
-    embed.add_field(name="參考價格 (listPrice)", value=f"`${fmt_num(list_price)}`", inline=True)
-    embed.add_field(name="最後價格 (lastPrice)", value=f"`${fmt_num(last_price)}`", inline=True)
+    embed.add_field(name="參考價格", value=f"`${fmt_num(list_price)}`", inline=True)
+    embed.add_field(name="最後價格", value=f"`${fmt_num(last_price)}`", inline=True)
     embed.add_field(name="參考總市值", value=f"`${fmt_num(total_value)}`", inline=True)
 
-    embed.add_field(name="當季營收 (profit)", value=f"`${fmt_num(profit)}`", inline=True)
+    embed.add_field(name="當季營收", value=f"`${fmt_num(profit)}`", inline=True)
     embed.add_field(name="總釋股數", value=f"`{fmt_num(total_release)}` 股", inline=True)
     embed.add_field(name="資本額", value=f"`${fmt_num(capital)}`", inline=True)
 
@@ -666,8 +668,9 @@ async def build_orders_embed(
         url=f"{BASE_URL}/company/detail/{cid}",
         color=discord.Color.teal(),
     )
-    if comp.get("pictureBig"):
-        embed.set_thumbnail(url=comp["pictureBig"])
+    thumb_url = comp.get("pictureSmall") or comp.get("pictureBig")
+    if thumb_url:
+        embed.set_thumbnail(url=thumb_url)
     embed.description = (
         f"參考價格：`{fmt_num(comp.get('listPrice'))}`｜"
         f"最後價格：`{fmt_num(comp.get('lastPrice'))}`"
@@ -747,8 +750,9 @@ async def build_directors_embed_and_options(
         description="\n".join(lines) if lines else empty_msg,
         color=discord.Color.purple(),
     )
-    if comp.get("pictureBig"):
-        embed.set_thumbnail(url=comp["pictureBig"])
+    thumb_url = comp.get("pictureSmall") or comp.get("pictureBig")
+    if thumb_url:
+        embed.set_thumbnail(url=thumb_url)
     range_txt = f"第 {start_rank}～{end_rank} 名" if page_items else "無資料"
     _set_timed_footer(embed, f"Company ID: {cid}｜{range_txt}｜可點下方翻頁或下拉選取股東")
     return embed, select_options, has_next
@@ -2952,8 +2956,9 @@ def build_foundation_preview_embed(foundation: dict, founder_name: str) -> disco
         description=desc or "無簡介",
         color=discord.Color.brand_green(),
     )
-    if foundation.get("pictureBig") or foundation.get("pictureSmall"):
-        embed.set_thumbnail(url=foundation.get("pictureBig") or foundation.get("pictureSmall"))
+    thumb_url = foundation.get("pictureSmall") or foundation.get("pictureBig")
+    if thumb_url:
+        embed.set_thumbnail(url=thumb_url)
     embed.add_field(name="創立人", value=founder_disp, inline=True)
     embed.add_field(name="投資人數", value=f"`{len(invest_list)}` 人", inline=True)
     embed.add_field(name="目前募資金額", value=f"`${fmt_num(total_invest)}`", inline=True)
@@ -4321,7 +4326,7 @@ class ACGNStockBot(discord.Client):
             "_id": fid,
             "companyName": foundation.get("companyName") or fid,
             "founder": str(foundation.get("founder") or ""),
-            "picture": foundation.get("pictureBig") or foundation.get("pictureSmall") or "",
+            "picture": foundation.get("pictureSmall") or foundation.get("pictureBig") or "",
             "created_ts": int(created_sec) if created_sec else (end_ts - FOUNDATION_EXPIRE_SECONDS),
             "end_ts": end_ts,
         }
@@ -4444,8 +4449,9 @@ class ACGNStockBot(discord.Client):
                         description="新創計畫已成功通過募資並正式上市！系統已同步更新 `/stock` 下拉選單快取。",
                         color=discord.Color.green(),
                     )
-                    if company.get("pictureBig") or company.get("pictureSmall") or picture:
-                        embed.set_thumbnail(url=company.get("pictureBig") or company.get("pictureSmall") or picture)
+                    thumb_url = company.get("pictureSmall") or company.get("pictureBig") or picture
+                    if thumb_url:
+                        embed.set_thumbnail(url=thumb_url)
                     embed.add_field(name="創立人", value=founder_name, inline=True)
                     embed.add_field(name="初始股價", value=f"`${fmt_num(init_price)}`", inline=True)
                     embed.add_field(name="初始釋股", value=f"`{fmt_num(total_release)}` 股", inline=True)
@@ -4529,8 +4535,9 @@ class ACGNStockBot(discord.Client):
                 description=desc or "無簡介",
                 color=discord.Color.brand_green(),
             )
-            if foundation.get("pictureBig") or foundation.get("pictureSmall"):
-                embed.set_thumbnail(url=foundation.get("pictureBig") or foundation.get("pictureSmall"))
+            thumb_url = foundation.get("pictureSmall") or foundation.get("pictureBig")
+            if thumb_url:
+                embed.set_thumbnail(url=thumb_url)
             embed.add_field(name="創立人", value=founder_name, inline=True)
             embed.add_field(name="投資人數", value=f"`{len(invest_list)}` 人", inline=True)
             embed.add_field(name="目前募資金額", value=f"`${fmt_num(total_invest)}`", inline=True)
