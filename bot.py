@@ -7401,33 +7401,39 @@ async def search_museum_companies_across_rounds(
     query: str,
     limit: int = 25,
 ) -> list[dict]:
-    """跨所有歷史賽季並行模糊搜尋公司，回傳附帶 `_roundInfo` 的前 N 筆最佳結果（同分以較新賽季與高市值優先）。"""
-    sem = asyncio.Semaphore(8)
-
-    async def _fetch_one(rinfo: dict) -> tuple[dict, list[dict]]:
-        async with sem:
-            try:
-                cos = await bot.api.get_museum_round_companies(rinfo["round"], use_cache=True)
-                return rinfo, cos
-            except Exception:
-                return rinfo, []
-
-    fetched = await asyncio.gather(*(_fetch_one(r) for r in rounds))
+    """跨所有歷史賽季串流模糊搜尋公司（每季於背景執行緒比對後即釋放記憶體，避免阻塞事件迴圈）。"""
+    sem = asyncio.Semaphore(4)
     kw = query.strip()
     total_rounds = len(rounds)
-    scored: list[tuple[float, int, float, dict]] = []
 
-    for r_idx, (rinfo, cos) in enumerate(fetched):
-        recency = total_rounds - r_idx  # 越新賽季數值越大
+    def _score_round(rinfo: dict, recency: int, cos: list[dict]) -> list[tuple[float, int, float, dict]]:
+        hits: list[tuple[float, int, float, dict]] = []
         for c in cos:
             sc = _score_museum_company_match(c, kw) if kw else 1.0
             if sc > 0:
                 tagged = dict(c)
                 tagged["_roundInfo"] = rinfo
-                scored.append((sc, recency, float(c.get("totalValue") or 0), tagged))
+                hits.append((sc, recency, float(c.get("totalValue") or 0), tagged))
+        hits.sort(key=lambda item: (item[0], item[2]), reverse=True)
+        return hits[:limit]
 
-    scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-    return [item[3] for item in scored[:limit]]
+    async def _scan_one(r_idx: int, rinfo: dict) -> list[tuple[float, int, float, dict]]:
+        recency = total_rounds - r_idx
+        async with sem:
+            try:
+                cos = await bot.api.get_museum_round_companies(rinfo["round"], use_cache=True)
+            except Exception:
+                return []
+        if not cos:
+            return []
+        return await asyncio.to_thread(_score_round, rinfo, recency, cos)
+
+    per_round_hits = await asyncio.gather(*(_scan_one(i, r) for i, r in enumerate(rounds)))
+    merged: list[tuple[float, int, float, dict]] = []
+    for hits in per_round_hits:
+        merged.extend(hits)
+    merged.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return [item[3] for item in merged[:limit]]
 
 
 class MuseumStockView(discord.ui.View):
@@ -7602,12 +7608,14 @@ async def museum_company_autocomplete(
             choices.append(app_commands.Choice(name=label, value=cid))
         return choices
 
-    # 跨賽季即時補全：掃描所有已在記憶體快取的賽季（若皆未快取則先載入最新一季）
+    # 跨賽季即時補全：僅掃描最多 3 個已快取的最新賽季並採純字串比對（確保 <20ms 不阻塞事件迴圈）
     cached_rounds: list[tuple[dict, list[dict]]] = []
     for r in rounds:
         cached_cos = bot.api._get_cached(f"museum:companies:{r['round']}")
         if cached_cos:
             cached_rounds.append((r, cached_cos))
+            if len(cached_rounds) >= 3:
+                break
     if not cached_rounds:
         try:
             latest_cos = await asyncio.wait_for(
@@ -7618,15 +7626,28 @@ async def museum_company_autocomplete(
         except Exception:
             return []
 
-    kw = current.strip()
+    kw = current.strip().lower()
     scored: list[tuple[float, int, float, dict, dict]] = []
     total_r = len(cached_rounds)
     for idx_r, (rinfo, cos) in enumerate(cached_rounds):
         rec = total_r - idx_r
         for c in cos:
-            sc = _score_museum_company_match(c, kw) if kw else 1.0
-            if sc > 0:
-                scored.append((sc, rec, float(c.get("totalValue") or 0), rinfo, c))
+            if not kw:
+                sc = 1.0
+            else:
+                cname_l = str(c.get("companyName") or "").lower()
+                cid_l = str(c.get("_id") or "").lower()
+                if kw == cid_l or kw == cname_l:
+                    sc = 100.0
+                elif cname_l.startswith(kw):
+                    sc = 90.0
+                elif kw in cname_l or kw in cid_l:
+                    sc = 80.0
+                elif any(kw in str(t).lower() for t in (c.get("tags") or [])):
+                    sc = 70.0
+                else:
+                    continue
+            scored.append((sc, rec, float(c.get("totalValue") or 0), rinfo, c))
     scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
 
     choices = []
@@ -7751,8 +7772,8 @@ async def cmd_museum_stock(
         return
 
 
-def _score_museum_player_match(uid: str, name: str, kw: str) -> float:
-    """分層計算博物館玩家名稱／ID 與查詢詞的模糊比對分數。"""
+def _score_museum_player_match(uid: str, name: str, kw: str, allow_fuzzy: bool = True) -> float:
+    """分層計算博物館玩家名稱／ID 與查詢詞的比對分數（快速子字串優先，必要時才啟用 difflib 容錯）。"""
     q = kw.strip().lower()
     if not q:
         return 0.0
@@ -7764,14 +7785,20 @@ def _score_museum_player_match(uid: str, name: str, kw: str) -> float:
         return 90.0
     if q in name_l:
         return 80.0
-    tokens = [t for t in re.split(r"\s+", q) if t]
-    if len(tokens) > 1 and all(t in name_l for t in tokens):
-        return 75.0
+    if " " in q:
+        tokens = [t for t in q.split() if t]
+        if len(tokens) > 1 and all(t in name_l for t in tokens):
+            return 75.0
+    if not allow_fuzzy:
+        return 0.0
+    # 長度差距過大直接略過昂貴的序列比對
+    if abs(len(name_l) - len(q)) > max(6, len(q)):
+        return 0.0
     it = iter(name_l)
     if all(ch in it for ch in q):
         return 62.0
     ratio = difflib.SequenceMatcher(None, q, name_l).ratio()
-    if ratio >= 0.55:
+    if ratio >= 0.60:
         return round(ratio * 60.0, 2)
     return 0.0
 
@@ -7910,31 +7937,60 @@ async def search_museum_players_across_rounds(
     query: str,
     limit: int = 25,
 ) -> list[tuple[dict, str, str]]:
-    """跨所有歷史賽季並行模糊搜尋玩家，回傳 [(round_info, user_id, name), ...]（同分以較新賽季優先）。"""
-    sem = asyncio.Semaphore(8)
+    """
+    跨所有歷史賽季串流搜尋玩家（O(1) 精確 ID 優先＋背景執行緒快速比對，
+    每季比對完即釋放大型字典，避免阻塞 Discord 事件迴圈或撐爆記憶體）。
+    """
+    sem = asyncio.Semaphore(4)
+    kw = query.strip()
+    kw_l = kw.lower()
+    total_rounds = len(rounds)
 
-    async def _fetch_one(rinfo: dict) -> tuple[dict, dict[str, str]]:
+    def _scan_round_sync(rinfo: dict, recency: int, umap: dict[str, str]) -> list[tuple[float, int, dict, str, str]]:
+        # 1. O(1) 精確 User ID 命中（如 /bind 帳號查詢，毫秒級完成）
+        if kw in umap:
+            return [(100.0, recency, rinfo, kw, umap[kw])]
+
+        # 2. 快速 C 層級字串比對（無 difflib）
+        fast_hits: list[tuple[float, int, dict, str, str]] = []
+        for uid, uname in umap.items():
+            uname_l = uname.lower()
+            if kw_l == uname_l or kw_l == uid.lower():
+                fast_hits.append((100.0, recency, rinfo, uid, uname))
+            elif uname_l.startswith(kw_l):
+                fast_hits.append((90.0, recency, rinfo, uid, uname))
+            elif kw_l in uname_l:
+                fast_hits.append((80.0, recency, rinfo, uid, uname))
+        if fast_hits:
+            fast_hits.sort(key=lambda x: x[0], reverse=True)
+            return fast_hits[:5]
+
+        # 3. 若完全無快速命中，才對長度相近項目做容錯比對
+        fuzzy_hits: list[tuple[float, int, dict, str, str]] = []
+        for uid, uname in umap.items():
+            sc = _score_museum_player_match(uid, uname, kw, allow_fuzzy=True)
+            if sc > 0:
+                fuzzy_hits.append((sc, recency, rinfo, uid, uname))
+        fuzzy_hits.sort(key=lambda x: x[0], reverse=True)
+        return fuzzy_hits[:3]
+
+    async def _scan_one(r_idx: int, rinfo: dict) -> list[tuple[float, int, dict, str, str]]:
+        recency = total_rounds - r_idx
         async with sem:
             try:
                 umap = await bot.api.get_museum_round_users(rinfo["round"], use_cache=True)
-                return rinfo, umap
             except Exception:
-                return rinfo, {}
+                return []
+        if not umap:
+            return []
+        return await asyncio.to_thread(_scan_round_sync, rinfo, recency, umap)
 
-    fetched = await asyncio.gather(*(_fetch_one(r) for r in rounds))
-    kw = query.strip()
-    total_rounds = len(rounds)
-    scored: list[tuple[float, int, dict, str, str]] = []
-
-    for r_idx, (rinfo, umap) in enumerate(fetched):
-        recency = total_rounds - r_idx
-        for uid, uname in umap.items():
-            sc = _score_museum_player_match(uid, uname, kw) if kw else 1.0
-            if sc > 0:
-                scored.append((sc, recency, rinfo, uid, uname))
-
-    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    return [(rinfo, uid, uname) for _, _, rinfo, uid, uname in scored[:limit]]
+    per_round_hits = await asyncio.gather(*(_scan_one(i, r) for i, r in enumerate(rounds)))
+    merged: list[tuple[float, int, dict, str, str]] = []
+    for hits in per_round_hits:
+        merged.extend(hits)
+    merged.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [(rinfo, uid, uname) for _, _, rinfo, uid, uname in merged[:limit]]
 
 
 class MuseumPlayerView(discord.ui.View):
@@ -8131,7 +8187,17 @@ async def museum_player_autocomplete(
             user_map = await bot.api.get_museum_round_users(specific["round"], use_cache=True)
             if not user_map:
                 return []
-            matches = search_museum_players_fuzzy(user_map, current, limit=25)
+            kw_s = current.strip()
+            if not kw_s:
+                matches = list(user_map.items())[:25]
+            else:
+                hits_s = [
+                    (_score_museum_player_match(uid, uname, kw_s, allow_fuzzy=False), uid, uname)
+                    for uid, uname in user_map.items()
+                ]
+                hits_s = [h for h in hits_s if h[0] > 0]
+                hits_s.sort(key=lambda x: x[0], reverse=True)
+                matches = [(uid, uname) for _, uid, uname in hits_s[:25]]
             return [
                 app_commands.Choice(
                     name=truncate_label(f"{uname} ({uid})", 100),
@@ -8140,11 +8206,14 @@ async def museum_player_autocomplete(
                 for uid, uname in matches[:25]
             ]
 
+        # 僅掃描最多 3 個已快取的最新賽季並採純字串比對（絕不在自動補全跑 difflib，確保不凍結事件迴圈）
         cached_rounds: list[tuple[dict, dict[str, str]]] = []
         for r in rounds:
             cached_u = bot.api._get_cached(f"museum:users:{r['round']}")
             if cached_u:
                 cached_rounds.append((r, cached_u))
+                if len(cached_rounds) >= 3:
+                    break
         if not cached_rounds:
             latest_u = await asyncio.wait_for(
                 bot.api.get_museum_round_users(rounds[0]["round"], use_cache=True),
@@ -8153,15 +8222,22 @@ async def museum_player_autocomplete(
             if latest_u:
                 cached_rounds.append((rounds[0], latest_u))
 
-        kw = current.strip()
+        kw = current.strip().lower()
         scored: list[tuple[float, int, dict, str, str]] = []
         total_r = len(cached_rounds)
         for idx_r, (rinfo, umap) in enumerate(cached_rounds):
             rec = total_r - idx_r
             for uid, uname in umap.items():
-                sc = _score_museum_player_match(uid, uname, kw) if kw else 1.0
+                if not kw:
+                    scored.append((1.0, rec, rinfo, uid, uname))
+                    if len(scored) >= 25:
+                        break
+                    continue
+                sc = _score_museum_player_match(uid, uname, kw, allow_fuzzy=False)
                 if sc > 0:
                     scored.append((sc, rec, rinfo, uid, uname))
+            if not kw and len(scored) >= 25:
+                break
         scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
         return [
             app_commands.Choice(

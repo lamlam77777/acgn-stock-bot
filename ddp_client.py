@@ -468,6 +468,21 @@ class ACGNStockClient:
     def _set_cached(self, key: str, value: Any, ttl: float | None = None) -> None:
         if len(self._cache) >= 500:
             self._prune_cache(max_entries=450)
+        # 針對博物館大型賽季快取設定上限（避免 1GB RAM VM 跨賽季搜尋時記憶體暴漲）
+        museum_limits = (
+            ("museum:users:", 8),
+            ("museum:companies:", 10),
+            ("museum:wealth:", 10),
+        )
+        for prefix, cap in museum_limits:
+            if key.startswith(prefix):
+                if key in self._cache:
+                    self._cache.pop(key, None)
+                same_keys = [k for k in self._cache if k.startswith(prefix)]
+                while len(same_keys) >= cap:
+                    oldest = same_keys.pop(0)
+                    self._cache.pop(oldest, None)
+                break
         self._cache[key] = (time.monotonic() + (ttl if ttl is not None else self.cache_ttl), value)
 
     def get_museum_cache_stats(self) -> dict[str, Any]:
