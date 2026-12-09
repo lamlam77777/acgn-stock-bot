@@ -3655,11 +3655,14 @@ class ACGNStockBot(discord.Client):
         if raw:
             try:
                 cfg = json.loads(raw)
-                if isinstance(cfg, dict) and int(cfg.get("channel_id") or 0) > 0:
-                    return {
-                        "channel_id": int(cfg["channel_id"]),
-                        "user_id": int(cfg.get("user_id") or 0),
-                    }
+                if isinstance(cfg, dict):
+                    if cfg.get("disabled"):
+                        return None
+                    if int(cfg.get("channel_id") or 0) > 0:
+                        return {
+                            "channel_id": int(cfg["channel_id"]),
+                            "user_id": int(cfg.get("user_id") or 0),
+                        }
             except Exception:
                 pass
         env_ch = (os.getenv("SYSTEM_NOTIFY_CHANNEL_ID") or "").strip()
@@ -3671,7 +3674,11 @@ class ACGNStockBot(discord.Client):
 
     def set_system_notify_config(self, channel_id: int | None, user_id: int | None = None) -> None:
         if not channel_id:
-            self.store.set_meta("system_status_notify", "")
+            # 明確寫入 disabled 標記，避免關閉後又退回 .env 的 ROUND_NOTIFY_CHANNEL_ID
+            self.store.set_meta(
+                "system_status_notify",
+                json.dumps({"disabled": True}, separators=(",", ":")),
+            )
         else:
             self.store.set_meta(
                 "system_status_notify",
@@ -7271,7 +7278,7 @@ class StatusRefreshView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(label="📥 立即背景預熱", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="📥 立即背景預熱", style=discord.ButtonStyle.primary, row=1)
     async def start_museum_prefetch_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
