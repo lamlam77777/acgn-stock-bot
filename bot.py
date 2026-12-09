@@ -7483,7 +7483,7 @@ async def cmd_status(interaction: discord.Interaction) -> None:
             "⛔ 此指令僅限 Bot 擁有者使用。", ephemeral=True
         )
         return
-    await interaction.response.send_message(embed=build_status_embed(), view=StatusRefreshView())
+    await interaction.response.send_message(embed=build_status_embed(), view=StatusRefreshView(), ephemeral=True)
 
 
 @bot.tree.command(
