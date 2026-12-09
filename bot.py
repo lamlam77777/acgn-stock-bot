@@ -12,7 +12,7 @@ VIP 加權分紅試算、VIP 產品消費規劃與本季購買明細（含超額
 - /bind <user> / /unbind              : 綁定或解除自己的 ACGN 帳號
 - /me                                 : 快速查看自己已綁定帳號的財富、餘額、消費券與持股
 - /dividends [user]                   : 一次統計所有持股公司的本季預估總分紅（含個人 VIP 加權）
-- /vip_plan [user] [company] [mode]   : 查看本季產品已購明細、10% 剩餘額度、VIP 超額／缺額與下季預估（無 VIP 自動改以持股試算；可指定單一公司查 Lv.1～5 全門檻）
+- /vip_plan [user] [company] [mode]   : 四頁互動規劃（保級／升下一級／逐階升級試算 Lv.0→Lv.5／本季購買明細），合併 VIP 與 Lv.0 持股並支援指定單一公司試算
 - /player [user]                      : 查詢指定玩家（或自己）的財富、稅務、餘額、消費券與持股（含董事長／經理標註）
 - /foundations [foundation]           : 查看進行中新創清單，或點選／指定查詢單一新創詳情（簡介、大圖、前 10 大投資人）
 - /market_events                      : 查看股價更新／高價釋股／低量釋股區間倒數與高低價門檻
@@ -1062,8 +1062,6 @@ def compute_vip_plan_rows(
         cur_over_rem_quota = cur_cost_min > cur_rem_quota
         cur_quota_shortfall = max(0, cur_cost_min - cur_rem_quota)
         cur_tight_rem_quota = (not cur_over_rem_quota) and (cur_cost_max > cur_rem_quota)
-        # 保留舊欄位 curOverQuota 作為相容別名
-        cur_over_quota = cur_cost_min > cur_quota
 
         # 下季預測：假設本季達成目標門檻（若目前分數已高於目標則保留現有分數），換季乘以 0.80
         end_of_cur_score = max(score, cur_target)
@@ -1112,7 +1110,6 @@ def compute_vip_plan_rows(
                 "curQuota": cur_quota,
                 "curSpent": cur_spent,
                 "curRemQuota": cur_rem_quota,
-                "curOverQuota": cur_over_quota,
                 "curOverRemQuota": cur_over_rem_quota,
                 "curQuotaShortfall": cur_quota_shortfall,
                 "curTightRemQuota": cur_tight_rem_quota,
@@ -1255,6 +1252,180 @@ def build_vip_purchases_embed(
     return embed, total_pages
 
 
+def compute_vip_ladder_rows(vip_entries: list[dict]) -> dict:
+    """
+    計算清單內每家公司從目前分數出發，逐階升級至 Lv.1～Lv.5 的每階需購金額（1.2×～1.0×）
+    與相鄰階級增量，並統計全清單各目標等級的累計需購總額。
+    """
+    rows: list[dict] = []
+    totals_by_level: dict[int, dict[str, int]] = {
+        lv: {"costMin": 0, "costMax": 0, "metCount": 0, "deficitCount": 0, "overRemQuotaCount": 0}
+        for lv in range(1, 6)
+    }
+
+    for entry in vip_entries:
+        capital = int(entry.get("capital") or 0)
+        if capital <= 0:
+            continue
+        level = int(entry.get("level") or 0)
+        score = float(entry.get("score") or 0.0)
+        cur_quota = math.ceil(capital * 0.1)
+        cur_spent = int(entry.get("spentThisSeason") or 0)
+        cur_rem_quota = max(0, cur_quota - cur_spent)
+        thresholds = get_vip_thresholds(capital)
+
+        steps: list[dict] = []
+        prev_th = 0.0
+        for lv in range(1, 6):
+            th = thresholds[lv]
+            step_delta_score = max(0.0, round_vip_score(th - prev_th))
+            step_delta_min = math.ceil(step_delta_score / VIP_MAX_SCORE_FACTOR) if step_delta_score > 0 else 0
+            step_delta_max = math.ceil(step_delta_score) if step_delta_score > 0 else 0
+
+            diff = round_vip_score(score - th)
+            if diff >= 0:
+                surplus = diff
+                need_score = 0.0
+                cost_min = 0
+                cost_max = 0
+                over_rem = False
+                tight_rem = False
+                totals_by_level[lv]["metCount"] += 1
+            else:
+                surplus = 0.0
+                need_score = abs(diff)
+                cost_min = math.ceil(need_score / VIP_MAX_SCORE_FACTOR)
+                cost_max = math.ceil(need_score)
+                over_rem = cost_min > cur_rem_quota
+                tight_rem = (not over_rem) and (cost_max > cur_rem_quota)
+                totals_by_level[lv]["deficitCount"] += 1
+                totals_by_level[lv]["costMin"] += cost_min
+                totals_by_level[lv]["costMax"] += cost_max
+                if over_rem:
+                    totals_by_level[lv]["overRemQuotaCount"] += 1
+
+            steps.append(
+                {
+                    "targetLevel": lv,
+                    "threshold": th,
+                    "surplusScore": surplus,
+                    "needScore": need_score,
+                    "costMin": cost_min,
+                    "costMax": cost_max,
+                    "stepDeltaMin": step_delta_min,
+                    "stepDeltaMax": step_delta_max,
+                    "overRemQuota": over_rem,
+                    "tightRemQuota": tight_rem,
+                }
+            )
+            prev_th = th
+
+        rows.append(
+            {
+                "companyId": entry["companyId"],
+                "companyName": entry["companyName"],
+                "level": level,
+                "score": score,
+                "capital": capital,
+                "curQuota": cur_quota,
+                "curSpent": cur_spent,
+                "curRemQuota": cur_rem_quota,
+                "steps": steps,
+            }
+        )
+
+    return {
+        "rows": rows,
+        "totalsByLevel": totals_by_level,
+    }
+
+
+def build_vip_ladder_embed(
+    plan_context: dict,
+    page: int = 0,
+    per_page: int = 3,
+) -> tuple[discord.Embed, int]:
+    """組裝 /vip_plan 的「逐階升級試算（Lv.0→Lv.1→…→Lv.5）」分頁 Embed。"""
+    calc = compute_vip_ladder_rows(plan_context["entries"])
+    rows = calc["rows"]
+    totals = calc["totalsByLevel"]
+    total_pages = max(1, math.ceil(len(rows) / per_page))
+    page = max(0, min(page, total_pages - 1))
+
+    player_name = plan_context["playerName"]
+    user_id = plan_context["userId"]
+    embed = discord.Embed(
+        title=f"📈 {player_name} — VIP 逐階升級試算（Lv.1～Lv.5）",
+        url=f"{BASE_URL}/accountInfo/{user_id}",
+        color=discord.Color.orange(),
+    )
+
+    # 頂部總覽：全清單各目標階級累計需補購總額
+    lv1_3_lines = []
+    for lv in (1, 2, 3):
+        t = totals[lv]
+        warn = f" ⚠️{t['overRemQuotaCount']}家超額度" if t["overRemQuotaCount"] else ""
+        lv1_3_lines.append(f"**Lv.{lv}**：{_fmt_cost_range(t['costMin'], t['costMax'])}{warn}")
+    lv4_5_lines = []
+    for lv in (4, 5):
+        t = totals[lv]
+        warn = f" ⚠️{t['overRemQuotaCount']}家超額度" if t["overRemQuotaCount"] else ""
+        tag = "（另須前7名）" if lv == 5 else ""
+        lv4_5_lines.append(f"**Lv.{lv}**{tag}：{_fmt_cost_range(t['costMin'], t['costMax'])}{warn}")
+
+    embed.add_field(name=f"全清單合計（共 {len(rows)} 家）", value="\n".join(lv1_3_lines), inline=True)
+    embed.add_field(name="高階目標合計", value="\n".join(lv4_5_lines), inline=True)
+
+    vouchers = plan_context.get("vouchers")
+    money = plan_context.get("money")
+    if vouchers is not None or money is not None:
+        w_lines = []
+        if vouchers is not None:
+            w_lines.append(f"消費券 `${fmt_num(vouchers)}`")
+        if money is not None:
+            w_lines.append(f"現金 `${fmt_num(money)}`")
+        embed.add_field(name="帳號餘額參考", value="\n".join(w_lines), inline=True)
+
+    if not rows:
+        embed.description = "目前查無可試算的 VIP 或持股公司。"
+    else:
+        start = page * per_page
+        page_rows = rows[start : start + per_page]
+        blocks: list[str] = []
+        for idx, r in enumerate(page_rows, start=start + 1):
+            c_url = f"{BASE_URL}/company/detail/{r['companyId']}"
+            header = (
+                f"{idx}. **[{r['companyName']}]({c_url})** `Lv.{r['level']}`"
+                f"（分數 `{r['score']:,.1f}`｜已購 `${fmt_num(r['curSpent'])}` / 剩餘額度 `${fmt_num(r['curRemQuota'])}`）"
+            )
+            step_lines = [header]
+            for s in r["steps"]:
+                lv = s["targetLevel"]
+                lv_tag = f"`Lv.{lv}`" + ("(前7)" if lv == 5 else "")
+                delta_str = f"每階增量 `${fmt_num(s['stepDeltaMin'])}`～`${fmt_num(s['stepDeltaMax'])}`"
+                if s["needScore"] <= 0:
+                    st = f"✅ 已達標(`+{s['surplusScore']:,.1f}`分)"
+                else:
+                    st = f"尚需 {_fmt_cost_range(s['costMin'], s['costMax'])}"
+                    if s["overRemQuota"]:
+                        st += " ⚠️超剩餘額度"
+                    elif s["tightRemQuota"]:
+                        st += " ⚡需買1.2×"
+                step_lines.append(f"　• {lv_tag}（門檻 `{s['threshold']:,.1f}`）：{st}｜{delta_str}")
+            blocks.append("\n".join(step_lines))
+
+        desc = (
+            "以下列出每家公司從目前分數升至各階所需補購金額（1.2×～1.0×）及單階增量：\n\n"
+            + "\n\n".join(blocks)
+        )
+        embed.description = desc if len(desc) <= 4090 else desc[:4085] + "\n…"
+
+    embed.set_footer(
+        text=f"第 {page + 1}/{total_pages} 頁｜金額區間＝1.2×(高價品)～1.0×(低價品)｜每階增量為相鄰等級門檻差額"
+    )
+    return embed, total_pages
+
+
 def build_vip_plan_embed(
     plan_context: dict,
     mode: str = "maintain",
@@ -1264,6 +1435,8 @@ def build_vip_plan_embed(
     """組裝 /vip_plan 互動 Embed（保級／升下一級／本季購買明細），回傳 (embed, total_pages)。"""
     if mode == "purchases":
         return build_vip_purchases_embed(plan_context, page=page, per_page=8)
+    if mode == "ladder":
+        return build_vip_ladder_embed(plan_context, page=page, per_page=3)
 
     calc = compute_vip_plan_rows(plan_context["entries"], mode=mode)
     rows = calc["rows"]
@@ -1363,11 +1536,19 @@ def build_vip_plan_embed(
             f"　本季已購：`${fmt_num(r['curSpent'])}` / 上限 `${fmt_num(r['curQuota'])}`（剩 `${fmt_num(r['curRemQuota'])}`）｜下季：{next_part}"
         )
 
+    holding_added = int(plan_context.get("holdingAddedCount") or 0)
+    vip_included = max(0, len(rows) - holding_added)
     if plan_context.get("fallbackFromHoldings"):
         header_notes: list[str] = [
             f"查無現有 VIP，已自動載入 `{len(rows)}` 家持股公司以 `Lv.0→Lv.1` 試算"
             + (f"（略過 `{sealed_skipped}` 家查封）" if sealed_skipped else "")
             + "；補購金額為 1.2×(高價品)～1.0×(低價品)"
+        ]
+    elif holding_added > 0:
+        header_notes = [
+            f"統計 `{len(rows)}` 家公司（含 `{vip_included}` 家 VIP 紀錄＋`{holding_added}` 家 `Lv.0` 持股"
+            + (f"，略過 `{sealed_skipped}` 家查封" if sealed_skipped else "")
+            + "）；補購金額為 1.2×(高價品)～1.0×(低價品)"
         ]
     else:
         header_notes = [
@@ -1406,6 +1587,8 @@ class VipPlanView(discord.ui.View):
         if self.mode == "purchases":
             cnt = len((self.plan_context.get("seasonPurchases") or {}).get("companies") or [])
             return max(1, math.ceil(cnt / 8))
+        if self.mode == "ladder":
+            return max(1, math.ceil(len(self.plan_context["entries"]) / 3))
         return max(1, math.ceil(len(self.plan_context["entries"]) / 6))
 
     def _sync_buttons(self) -> None:
@@ -1414,6 +1597,9 @@ class VipPlanView(discord.ui.View):
         )
         self.btn_upgrade.style = (
             discord.ButtonStyle.primary if self.mode == "upgrade" else discord.ButtonStyle.secondary
+        )
+        self.btn_ladder.style = (
+            discord.ButtonStyle.primary if self.mode == "ladder" else discord.ButtonStyle.secondary
         )
         self.btn_purchases.style = (
             discord.ButtonStyle.primary if self.mode == "purchases" else discord.ButtonStyle.secondary
@@ -1440,6 +1626,12 @@ class VipPlanView(discord.ui.View):
     @discord.ui.button(label="⬆️ 升下一級", style=discord.ButtonStyle.secondary, row=0)
     async def btn_upgrade(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         self.mode = "upgrade"
+        self.page = 0
+        await self._render(interaction)
+
+    @discord.ui.button(label="📈 逐階升級試算", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_ladder(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        self.mode = "ladder"
         self.page = 0
         await self._render(interaction)
 
@@ -1475,11 +1667,12 @@ async def fetch_vip_plan_context(
 ) -> tuple[dict | None, str]:
     """抓取玩家 VIP 清單、本季已購產品與消費明細、帳號餘額與各公司詳細資料。"""
     max_pages = max(1, math.ceil(max_companies / 10))
-    seasons, account_doc, user_http, vip_rows = await asyncio.gather(
+    seasons, account_doc, user_http, vip_rows, holdings = await asyncio.gather(
         api.get_recent_seasons(),
         api.get_account_info(user_id),
         api.get_user_info_http(user_id),
         api.get_user_vip_titles(user_id, max_pages=max_pages),
+        api.get_account_own_stocks(user_id, offset=0, limit=max_companies, include_seal=False),
     )
 
     profile = (account_doc or {}).get("profile") or {}
@@ -1511,25 +1704,30 @@ async def fetch_vip_plan_context(
     owned_by_co: dict[str, dict] = owned_res.get("byCompany") or {}
     logs_by_co: dict[str, dict] = logs_res.get("byCompany") or {}
 
-    fallback_from_holdings = False
-    if not vip_rows:
-        holdings = await api.get_account_own_stocks(
-            user_id,
-            offset=0,
-            limit=max_companies,
-            include_seal=False,
-        )
-        if holdings:
-            fallback_from_holdings = True
-            target_vips = [
-                {"companyId": str(h.get("companyId") or ""), "level": 0, "score": 0.0}
-                for h in holdings[:max_companies]
-                if h.get("companyId")
-            ]
-        else:
-            target_vips = []
-    else:
-        target_vips = vip_rows[:max_companies]
+    # 合併現有 VIP 紀錄與其他尚未建立 VIP 的持股公司（一律補入以 Lv.0→Lv.1 計算）
+    fallback_from_holdings = (not vip_rows) and bool(holdings)
+    target_vips: list[dict] = []
+    seen_target_cids: set[str] = set()
+    for v in vip_rows:
+        cid = str(v.get("companyId") or "")
+        if not cid or cid in seen_target_cids:
+            continue
+        seen_target_cids.add(cid)
+        target_vips.append(v)
+        if len(target_vips) >= max_companies:
+            break
+
+    holding_cids_added: set[str] = set()
+    if len(target_vips) < max_companies:
+        for h in holdings or []:
+            cid = str(h.get("companyId") or "")
+            if not cid or cid in seen_target_cids:
+                continue
+            seen_target_cids.add(cid)
+            holding_cids_added.add(cid)
+            target_vips.append({"companyId": cid, "level": 0, "score": 0.0})
+            if len(target_vips) >= max_companies:
+                break
 
     if not target_vips and not owned_by_co and not logs_by_co:
         return (
@@ -1562,6 +1760,7 @@ async def fetch_vip_plan_context(
 
     entries = []
     sealed_skipped = 0
+    holding_added_count = 0
     for v in target_vips:
         cid = str(v.get("companyId") or "")
         comp = comp_map.get(cid)
@@ -1570,6 +1769,8 @@ async def fetch_vip_plan_context(
         if comp.get("isSeal"):
             sealed_skipped += 1
             continue
+        if cid in holding_cids_added:
+            holding_added_count += 1
         o_info = owned_by_co.get(cid) or {}
         l_info = logs_by_co.get(cid) or {}
         spent = int(o_info.get("spent") or l_info.get("totalCost") or 0)
@@ -1640,6 +1841,7 @@ async def fetch_vip_plan_context(
             "money": profile.get("money"),
             "totalVipCount": len(vip_rows),
             "fallbackFromHoldings": fallback_from_holdings,
+            "holdingAddedCount": holding_added_count,
             "sealedSkipped": sealed_skipped,
             "entries": entries,
             "seasonPurchases": {
@@ -4540,6 +4742,7 @@ async def cmd_dividends(
     mode=[
         app_commands.Choice(name="🛡️ 保級模式（維持目前 VIP 等級）", value="maintain"),
         app_commands.Choice(name="⬆️ 升下一級模式（挑戰下一階 VIP）", value="upgrade"),
+        app_commands.Choice(name="📈 逐階升級試算（Lv.1～Lv.5 每階需購額）", value="ladder"),
         app_commands.Choice(name="🧾 本季購買明細（已購清單＋券／現金分拆）", value="purchases"),
     ]
 )
