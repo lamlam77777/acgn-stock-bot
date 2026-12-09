@@ -49,6 +49,7 @@ import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote as url_quote
 
 import discord
 from discord import app_commands
@@ -131,6 +132,15 @@ def _set_timed_footer(embed: discord.Embed, text: str = "") -> None:
     """在 Embed 底部 Footer 統一附上精確到秒的時間（取代 Discord 僅顯示到分鐘的原生 timestamp）。"""
     ts = _now_sec_str()
     embed.set_footer(text=f"{text}｜{ts}" if text else ts)
+
+
+def _moegirl_search_link(name: str) -> str:
+    """產生萌娘百科繁體搜尋連結（若有同名條目會自動跳轉）。"""
+    clean = str(name or "").strip()
+    if not clean:
+        return ""
+    url = f"https://zh.moegirl.org.cn/index.php?search={url_quote(clean, safe='')}&variant=zh-hant"
+    return f"[🔍 在萌娘百科搜尋「{truncate_label(clean, 40)}」]({url})"
 
 
 def _var_unix_sec(val: object) -> int | None:
@@ -372,6 +382,10 @@ async def build_company_profile_embed(
             value=truncate_label("、".join(str(t) for t in tags), 900),
             inline=False,
         )
+
+    moegirl_txt = _moegirl_search_link(name)
+    if moegirl_txt:
+        embed.add_field(name="📚 外部百科", value=moegirl_txt, inline=False)
 
     _set_timed_footer(embed, f"Company ID: {cid}")
     return embed
@@ -1639,6 +1653,9 @@ def build_foundation_preview_embed(foundation: dict, founder_name: str) -> disco
             value=f"<t:{end_ts}:d> <t:{end_ts}:T>（<t:{end_ts}:R>）",
             inline=True,
         )
+    moegirl_txt = _moegirl_search_link(cname)
+    if moegirl_txt:
+        embed.add_field(name="📚 外部百科", value=moegirl_txt, inline=False)
     _set_timed_footer(embed, f"Foundation ID: {fid}")
     return embed
 
@@ -2921,6 +2938,9 @@ class ACGNStockBot(discord.Client):
             embed.add_field(name="發起時間", value=created_txt, inline=True)
             if end_ts:
                 embed.add_field(name="預計截止（12 小時）", value=f"<t:{end_ts}:d> <t:{end_ts}:T>（<t:{end_ts}:R>）", inline=True)
+            moegirl_txt = _moegirl_search_link(cname)
+            if moegirl_txt:
+                embed.add_field(name="📚 外部百科", value=moegirl_txt, inline=False)
             _set_timed_footer(embed, f"Foundation ID: {fid}")
 
             by_channel: dict[int, list] = defaultdict(list)
@@ -4201,6 +4221,10 @@ async def build_foundation_detail_embed(foundation: dict) -> discord.Embed:
             value=truncate_label("、".join(str(t) for t in tags), 900),
             inline=False,
         )
+
+    moegirl_txt = _moegirl_search_link(cname)
+    if moegirl_txt:
+        embed.add_field(name="📚 外部百科", value=moegirl_txt, inline=False)
 
     _set_timed_footer(embed, f"Foundation ID: {fid}")
     return embed
@@ -5729,6 +5753,10 @@ def build_museum_company_embed(
             value=truncate_label(", ".join(str(t) for t in tags), 300),
             inline=False,
         )
+
+    moegirl_txt = _moegirl_search_link(cname)
+    if moegirl_txt:
+        embed.add_field(name="📚 外部百科", value=moegirl_txt, inline=False)
 
     _set_timed_footer(embed, f"歷史博物館 {rkey}｜Company ID: {cid}")
     return embed
