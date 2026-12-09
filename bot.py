@@ -3352,8 +3352,8 @@ class ACGNStockBot(discord.Client):
         self._museum_prefetch_task: asyncio.Task | None = None
         self._museum_prefetch_state: str = "排程待啟動" if MUSEUM_PREFETCH_ENABLED else "已停用"
         self._foundation_end_tasks: dict[str, asyncio.Task] = {}
-        # 跨來源新單指紋去重 {(cid, t_key, uid, price, remain): (ts, source)}
-        self._recent_order_fingerprints: dict[tuple, tuple[float, str]] = {}
+        # 跨來源新單指紋配對去重（容許下單瞬間部分成交導致 orders 剩餘股數小於 companyLog 原始股數）
+        self._recent_order_fingerprints: list[dict[str, Any]] = []
         self._market_window_tasks: dict[tuple[str, int], asyncio.Task] = {}
         self._last_notified_market_begin: dict[str, int] = {}
         self._mention_link_cooldowns: dict[int, float] = {}
@@ -4570,19 +4570,65 @@ class ACGNStockBot(discord.Client):
 
         source = str(order.get("_source") or "orders")
         uid = str(order.get("userId") or "")
-        remain = max(0, int(order.get("amount", 0)) - int(order.get("done", 0)))
+        total_amount = max(0, int(order.get("amount", 0)))
+        remain = max(0, total_amount - int(order.get("done", 0)))
         price = order.get("unitPrice")
 
-        # 跨來源去重（companyOrders 秒推與 companyLog 補推若在 60 秒內命中同一筆下單指紋，僅通知一次）
+        # 跨來源配對去重（companyOrders 與 companyLog 若在短時間內命中同一筆下單，僅通知一次）
+        # 當下單／公司釋股瞬間部分成交時，companyLog 會記錄原始股數（如 5 股），
+        # 而 companyOrders 僅會推送剩餘股數（如 4 股）；因此放寬為同公司、同方向、同用戶、同單價，
+        # 且 orders 剩餘股數 <= log 原始股數（20 秒內）或股數完全相等（60 秒內），配對成功即消耗該筆指紋。
         now_ts = time.time()
-        self._recent_order_fingerprints = {
-            k: v for k, v in self._recent_order_fingerprints.items() if (now_ts - v[0]) < 60.0
-        }
-        fp = (cid, t_key, uid, price, remain)
-        prev = self._recent_order_fingerprints.get(fp)
-        if prev and prev[1] != source:
+        self._recent_order_fingerprints = [
+            e for e in self._recent_order_fingerprints if (now_ts - e["ts"]) < 60.0
+        ]
+        matched_idx: int | None = None
+        for idx, e in enumerate(self._recent_order_fingerprints):
+            if e["source"] == source:
+                continue
+            if (
+                e["cid"] != cid
+                or e["t_key"] != t_key
+                or e["uid"] != uid
+                or e["price"] != price
+            ):
+                continue
+            age = now_ts - e["ts"]
+            exact_match = (remain == e["remain"]) or (total_amount > 0 and total_amount == e["amount"])
+            partial_fill_match = age <= 20.0 and (
+                (source == "orders" and e["source"] == "log" and remain <= e["amount"])
+                or (source == "log" and e["source"] == "orders" and e["remain"] <= total_amount)
+            )
+            if exact_match or partial_fill_match:
+                matched_idx = idx
+                break
+
+        if matched_idx is not None:
+            self._recent_order_fingerprints.pop(matched_idx)
+            # 雖略過重複推播，仍補記水位與已看過 ID，避免後續斷線重連誤判為漏發
+            try:
+                self._record_log_watermark(
+                    cid,
+                    "order",
+                    doc_id=oid,
+                    created_ms=_ejson_unix_ms(order.get("createdAt")) or int(now_ts * 1000),
+                )
+            except Exception:
+                pass
             return
-        self._recent_order_fingerprints[fp] = (now_ts, source)
+
+        self._recent_order_fingerprints.append(
+            {
+                "cid": cid,
+                "t_key": t_key,
+                "uid": uid,
+                "price": price,
+                "amount": total_amount,
+                "remain": remain,
+                "source": source,
+                "ts": now_ts,
+            }
+        )
 
         try:
             subs = [
