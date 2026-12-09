@@ -2,7 +2,7 @@
 ACGN Stock Discord Bot 主程式。
 
 提供 ACGN 股票交易市場（acgn-stock.com）與歷史博物館（museum.acgn-stock.com）的即時查詢、
-VIP 加權分紅試算、商業季度排行、連結即時預覽（免特權意圖）、系統／金管會帳號徽章標示、
+VIP 加權分紅試算、VIP 產品消費規劃與本季購買明細（含超額／缺額與 10% 額度追蹤）、商業季度排行、連結即時預覽（免特權意圖）、系統／金管會帳號徽章標示、
 單一 Meteor DDP WebSocket 長連線即時推播，以及依據官方賽季起訖時間與新創 12 小時規則運作的
 零輪詢自動排程（支援公會安裝＋使用者安裝分流，所有時間戳皆精確至秒）。
 
@@ -12,6 +12,7 @@ VIP 加權分紅試算、商業季度排行、連結即時預覽（免特權意�
 - /bind <user> / /unbind              : 綁定或解除自己的 ACGN 帳號
 - /me                                 : 快速查看自己已綁定帳號的財富、餘額、消費券與持股
 - /dividends [user]                   : 一次統計所有持股公司的本季預估總分紅（含個人 VIP 加權）
+- /vip_plan [user] [mode]             : 查看本季產品已購明細、單季 10% 剩餘額度、VIP 分數超額／缺額與下季消費預估
 - /player [user]                      : 查詢指定玩家（或自己）的財富、稅務、餘額、消費券與持股（含董事長／經理標註）
 - /foundations [foundation]           : 查看進行中新創清單，或點選／指定查詢單一新創詳情（簡介、大圖、前 10 大投資人）
 - /market_events                      : 查看股價更新／高價釋股／低量釋股區間倒數與高低價門檻
@@ -45,6 +46,7 @@ import difflib
 import gc
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -63,10 +65,15 @@ from ddp_client import (
     BASE_URL,
     DDPRealtimeWatcher,
     MUSEUM_BASE_URL,
+    VIP_MAX_SCORE_FACTOR,
+    VIP_PREVIOUS_SEASON_SCORE_WEIGHT,
     calculate_pe_ratios,
+    estimate_next_season_capital,
     extract_acgn_links,
     extract_acgn_user_id,
     extract_museum_company_link,
+    get_vip_thresholds,
+    round_vip_score,
 )
 from storage import SubscriptionStore
 
@@ -988,6 +995,637 @@ class CompanyDashboardView(discord.ui.View):
             await interaction.followup.send(err, ephemeral=True)
             return
         await interaction.followup.send(embed=embed, view=HoldingsActionView(selected_uid))
+
+
+
+def compute_vip_plan_rows(
+    vip_entries: list[dict],
+    mode: str = "maintain",
+) -> dict:
+    """
+    依 ACGN Stock 官方規則（dbVips.js / buyProduct.js / adjustPreviousSeasonVipScores.js /
+    dbUserOwnedProducts.js / summarizeAndDistributeProfits.js）計算玩家各 VIP 公司：
+    - 本季已購金額與單季 10% 購買額度剩餘值
+    - VIP 分數超額（溢位）或缺額（需補購金額區間 1.2×～1.0×）
+    - 比對剩餘可用額度之額度缺口
+    - 下季預估需購金額（×0.80 衰減＋增資後新資本額）
+    """
+    rows: list[dict] = []
+    total_cur_min = 0
+    total_cur_max = 0
+    total_next_min = 0
+    total_next_max = 0
+    total_vip_spent = 0
+    met_count = 0
+    deficit_count = 0
+    cur_over_rem_quota_count = 0
+    next_over_quota_count = 0
+    has_lv5 = False
+
+    for entry in vip_entries:
+        level = int(entry.get("level") or 0)
+        score = float(entry.get("score") or 0.0)
+        capital = int(entry.get("capital") or 0)
+        next_capital = int(entry.get("nextCapital") or capital)
+        if capital <= 0:
+            continue
+
+        if mode == "upgrade":
+            target_level = min(5, level + 1)
+        else:
+            target_level = max(1, level)
+
+        if target_level == 5:
+            has_lv5 = True
+
+        cur_thresholds = get_vip_thresholds(capital)
+        next_thresholds = get_vip_thresholds(next_capital)
+
+        cur_target = cur_thresholds[target_level]
+        cur_diff_score = round_vip_score(score - cur_target)
+        if cur_diff_score >= 0:
+            cur_surplus_score = cur_diff_score
+            cur_need_score = 0.0
+            cur_cost_min = 0
+            cur_cost_max = 0
+            met_count += 1
+        else:
+            cur_surplus_score = 0.0
+            cur_need_score = abs(cur_diff_score)
+            cur_cost_min = math.ceil(cur_need_score / VIP_MAX_SCORE_FACTOR)
+            cur_cost_max = math.ceil(cur_need_score)
+            deficit_count += 1
+
+        cur_quota = math.ceil(capital * 0.1)
+        cur_spent = int(entry.get("spentThisSeason") or 0)
+        cur_rem_quota = max(0, cur_quota - cur_spent)
+        cur_over_rem_quota = cur_cost_min > cur_rem_quota
+        cur_quota_shortfall = max(0, cur_cost_min - cur_rem_quota)
+        cur_tight_rem_quota = (not cur_over_rem_quota) and (cur_cost_max > cur_rem_quota)
+        # 保留舊欄位 curOverQuota 作為相容別名
+        cur_over_quota = cur_cost_min > cur_quota
+
+        # 下季預測：假設本季達成目標門檻（若目前分數已高於目標則保留現有分數），換季乘以 0.80
+        end_of_cur_score = max(score, cur_target)
+        next_start_score = round_vip_score(end_of_cur_score * VIP_PREVIOUS_SEASON_SCORE_WEIGHT)
+        next_target = next_thresholds[target_level]
+        next_diff_score = round_vip_score(next_start_score - next_target)
+        if next_diff_score >= 0:
+            next_surplus_score = next_diff_score
+            next_need_score = 0.0
+            next_cost_min = 0
+            next_cost_max = 0
+        else:
+            next_surplus_score = 0.0
+            next_need_score = abs(next_diff_score)
+            next_cost_min = math.ceil(next_need_score / VIP_MAX_SCORE_FACTOR)
+            next_cost_max = math.ceil(next_need_score)
+
+        next_quota = math.ceil(next_capital * 0.1)
+        next_over_quota = next_cost_min > next_quota
+
+        total_cur_min += cur_cost_min
+        total_cur_max += cur_cost_max
+        total_next_min += next_cost_min
+        total_next_max += next_cost_max
+        total_vip_spent += cur_spent
+        if cur_over_rem_quota:
+            cur_over_rem_quota_count += 1
+        if next_over_quota:
+            next_over_quota_count += 1
+
+        rows.append(
+            {
+                "companyId": entry["companyId"],
+                "companyName": entry["companyName"],
+                "level": level,
+                "targetLevel": target_level,
+                "score": score,
+                "capital": capital,
+                "nextCapital": next_capital,
+                "curTarget": cur_target,
+                "curDiffScore": cur_diff_score,
+                "curSurplusScore": cur_surplus_score,
+                "curNeedScore": cur_need_score,
+                "curCostMin": cur_cost_min,
+                "curCostMax": cur_cost_max,
+                "curQuota": cur_quota,
+                "curSpent": cur_spent,
+                "curRemQuota": cur_rem_quota,
+                "curOverQuota": cur_over_quota,
+                "curOverRemQuota": cur_over_rem_quota,
+                "curQuotaShortfall": cur_quota_shortfall,
+                "curTightRemQuota": cur_tight_rem_quota,
+                "voucherSpent": int(entry.get("voucherSpent") or 0),
+                "moneySpent": int(entry.get("moneySpent") or 0),
+                "amountThisSeason": int(entry.get("amountThisSeason") or 0),
+                "nextStartScore": next_start_score,
+                "nextTarget": next_target,
+                "nextDiffScore": next_diff_score,
+                "nextSurplusScore": next_surplus_score,
+                "nextNeedScore": next_need_score,
+                "nextCostMin": next_cost_min,
+                "nextCostMax": next_cost_max,
+                "nextQuota": next_quota,
+                "nextOverQuota": next_over_quota,
+            }
+        )
+
+    return {
+        "rows": rows,
+        "totalCurMin": total_cur_min,
+        "totalCurMax": total_cur_max,
+        "totalNextMin": total_next_min,
+        "totalNextMax": total_next_max,
+        "totalVipSpent": total_vip_spent,
+        "metCount": met_count,
+        "deficitCount": deficit_count,
+        "curOverRemQuotaCount": cur_over_rem_quota_count,
+        "nextOverQuotaCount": next_over_quota_count,
+        "hasLv5": has_lv5,
+    }
+
+
+def _fmt_cost_range(c_min: int, c_max: int) -> str:
+    if c_max <= 0:
+        return "已達標 (`$0`)"
+    if c_min == c_max:
+        return f"`${fmt_num(c_min)}`"
+    return f"`${fmt_num(c_min)}`～`${fmt_num(c_max)}`"
+
+
+def build_vip_purchases_embed(
+    plan_context: dict,
+    page: int = 0,
+    per_page: int = 8,
+) -> tuple[discord.Embed, int]:
+    """組裝 /vip_plan 的「本季購買明細」分頁 Embed，回傳 (embed, total_pages)。"""
+    player_name = plan_context["playerName"]
+    user_id = plan_context["userId"]
+    season_summary = plan_context.get("seasonPurchases") or {}
+    company_rows: list[dict] = season_summary.get("companies") or []
+    recent_logs: list[dict] = season_summary.get("recentLogs") or []
+
+    total_pages = max(1, math.ceil(len(company_rows) / per_page))
+    page = max(0, min(page, total_pages - 1))
+
+    embed = discord.Embed(
+        title=f"🧾 {player_name} — 本季產品購買明細",
+        url=f"{BASE_URL}/accountInfo/{user_id}",
+        color=discord.Color.blue(),
+    )
+
+    total_spent = int(season_summary.get("totalSpent") or 0)
+    total_amount = int(season_summary.get("totalAmount") or 0)
+    total_voucher = int(season_summary.get("totalVoucherCost") or 0)
+    total_money = int(season_summary.get("totalMoneyCost") or 0)
+    purchase_count = int(season_summary.get("purchaseCount") or 0)
+
+    embed.add_field(
+        name="本季已購總額",
+        value=f"**`${fmt_num(total_spent)}`**（`{len(company_rows)}` 家）",
+        inline=True,
+    )
+    embed.add_field(
+        name="付款分拆（券／現）",
+        value=f"消費券 `${fmt_num(total_voucher)}`\n現金 `${fmt_num(total_money)}`",
+        inline=True,
+    )
+    embed.add_field(
+        name="購買件數／筆數",
+        value=f"`{fmt_num(total_amount)}` 件（`{fmt_num(purchase_count)}` 筆）",
+        inline=True,
+    )
+
+    if not company_rows:
+        embed.description = "本商業季度尚未查到任何產品購買紀錄。"
+    else:
+        start = page * per_page
+        page_rows = company_rows[start : start + per_page]
+        lines: list[str] = []
+        for idx, c in enumerate(page_rows, start=start + 1):
+            c_url = f"{BASE_URL}/company/detail/{c['companyId']}"
+            vip_lv = c.get("vipLevel")
+            vip_tag = f"`VIP Lv.{vip_lv}`" if vip_lv is not None else "`非VIP`"
+            quota = c.get("quota")
+            rem = c.get("remQuota")
+            quota_str = (
+                f"｜上限 `${fmt_num(quota)}`（剩 `${fmt_num(rem)}`）"
+                if quota is not None and rem is not None
+                else ""
+            )
+            pay_parts: list[str] = []
+            if c.get("voucherSpent"):
+                pay_parts.append(f"券`${fmt_num(c['voucherSpent'])}`")
+            if c.get("moneySpent"):
+                pay_parts.append(f"現`${fmt_num(c['moneySpent'])}`")
+            pay_str = f"（{' / '.join(pay_parts)}）" if pay_parts else ""
+            lines.append(
+                f"{idx}. **[{c['companyName']}]({c_url})** {vip_tag}\n"
+                f"　已購 `${fmt_num(c['spent'])}`（`{fmt_num(c['totalAmount'])}` 件）{pay_str}{quota_str}"
+            )
+        note = ""
+        if season_summary.get("truncated"):
+            note = "註：本季購買紀錄筆數過多，僅統計最新頁數範圍。\n\n"
+        desc = note + "\n".join(lines)
+        embed.description = desc if len(desc) <= 4090 else desc[:4085] + "\n…"
+
+    if page == 0 and recent_logs:
+        log_lines: list[str] = []
+        for lg in recent_logs[:5]:
+            ts_sec = int(lg["createdAtMs"]) // 1000 if lg.get("createdAtMs") else 0
+            ts_str = f"<t:{ts_sec}:f>" if ts_sec > 0 else "時間未知"
+            cname = lg.get("companyName") or lg.get("companyId") or "未知公司"
+            pay_bits: list[str] = []
+            if lg.get("voucherCost"):
+                pay_bits.append(f"券`${fmt_num(lg['voucherCost'])}`")
+            if lg.get("moneyCost"):
+                pay_bits.append(f"現`${fmt_num(lg['moneyCost'])}`")
+            pay_txt = " + ".join(pay_bits) if pay_bits else f"`${fmt_num(lg.get('totalCost', 0))}`"
+            log_lines.append(f"• {ts_str}｜**{cname}** ×`{lg.get('amount', 0)}`（{pay_txt}）")
+        embed.add_field(
+            name="🕒 最近 5 筆購買紀錄",
+            value="\n".join(log_lines)[:1020],
+            inline=False,
+        )
+
+    embed.set_footer(
+        text=f"第 {page + 1}/{total_pages} 頁｜資料來源：userOwnedProducts＋accountInfoLog（本商業季度）"
+    )
+    return embed, total_pages
+
+
+def build_vip_plan_embed(
+    plan_context: dict,
+    mode: str = "maintain",
+    page: int = 0,
+    per_page: int = 6,
+) -> tuple[discord.Embed, int]:
+    """組裝 /vip_plan 互動 Embed（保級／升下一級／本季購買明細），回傳 (embed, total_pages)。"""
+    if mode == "purchases":
+        return build_vip_purchases_embed(plan_context, page=page, per_page=8)
+
+    calc = compute_vip_plan_rows(plan_context["entries"], mode=mode)
+    rows = calc["rows"]
+    total_pages = max(1, math.ceil(len(rows) / per_page))
+    page = max(0, min(page, total_pages - 1))
+
+    mode_label = "升下一級模式" if mode == "upgrade" else "保級模式"
+    player_name = plan_context["playerName"]
+    user_id = plan_context["userId"]
+    vouchers = plan_context.get("vouchers")
+    money = plan_context.get("money")
+    total_vip_count = plan_context.get("totalVipCount", len(rows))
+    sealed_skipped = plan_context.get("sealedSkipped", 0)
+    season_summary = plan_context.get("seasonPurchases") or {}
+
+    embed = discord.Embed(
+        title=f"🛍️ {player_name} — VIP 產品消費規劃（{mode_label}）",
+        url=f"{BASE_URL}/accountInfo/{user_id}",
+        color=discord.Color.purple() if mode == "upgrade" else discord.Color.teal(),
+    )
+
+    # Field 1: 本季已購狀態
+    season_spent = int(season_summary.get("totalSpent") or 0)
+    season_v = int(season_summary.get("totalVoucherCost") or 0)
+    season_m = int(season_summary.get("totalMoneyCost") or 0)
+    season_co_cnt = len(season_summary.get("companies") or [])
+    bought_lines = [f"合計 **`${fmt_num(season_spent)}`**（`{season_co_cnt}` 家）"]
+    if season_v or season_m:
+        bought_lines.append(f"券 `${fmt_num(season_v)}`｜現 `${fmt_num(season_m)}`")
+    else:
+        bought_lines.append("本季尚無購買紀錄")
+    embed.add_field(name="本季已購狀態", value="\n".join(bought_lines), inline=True)
+
+    # Field 2: 超額 / 缺額與下季預估
+    cur_total_str = _fmt_cost_range(calc["totalCurMin"], calc["totalCurMax"])
+    next_total_str = _fmt_cost_range(calc["totalNextMin"], calc["totalNextMax"])
+    status_lines = [
+        f"✅超額 `{calc['metCount']}` 家｜❌缺額 `{calc['deficitCount']}` 家",
+        f"本季尚缺：{cur_total_str}",
+        f"下季預估：{next_total_str}",
+    ]
+    if calc["curOverRemQuotaCount"] > 0:
+        status_lines.append(f"⚠️ `{calc['curOverRemQuotaCount']}` 家剩餘額度不足")
+    embed.add_field(name="超額／缺額總計", value="\n".join(status_lines), inline=True)
+
+    # Field 3: 帳號餘額參考
+    wallet_lines: list[str] = []
+    if vouchers is not None:
+        wallet_lines.append(f"消費券 `${fmt_num(vouchers)}`")
+        if calc["totalCurMax"] > 0:
+            if vouchers >= calc["totalCurMax"]:
+                wallet_lines.append("✅ 券可全額覆蓋本季缺額")
+            elif vouchers >= calc["totalCurMin"]:
+                cash_hi = calc["totalCurMax"] - vouchers
+                wallet_lines.append(f"扣券最多補 `${fmt_num(cash_hi)}`")
+            else:
+                cash_lo = calc["totalCurMin"] - vouchers
+                cash_hi = calc["totalCurMax"] - vouchers
+                wallet_lines.append(f"扣券補 `${fmt_num(cash_lo)}`～`${fmt_num(cash_hi)}`")
+    if money is not None:
+        wallet_lines.append(f"現金 `${fmt_num(money)}`")
+    if wallet_lines:
+        embed.add_field(name="帳號餘額參考", value="\n".join(wallet_lines), inline=True)
+
+    start = page * per_page
+    page_rows = rows[start : start + per_page]
+    lines: list[str] = []
+    for idx, r in enumerate(page_rows, start=start + 1):
+        c_url = f"{BASE_URL}/company/detail/{r['companyId']}"
+        lv_str = (
+            f"Lv.{r['level']}→Lv.{r['targetLevel']}"
+            if r["targetLevel"] != r["level"]
+            else f"Lv.{r['level']}"
+        )
+        if r["curNeedScore"] <= 0:
+            state_str = f"✅ 超額 `+{r['curSurplusScore']:,.1f}` 分"
+        else:
+            state_str = (
+                f"❌ 缺額 `-{r['curNeedScore']:,.1f}` 分（需補 {_fmt_cost_range(r['curCostMin'], r['curCostMax'])}）"
+            )
+            if r["curOverRemQuota"]:
+                state_str += f" ⚠️剩餘額度不足(缺口 `${fmt_num(r['curQuotaShortfall'])}`)"
+            elif r["curTightRemQuota"]:
+                state_str += " ⚡需買1.2×高價品"
+
+        if r["nextNeedScore"] <= 0:
+            next_part = f"已達標(`+{r['nextSurplusScore']:,.1f}`分)"
+        else:
+            next_part = _fmt_cost_range(r["nextCostMin"], r["nextCostMax"])
+            if r["nextOverQuota"]:
+                next_part += f"⚠️超上限"
+
+        lines.append(
+            f"{idx}. **[{r['companyName']}]({c_url})** `{lv_str}`"
+            f"（`{r['score']:,.1f}` / `{r['curTarget']:,.1f}`）\n"
+            f"　狀態：{state_str}\n"
+            f"　本季已購：`${fmt_num(r['curSpent'])}` / 上限 `${fmt_num(r['curQuota'])}`（剩 `${fmt_num(r['curRemQuota'])}`）｜下季：{next_part}"
+        )
+
+    header_notes: list[str] = [
+        f"統計 `{len(rows)}` 家有效 VIP 公司（共查得 `{total_vip_count}` 筆"
+        + (f"，略過 `{sealed_skipped}` 家查封" if sealed_skipped else "")
+        + "）；補購金額為 1.2×(高價品)～1.0×(低價品)"
+    ]
+    if calc["hasLv5"]:
+        header_notes.append("註：Lv.5 除達分數門檻外，實際仍須名列該公司前 7 名。")
+
+    desc_text = "\n".join(header_notes) + "\n\n" + "\n".join(lines)
+    if len(desc_text) > 4090:
+        desc_text = desc_text[:4085] + "\n…"
+    embed.description = desc_text
+
+    footer_parts = [
+        f"第 {page + 1}/{total_pages} 頁",
+        "下季預測＝本季達標後 ×0.80 衰減，依本季營利與增資率預估下季資本額",
+    ]
+    embed.set_footer(text="｜".join(footer_parts))
+    return embed, total_pages
+
+
+class VipPlanView(discord.ui.View):
+    """互動切換保級／升下一級／本季購買明細與翻頁瀏覽。"""
+
+    def __init__(self, plan_context: dict, mode: str = "maintain") -> None:
+        super().__init__(timeout=300)
+        self.plan_context = plan_context
+        self.mode = mode
+        self.page = 0
+        self.total_pages = self._calc_total_pages()
+        self._sync_buttons()
+
+    def _calc_total_pages(self) -> int:
+        if self.mode == "purchases":
+            cnt = len((self.plan_context.get("seasonPurchases") or {}).get("companies") or [])
+            return max(1, math.ceil(cnt / 8))
+        return max(1, math.ceil(len(self.plan_context["entries"]) / 6))
+
+    def _sync_buttons(self) -> None:
+        self.btn_maintain.style = (
+            discord.ButtonStyle.primary if self.mode == "maintain" else discord.ButtonStyle.secondary
+        )
+        self.btn_upgrade.style = (
+            discord.ButtonStyle.primary if self.mode == "upgrade" else discord.ButtonStyle.secondary
+        )
+        self.btn_purchases.style = (
+            discord.ButtonStyle.primary if self.mode == "purchases" else discord.ButtonStyle.secondary
+        )
+        self.btn_prev.disabled = self.page <= 0
+        self.btn_next.disabled = self.page >= self.total_pages - 1
+
+    async def _render(self, interaction: discord.Interaction) -> None:
+        embed, self.total_pages = build_vip_plan_embed(
+            self.plan_context,
+            mode=self.mode,
+            page=self.page,
+        )
+        self.page = max(0, min(self.page, self.total_pages - 1))
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(label="🛡️ 保級模式", style=discord.ButtonStyle.primary, row=0)
+    async def btn_maintain(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        self.mode = "maintain"
+        self.page = 0
+        await self._render(interaction)
+
+    @discord.ui.button(label="⬆️ 升下一級", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_upgrade(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        self.mode = "upgrade"
+        self.page = 0
+        await self._render(interaction)
+
+    @discord.ui.button(label="🧾 本季購買明細", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_purchases(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        self.mode = "purchases"
+        self.page = 0
+        await self._render(interaction)
+
+    @discord.ui.button(label="◀️ 上一頁", style=discord.ButtonStyle.secondary, row=1)
+    async def btn_prev(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        if self.page > 0:
+            self.page -= 1
+        await self._render(interaction)
+
+    @discord.ui.button(label="下一頁 ▶️", style=discord.ButtonStyle.secondary, row=1)
+    async def btn_next(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        if self.page < self.total_pages - 1:
+            self.page += 1
+        await self._render(interaction)
+
+    async def on_timeout(self) -> None:
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+
+
+async def fetch_vip_plan_context(
+    api: ACGNStockClient,
+    store: SubscriptionStore,
+    user_id: str,
+    max_companies: int = 15,
+) -> tuple[dict | None, str]:
+    """抓取玩家 VIP 清單、本季已購產品與消費明細、帳號餘額與各公司詳細資料。"""
+    max_pages = max(1, math.ceil(max_companies / 10))
+    seasons, account_doc, user_http, vip_rows = await asyncio.gather(
+        api.get_recent_seasons(),
+        api.get_account_info(user_id),
+        api.get_user_info_http(user_id),
+        api.get_user_vip_titles(user_id, max_pages=max_pages),
+    )
+
+    profile = (account_doc or {}).get("profile") or {}
+    player_name = profile.get("name") or (user_http or {}).get("name") or user_id
+    if profile.get("name") or (user_http or {}).get("name"):
+        store.upsert_user(user_id=user_id, name=player_name, pinned=False)
+
+    cur_season = seasons[0] if seasons else {}
+    season_id = str(cur_season.get("_id") or "")
+    begin_sec = _ejson_unix_sec(cur_season.get("beginDate"))
+    season_begin_ms = (begin_sec * 1000) if begin_sec else 0
+
+    owned_res: dict = {"byCompany": {}, "totalSpent": 0, "totalAmount": 0, "truncated": False}
+    logs_res: dict = {
+        "logs": [],
+        "byCompany": {},
+        "totalVoucherCost": 0,
+        "totalMoneyCost": 0,
+        "totalCost": 0,
+        "purchaseCount": 0,
+        "truncated": False,
+    }
+    if season_id:
+        owned_res, logs_res = await asyncio.gather(
+            api.get_user_current_season_owned_products(user_id, season_id),
+            api.get_user_current_season_product_logs(user_id, season_begin_ms),
+        )
+
+    owned_by_co: dict[str, dict] = owned_res.get("byCompany") or {}
+    logs_by_co: dict[str, dict] = logs_res.get("byCompany") or {}
+
+    if not vip_rows and not owned_by_co and not logs_by_co:
+        return None, f"玩家 **{player_name}** 目前查無 VIP 資格或本季產品購買紀錄。"
+
+    target_vips = vip_rows[:max_companies]
+    vip_level_map = {str(v.get("companyId") or ""): int(v.get("level") or 0) for v in vip_rows if v.get("companyId")}
+
+    # 收集需要查詢公司詳情的 companyId（VIP 公司 + 本季有消費的非 VIP 公司，總計最多 30 家）
+    vip_cids = [str(v.get("companyId") or "") for v in target_vips if v.get("companyId")]
+    extra_bought_cids = [
+        cid for cid in set(owned_by_co.keys()) | set(logs_by_co.keys())
+        if cid and cid not in vip_cids
+    ][:15]
+    all_cids_to_load = vip_cids + extra_bought_cids
+
+    sem = asyncio.Semaphore(4)
+
+    async def _load_company(cid: str) -> tuple[str, dict | None]:
+        async with sem:
+            try:
+                comp = await api.get_company_detail(cid)
+            except Exception:
+                comp = None
+        return cid, comp
+
+    comp_pairs = await asyncio.gather(*(_load_company(cid) for cid in all_cids_to_load))
+    comp_map: dict[str, dict] = {cid: comp for cid, comp in comp_pairs if comp}
+
+    entries = []
+    sealed_skipped = 0
+    for v in target_vips:
+        cid = str(v.get("companyId") or "")
+        comp = comp_map.get(cid)
+        if not comp:
+            continue
+        if comp.get("isSeal"):
+            sealed_skipped += 1
+            continue
+        o_info = owned_by_co.get(cid) or {}
+        l_info = logs_by_co.get(cid) or {}
+        spent = int(o_info.get("spent") or l_info.get("totalCost") or 0)
+        entries.append(
+            {
+                "companyId": cid,
+                "companyName": comp.get("companyName") or cid,
+                "level": int(v.get("level") or 0),
+                "score": float(v.get("score") or 0.0),
+                "capital": int(comp.get("capital") or 0),
+                "nextCapital": estimate_next_season_capital(comp),
+                "spentThisSeason": spent,
+                "voucherSpent": int(l_info.get("voucherCost") or 0),
+                "moneySpent": int(l_info.get("moneyCost") or 0),
+                "amountThisSeason": int(o_info.get("totalAmount") or l_info.get("totalAmount") or 0),
+            }
+        )
+
+    # 組裝本季所有已購買公司清單（供「🧾 本季購買明細」分頁使用）
+    bought_companies: list[dict] = []
+    for cid in set(owned_by_co.keys()) | set(logs_by_co.keys()):
+        if not cid:
+            continue
+        o_info = owned_by_co.get(cid) or {}
+        l_info = logs_by_co.get(cid) or {}
+        spent = int(o_info.get("spent") or l_info.get("totalCost") or 0)
+        if spent <= 0:
+            continue
+        comp = comp_map.get(cid)
+        cname = (comp or {}).get("companyName") or cid
+        cap = int((comp or {}).get("capital") or 0)
+        quota = math.ceil(cap * 0.1) if cap > 0 else None
+        rem_quota = max(0, quota - spent) if quota is not None else None
+        bought_companies.append(
+            {
+                "companyId": cid,
+                "companyName": cname,
+                "spent": spent,
+                "totalAmount": int(o_info.get("totalAmount") or l_info.get("totalAmount") or 0),
+                "voucherSpent": int(l_info.get("voucherCost") or 0),
+                "moneySpent": int(l_info.get("moneyCost") or 0),
+                "vipLevel": vip_level_map.get(cid),
+                "quota": quota,
+                "remQuota": rem_quota,
+            }
+        )
+    bought_companies.sort(key=lambda x: x["spent"], reverse=True)
+
+    recent_logs_named = []
+    for lg in (logs_res.get("logs") or [])[:10]:
+        cid = lg.get("companyId") or ""
+        comp = comp_map.get(cid)
+        recent_logs_named.append(
+            {
+                **lg,
+                "companyName": (comp or {}).get("companyName") or cid,
+            }
+        )
+
+    total_season_spent = int(owned_res.get("totalSpent") or logs_res.get("totalCost") or 0)
+    total_season_amount = int(owned_res.get("totalAmount") or sum(x["totalAmount"] for x in bought_companies))
+
+    return (
+        {
+            "userId": user_id,
+            "playerName": player_name,
+            "vouchers": profile.get("vouchers"),
+            "money": profile.get("money"),
+            "totalVipCount": len(vip_rows),
+            "sealedSkipped": sealed_skipped,
+            "entries": entries,
+            "seasonPurchases": {
+                "seasonId": season_id,
+                "totalSpent": total_season_spent,
+                "totalAmount": total_season_amount,
+                "totalVoucherCost": int(logs_res.get("totalVoucherCost") or 0),
+                "totalMoneyCost": int(logs_res.get("totalMoneyCost") or 0),
+                "purchaseCount": int(logs_res.get("purchaseCount") or 0),
+                "truncated": bool(owned_res.get("truncated") or logs_res.get("truncated")),
+                "companies": bought_companies,
+                "recentLogs": recent_logs_named,
+            },
+        },
+        "",
+    )
 
 
 async def build_portfolio_dividends_embed(
@@ -3702,6 +4340,66 @@ async def cmd_dividends(
         await interaction.followup.send(err)
         return
     await interaction.followup.send(embed=embed)
+
+@bot.tree.command(
+    name="vip_plan",
+    description="查看本季產品已購狀態、10% 剩餘額度、VIP 超額／缺額與下季消費預估",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(
+    user="選填：從下拉選單選取玩家、貼上玩家網址／User ID（留空則試算已綁定帳號）",
+    mode="試算目標模式：保級（預設）或升下一級",
+    max_companies="最多統計前幾家 VIP 公司（1~30，預設 15，避免觸發限速）",
+)
+@app_commands.choices(
+    mode=[
+        app_commands.Choice(name="🛡️ 保級模式（維持目前 VIP 等級）", value="maintain"),
+        app_commands.Choice(name="⬆️ 升下一級模式（挑戰下一階 VIP）", value="upgrade"),
+        app_commands.Choice(name="🧾 本季購買明細（已購清單＋券／現金分拆）", value="purchases"),
+    ]
+)
+@app_commands.autocomplete(user=user_autocomplete)
+@app_commands.checks.cooldown(1, 10.0)
+async def cmd_vip_plan(
+    interaction: discord.Interaction,
+    user: str | None = None,
+    mode: app_commands.Choice[str] | None = None,
+    max_companies: app_commands.Range[int, 1, 30] = 15,
+) -> None:
+    target_uid = _normalize_user_id_input(user) if user else None
+    if not target_uid:
+        bound = bot.store.get_bound_account(interaction.user.id)
+        if not bound:
+            await interaction.response.send_message(
+                "請從選單選取玩家，或先使用 `/bind` 綁定自己的 ACGN 帳號。",
+                ephemeral=True,
+            )
+            return
+        target_uid = bound.acgn_user_id
+
+    chosen_mode = mode.value if mode else "maintain"
+    await interaction.response.defer()
+    try:
+        ctx, err = await fetch_vip_plan_context(
+            bot.api,
+            bot.store,
+            target_uid,
+            max_companies=max_companies,
+        )
+    except Exception as exc:
+        await interaction.followup.send(f"試算 VIP 產品消費規劃失敗：{exc}")
+        return
+
+    if not ctx:
+        await interaction.followup.send(err)
+        return
+
+    if not ctx["entries"] and chosen_mode != "purchases":
+        chosen_mode = "purchases"
+    embed, _ = build_vip_plan_embed(ctx, mode=chosen_mode, page=0)
+    view = VipPlanView(ctx, mode=chosen_mode)
+    await interaction.followup.send(embed=embed, view=view)
 
 
 @bot.tree.command(

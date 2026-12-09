@@ -3,11 +3,13 @@ ACGN Stock Meteor DDP 與 HTTP 非同步客戶端模組。
 
 主要功能：
 - ACGNStockClient   : 透過 Meteor DDP / HTTP 查詢公司詳情（含經理人競選票數）、即時買賣單、股東持股、
-                      個人資產／稅務與董事長／經理職位、商業季報排行、系統市場事件變數、金管會／系統權限身分，
+                      個人資產／稅務／VIP 頭銜、本季已購產品（userOwnedProducts）與購買消費明細（accountInfoLog）、
+                      董事長／經理職位、商業季報排行、系統市場事件變數、金管會／系統權限身分，
                       以及歷史博物館（museum.acgn-stock.com）賽季清單、公司清單、玩家對照表、最終季報大富翁排行、角色簡介（Discord Markdown 還原）與快取統計／清除。
 - DDPRealtimeWatcher: 維持單一持久 WebSocket 長連線，即時監聽股價、雙軌掛單（companyOrders＋companyLog）、
                       成交紀錄、新創計畫與系統市場事件（variables）變動，避免重複訂閱觸發伺服器限流。
-- 連結擷取與估算工具: extract_acgn_links / extract_museum_company_link 網址解析，以及 calculate_pe_ratios VIP 加權分紅估算。
+- 連結擷取與估算工具: extract_acgn_links / extract_museum_company_link 網址解析、calculate_pe_ratios VIP 加權分紅估算，
+                      以及 get_vip_thresholds / estimate_next_season_capital 官方 VIP 門檻與增資估算公式。
 
 對應開源專案：
 - https://github.com/ACGN-stock/acgn-stock
@@ -20,6 +22,7 @@ import asyncio
 import html
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -217,6 +220,38 @@ VIP_STOCK_BONUS_FACTOR: dict[int, float] = {
     4: 1.25,
     5: 2.00,
 }
+
+# 對應 config.js / dbVips.js 的 VIP 產品消費規則常數
+VIP_PREVIOUS_SEASON_SCORE_WEIGHT = 0.80
+VIP_MAX_SCORE_FACTOR = 1.20
+
+
+def round_vip_score(x: float) -> float:
+    """四捨五入至 VIP 分數小數第 3 位（對應 dbVips.js roundVipScore）。"""
+    return round(float(x), 3)
+
+
+def get_vip_thresholds(capital: float) -> list[float]:
+    """依公司資本額計算 Lv.0~Lv.5 的 VIP 分數門檻（對應 dbVips.js getVipThresholds）。"""
+    cap = float(capital or 0)
+    if cap <= 0:
+        return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    base = ((1487.0 / cap) ** 0.6) * cap
+    return [round_vip_score(n * base) for n in (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)]
+
+
+def estimate_next_season_capital(company: dict[str, Any]) -> int:
+    """依官方 summarizeAndDistributeProfits.js 規則預估下季增資後的新資本額。"""
+    capital = int(company.get("capital") or 0)
+    profit = float(company.get("profit") or 0)
+    if profit <= 0:
+        return capital
+    total_profit = round(profit)
+    income_tax = min(math.ceil(profit * INCOME_TAX_RATE_PERCENT / 100.0), total_profit)
+    remaining = max(0, total_profit - income_tax)
+    cap_inc_rate = float(company.get("capitalIncreaseRatePercent") or 0)
+    cap_inc = min(math.ceil(profit * cap_inc_rate / 100.0), remaining)
+    return capital + cap_inc
 
 
 @dataclass
@@ -1192,6 +1227,267 @@ class ACGNStockClient:
         stocks.sort(key=lambda s: s.get("stocks", 0), reverse=True)
         self._set_cached(cache_key, stocks, ttl=45.0)
         return stocks
+
+    async def get_user_vip_titles(
+        self,
+        user_id: str,
+        max_pages: int = 5,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        """
+        透過公開 DDP 訂閱 accountVipTitle 取得玩家在所有公司的 VIP 等級與分數。
+        每頁 10 筆，依 (level, score) 由高到低排序。
+        """
+        cache_key = f"accountVipTitle:{user_id}:{max_pages}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        merged: dict[str, dict[str, Any]] = {}
+        for page in range(max(1, max_pages)):
+            offset = page * 10
+            data = await self._ddp_subscribe("accountVipTitle", [user_id, offset], {"vips"})
+            rows = data.get("vips") or []
+            for r in rows:
+                cid = str(r.get("companyId") or "")
+                if cid:
+                    merged[cid] = r
+            if len(rows) < 10:
+                break
+
+        result = sorted(
+            merged.values(),
+            key=lambda v: (int(v.get("level") or 0), float(v.get("score") or 0)),
+            reverse=True,
+        )
+        self._set_cached(cache_key, result, ttl=60.0)
+        return result
+
+    async def get_user_current_season_owned_products(
+        self,
+        user_id: str,
+        season_id: str,
+        max_pages: int = 12,
+        use_cache: bool = True,
+    ) -> dict[str, Any]:
+        """
+        透過公開 DDP 訂閱 userOwnedProducts 取得玩家在本商業季度的所有已購產品紀錄。
+        因官方排序為 createdAt 升冪，先讀第 0 頁取得 totalCountOfUserOwnedProducts，
+        再直接從尾端往前翻頁直到遇見非本季資料即停止（對應 dbUserOwnedProducts.js）。
+        """
+        cache_key = f"userOwnedProducts:{user_id}:{season_id}:{max_pages}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        page_size = 10
+        first = await self._ddp_subscribe(
+            "userOwnedProducts",
+            [{"userId": user_id, "offset": 0}],
+            {"userOwnedProducts", "variables"},
+        )
+        total_count = 0
+        for v in first.get("variables") or []:
+            if v.get("_id") == "totalCountOfUserOwnedProducts":
+                total_count = int(v.get("value") or 0)
+                break
+
+        season_docs: dict[str, dict[str, Any]] = {}
+        truncated = False
+
+        def _collect(rows: list[dict[str, Any]]) -> bool:
+            hit_older = False
+            for r in rows:
+                sid = str(r.get("seasonId") or "")
+                if sid == season_id:
+                    doc_id = str(r.get("_id") or f"{r.get('companyId')}:{r.get('productId')}")
+                    season_docs[doc_id] = r
+                else:
+                    hit_older = True
+            return hit_older
+
+        first_rows = first.get("userOwnedProducts") or []
+        if total_count <= page_size or len(first_rows) < page_size:
+            _collect(first_rows)
+        else:
+            # 從尾端往前翻，迅速取得最新一季的所有已購產品
+            pages_fetched = 0
+            offset = max(0, total_count - page_size)
+            while pages_fetched < max(1, max_pages):
+                if offset == 0:
+                    _collect(first_rows)
+                    break
+                data = await self._ddp_subscribe(
+                    "userOwnedProducts",
+                    [{"userId": user_id, "offset": offset}],
+                    {"userOwnedProducts"},
+                )
+                rows = data.get("userOwnedProducts") or []
+                pages_fetched += 1
+                hit_older = _collect(rows)
+                if hit_older or not rows:
+                    break
+                next_offset = max(0, offset - page_size)
+                if next_offset == offset:
+                    break
+                offset = next_offset
+            else:
+                truncated = True
+
+        by_company: dict[str, dict[str, Any]] = {}
+        total_spent = 0
+        total_amount = 0
+        items = sorted(
+            season_docs.values(),
+            key=lambda r: _ejson_date_ms(r.get("createdAt")),
+            reverse=True,
+        )
+        for r in items:
+            cid = str(r.get("companyId") or "")
+            if not cid:
+                continue
+            price = int(r.get("price") or 0)
+            amount = int(r.get("amount") or 0)
+            cost = price * amount
+            total_spent += cost
+            total_amount += amount
+            entry = by_company.setdefault(
+                cid,
+                {
+                    "companyId": cid,
+                    "spent": 0,
+                    "totalAmount": 0,
+                    "productCount": 0,
+                    "products": [],
+                },
+            )
+            entry["spent"] += cost
+            entry["totalAmount"] += amount
+            entry["productCount"] += 1
+            entry["products"].append(
+                {
+                    "productId": str(r.get("productId") or ""),
+                    "price": price,
+                    "amount": amount,
+                    "cost": cost,
+                    "createdAtMs": _ejson_date_ms(r.get("createdAt")),
+                }
+            )
+
+        result = {
+            "seasonId": season_id,
+            "items": items,
+            "byCompany": by_company,
+            "totalSpent": total_spent,
+            "totalAmount": total_amount,
+            "totalOwnedCount": total_count,
+            "truncated": truncated,
+        }
+        self._set_cached(cache_key, result, ttl=60.0)
+        return result
+
+    async def get_user_current_season_product_logs(
+        self,
+        user_id: str,
+        season_begin_ms: int,
+        max_pages: int = 6,
+        use_cache: bool = True,
+    ) -> dict[str, Any]:
+        """
+        透過公開 DDP 訂閱 accountInfoLog（products 分類，新到舊每頁 30 筆）取得玩家
+        本季「購買產品」紀錄，提供消費券（voucherCost）與現金（moneyCost）分拆明細。
+        """
+        cache_key = f"accountProductLogs:{user_id}:{season_begin_ms}:{max_pages}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        page_size = 30
+        seen_ids: set[str] = set()
+        purchase_logs: list[dict[str, Any]] = []
+        truncated = False
+
+        for page in range(max(1, max_pages)):
+            offset = page * page_size
+            data = await self._ddp_subscribe(
+                "accountInfoLog",
+                [{"userId": user_id, "logTypeGroups": ["products"], "offset": offset}],
+                {"log"},
+            )
+            rows = sorted(
+                data.get("log") or [],
+                key=lambda x: _ejson_date_ms(x.get("createdAt")),
+                reverse=True,
+            )
+            if not rows:
+                break
+
+            reached_older = False
+            for r in rows:
+                ts_ms = _ejson_date_ms(r.get("createdAt"))
+                if season_begin_ms > 0 and ts_ms < season_begin_ms:
+                    reached_older = True
+                    continue
+                if r.get("logType") != "購買產品":
+                    continue
+                lid = str(r.get("_id") or f"{ts_ms}:{r.get('companyId')}")
+                if lid in seen_ids:
+                    continue
+                seen_ids.add(lid)
+                ldata = r.get("data") or {}
+                v_cost = int(ldata.get("voucherCost") or 0)
+                m_cost = int(ldata.get("moneyCost") or 0)
+                amt = int(ldata.get("amount") or 0)
+                purchase_logs.append(
+                    {
+                        "companyId": str(r.get("companyId") or ""),
+                        "productId": str(ldata.get("productId") or ""),
+                        "amount": amt,
+                        "voucherCost": v_cost,
+                        "moneyCost": m_cost,
+                        "totalCost": v_cost + m_cost,
+                        "createdAtMs": ts_ms,
+                    }
+                )
+
+            if reached_older or len(rows) < page_size:
+                break
+        else:
+            truncated = True
+
+        purchase_logs.sort(key=lambda x: x["createdAtMs"], reverse=True)
+        by_company: dict[str, dict[str, int]] = {}
+        total_voucher = 0
+        total_money = 0
+        for item in purchase_logs:
+            cid = item["companyId"]
+            total_voucher += item["voucherCost"]
+            total_money += item["moneyCost"]
+            if cid:
+                c_agg = by_company.setdefault(
+                    cid,
+                    {"voucherCost": 0, "moneyCost": 0, "totalCost": 0, "purchaseCount": 0, "totalAmount": 0},
+                )
+                c_agg["voucherCost"] += item["voucherCost"]
+                c_agg["moneyCost"] += item["moneyCost"]
+                c_agg["totalCost"] += item["totalCost"]
+                c_agg["purchaseCount"] += 1
+                c_agg["totalAmount"] += item["amount"]
+
+        result = {
+            "logs": purchase_logs,
+            "byCompany": by_company,
+            "totalVoucherCost": total_voucher,
+            "totalMoneyCost": total_money,
+            "totalCost": total_voucher + total_money,
+            "purchaseCount": len(purchase_logs),
+            "truncated": truncated,
+        }
+        self._set_cached(cache_key, result, ttl=60.0)
+        return result
 
     async def get_user_info_http(self, user_id: str) -> dict[str, Any] | None:
         cache_key = f"http:userInfo:{user_id}"
