@@ -4689,8 +4689,37 @@ class ACGNStockBot(discord.Client):
                 matched_idx = idx
                 break
 
+        def _format_order_value(orig_qty: int, rem_qty: int, display_name: str) -> str:
+            if orig_qty > rem_qty:
+                prefix = "原釋出" if uid == "!system" else "原掛單"
+                return f"`${fmt_num(price)}` × {prefix} `{fmt_num(orig_qty)}` 股（剩 `{fmt_num(rem_qty)}` 股｜{display_name}）"
+            return f"`${fmt_num(price)}` × `{fmt_num(rem_qty)}` 股（{display_name}）"
+
         if matched_idx is not None:
-            self._recent_order_fingerprints.pop(matched_idx)
+            matched_entry = self._recent_order_fingerprints.pop(matched_idx)
+            # 若兩來源揭露了「原釋出／原掛單股數 > 盤口剩餘股數」（下單瞬間部分成交），
+            # 原地更新已發送的卡片（或寫入合併股數給尚未送完的第一筆任務）
+            merged_orig = max(int(matched_entry.get("amount") or 0), total_amount)
+            merged_rem = min(int(matched_entry.get("remain") or 0), remain)
+            if merged_orig > merged_rem:
+                matched_entry["merged_qty"] = (merged_orig, merged_rem)
+                sent_msgs = matched_entry.get("sent_messages") or []
+                base_embed = matched_entry.get("embed")
+                label_txt = matched_entry.get("label")
+                uname_txt = matched_entry.get("uname")
+                if sent_msgs and base_embed is not None and label_txt and uname_txt:
+                    updated_embed = base_embed.copy()
+                    updated_embed.set_field_at(
+                        0,
+                        name=label_txt,
+                        value=_format_order_value(merged_orig, merged_rem, uname_txt),
+                        inline=False,
+                    )
+                    for sent_msg in sent_msgs:
+                        try:
+                            await sent_msg.edit(embed=updated_embed)
+                        except Exception:
+                            pass
             # 雖略過重複推播，仍補記水位與已看過 ID，避免後續斷線重連誤判為漏發
             try:
                 self._record_log_watermark(
@@ -4703,18 +4732,22 @@ class ACGNStockBot(discord.Client):
                 pass
             return
 
-        self._recent_order_fingerprints.append(
-            {
-                "cid": cid,
-                "t_key": t_key,
-                "uid": uid,
-                "price": price,
-                "amount": total_amount,
-                "remain": remain,
-                "source": source,
-                "ts": now_ts,
-            }
-        )
+        fp_entry: dict[str, Any] = {
+            "cid": cid,
+            "t_key": t_key,
+            "uid": uid,
+            "price": price,
+            "amount": total_amount,
+            "remain": remain,
+            "source": source,
+            "ts": now_ts,
+            "sent_messages": [],
+            "merged_qty": None,
+            "embed": None,
+            "label": None,
+            "uname": None,
+        }
+        self._recent_order_fingerprints.append(fp_entry)
 
         try:
             subs = [
@@ -4763,6 +4796,15 @@ class ACGNStockBot(discord.Client):
                 label = "🔴 新增賣單"
             is_catchup = bool(order.get("_catchup"))
             title_prefix = "[補發新單通知]" if is_catchup else "[即時新單通知]"
+
+            # 若另一來源已在送出前完成配對，直接套用合併後的原股數／剩餘股數
+            merged_qty = fp_entry.get("merged_qty")
+            if merged_qty:
+                init_orig, init_rem = merged_qty
+            else:
+                init_orig = max(total_amount, remain)
+                init_rem = remain
+
             embed = discord.Embed(
                 title=f"{title_prefix} {cname}",
                 url=f"{BASE_URL}/company/detail/{cid}",
@@ -4770,23 +4812,48 @@ class ACGNStockBot(discord.Client):
             )
             embed.add_field(
                 name=label,
-                value=f"`${fmt_num(price)}` × `{fmt_num(remain)}` 股（{uname}）",
+                value=_format_order_value(init_orig, init_rem, uname),
                 inline=False,
             )
             _set_timed_footer(embed, f"Company ID: {cid}")
 
+            fp_entry["embed"] = embed
+            fp_entry["label"] = label
+            fp_entry["uname"] = uname
+
+            sent_msgs: list[discord.Message] = []
             for ch_id, ch_subs in by_channel.items():
                 try:
                     channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
                     mentions = format_mentions([s.user_id for s in ch_subs])
                     if isinstance(channel, discord.abc.Messageable):
-                        await channel.send(
+                        msg_obj = await channel.send(
                             content=mentions,
                             embed=embed,
                             allowed_mentions=discord.AllowedMentions(users=True),
                         )
+                        sent_msgs.append(msg_obj)
                 except Exception as ch_exc:
                     log.warning("即時新單通知發送至頻道 %s 失敗 (%s): %s", ch_id, cid, ch_exc)
+
+            fp_entry["sent_messages"] = sent_msgs
+            # 若另一來源恰好在 channel.send 進行期間完成配對，補做一次原地更新
+            late_merged = fp_entry.get("merged_qty")
+            if late_merged and late_merged != (init_orig, init_rem) and sent_msgs:
+                l_orig, l_rem = late_merged
+                if l_orig > l_rem:
+                    updated_embed = embed.copy()
+                    updated_embed.set_field_at(
+                        0,
+                        name=label,
+                        value=_format_order_value(l_orig, l_rem, uname),
+                        inline=False,
+                    )
+                    for sent_msg in sent_msgs:
+                        try:
+                            await sent_msg.edit(embed=updated_embed)
+                        except Exception:
+                            pass
 
             # 更新該公司已看過的掛單快照
             current_ids = [
