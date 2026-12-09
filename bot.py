@@ -1842,9 +1842,24 @@ class ACGNStockBot(discord.Client):
                     owners.add(int(part))
             try:
                 app_info = await self.application_info()
-                if getattr(app_info, "team", None) and getattr(app_info.team, "members", None):
-                    for member in app_info.team.members:
-                        owners.add(int(member.id))
+                team = getattr(app_info, "team", None)
+                if team:
+                    team_owner_id = getattr(team, "owner_id", None)
+                    if team_owner_id:
+                        owners.add(int(team_owner_id))
+                    for member in getattr(team, "members", None) or []:
+                        state = getattr(member, "membership_state", None)
+                        state_name = getattr(state, "name", str(state or "")).lower()
+                        if state is not None and state_name not in ("accepted", "2"):
+                            continue
+                        role = getattr(member, "role", None)
+                        role_val = str(
+                            getattr(role, "value", getattr(role, "name", role or ""))
+                        ).lower()
+                        if role_val in ("owner", "admin") or (
+                            team_owner_id and int(member.id) == int(team_owner_id)
+                        ):
+                            owners.add(int(member.id))
                 elif getattr(app_info, "owner", None):
                     owners.add(int(app_info.owner.id))
             except Exception as exc:
