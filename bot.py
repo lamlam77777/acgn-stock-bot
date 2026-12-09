@@ -3018,15 +3018,28 @@ async def build_acgn_link_previews(
                     bot.api.get_museum_round_users(round_info["round"], use_cache=True),
                     bot.api.get_museum_round_wealth_rank(round_info["round"], use_cache=True),
                 )
-                embeds.append(
-                    build_museum_player_embed(
+                p_emb, p_total_pages = build_museum_player_embed(
+                    round_info,
+                    uid,
+                    user_map=user_map,
+                    companies=companies,
+                    wealth_data=wealth_data,
+                    page=0,
+                )
+                embeds.append(p_emb)
+                if single_mode and p_total_pages > 1:
+                    uname = user_map.get(uid) or uid
+                    view = MuseumPlayerView(
                         round_info,
-                        uid,
+                        [(round_info, uid, uname)],
                         user_map=user_map,
                         companies=companies,
                         wealth_data=wealth_data,
+                        selected_uid=uid,
+                        selected_round=round_info["round"],
+                        page=0,
+                        total_pages=p_total_pages,
                     )
-                )
 
             elif kind == "museum_round":
                 rkey = item_id
@@ -7805,8 +7818,10 @@ def build_museum_player_embed(
     user_map: dict[str, str],
     companies: list[dict],
     wealth_data: dict | None = None,
-) -> discord.Embed:
-    """建立歷史博物館玩家詳情 Embed（最終季報財富排行＋擔任董事長／經理公司清單）。"""
+    page: int = 0,
+    per_page: int = 8,
+) -> tuple[discord.Embed, int]:
+    """建立歷史博物館玩家詳情 Embed（最終季報財富排行＋擔任董事長／經理公司分頁清單），回傳 (embed, total_pages)。"""
     rkey = round_info["round"]
     rtitle = round_info["title"]
     uname = user_map.get(user_id) or user_id
@@ -7833,6 +7848,11 @@ def build_museum_player_embed(
         reverse=True,
     )
 
+    max_len = max(len(chair_cos), len(mgr_cos))
+    total_pages = max(1, math.ceil(max_len / per_page))
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+
     embed = discord.Embed(
         title=f"🏛️ 歷史博物館｜{rtitle} 玩家：{uname}",
         url=f"{MUSEUM_BASE_URL}/{rkey}/accountInfo/{user_id}/",
@@ -7854,33 +7874,35 @@ def build_museum_player_embed(
             inline=False,
         )
 
-    def _fmt_company_list(cos: list[dict], limit: int = 8) -> str:
+    def _fmt_company_page(cos: list[dict]) -> str:
         if not cos:
             return "無"
+        chunk = cos[start : start + per_page]
+        if not chunk:
+            return "（已於前頁顯示完畢）"
         lines = []
-        for c in cos[:limit]:
+        for idx_c, c in enumerate(chunk, start=start + 1):
             cid = str(c.get("_id") or "")
             cname = str(c.get("companyName") or cid)
             val = int(c.get("totalValue") or 0)
             c_url = f"{MUSEUM_BASE_URL}/{rkey}/company/detail/{cid}"
-            lines.append(f"• [{cname}]({c_url})（市值 `${fmt_num(val)}`）")
-        if len(cos) > limit:
-            lines.append(f"…其餘 `{len(cos) - limit}` 家")
+            lines.append(f"{idx_c}. [{cname}]({c_url})（市值 `${fmt_num(val)}`）")
         txt = "\n".join(lines)
         return txt if len(txt) <= 1020 else txt[:1015] + "\n…"
 
     embed.add_field(
-        name=f"擔任董事長（{len(chair_cos)} 家）",
-        value=_fmt_company_list(chair_cos),
+        name=f"擔任董事長（共 {len(chair_cos)} 家）",
+        value=_fmt_company_page(chair_cos),
         inline=False,
     )
     embed.add_field(
-        name=f"擔任經理（{len(mgr_cos)} 家）",
-        value=_fmt_company_list(mgr_cos),
+        name=f"擔任經理（共 {len(mgr_cos)} 家）",
+        value=_fmt_company_page(mgr_cos),
         inline=False,
     )
-    _set_timed_footer(embed, f"Museum {rkey}｜User ID: {user_id}")
-    return embed
+    page_note = f"第 {page + 1}/{total_pages} 頁｜" if total_pages > 1 else ""
+    _set_timed_footer(embed, f"{page_note}Museum {rkey}｜User ID: {user_id}")
+    return embed, total_pages
 
 
 async def search_museum_players_across_rounds(
@@ -7916,7 +7938,7 @@ async def search_museum_players_across_rounds(
 
 
 class MuseumPlayerView(discord.ui.View):
-    """歷史博物館玩家多筆模糊命中切換面板（支援單賽季與跨賽季切換，切換不同賽季時按需載入該季資料）。"""
+    """歷史博物館玩家互動面板（支援董事長／經理清單分頁瀏覽＋單／跨賽季多筆模糊結果切換）。"""
 
     def __init__(
         self,
@@ -7927,6 +7949,8 @@ class MuseumPlayerView(discord.ui.View):
         wealth_data: dict | None,
         selected_uid: str,
         selected_round: str | None = None,
+        page: int = 0,
+        total_pages: int = 1,
     ) -> None:
         super().__init__(timeout=300)
         self.round_info = round_info
@@ -7937,6 +7961,27 @@ class MuseumPlayerView(discord.ui.View):
         self.selected_uid = selected_uid
         self.selected_round = selected_round or round_info["round"]
         self.selected_key = f"{self.selected_round}:{self.selected_uid}"
+        self.page = max(0, min(page, max(1, total_pages) - 1))
+        self.total_pages = max(1, total_pages)
+
+        if self.total_pages > 1:
+            btn_prev = discord.ui.Button(
+                label="◀️ 上一頁",
+                style=discord.ButtonStyle.secondary,
+                disabled=(self.page <= 0),
+                row=0,
+            )
+            btn_prev.callback = self._on_prev
+            self.add_item(btn_prev)
+
+            btn_next = discord.ui.Button(
+                label="下一頁 ▶️",
+                style=discord.ButtonStyle.secondary,
+                disabled=(self.page >= self.total_pages - 1),
+                row=0,
+            )
+            btn_next.callback = self._on_next
+            self.add_item(btn_next)
 
         if len(self.matches) > 1:
             round_keys = {rinfo["round"] for rinfo, _, _ in self.matches}
@@ -7972,10 +8017,38 @@ class MuseumPlayerView(discord.ui.View):
                     options=options,
                     min_values=1,
                     max_values=1,
-                    row=0,
+                    row=1 if self.total_pages > 1 else 0,
                 )
                 sel.callback = self._on_select
                 self.add_item(sel)
+
+    async def _render_page(self, interaction: discord.Interaction, new_page: int) -> None:
+        embed, total_pages = build_museum_player_embed(
+            self.round_info,
+            self.selected_uid,
+            user_map=self.user_map,
+            companies=self.companies,
+            wealth_data=self.wealth_data,
+            page=new_page,
+        )
+        new_view = MuseumPlayerView(
+            self.round_info,
+            self.matches,
+            user_map=self.user_map,
+            companies=self.companies,
+            wealth_data=self.wealth_data,
+            selected_uid=self.selected_uid,
+            selected_round=self.selected_round,
+            page=max(0, min(new_page, total_pages - 1)),
+            total_pages=total_pages,
+        )
+        await interaction.response.edit_message(embed=embed, view=new_view)
+
+    async def _on_prev(self, interaction: discord.Interaction) -> None:
+        await self._render_page(interaction, max(0, self.page - 1))
+
+    async def _on_next(self, interaction: discord.Interaction) -> None:
+        await self._render_page(interaction, min(self.total_pages - 1, self.page + 1))
 
     async def _on_select(self, interaction: discord.Interaction) -> None:
         picked_key = interaction.data["values"][0]
@@ -7992,12 +8065,13 @@ class MuseumPlayerView(discord.ui.View):
                 bot.api.get_museum_round_users(picked_rkey, use_cache=True),
                 bot.api.get_museum_round_wealth_rank(picked_rkey, use_cache=True),
             )
-            embed = build_museum_player_embed(
+            embed, total_pages = build_museum_player_embed(
                 picked_rinfo,
                 picked_uid,
                 user_map=user_map,
                 companies=companies,
                 wealth_data=wealth_data,
+                page=0,
             )
             new_view = MuseumPlayerView(
                 picked_rinfo,
@@ -8007,15 +8081,18 @@ class MuseumPlayerView(discord.ui.View):
                 wealth_data=wealth_data,
                 selected_uid=picked_uid,
                 selected_round=picked_rkey,
+                page=0,
+                total_pages=total_pages,
             )
             await interaction.edit_original_response(embed=embed, view=new_view)
         else:
-            embed = build_museum_player_embed(
+            embed, total_pages = build_museum_player_embed(
                 self.round_info,
                 picked_uid,
                 user_map=self.user_map,
                 companies=self.companies,
                 wealth_data=self.wealth_data,
+                page=0,
             )
             new_view = MuseumPlayerView(
                 self.round_info,
@@ -8025,6 +8102,8 @@ class MuseumPlayerView(discord.ui.View):
                 wealth_data=self.wealth_data,
                 selected_uid=picked_uid,
                 selected_round=picked_rkey,
+                page=0,
+                total_pages=total_pages,
             )
             await interaction.response.edit_message(embed=embed, view=new_view)
 
@@ -8174,14 +8253,15 @@ async def cmd_museum_player(
 
             matches = [(round_info, uid, uname) for uid, uname in raw_matches]
             first_uid = matches[0][1]
-            embed = build_museum_player_embed(
+            embed, total_pages = build_museum_player_embed(
                 round_info,
                 first_uid,
                 user_map=user_map,
                 companies=companies,
                 wealth_data=wealth_data,
+                page=0,
             )
-            if len(matches) > 1:
+            if len(matches) > 1 or total_pages > 1:
                 view = MuseumPlayerView(
                     round_info,
                     matches,
@@ -8189,12 +8269,16 @@ async def cmd_museum_player(
                     companies=companies,
                     wealth_data=wealth_data,
                     selected_uid=first_uid,
+                    selected_round=round_info["round"],
+                    page=0,
+                    total_pages=total_pages,
                 )
-                await interaction.followup.send(
-                    content=f"共找到 `{len(matches)}` 位相近歷史玩家，已顯示最接近結果（可用下方選單切換）：",
-                    embed=embed,
-                    view=view,
+                content = (
+                    f"共找到 `{len(matches)}` 位相近歷史玩家，已顯示最接近結果（可用下方選單切換）："
+                    if len(matches) > 1
+                    else None
                 )
+                await interaction.followup.send(content=content, embed=embed, view=view)
             else:
                 await interaction.followup.send(embed=embed)
             return
@@ -8215,14 +8299,15 @@ async def cmd_museum_player(
             bot.api.get_museum_round_users(first_round["round"], use_cache=True),
             bot.api.get_museum_round_wealth_rank(first_round["round"], use_cache=True),
         )
-        embed = build_museum_player_embed(
+        embed, total_pages = build_museum_player_embed(
             first_round,
             first_uid,
             user_map=user_map,
             companies=companies,
             wealth_data=wealth_data,
+            page=0,
         )
-        if len(matches) > 1:
+        if len(matches) > 1 or total_pages > 1:
             matched_rounds_cnt = len({rinfo["round"] for rinfo, _, _ in matches})
             view = MuseumPlayerView(
                 first_round,
@@ -8232,12 +8317,15 @@ async def cmd_museum_player(
                 wealth_data=wealth_data,
                 selected_uid=first_uid,
                 selected_round=first_round["round"],
+                page=0,
+                total_pages=total_pages,
             )
-            await interaction.followup.send(
-                content=f"跨賽季共找到 `{len(matches)}` 筆相近歷史玩家（涵蓋 `{matched_rounds_cnt}` 個歷史賽季），已顯示最新／最接近結果：",
-                embed=embed,
-                view=view,
+            content = (
+                f"跨賽季共找到 `{len(matches)}` 筆相近歷史玩家（涵蓋 `{matched_rounds_cnt}` 個歷史賽季），已顯示最新／最接近結果："
+                if len(matches) > 1
+                else None
             )
+            await interaction.followup.send(content=content, embed=embed, view=view)
         else:
             await interaction.followup.send(embed=embed)
     except Exception as exc:
