@@ -483,6 +483,17 @@ def calculate_pe_ratios(
     )
 
 
+def _is_rate_limit_error(err: Any) -> bool:
+    """判斷 Meteor DDP nosub 錯誤是否屬於伺服器限流（too-many-requests / 429）。"""
+    if isinstance(err, dict):
+        code = str(err.get("error") or "").lower()
+        reason = str(err.get("reason") or err.get("message") or "").lower()
+        if code in ("too-many-requests", "429") or "too many" in reason or "429" in reason or "rate limit" in reason:
+            return True
+    txt = str(err or "").lower()
+    return "too-many-requests" in txt or "too many requests" in txt or "429" in txt
+
+
 class ACGNStockClient:
     """
     封裝 Meteor DDP 訂閱查詢與簡易 HTTP 端點，內建 TTL 快取與並發限流，
@@ -494,9 +505,11 @@ class ACGNStockClient:
         cache_ttl: float = 45.0,
         timeout: float = 12.0,
         museum_cache_dir: str | os.PathLike[str] | None = None,
+        on_rate_limited: Callable[[str, str, str, float], Awaitable[None]] | None = None,
     ) -> None:
         self.cache_ttl = cache_ttl
         self.timeout = timeout
+        self.on_rate_limited = on_rate_limited
         self._cache: dict[str, tuple[float, Any]] = {}
         self._picture_small_map: dict[str, str] = {}
         self._ddp_sem = asyncio.Semaphore(2)
@@ -869,7 +882,12 @@ class ACGNStockClient:
                         break
                     elif mtype == "nosub" and msg.get("id") == sub_id:
                         err = msg.get("error") or {}
-                        raise RuntimeError(f"DDP 訂閱失敗 ({pub_name}): {err.get('reason') or err}")
+                        reason_txt = str(err.get("reason") or err.get("error") or err)
+                        if _is_rate_limit_error(err) and self.on_rate_limited:
+                            asyncio.create_task(
+                                self.on_rate_limited("ddp_query", pub_name, reason_txt, 0.0)
+                            )
+                        raise RuntimeError(f"DDP 訂閱失敗 ({pub_name}): {reason_txt}")
 
                 await ws.send(json.dumps({"msg": "unsub", "id": sub_id}))
 
@@ -2287,6 +2305,7 @@ class DDPRealtimeWatcher:
         on_variable_changed: Callable[[str, Any, Any, dict[str, Any]], Awaitable[None]] | None = None,
         on_log_ready: Callable[[str, list[dict[str, Any]]], Awaitable[None]] | None = None,
         on_connection_state: Callable[[str, str | None, float], Awaitable[None]] | None = None,
+        on_rate_limited: Callable[[str, str, str, float], Awaitable[None]] | None = None,
     ) -> None:
         self.on_company_changed = on_company_changed
         self.on_order_added = on_order_added
@@ -2295,6 +2314,7 @@ class DDPRealtimeWatcher:
         self.on_variable_changed = on_variable_changed
         self.on_log_ready = on_log_ready
         self.on_connection_state = on_connection_state
+        self.on_rate_limited = on_rate_limited
         self._has_connected_once: bool = False
         self._disconnected_at: float | None = None
         self._log = logging.getLogger("acgn-ddp-realtime")
@@ -2501,6 +2521,15 @@ class DDPRealtimeWatcher:
             err = msg.get("error")
             if err:
                 self._log.warning("長連線訂閱被拒 (%s): %s", key, err)
+                reason_txt = (
+                    str(err.get("reason") or err.get("error") or err)
+                    if isinstance(err, dict)
+                    else str(err)
+                )
+                if self.on_rate_limited and (_is_rate_limit_error(err) or key in self._desired_subs):
+                    asyncio.create_task(
+                        self.on_rate_limited("ddp_realtime", str(key or "unknown"), reason_txt, 20.0)
+                    )
                 if key in self._desired_subs and self._running:
                     asyncio.create_task(self._retry_single_sub(key, delay=20.0))
             return

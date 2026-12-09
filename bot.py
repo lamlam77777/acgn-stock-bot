@@ -3330,6 +3330,7 @@ class ACGNStockBot(discord.Client):
             cache_ttl=45.0,
             timeout=12.0,
             museum_cache_dir=museum_cache_dir,
+            on_rate_limited=self._on_rate_limited,
         )
         self.store = SubscriptionStore(db_path)
         self.company_catalog: list[dict] = self._load_json_meta("cache_company_catalog")
@@ -3356,6 +3357,7 @@ class ACGNStockBot(discord.Client):
         self._last_notified_market_begin: dict[str, int] = {}
         self._mention_link_cooldowns: dict[int, float] = {}
         self._last_ddp_disconnect_notice_ts: float = 0.0
+        self._last_rate_limit_notice_ts: dict[str, float] = {}
         self.realtime = DDPRealtimeWatcher(
             on_company_changed=self._on_realtime_company_changed,
             on_order_added=self._on_realtime_order_added,
@@ -3364,6 +3366,7 @@ class ACGNStockBot(discord.Client):
             on_variable_changed=self._on_realtime_variable_changed,
             on_log_ready=self._on_realtime_log_ready,
             on_connection_state=self._on_realtime_connection_state,
+            on_rate_limited=self._on_rate_limited,
         )
 
     async def is_bot_owner(self, user_id: int) -> bool:
@@ -3763,6 +3766,43 @@ class ACGNStockBot(discord.Client):
             embed.add_field(name="已同步訂閱", value=f"`{len(self.realtime._desired_subs)}` 項", inline=True)
             _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
             await self._send_system_status_notice(embed)
+
+    async def _on_rate_limited(
+        self,
+        source: str,
+        target: str,
+        reason: str,
+        retry_sec: float,
+    ) -> None:
+        if not self.get_system_notify_config():
+            return
+        now = time.time()
+        rl_key = f"{source}:{target}"
+        # 同一來源＋目標 120 秒內僅發一次，避免多條訂閱同時被限流造成洗版
+        self._last_rate_limit_notice_ts = {
+            k: v for k, v in self._last_rate_limit_notice_ts.items() if (now - v) < 300.0
+        }
+        if (now - self._last_rate_limit_notice_ts.get(rl_key, 0.0)) < 120.0:
+            return
+        self._last_rate_limit_notice_ts[rl_key] = now
+
+        src_label = "DDP 常駐長連線訂閱" if source == "ddp_realtime" else "DDP 即時查詢"
+        action_txt = (
+            f"已自動排定約 `{int(round(retry_sec))}` 秒後重試補訂"
+            if retry_sec > 0
+            else "本次查詢暫時受限，建議稍候數秒再試"
+        )
+        embed = discord.Embed(
+            title="🚦 [系統警報] 觸發伺服器限流（Rate Limit）",
+            color=discord.Color.gold(),
+            description="ACGN Stock 伺服器暫時拒絕訂閱請求（每分鐘上限保護），系統已自動節流處理。",
+        )
+        embed.add_field(name="觸發來源", value=src_label, inline=True)
+        embed.add_field(name="目標項目", value=f"`{truncate_label(target, 80)}`", inline=True)
+        embed.add_field(name="伺服器回應", value=f"`{truncate_label(reason, 180)}`", inline=False)
+        embed.add_field(name="自動處置", value=action_txt, inline=False)
+        _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
+        await self._send_system_status_notice(embed)
 
     async def close(self) -> None:
         try:
@@ -7154,9 +7194,9 @@ def build_status_embed() -> discord.Embed:
                 else "• 下次博物館自動更新：待新賽季開始後自動排定\n"
             )
             + (
-                f"• 系統斷線／重啟通知：🟢 已開啟（<#{sys_cfg['channel_id']}>）"
+                f"• 系統斷線／重啟／限流通知：🟢 已開啟（<#{sys_cfg['channel_id']}>）"
                 if (sys_cfg := bot.get_system_notify_config())
-                else "• 系統斷線／重啟通知：⚪ 未開啟（可點下方按鈕於此頻道一鍵開啟）"
+                else "• 系統斷線／重啟／限流通知：⚪ 未開啟（可點下方按鈕於此頻道一鍵開啟）"
             )
         ),
         inline=False,
@@ -7266,7 +7306,7 @@ class StatusRefreshView(discord.ui.View):
                 await interaction.response.send_message("無法取得目前頻道 ID。", ephemeral=True)
                 return
             bot.set_system_notify_config(interaction.channel_id, interaction.user.id)
-            msg = f"已開啟系統斷線／重啟通知，後續 Bot 啟動、重啟、關閉與 DDP 斷線／恢復將通知於 <#{interaction.channel_id}>。"
+            msg = f"已開啟系統監控通知，後續 Bot 啟動、重啟、關閉、DDP 斷線／恢復與伺服器限流將通知於 <#{interaction.channel_id}>。"
         self._sync_sys_notify_btn()
         await interaction.response.edit_message(embed=build_status_embed(), view=self)
         await interaction.followup.send(msg, ephemeral=True)
