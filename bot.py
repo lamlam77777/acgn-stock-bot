@@ -7817,8 +7817,67 @@ async def search_museum_companies_across_rounds(
     return [item[3] for item in merged[:limit]]
 
 
+def build_museum_company_directors_embed(
+    round_info: dict,
+    company: dict,
+    directors: list[dict],
+    user_map: dict[str, str] | None = None,
+    page: int = 0,
+    per_page: int = 10,
+) -> tuple[discord.Embed, int]:
+    """建構歷史博物館公司股東持股排行分頁卡片，回傳 (embed, total_pages)。"""
+    rkey = round_info["round"]
+    rtitle = round_info["title"]
+    cid = str(company.get("_id") or "")
+    cname = str(company.get("companyName") or cid)
+    detail_url = f"{MUSEUM_BASE_URL}/{rkey}/company/detail/{cid}/"
+    chairman_uid = str(company.get("chairman") or "")
+    total_release = int(company.get("totalRelease") or 0)
+    if total_release <= 0 and directors:
+        total_release = sum(int(d.get("stocks") or 0) for d in directors)
+
+    sorted_dirs = sorted(directors, key=lambda d: int(d.get("stocks") or 0), reverse=True)
+    total_pages = max(1, (len(sorted_dirs) + per_page - 1) // per_page)
+    cur_page = max(0, min(page, total_pages - 1))
+    start_idx = cur_page * per_page
+    page_items = sorted_dirs[start_idx : start_idx + per_page]
+
+    lines: list[str] = []
+    if sorted_dirs:
+        lines.append(
+            f"共 **`{len(sorted_dirs)}`** 位股東｜總釋出股數 **`{fmt_num(total_release)}`** 股\n"
+        )
+        for offset, d in enumerate(page_items, start=start_idx + 1):
+            uid = str(d.get("userId") or "")
+            qty = int(d.get("stocks") or 0)
+            pct = (qty / total_release * 100.0) if total_release > 0 else 0.0
+            uname = (user_map or {}).get(uid) or uid
+            u_url = f"{MUSEUM_BASE_URL}/{rkey}/accountInfo/{uid}/"
+            crown = "👑 " if uid and uid == chairman_uid else ""
+            msg = str(d.get("message") or "").strip().replace("\n", " ")
+            msg_suffix = f"\n　💬 {truncate_label(msg, 50)}" if msg else ""
+            lines.append(
+                f"`#{offset}` {crown}[{uname}]({u_url}) — **`{fmt_num(qty)}`** 股（`{pct:.2f}%`）{msg_suffix}"
+            )
+    else:
+        lines.append("查無此公司於該歷史賽季的股東持股資料（可能已查封或無持股紀錄）。")
+
+    embed = discord.Embed(
+        title=truncate_label(f"👥 {rtitle} | {cname} — 歷史股東排行", 256),
+        url=detail_url,
+        description="\n".join(lines)[:4000],
+        color=discord.Color.red() if company.get("isSeal") else discord.Color.teal(),
+    )
+    pic = str(company.get("pictureSmall") or company.get("pictureBig") or "").strip()
+    if pic.startswith(("http://", "https://")):
+        embed.set_thumbnail(url=pic)
+    page_hint = f"｜第 {cur_page + 1}/{total_pages} 頁" if total_pages > 1 else ""
+    _set_timed_footer(embed, f"Museum {rkey} | Company ID: {cid}{page_hint}")
+    return embed, total_pages
+
+
 class MuseumStockView(discord.ui.View):
-    """歷史博物館公司雙頁切換面板（公司總覽／角色簡介），支援單賽季與跨賽季多筆模糊結果切換。"""
+    """歷史博物館公司三頁切換面板（公司總覽／角色簡介／歷史股東排行），支援單賽季與跨賽季多筆模糊結果切換。"""
 
     def __init__(
         self,
@@ -7829,6 +7888,8 @@ class MuseumStockView(discord.ui.View):
         active_tab: str = "overview",
         selected_round: str | None = None,
         matches_page: int = 0,
+        directors_page: int = 0,
+        directors_total_pages: int = 1,
     ) -> None:
         super().__init__(timeout=300)
         self.round_info = round_info
@@ -7840,6 +7901,8 @@ class MuseumStockView(discord.ui.View):
         self.active_tab = active_tab
         self.matches_page = max(0, int(matches_page))
         self.matches_total_pages = 1
+        self.directors_page = max(0, int(directors_page))
+        self.directors_total_pages = max(1, int(directors_total_pages))
 
         btn_overview = discord.ui.Button(
             label="公司總覽",
@@ -7856,6 +7919,33 @@ class MuseumStockView(discord.ui.View):
         )
         btn_profile.callback = self._on_profile
         self.add_item(btn_profile)
+
+        btn_directors = discord.ui.Button(
+            label="👥 股東排行",
+            style=discord.ButtonStyle.primary if active_tab == "directors" else discord.ButtonStyle.secondary,
+            row=0,
+        )
+        btn_directors.callback = self._on_directors
+        self.add_item(btn_directors)
+
+        if active_tab == "directors" and self.directors_total_pages > 1:
+            btn_dprev = discord.ui.Button(
+                label="◀️ 上頁",
+                style=discord.ButtonStyle.secondary,
+                disabled=(self.directors_page <= 0),
+                row=0,
+            )
+            btn_dprev.callback = self._on_directors_prev
+            self.add_item(btn_dprev)
+
+            btn_dnext = discord.ui.Button(
+                label="下頁 ▶️",
+                style=discord.ButtonStyle.secondary,
+                disabled=(self.directors_page >= self.directors_total_pages - 1),
+                row=0,
+            )
+            btn_dnext.callback = self._on_directors_next
+            self.add_item(btn_dnext)
 
         if len(self.matches) > 1:
             round_keys = {
@@ -7946,7 +8036,13 @@ class MuseumStockView(discord.ui.View):
                 return rinfo, c
         return None
 
-    async def _render(self, interaction: discord.Interaction, key: str, tab: str) -> None:
+    async def _render(
+        self,
+        interaction: discord.Interaction,
+        key: str,
+        tab: str,
+        directors_page: int = 0,
+    ) -> None:
         found = self._find_match(key)
         if not found:
             await interaction.response.send_message("找不到該筆公司資料。", ephemeral=True)
@@ -7954,7 +8050,7 @@ class MuseumStockView(discord.ui.View):
         rinfo, target = found
         cid = str(target.get("_id") or "")
         rkey = rinfo["round"]
-        need_defer = (tab == "profile") or (rkey != self.round_info["round"])
+        need_defer = (tab in ("profile", "directors")) or (rkey != self.round_info["round"])
 
         if need_defer:
             await interaction.response.defer()
@@ -7963,9 +8059,20 @@ class MuseumStockView(discord.ui.View):
                 if rkey == self.round_info["round"]
                 else await bot.api.get_museum_round_users(rkey, use_cache=True)
             )
+            d_total = 1
             if tab == "profile":
                 profile = await bot.api.get_museum_company_profile(rkey, cid, use_cache=True)
                 embed = build_museum_company_profile_embed(rinfo, target, profile, user_map=umap)
+            elif tab == "directors":
+                profile = await bot.api.get_museum_company_profile(rkey, cid, use_cache=True)
+                dirs = profile.get("directors") if isinstance(profile, dict) else []
+                embed, d_total = build_museum_company_directors_embed(
+                    rinfo,
+                    target,
+                    dirs or [],
+                    user_map=umap,
+                    page=directors_page,
+                )
             else:
                 embed = build_museum_company_embed(rinfo, target, user_map=umap)
             view = MuseumStockView(
@@ -7976,6 +8083,8 @@ class MuseumStockView(discord.ui.View):
                 active_tab=tab,
                 selected_round=rkey,
                 matches_page=self.matches_page,
+                directors_page=max(0, min(directors_page, d_total - 1)),
+                directors_total_pages=d_total,
             )
             await interaction.edit_original_response(embed=embed, view=view)
         else:
@@ -7997,9 +8106,23 @@ class MuseumStockView(discord.ui.View):
     async def _on_profile(self, interaction: discord.Interaction) -> None:
         await self._render(interaction, self.selected_key, "profile")
 
+    async def _on_directors(self, interaction: discord.Interaction) -> None:
+        await self._render(interaction, self.selected_key, "directors", directors_page=0)
+
+    async def _on_directors_prev(self, interaction: discord.Interaction) -> None:
+        await self._render(interaction, self.selected_key, "directors", directors_page=max(0, self.directors_page - 1))
+
+    async def _on_directors_next(self, interaction: discord.Interaction) -> None:
+        await self._render(
+            interaction,
+            self.selected_key,
+            "directors",
+            directors_page=min(self.directors_total_pages - 1, self.directors_page + 1),
+        )
+
     async def _on_select(self, interaction: discord.Interaction) -> None:
         key = interaction.data["values"][0]
-        await self._render(interaction, key, self.active_tab)
+        await self._render(interaction, key, self.active_tab, directors_page=0)
 
     async def _on_matches_prev(self, interaction: discord.Interaction) -> None:
         new_view = MuseumStockView(
@@ -8010,6 +8133,8 @@ class MuseumStockView(discord.ui.View):
             active_tab=self.active_tab,
             selected_round=self.selected_round,
             matches_page=max(0, self.matches_page - 1),
+            directors_page=self.directors_page,
+            directors_total_pages=self.directors_total_pages,
         )
         await interaction.response.edit_message(view=new_view)
 
@@ -8022,6 +8147,8 @@ class MuseumStockView(discord.ui.View):
             active_tab=self.active_tab,
             selected_round=self.selected_round,
             matches_page=min(self.matches_total_pages - 1, self.matches_page + 1),
+            directors_page=self.directors_page,
+            directors_total_pages=self.directors_total_pages,
         )
         await interaction.response.edit_message(view=new_view)
 

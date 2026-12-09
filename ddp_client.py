@@ -2092,19 +2092,23 @@ class ACGNStockClient:
         round_key: str,
         company_id: str,
         use_cache: bool = True,
-    ) -> dict[str, str]:
+    ) -> dict[str, Any]:
         """
-        從 museum.acgn-stock.com/<round>/company/detail/<companyId>/ 擷取完整角色簡介與大圖網址。
-        回傳 {"description": str, "pictureBig": str}。
+        從 museum.acgn-stock.com/<round>/company/detail/<companyId>/ 擷取完整角色簡介、大圖網址與股東持股名單（DirectorList）。
+        回傳 {"description": str, "pictureBig": str, "directors": list[dict]}。
         """
         cache_key = f"museum:profile:{round_key}:{company_id}"
         if use_cache:
             cached = await self._get_museum_cached(cache_key, ttl=21600.0)
-            if cached is not None and not re.search(r"\[https?://[^\]]+\]\(https?://", str(cached.get("description") or "")):
+            if (
+                cached is not None
+                and "directors" in cached
+                and not re.search(r"\[https?://[^\]]+\]\(https?://", str(cached.get("description") or ""))
+            ):
                 return cached
 
         url = f"{MUSEUM_BASE_URL}/{round_key}/company/detail/{company_id}/"
-        empty = {"description": "", "pictureBig": ""}
+        empty: dict[str, Any] = {"description": "", "pictureBig": "", "directors": []}
         session = await self._get_http()
         try:
             async with session.get(url) as resp:
@@ -2143,7 +2147,53 @@ class ACGNStockClient:
                 if m_og:
                     description = html.unescape(m_og.group(1)).strip()
 
-            result = {"description": description, "pictureBig": pic_big}
+            # 解析頁面中 DirectorList Astro island 的歷史股東持股清單
+            directors: list[dict[str, Any]] = []
+            island_matches = re.findall(
+                r'<astro-island[^>]*component-url="([^"]*)"[^>]*props="([^"]+)"',
+                page,
+            )
+            dir_candidates: list[str] = [
+                props_raw for comp_url, props_raw in island_matches if "directorlist" in comp_url.lower()
+            ]
+            if not dir_candidates:
+                dir_candidates = re.findall(r'props="([^"]+)"', page)
+
+            for raw_props in dir_candidates:
+                decoded_str = html.unescape(raw_props)
+                if '"userId"' not in decoded_str or '"stocks"' not in decoded_str:
+                    continue
+                try:
+                    obj = _decode_astro_props(json.loads(decoded_str))
+                except Exception:
+                    continue
+                data_list = obj.get("data")
+                if not isinstance(data_list, list):
+                    continue
+                parsed_dirs: list[dict[str, Any]] = []
+                for item in data_list:
+                    if not isinstance(item, dict) or not item.get("userId"):
+                        continue
+                    qty = int(item.get("stocks") or 0)
+                    if qty <= 0:
+                        continue
+                    parsed_dirs.append(
+                        {
+                            "userId": str(item.get("userId") or ""),
+                            "stocks": qty,
+                            "message": str(item.get("message") or "").strip(),
+                        }
+                    )
+                if parsed_dirs:
+                    parsed_dirs.sort(key=lambda d: d["stocks"], reverse=True)
+                    directors = parsed_dirs
+                    break
+
+            result: dict[str, Any] = {
+                "description": description,
+                "pictureBig": pic_big,
+                "directors": directors,
+            }
             await self._set_museum_cached(cache_key, result, ttl=21600.0)
             return result
         except Exception:
