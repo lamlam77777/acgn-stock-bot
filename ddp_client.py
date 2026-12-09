@@ -2027,21 +2027,26 @@ class ACGNStockClient:
     ) -> dict[str, Any]:
         """
         從 museum.acgn-stock.com/<round>/accountInfo/<userId>/ 一次解析：
-        - wealth: 上季度財富統計、賽季結算現金餘額、剩餘消費券、剩餘推薦票（BasicInfo.astro）
+        - wealth: 賽季結算現金餘額、上季度財富統計、渡假狀態（isInVacation / isEndingVacation）等（BasicInfo.astro）
         - stocks: 完整持股清單（StockList Astro island: companyId, companyName, stocks, isSeal）
         共用 museum:player_stocks:{round}:{userId} 快取鍵，若遇舊版純 list 快取會自動重抓升級。
         """
         cache_key = f"museum:player_stocks:{round_key}:{user_id}"
         if use_cache:
             cached = await self._get_museum_cached(cache_key, ttl=10800.0)
-            if isinstance(cached, dict) and "stocks" in cached and "wealth" in cached:
+            if (
+                isinstance(cached, dict)
+                and "stocks" in cached
+                and isinstance(cached.get("wealth"), dict)
+                and "isInVacation" in cached["wealth"]
+            ):
                 return cached
 
         url = f"{MUSEUM_BASE_URL}/{round_key}/accountInfo/{user_id}/"
         empty: dict[str, Any] = {"stocks": [], "wealth": {}}
         session = await self._get_http()
         stocks: list[dict[str, Any]] = []
-        wealth: dict[str, int] = {}
+        wealth: dict[str, Any] = {}
         try:
             async with session.get(url) as resp:
                 if resp.status != 200:
@@ -2067,6 +2072,8 @@ class ACGNStockClient:
                 val = _extract_int(label)
                 if val is not None:
                     wealth[field_key] = val
+            wealth["isInVacation"] = "目前正在渡假中" in page_html
+            wealth["isEndingVacation"] = "將於本商業季度結束渡假" in page_html
 
             # 2. 解析 StockList Astro island 持股清單
             island_matches = re.findall(

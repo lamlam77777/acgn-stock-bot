@@ -2810,6 +2810,9 @@ async def build_holdings_embed(
     money = profile.get("money")
     vouchers = profile.get("vouchers")
     not_pay_tax = bool(profile.get("notPayTax", False))
+    is_in_vacation = bool(profile.get("isInVacation", False))
+    is_ending_vacation = bool(profile.get("isEndingVacation", False))
+    vac_start_ts = _ejson_unix_sec(profile.get("lastVacationStartDate"))
 
     role_set = set(roles)
     if user_id in bot.fsc_member_ids:
@@ -2819,17 +2822,30 @@ async def build_holdings_embed(
         for rk in ("superAdmin", "generalManager", "fscMember", "developer", "planner")
         if rk in role_set
     ]
-    role_desc = (
-        f"身分標示：{' ｜ '.join(role_badges)}"
-        if role_badges
-        else (f"特殊帳號：{SPECIAL_ACCOUNT_LABELS[user_id]}" if user_id in SPECIAL_ACCOUNT_LABELS else None)
+    desc_lines: list[str] = []
+    if role_badges:
+        desc_lines.append(f"身分標示：{' ｜ '.join(role_badges)}")
+    elif user_id in SPECIAL_ACCOUNT_LABELS:
+        desc_lines.append(f"特殊帳號：{SPECIAL_ACCOUNT_LABELS[user_id]}")
+    if is_in_vacation:
+        vac_line = "🏖️ **目前正在渡假中**"
+        if is_ending_vacation:
+            vac_line += "（將於本商業季度結束渡假）"
+        if vac_start_ts:
+            vac_line += f"｜開始於 <t:{vac_start_ts}:f>"
+        desc_lines.append(vac_line)
+    embed_desc = "\n".join(desc_lines) if desc_lines else None
+    embed_color = (
+        discord.Color.red()
+        if not_pay_tax
+        else (discord.Color.blue() if is_in_vacation else discord.Color.orange())
     )
 
     embed = discord.Embed(
         title=f"{display_name} — 玩家資產、稅務與持股",
         url=f"{BASE_URL}/accountInfo/{user_id}",
-        description=role_desc,
-        color=discord.Color.red() if not_pay_tax else discord.Color.orange(),
+        description=embed_desc,
+        color=embed_color,
     )
     embed.add_field(name="上季度財富統計", value=f"`${fmt_num(last_wealth)}`", inline=True)
     embed.add_field(name="帳號當前餘額", value=f"`${fmt_num(money)}`", inline=True)
@@ -8480,7 +8496,7 @@ def build_museum_player_embed(
     companies: list[dict],
     wealth_data: dict | None = None,
     player_stocks: list[dict] | None = None,
-    player_wealth: dict[str, int] | None = None,
+    player_wealth: dict[str, Any] | None = None,
     active_tab: str = "overview",
     page: int = 0,
     per_page: int = 8,
@@ -8583,13 +8599,19 @@ def build_museum_player_embed(
     page = max(0, min(page, total_pages - 1))
     start = page * per_page
 
+    pw = player_wealth or {}
+    museum_vac_desc: str | None = None
+    if pw.get("isInVacation"):
+        museum_vac_desc = "🏖️ **該季結算時處於渡假中**"
+        if pw.get("isEndingVacation"):
+            museum_vac_desc += "（將於本商業季度結束渡假）"
+
     embed = discord.Embed(
         title=f"🏛️ 歷史博物館｜{rtitle} 玩家：{uname}",
         url=f"{MUSEUM_BASE_URL}/{rkey}/accountInfo/{user_id}/",
-        color=discord.Color.gold(),
+        description=museum_vac_desc,
+        color=discord.Color.blue() if pw.get("isInVacation") else discord.Color.gold(),
     )
-
-    pw = player_wealth or {}
     if "money" in pw:
         est_total = int(pw["money"]) + total_stock_val
         embed.add_field(name="💰 估算總資產", value=f"`${fmt_num(est_total)}`", inline=True)
@@ -8728,7 +8750,7 @@ class MuseumPlayerView(discord.ui.View):
         page: int = 0,
         total_pages: int = 1,
         matches_page: int = 0,
-        player_wealth: dict[str, int] | None = None,
+        player_wealth: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(timeout=300)
         self.round_info = round_info
