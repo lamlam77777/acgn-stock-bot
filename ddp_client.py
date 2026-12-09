@@ -16,6 +16,7 @@ ACGN Stock Meteor DDP 與 HTTP 非同步客戶端模組。
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import re
@@ -30,6 +31,82 @@ import websockets
 DDP_URL = "wss://acgn-stock.com/websocket"
 BASE_URL = "https://acgn-stock.com"
 MUSEUM_BASE_URL = "https://museum.acgn-stock.com"
+
+ACGN_LINK_RE = re.compile(
+    r"https?://(?:www\.)?acgn-stock\.com/"
+    r"(company/detail|accountInfo|foundation/view)/([A-Za-z0-9_-]{6,32})",
+    re.IGNORECASE,
+)
+
+
+def extract_acgn_links(text: str) -> list[tuple[str, str]]:
+    """從文字中擷取 acgn-stock.com 公司／玩家／新創連結，回傳去重後的 (kind, item_id) 清單。"""
+    if not text:
+        return []
+    seen: set[tuple[str, str]] = set()
+    results: list[tuple[str, str]] = []
+    for match in ACGN_LINK_RE.finditer(text):
+        path = match.group(1).lower()
+        item_id = match.group(2)
+        if path == "company/detail":
+            kind = "company"
+        elif path == "accountinfo":
+            kind = "player"
+        else:
+            kind = "foundation"
+        pair = (kind, item_id)
+        if pair not in seen:
+            seen.add(pair)
+            results.append(pair)
+    return results
+
+
+def extract_acgn_company_id(text: str) -> str | None:
+    """從文字或網址中擷取第一個公司（或已上市新創）ID。"""
+    for kind, item_id in extract_acgn_links(text):
+        if kind in ("company", "foundation"):
+            return item_id
+    return None
+
+
+def extract_acgn_user_id(text: str) -> str | None:
+    """從文字或網址中擷取第一個玩家帳號 ID。"""
+    for kind, item_id in extract_acgn_links(text):
+        if kind == "player":
+            return item_id
+    return None
+
+
+MUSEUM_COMPANY_LINK_RE = re.compile(
+    r"https?://museum\.acgn-stock\.com/(round\d+)/company/detail/([A-Za-z0-9_-]{6,32})",
+    re.IGNORECASE,
+)
+
+
+def extract_museum_company_link(text: str) -> tuple[str, str] | None:
+    """從博物館公司網址擷取 (round_key, company_id)。"""
+    if not text:
+        return None
+    m = MUSEUM_COMPANY_LINK_RE.search(text)
+    if not m:
+        return None
+    return m.group(1).lower(), m.group(2)
+
+
+def _decode_astro_props(val: Any) -> Any:
+    """還原 Astro island 序列化格式（[0, value] 與 [1, list]）。"""
+    if isinstance(val, list) and len(val) == 2 and isinstance(val[0], int):
+        tag, inner = val
+        if tag == 0:
+            if isinstance(inner, dict):
+                return {k: _decode_astro_props(v) for k, v in inner.items()}
+            return inner
+        if tag == 1 and isinstance(inner, list):
+            return [_decode_astro_props(x) for x in inner]
+        return inner
+    if isinstance(val, dict):
+        return {k: _decode_astro_props(v) for k, v in val.items()}
+    return val
 MUSEUM_SITES_TS_URL = "https://raw.githubusercontent.com/erase2004/acgn-stock-museum/main/src/configs/sites.ts"
 
 # 對應 config.js 中的預設營利分配與 VIP 加權參數
@@ -368,6 +445,10 @@ class ACGNStockClient:
         query = query.strip()
         if not query:
             return None
+
+        url_cid = extract_acgn_company_id(query)
+        if url_cid:
+            return await self.get_company_detail(url_cid, use_cache=use_cache)
 
         if len(query) == 17 and query.isalnum():
             detail = await self.get_company_detail(query, use_cache=use_cache)
@@ -1106,6 +1187,72 @@ class ACGNStockClient:
             return mapping
         except Exception:
             return {}
+
+    async def get_museum_round_wealth_rank(
+        self,
+        round_key: str,
+        use_cache: bool = True,
+    ) -> dict[str, Any]:
+        """
+        從 museum.acgn-stock.com/<round>/seasonalReport/ 取得該歷史賽季最終季報的玩家財富排行（大富翁榜）。
+        回傳 {"seasonId": str, "url": str, "rows": list[dict]}。
+        """
+        cache_key = f"museum:wealth:{round_key}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        base_report_url = f"{MUSEUM_BASE_URL}/{round_key}/seasonalReport/"
+        empty = {"seasonId": "", "url": base_report_url, "rows": []}
+        session = await self._get_http()
+        try:
+            async with session.get(base_report_url) as resp:
+                if resp.status != 200:
+                    return empty
+                index_html = await resp.text()
+
+            m = re.search(r'url=([^"\']+)', index_html, re.IGNORECASE)
+            if not m:
+                m = re.search(
+                    r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\']([^"\']+)["\']',
+                    index_html,
+                    re.IGNORECASE,
+                )
+            if not m:
+                return empty
+            target_url = m.group(1).strip()
+            if target_url.startswith("/"):
+                target_url = f"{MUSEUM_BASE_URL}{target_url}"
+
+            async with session.get(target_url) as resp2:
+                if resp2.status != 200:
+                    return empty
+                page_html = await resp2.text()
+
+            rows: list[dict[str, Any]] = []
+            season_id = ""
+            for raw_props in re.findall(r'props="([^"]+)"', page_html):
+                decoded_str = html.unescape(raw_props)
+                if "rankUserWealthData" not in decoded_str:
+                    continue
+                obj = _decode_astro_props(json.loads(decoded_str))
+                wealth_list = obj.get("rankUserWealthData")
+                if isinstance(wealth_list, list):
+                    rows = sorted(
+                        [r for r in wealth_list if isinstance(r, dict)],
+                        key=lambda r: float(r.get("totalWealth") or 0),
+                        reverse=True,
+                    )
+                    if rows:
+                        season_id = str(rows[0].get("seasonId") or "")
+                    break
+
+            result = {"seasonId": season_id, "url": target_url, "rows": rows}
+            self._set_cached(cache_key, result, ttl=21600.0)
+            return result
+        except Exception:
+            return empty
 
 
 class DDPRealtimeWatcher:

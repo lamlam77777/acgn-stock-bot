@@ -57,6 +57,9 @@ from ddp_client import (
     DDPRealtimeWatcher,
     MUSEUM_BASE_URL,
     calculate_pe_ratios,
+    extract_acgn_links,
+    extract_acgn_user_id,
+    extract_museum_company_link,
 )
 from storage import SubscriptionStore
 
@@ -271,6 +274,199 @@ async def resolve_company_officers(
         _fmt_officer(company.get("manager")),
     )
     return chairman_disp, manager_disp
+
+
+async def build_company_profile_embed(
+    api: ACGNStockClient,
+    store: SubscriptionStore,
+    company: dict,
+) -> discord.Embed:
+    """建立 /stock 角色簡介分頁 Embed（大圖、完整角色介紹、標籤、創立時間與經營團隊）。"""
+    name = company.get("companyName", "未知公司")
+    cid = company.get("_id", "")
+    grade = company.get("grade", "-")
+    url = f"{BASE_URL}/company/detail/{cid}"
+
+    desc = str(company.get("description") or "").strip()
+    if not desc:
+        desc = "（此公司尚未填寫角色簡介）"
+    elif len(desc) > 3800:
+        desc = desc[:3797] + "…"
+
+    # 並行解析董事長、經理與創立人
+    async def _fmt_founder(uid_raw: str | None) -> str:
+        uid = str(uid_raw or "").strip()
+        if not uid or uid == "!none":
+            return "無"
+        if uid in SPECIAL_ACCOUNT_LABELS:
+            return SPECIAL_ACCOUNT_LABELS[uid]
+        if uid.startswith("!"):
+            return f"⚙️ [系統:{uid[1:]}]"
+        raw_name: str | None = None
+        try:
+            with store._connect() as conn:
+                row = conn.execute(
+                    "SELECT name FROM saved_users WHERE user_id = ?",
+                    (uid,),
+                ).fetchone()
+            if row and row["name"]:
+                raw_name = str(row["name"])
+        except Exception:
+            raw_name = None
+        if not raw_name:
+            try:
+                uinfo = await asyncio.wait_for(api.get_user_info_http(uid), timeout=2.0)
+                raw_name = (uinfo or {}).get("name")
+                if raw_name:
+                    store.upsert_user(user_id=uid, name=raw_name, pinned=False)
+            except Exception:
+                raw_name = None
+        disp = format_user_display(
+            uid,
+            raw_name,
+            fsc_member_ids=bot.fsc_member_ids,
+            user_roles_map=bot.user_roles_map,
+        )
+        return f"[{disp}]({BASE_URL}/accountInfo/{uid})"
+
+    (chair_disp, mgr_disp), founder_disp = await asyncio.gather(
+        resolve_company_officers(api, store, company),
+        _fmt_founder(company.get("founder")),
+    )
+
+    embed = discord.Embed(
+        title=f"📖 {name}（評等 {grade}）— 角色簡介",
+        url=url,
+        description=desc,
+        color=discord.Color.teal(),
+    )
+
+    pic_big = str(company.get("pictureBig") or "").strip()
+    pic_small = str(company.get("pictureSmall") or "").strip()
+    if pic_big:
+        embed.set_image(url=pic_big)
+    elif pic_small:
+        embed.set_image(url=pic_small)
+
+    chair_title = str(company.get("chairmanTitle") or "董事長").strip() or "董事長"
+    embed.add_field(name=f"👑 {truncate_label(chair_title, 24)}", value=chair_disp or "無", inline=True)
+    embed.add_field(name="📋 經理", value=mgr_disp or "無", inline=True)
+    embed.add_field(name="🌱 創立人", value=founder_disp or "無", inline=True)
+
+    created_sec = _ejson_unix_sec(company.get("createdAt"))
+    if created_sec:
+        embed.add_field(
+            name="創立時間",
+            value=f"<t:{created_sec}:d> <t:{created_sec}:T>（<t:{created_sec}:R>）",
+            inline=False,
+        )
+
+    tags = company.get("tags") or []
+    if tags:
+        embed.add_field(
+            name="🏷️ 標籤",
+            value=truncate_label("、".join(str(t) for t in tags), 900),
+            inline=False,
+        )
+
+    _set_timed_footer(embed, f"Company ID: {cid}")
+    return embed
+
+
+async def build_company_election_embed(
+    api: ACGNStockClient,
+    store: SubscriptionStore,
+    company: dict,
+) -> discord.Embed:
+    """建立 /stock 經理人競選狀況分頁 Embed（現任經理、投票率、各候選人支持股數與人數排行）。"""
+    name = company.get("companyName", "未知公司")
+    cid = company.get("_id", "")
+    grade = company.get("grade", "-")
+    url = f"{BASE_URL}/company/detail/{cid}"
+    total_release = int(company.get("totalRelease") or 0)
+    current_mgr = str(company.get("manager") or "").strip()
+    mgr_bonus = company.get("managerBonusRatePercent")
+
+    candidates = [str(u) for u in (company.get("candidateList") or []) if u]
+    vote_list = company.get("voteList") or []
+    support_list = company.get("supportStocksList") or []
+
+    # 並行解析現任經理與所有候選人名稱
+    uids: set[str] = set(candidates)
+    if current_mgr and current_mgr != "!none":
+        uids.add(current_mgr)
+    name_map = await _resolve_foundation_user_names(uids)
+
+    mgr_disp = _format_foundation_user_link(current_mgr, name_map) if current_mgr else "無"
+
+    rows: list[dict] = []
+    for i, uid in enumerate(candidates):
+        voters = vote_list[i] if i < len(vote_list) and isinstance(vote_list[i], list) else []
+        stocks = int(support_list[i]) if i < len(support_list) and support_list[i] is not None else 0
+        rows.append(
+            {
+                "uid": uid,
+                "voters": voters,
+                "voter_count": len(voters),
+                "stocks": stocks,
+                "is_incumbent": (uid == current_mgr and current_mgr not in ("", "!none")),
+            }
+        )
+
+    rows.sort(key=lambda r: (r["stocks"], r["voter_count"]), reverse=True)
+    total_voted_stocks = sum(r["stocks"] for r in rows)
+    turnout_pct = (total_voted_stocks / total_release * 100.0) if total_release > 0 else 0.0
+
+    embed = discord.Embed(
+        title=f"🗳️ {name}（評等 {grade}）— 經理人競選狀況",
+        url=url,
+        color=discord.Color.orange(),
+    )
+    if company.get("pictureBig"):
+        embed.set_thumbnail(url=company["pictureBig"])
+
+    embed.add_field(name="📋 現任經理", value=mgr_disp, inline=True)
+    embed.add_field(name="👥 候選人數", value=f"`{len(rows)}` 位", inline=True)
+    bonus_txt = f"`{mgr_bonus}%`" if mgr_bonus is not None else "`N/A`"
+    embed.add_field(name="經理分紅比例", value=bonus_txt, inline=True)
+
+    embed.add_field(
+        name="📊 總支持股數／投票率",
+        value=(
+            f"`{fmt_num(total_voted_stocks)}` / `{fmt_num(total_release)}` 股"
+            f"（投票率 `{turnout_pct:.2f}%`）"
+        ),
+        inline=False,
+    )
+
+    if not rows:
+        embed.add_field(
+            name="候選人名單",
+            value="目前尚無候選人登記參選本季經理人。",
+            inline=False,
+        )
+    else:
+        medals = ["🥇", "🥈", "🥉"]
+        lines: list[str] = []
+        for idx, r in enumerate(rows[:15], start=1):
+            prefix = medals[idx - 1] if idx <= 3 else f"`{idx}.`"
+            u_link = _format_foundation_user_link(r["uid"], name_map)
+            inc_tag = " `現任`" if r["is_incumbent"] else ""
+            rel_pct = (r["stocks"] / total_release * 100.0) if total_release > 0 else 0.0
+            vote_pct = (r["stocks"] / total_voted_stocks * 100.0) if total_voted_stocks > 0 else 0.0
+            lines.append(
+                f"{prefix} {u_link}{inc_tag}\n"
+                f"　• 支持股數：**`{fmt_num(r['stocks'])}` 股**（總股數 `{rel_pct:.2f}%`｜得票率 `{vote_pct:.1f}%`）｜`{r['voter_count']}` 人支持"
+            )
+        if len(rows) > 15:
+            lines.append(f"…其餘尚有 `{len(rows) - 15}` 位候選人")
+        body = "\n".join(lines)
+        if len(body) > 1020:
+            body = body[:1015] + "\n…"
+        embed.add_field(name="🏆 候選人得票排行", value=body, inline=False)
+
+    _set_timed_footer(embed, f"Company ID: {cid}")
+    return embed
 
 
 def build_company_embed(
@@ -544,6 +740,22 @@ class CompanyDashboardView(discord.ui.View):
         btn_directors.callback = self._on_directors
         self.add_item(btn_directors)
 
+        btn_profile = discord.ui.Button(
+            label="角色簡介",
+            style=discord.ButtonStyle.primary if active_tab == "profile" else discord.ButtonStyle.secondary,
+            row=0,
+        )
+        btn_profile.callback = self._on_profile
+        self.add_item(btn_profile)
+
+        btn_election = discord.ui.Button(
+            label="經理人競選",
+            style=discord.ButtonStyle.primary if active_tab == "election" else discord.ButtonStyle.secondary,
+            row=0,
+        )
+        btn_election.callback = self._on_election
+        self.add_item(btn_election)
+
         if active_tab == "directors":
             if director_options:
                 select = discord.ui.Select(
@@ -647,6 +859,42 @@ class CompanyDashboardView(discord.ui.View):
             await interaction.edit_original_response(embed=embed, view=view)
         except Exception as exc:
             await interaction.followup.send(f"查詢買賣單失敗：{exc}", ephemeral=True)
+
+    async def _on_profile(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        try:
+            comp = await bot.api.get_company_detail(self.company_id)
+            if not comp:
+                await interaction.followup.send("查無該公司資料。", ephemeral=True)
+                return
+            embed = await build_company_profile_embed(bot.api, bot.store, comp)
+            view = CompanyDashboardView(
+                self.company_id,
+                self.requester_id,
+                manual_vip_level=self.manual_vip_level,
+                active_tab="profile",
+            )
+            await interaction.edit_original_response(embed=embed, view=view)
+        except Exception as exc:
+            await interaction.followup.send(f"查詢角色簡介失敗：{exc}", ephemeral=True)
+
+    async def _on_election(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        try:
+            comp = await bot.api.get_company_detail(self.company_id)
+            if not comp:
+                await interaction.followup.send("查無該公司資料。", ephemeral=True)
+                return
+            embed = await build_company_election_embed(bot.api, bot.store, comp)
+            view = CompanyDashboardView(
+                self.company_id,
+                self.requester_id,
+                manual_vip_level=self.manual_vip_level,
+                active_tab="election",
+            )
+            await interaction.edit_original_response(embed=embed, view=view)
+        except Exception as exc:
+            await interaction.followup.send(f"查詢經理人競選狀況失敗：{exc}", ephemeral=True)
 
     async def _render_directors_page(self, interaction: discord.Interaction, target_page: int) -> None:
         await interaction.response.defer()
@@ -1325,6 +1573,208 @@ async def build_holdings_embed(
     return embed, ""
 
 
+def _normalize_user_id_input(raw: str) -> str:
+    """若輸入為 acgn-stock.com 玩家網址則擷取 User ID，否則回傳去除空白的字串。"""
+    text = raw.strip()
+    if not text:
+        return ""
+    uid = extract_acgn_user_id(text)
+    return uid if uid else text
+
+
+def _extract_links_from_message(message: discord.Message) -> list[tuple[str, str]]:
+    """從 Discord 訊息本文與 Embed 中擷取去重後的 acgn-stock.com 連結。"""
+    chunks: list[str] = []
+    if message.content:
+        chunks.append(message.content)
+    for emb in message.embeds:
+        if emb.url:
+            chunks.append(str(emb.url))
+        if emb.description:
+            chunks.append(str(emb.description))
+        for fld in emb.fields:
+            if fld.value:
+                chunks.append(str(fld.value))
+    return extract_acgn_links("\n".join(chunks))
+
+
+def build_foundation_preview_embed(foundation: dict, founder_name: str) -> discord.Embed:
+    """建立進行中新創計畫的即時預覽 Embed。"""
+    fid = str(foundation.get("_id") or "")
+    cname = foundation.get("companyName") or fid
+    f_uid = str(foundation.get("founder") or "")
+    founder_disp = f"[{founder_name}]({BASE_URL}/accountInfo/{f_uid})" if f_uid else founder_name
+    invest_list = foundation.get("invest") or []
+    total_invest = sum(int(i.get("amount") or 0) for i in invest_list)
+    tags = ", ".join(foundation.get("tags") or []) or "無"
+    desc = (foundation.get("description") or "").strip()
+    if len(desc) > 200:
+        desc = desc[:197] + "…"
+    created_sec = _ejson_unix_sec(foundation.get("createdAt"))
+    created_txt = f"<t:{created_sec}:d> <t:{created_sec}:T>（<t:{created_sec}:R>）" if created_sec else "未知"
+    end_ts = (created_sec + FOUNDATION_EXPIRE_SECONDS) if created_sec else None
+
+    embed = discord.Embed(
+        title=f"🌱 新創計畫｜{cname}",
+        url=f"{BASE_URL}/foundation/view/{fid}",
+        description=desc or "無簡介",
+        color=discord.Color.brand_green(),
+    )
+    if foundation.get("pictureBig") or foundation.get("pictureSmall"):
+        embed.set_thumbnail(url=foundation.get("pictureBig") or foundation.get("pictureSmall"))
+    embed.add_field(name="創立人", value=founder_disp, inline=True)
+    embed.add_field(name="投資人數", value=f"`{len(invest_list)}` 人", inline=True)
+    embed.add_field(name="目前募資金額", value=f"`${fmt_num(total_invest)}`", inline=True)
+    embed.add_field(name="標籤", value=truncate_label(tags, 200), inline=False)
+    embed.add_field(name="發起時間", value=created_txt, inline=True)
+    if end_ts:
+        embed.add_field(
+            name="預計截止（12 小時）",
+            value=f"<t:{end_ts}:d> <t:{end_ts}:T>（<t:{end_ts}:R>）",
+            inline=True,
+        )
+    _set_timed_footer(embed, f"Foundation ID: {fid}")
+    return embed
+
+
+async def build_acgn_link_previews(
+    links: list[tuple[str, str]],
+    requester_id: int | None = None,
+    max_items: int = 3,
+) -> tuple[list[discord.Embed], discord.ui.View | None, list[str]]:
+    """批次解析 acgn-stock.com 連結並產出預覽 Embeds（單筆公司／玩家附互動視圖）。"""
+    selected = links[:max_items]
+    embeds: list[discord.Embed] = []
+    view: discord.ui.View | None = None
+    notes: list[str] = []
+    single_mode = len(selected) == 1
+
+    if len(links) > max_items:
+        notes.append(f"訊息內含 {len(links)} 個連結，僅顯示前 {max_items} 個預覽。")
+
+    for kind, item_id in selected:
+        try:
+            if kind == "company":
+                data = await bot.api.get_company_detail(item_id, use_cache=True)
+                if not data:
+                    notes.append(f"找不到公司 `{item_id}`。")
+                    continue
+                cid = data["_id"]
+                bound = bot.store.get_bound_account(requester_id) if (single_mode and requester_id) else None
+                if bound:
+                    vip_extra, pos, (chair_disp, mgr_disp) = await asyncio.gather(
+                        bot.api.get_company_vip_extra_shares(cid),
+                        bot.api.get_user_company_position(bound.acgn_user_id, cid),
+                        resolve_company_officers(bot.api, bot.store, data),
+                    )
+                    effective_vip = pos["vip_level"]
+                    bound_position = {
+                        "name": bound.acgn_user_name,
+                        "stocks": pos["stocks"],
+                        "vip_level": pos["vip_level"],
+                        "vip_overridden": False,
+                    }
+                else:
+                    vip_extra, (chair_disp, mgr_disp) = await asyncio.gather(
+                        bot.api.get_company_vip_extra_shares(cid),
+                        resolve_company_officers(bot.api, bot.store, data),
+                    )
+                    effective_vip = 0
+                    bound_position = None
+
+                embeds.append(
+                    build_company_embed(
+                        data,
+                        vip_level=effective_vip,
+                        vip_extra_shares=vip_extra,
+                        bound_position=bound_position,
+                        chairman_display=chair_disp,
+                        manager_display=mgr_disp,
+                    )
+                )
+                if single_mode and requester_id is not None:
+                    view = CompanyDashboardView(
+                        company_id=cid,
+                        requester_id=requester_id,
+                        manual_vip_level=None,
+                        active_tab="overview",
+                    )
+
+            elif kind == "player":
+                embed, err = await build_holdings_embed(bot.api, bot.store, item_id, limit=10)
+                if not embed:
+                    notes.append(err or f"找不到玩家 `{item_id}`。")
+                    continue
+                embeds.append(embed)
+                if single_mode:
+                    view = HoldingsActionView(item_id)
+
+            elif kind == "foundation":
+                foundation = bot.realtime.docs["foundations"].get(item_id)
+                if not foundation:
+                    flist = await bot.api.get_foundation_list(use_cache=True)
+                    foundation = next((f for f in flist if str(f.get("_id")) == item_id), None)
+
+                if foundation:
+                    f_uid = str(foundation.get("founder") or "")
+                    founder_name = ""
+                    if f_uid:
+                        try:
+                            with bot.store._connect() as conn:
+                                row = conn.execute(
+                                    "SELECT name FROM saved_users WHERE user_id = ?",
+                                    (f_uid,),
+                                ).fetchone()
+                            if row and row["name"]:
+                                founder_name = str(row["name"])
+                        except Exception:
+                            pass
+                        if not founder_name:
+                            uinfo = await bot.api.get_user_info_http(f_uid)
+                            if uinfo and uinfo.get("name"):
+                                founder_name = str(uinfo["name"])
+                                bot.store.upsert_user(user_id=f_uid, name=founder_name, pinned=False)
+                    embeds.append(
+                        build_foundation_preview_embed(
+                            foundation,
+                            founder_name or (f_uid[:8] if f_uid else "未知"),
+                        )
+                    )
+                else:
+                    # 若該新創已成功上市，其 _id 會直接沿用為公司 ID，自動補查公司卡片
+                    data = await bot.api.get_company_detail(item_id, use_cache=True)
+                    if data:
+                        cid = data["_id"]
+                        vip_extra, (chair_disp, mgr_disp) = await asyncio.gather(
+                            bot.api.get_company_vip_extra_shares(cid),
+                            resolve_company_officers(bot.api, bot.store, data),
+                        )
+                        embeds.append(
+                            build_company_embed(
+                                data,
+                                vip_level=0,
+                                vip_extra_shares=vip_extra,
+                                bound_position=None,
+                                chairman_display=chair_disp,
+                                manager_display=mgr_disp,
+                            )
+                        )
+                        if single_mode and requester_id is not None:
+                            view = CompanyDashboardView(
+                                company_id=cid,
+                                requester_id=requester_id,
+                                manual_vip_level=None,
+                                active_tab="overview",
+                            )
+                    else:
+                        notes.append(f"找不到進行中的新創計畫 `{item_id}`（可能已結束或下架）。")
+        except Exception as exc:
+            log.warning("解析 ACGN 連結 (%s:%s) 失敗: %s", kind, item_id, exc)
+            notes.append(f"解析 `{item_id}` 時發生錯誤。")
+
+    return embeds, view, notes
+
+
 class ACGNStockBot(discord.Client):
     def __init__(self) -> None:
         super().__init__(intents=discord.Intents.default())
@@ -1347,6 +1797,7 @@ class ACGNStockBot(discord.Client):
         self._recent_order_fingerprints: dict[tuple, tuple[float, str]] = {}
         self._market_window_tasks: dict[tuple[str, int], asyncio.Task] = {}
         self._last_notified_market_begin: dict[str, int] = {}
+        self._mention_link_cooldowns: dict[int, float] = {}
         self.realtime = DDPRealtimeWatcher(
             on_company_changed=self._on_realtime_company_changed,
             on_order_added=self._on_realtime_order_added,
@@ -1485,6 +1936,61 @@ class ACGNStockBot(discord.Client):
             log.info("已載入歷史博物館賽季清單，共 %d 期。", len(self.museum_rounds))
         except Exception as exc:
             log.warning("預載歷史博物館賽季清單失敗: %s", exc)
+
+    async def on_message(self, message: discord.Message) -> None:
+        """收到 @Bot 提及或私訊時，若內含 acgn-stock.com 連結則自動回覆預覽卡片（免 Message Content Intent）。"""
+        if message.author.bot or self.user is None or message.author.id == self.user.id:
+            return
+        is_dm = isinstance(message.channel, discord.DMChannel)
+        is_mentioned = self.user in message.mentions
+        if not (is_mentioned or is_dm):
+            return
+
+        links = extract_acgn_links(message.content or "")
+        if not links:
+            return
+
+        now = time.time()
+        last_ts = self._mention_link_cooldowns.get(message.author.id, 0.0)
+        if now - last_ts < 5.0:
+            return
+        self._mention_link_cooldowns[message.author.id] = now
+        if len(self._mention_link_cooldowns) > 500:
+            cutoff = now - 30.0
+            self._mention_link_cooldowns = {
+                uid: ts for uid, ts in self._mention_link_cooldowns.items() if ts >= cutoff
+            }
+
+        try:
+            async with message.channel.typing():
+                embeds, view, notes = await build_acgn_link_previews(
+                    links,
+                    requester_id=message.author.id,
+                    max_items=3,
+                )
+        except discord.Forbidden:
+            embeds, view, notes = await build_acgn_link_previews(
+                links,
+                requester_id=message.author.id,
+                max_items=3,
+            )
+        except Exception as exc:
+            log.warning("處理 @Bot 連結預覽失敗: %s", exc)
+            return
+
+        note_text = "\n".join(f"ℹ️ {n}" for n in notes) if notes else None
+        try:
+            if embeds:
+                kwargs: dict = {"embeds": embeds, "mention_author": False}
+                if note_text:
+                    kwargs["content"] = note_text
+                if view is not None:
+                    kwargs["view"] = view
+                await message.reply(**kwargs)
+            elif note_text:
+                await message.reply(content=note_text, mention_author=False)
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            log.debug("回覆 @Bot 連結預覽失敗: %s", exc)
 
     async def close(self) -> None:
         await self.realtime.stop()
@@ -2943,12 +3449,12 @@ async def channel_trade_alert_autocomplete(
 
 @bot.tree.command(
     name="stock",
-    description="整合查詢公司股價、董事長／經理、本益比、即時買賣單與股東持股排行（支援分頁切換）",
+    description="整合查詢公司股價、本益比、即時買賣單、股東排行、角色簡介與經理人競選",
 )
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
-    company="從下拉選單選取公司（可輸入關鍵字篩選）",
+    company="從下拉選單選取公司（可輸入關鍵字、ID，或直接貼上公司網址）",
     vip_level="選填：手動指定模擬 VIP 等級（0~5）；留空時自動讀取已綁定帳號的實際 VIP 等級",
 )
 @app_commands.autocomplete(company=company_autocomplete)
@@ -3012,11 +3518,11 @@ async def cmd_stock(
 @bot.tree.command(name="bind", description="綁定你的 ACGN 帳號，查詢 /stock 時自動帶入持股數、VIP 等級與分紅估算")
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-@app_commands.describe(user="從下拉選單選取你的 ACGN 帳號（或直接貼上帳號頁面的 User ID）")
+@app_commands.describe(user="從下拉選單選取你的 ACGN 帳號（或直接貼上帳號網址／User ID）")
 @app_commands.autocomplete(user=user_autocomplete)
 async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
     await interaction.response.defer(ephemeral=True)
-    uid = user.strip()
+    uid = _normalize_user_id_input(user)
     info = await bot.api.get_user_info_http(uid)
     if not info or not info.get("name"):
         await interaction.followup.send(
@@ -3087,7 +3593,7 @@ async def cmd_me(
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
-    user="選填：從下拉選單選取玩家（留空則統計你已綁定的 ACGN 帳號）",
+    user="選填：從下拉選單選取玩家、貼上玩家網址／User ID（留空則統計已綁定帳號）",
     max_companies="最多統計前幾大持股公司（1~30，預設 15，避免觸發限速）",
     include_vip_dilution="是否一併估算各公司全體 VIP 稀釋股數（預設為是；關閉可加快速度）",
 )
@@ -3099,7 +3605,7 @@ async def cmd_dividends(
     max_companies: app_commands.Range[int, 1, 30] = 15,
     include_vip_dilution: bool = True,
 ) -> None:
-    target_uid = user.strip() if user else None
+    target_uid = _normalize_user_id_input(user) if user else None
     if not target_uid:
         bound = bot.store.get_bound_account(interaction.user.id)
         if not bound:
@@ -3136,7 +3642,7 @@ async def cmd_dividends(
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
-    user="選填：從下拉選單選取玩家（留空則查詢你已綁定的 ACGN 帳號）",
+    user="選填：從下拉選單選取玩家、貼上玩家網址／User ID（留空則查詢已綁定帳號）",
     limit="持股顯示筆數（1~20，預設 10）",
 )
 @app_commands.autocomplete(user=user_autocomplete)
@@ -3146,7 +3652,7 @@ async def cmd_player(
     user: str | None = None,
     limit: app_commands.Range[int, 1, 20] = 10,
 ) -> None:
-    target_uid = user.strip() if user else None
+    target_uid = _normalize_user_id_input(user) if user else None
     if not target_uid:
         bound = bot.store.get_bound_account(interaction.user.id)
         if not bound:
@@ -3174,7 +3680,7 @@ async def cmd_player(
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
-    user="從排行榜／名冊下拉選單選取玩家（或直接貼上未上榜玩家的 User ID）",
+    user="從排行榜／名冊下拉選單選取玩家（或直接貼上玩家網址／User ID）",
     alias="選填：自訂備註或別稱（方便選單搜尋）",
 )
 @app_commands.autocomplete(user=user_autocomplete)
@@ -3184,7 +3690,7 @@ async def cmd_user_add(
     alias: str = "",
 ) -> None:
     await interaction.response.defer(ephemeral=True)
-    uid = user.strip()
+    uid = _normalize_user_id_input(user)
     info = await bot.api.get_user_info_http(uid)
     if not info or not info.get("name"):
         await interaction.followup.send(
@@ -3207,7 +3713,7 @@ async def cmd_user_add(
 @app_commands.describe(user="從下拉選單選取要移除的玩家")
 @app_commands.autocomplete(user=user_autocomplete)
 async def cmd_user_remove(interaction: discord.Interaction, user: str) -> None:
-    removed = bot.store.remove_user(user.strip())
+    removed = bot.store.remove_user(_normalize_user_id_input(user))
     if removed:
         await interaction.response.send_message(f"已從選單名冊移除玩家 `{user}`。", ephemeral=True)
     else:
@@ -3546,31 +4052,157 @@ async def cmd_unsub_orders(interaction: discord.Interaction, company: str | None
         await interaction.followup.send("你在本頻道未訂閱該公司的新買賣單追蹤。")
 
 
-@bot.tree.command(name="foundations", description="查看目前所有進行中的新創計畫清單")
-@app_commands.allowed_installs(guilds=True, users=True)
-@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-@app_commands.checks.cooldown(1, 5.0)
-async def cmd_foundations(interaction: discord.Interaction) -> None:
-    await interaction.response.defer()
+async def _resolve_foundation_user_names(uids: set[str]) -> dict[str, str]:
+    """批次解析新創相關玩家名稱（優先本地名冊 0ms，查無才補查 HTTP）。"""
+    clean_uids = {u for u in uids if u and u != "!none" and not is_special_account_id(u)}
+    result: dict[str, str] = {}
+    if not clean_uids:
+        return result
+
+    missing: list[str] = []
     try:
-        items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=False)
-    except Exception as exc:
-        await interaction.followup.send(f"查詢新創計畫失敗：{exc}")
-        return
+        with bot.store._connect() as conn:
+            for u in clean_uids:
+                row = conn.execute("SELECT name FROM saved_users WHERE user_id = ?", (u,)).fetchone()
+                if row and row["name"]:
+                    result[u] = str(row["name"])
+                else:
+                    missing.append(u)
+    except Exception:
+        missing = list(clean_uids)
 
-    if not items:
-        await interaction.followup.send("目前沒有進行中的新創計畫。")
-        return
+    if missing:
+        async def _fetch_one(uid: str) -> tuple[str, str | None]:
+            try:
+                info = await asyncio.wait_for(bot.api.get_user_info_http(uid), timeout=2.0)
+                name = (info or {}).get("name")
+                if name:
+                    bot.store.upsert_user(user_id=uid, name=str(name), pinned=False)
+                return uid, str(name) if name else None
+            except Exception:
+                return uid, None
 
-    uids = {str(f["founder"]) for f in items[:10] if f.get("founder")}
-    founder_map: dict[str, str] = {}
-    if uids:
-        infos = await asyncio.gather(*(bot.api.get_user_info_http(u) for u in uids))
-        for u, info in zip(uids, infos):
-            founder_map[u] = (info or {}).get("name") or u[:8]
+        fetched = await asyncio.gather(*(_fetch_one(u) for u in missing[:15]))
+        for uid, name in fetched:
+            if name:
+                result[uid] = name
+    return result
 
+
+def _format_foundation_user_link(uid_raw: str | None, name_map: dict[str, str]) -> str:
+    uid = str(uid_raw or "").strip()
+    if not uid or uid == "!none":
+        return "無"
+    if uid in SPECIAL_ACCOUNT_LABELS:
+        return SPECIAL_ACCOUNT_LABELS[uid]
+    if uid.startswith("!"):
+        return f"⚙️ [系統:{uid[1:]}]"
+    disp = format_user_display(
+        uid,
+        name_map.get(uid),
+        fsc_member_ids=bot.fsc_member_ids,
+        user_roles_map=bot.user_roles_map,
+    )
+    return f"[{disp}]({BASE_URL}/accountInfo/{uid})"
+
+
+async def build_foundation_detail_embed(foundation: dict) -> discord.Embed:
+    """建立單一新創計畫的完整詳情 Embed（角色簡介、大圖、募資進度、前 10 大投資人、截止時間與標籤）。"""
+    fid = str(foundation.get("_id") or "")
+    cname = str(foundation.get("companyName") or fid)
+    url = f"{BASE_URL}/foundation/view/{fid}"
+
+    invest_list = [i for i in (foundation.get("invest") or []) if isinstance(i, dict)]
+    invest_sorted = sorted(invest_list, key=lambda i: int(i.get("amount") or 0), reverse=True)
+    total_invest = sum(int(i.get("amount") or 0) for i in invest_list)
+
+    uids: set[str] = set()
+    if foundation.get("founder"):
+        uids.add(str(foundation["founder"]))
+    if foundation.get("manager"):
+        uids.add(str(foundation["manager"]))
+    for inv in invest_sorted[:10]:
+        if inv.get("userId"):
+            uids.add(str(inv["userId"]))
+    name_map = await _resolve_foundation_user_names(uids)
+
+    desc = str(foundation.get("description") or "").strip()
+    if not desc:
+        desc = "（此新創計畫尚未填寫角色簡介）"
+    elif len(desc) > 3200:
+        desc = desc[:3197] + "…"
+
+    embed = discord.Embed(
+        title=f"🌱 新創詳情｜{cname}",
+        url=url,
+        description=desc,
+        color=discord.Color.brand_green(),
+    )
+
+    pic_big = str(foundation.get("pictureBig") or "").strip()
+    pic_small = str(foundation.get("pictureSmall") or "").strip()
+    if pic_big:
+        embed.set_image(url=pic_big)
+    elif pic_small:
+        embed.set_image(url=pic_small)
+
+    founder_txt = _format_foundation_user_link(foundation.get("founder"), name_map)
+    mgr_raw = foundation.get("manager")
+    mgr_txt = _format_foundation_user_link(mgr_raw, name_map) if mgr_raw else "暫定創立人"
+
+    embed.add_field(name="🌱 創立人", value=founder_txt, inline=True)
+    embed.add_field(name="📋 經理人", value=mgr_txt, inline=True)
+    embed.add_field(
+        name="💰 目前募資",
+        value=f"**`${fmt_num(total_invest)}`**（`{len(invest_list)}` 人）",
+        inline=True,
+    )
+
+    created_sec = _ejson_unix_sec(foundation.get("createdAt"))
+    end_ts = bot.schedule_foundation_end_check(foundation)
+    if created_sec:
+        embed.add_field(
+            name="發起時間",
+            value=f"<t:{created_sec}:d> <t:{created_sec}:T>（<t:{created_sec}:R>）",
+            inline=True,
+        )
+    if end_ts:
+        embed.add_field(
+            name="預計截止（12 小時）",
+            value=f"<t:{end_ts}:d> <t:{end_ts}:T>（<t:{end_ts}:R>）",
+            inline=True,
+        )
+
+    if invest_sorted:
+        inv_lines: list[str] = []
+        for idx, inv in enumerate(invest_sorted[:10], start=1):
+            u_link = _format_foundation_user_link(inv.get("userId"), name_map)
+            amt = int(inv.get("amount") or 0)
+            pct = (amt / total_invest * 100.0) if total_invest > 0 else 0.0
+            inv_lines.append(f"{idx}. {u_link} — `${fmt_num(amt)}`（`{pct:.1f}%`）")
+        if len(invest_sorted) > 10:
+            inv_lines.append(f"…其餘尚有 `{len(invest_sorted) - 10}` 位投資人")
+        embed.add_field(
+            name=f"👥 投資人排行（前 {min(10, len(invest_sorted))} 名）",
+            value="\n".join(inv_lines),
+            inline=False,
+        )
+
+    tags = foundation.get("tags") or []
+    if tags:
+        embed.add_field(
+            name="🏷️ 標籤",
+            value=truncate_label("、".join(str(t) for t in tags), 900),
+            inline=False,
+        )
+
+    _set_timed_footer(embed, f"Foundation ID: {fid}")
+    return embed
+
+
+def _build_foundations_list_embed(items: list[dict], founder_map: dict[str, str]) -> discord.Embed:
     lines = []
-    for idx, f in enumerate(items[:10], start=1):
+    for idx, f in enumerate(items[:15], start=1):
         fid = str(f.get("_id") or "")
         cname = f.get("companyName") or fid
         founder = founder_map.get(str(f.get("founder") or ""), "未知")
@@ -3589,8 +4221,177 @@ async def cmd_foundations(interaction: discord.Interaction) -> None:
         description="\n".join(lines),
         color=discord.Color.brand_green(),
     )
-    _set_timed_footer(embed)
-    await interaction.followup.send(embed=embed)
+    _set_timed_footer(embed, "可從下方選單選取新創查看完整詳情與投資人排行")
+    return embed
+
+
+class FoundationBrowserView(discord.ui.View):
+    """新創計畫清單與單一新創詳情互動切換面板。"""
+
+    def __init__(
+        self,
+        items: list[dict],
+        founder_map: dict[str, str],
+        selected_fid: str | None = None,
+    ) -> None:
+        super().__init__(timeout=300)
+        self.items = items
+        self.founder_map = founder_map
+        self.selected_fid = selected_fid
+
+        options: list[discord.SelectOption] = []
+        for f in items[:25]:
+            fid = str(f.get("_id") or "")
+            if not fid:
+                continue
+            cname = str(f.get("companyName") or fid)
+            invest_list = f.get("invest") or []
+            total_invest = sum(int(i.get("amount") or 0) for i in invest_list)
+            options.append(
+                discord.SelectOption(
+                    label=truncate_label(cname, 100),
+                    value=fid,
+                    description=truncate_label(f"{len(invest_list)} 人投資｜${fmt_num(total_invest)}", 100),
+                    default=(fid == selected_fid),
+                )
+            )
+
+        if options:
+            select = discord.ui.Select(
+                placeholder="點此選取新創計畫查看完整簡介與投資人明細…",
+                min_values=1,
+                max_values=1,
+                options=options,
+                row=0,
+            )
+            select.callback = self._on_select
+            self.add_item(select)
+
+        if selected_fid is not None:
+            back_btn = discord.ui.Button(
+                label="⬅️ 返回新創清單",
+                style=discord.ButtonStyle.secondary,
+                row=1,
+            )
+            back_btn.callback = self._on_back
+            self.add_item(back_btn)
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        fid = interaction.data["values"][0]
+        await interaction.response.defer()
+        target = next((f for f in self.items if str(f.get("_id") or "") == fid), None)
+        if not target:
+            await interaction.followup.send("找不到該新創計畫（可能已結算結束）。", ephemeral=True)
+            return
+        embed = await build_foundation_detail_embed(target)
+        view = FoundationBrowserView(self.items, self.founder_map, selected_fid=fid)
+        await interaction.edit_original_response(embed=embed, view=view)
+
+    async def _on_back(self, interaction: discord.Interaction) -> None:
+        embed = _build_foundations_list_embed(self.items, self.founder_map)
+        view = FoundationBrowserView(self.items, self.founder_map, selected_fid=None)
+        await interaction.response.edit_message(embed=embed, view=view)
+
+
+async def foundation_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    docs = list(bot.realtime.docs["foundations"].values())
+    if not docs:
+        try:
+            docs = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=True)
+        except Exception:
+            docs = []
+    kw = current.strip().lower()
+    matched = []
+    for f in docs:
+        cname = str(f.get("companyName") or "")
+        fid = str(f.get("_id") or "")
+        if not kw or kw in cname.lower() or kw in fid.lower():
+            matched.append(f)
+    matched.sort(key=lambda f: sum(int(i.get("amount") or 0) for i in (f.get("invest") or [])), reverse=True)
+    choices: list[app_commands.Choice[str]] = []
+    for f in matched[:25]:
+        fid = str(f.get("_id") or "")
+        cname = str(f.get("companyName") or fid)
+        invest_list = f.get("invest") or []
+        total_invest = sum(int(i.get("amount") or 0) for i in invest_list)
+        label = truncate_label(f"{cname} ({len(invest_list)}人 / ${fmt_num(total_invest)})", 100)
+        choices.append(app_commands.Choice(name=label, value=fid))
+    return choices
+
+
+@bot.tree.command(
+    name="foundations",
+    description="查看進行中的新創計畫清單，或選取特定新創查看完整簡介與投資人明細",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(
+    foundation="選填：從下拉選單選取特定新創（或輸入名稱／ID／網址）查看詳細內容；留空顯示清單",
+)
+@app_commands.autocomplete(foundation=foundation_autocomplete)
+@app_commands.checks.cooldown(1, 5.0)
+async def cmd_foundations(
+    interaction: discord.Interaction,
+    foundation: str | None = None,
+) -> None:
+    await interaction.response.defer()
+    try:
+        items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=False)
+    except Exception as exc:
+        await interaction.followup.send(f"查詢新創計畫失敗：{exc}")
+        return
+
+    if foundation and foundation.strip():
+        raw_q = foundation.strip()
+        links = extract_acgn_links(raw_q)
+        q = links[0][1] if links else raw_q
+        q_low = q.lower()
+
+        target = next((f for f in items if str(f.get("_id") or "") == q), None)
+        if not target:
+            target = next((f for f in items if str(f.get("companyName") or "").lower() == q_low), None)
+        if not target:
+            target = next(
+                (
+                    f
+                    for f in items
+                    if q_low in str(f.get("companyName") or "").lower()
+                    or q_low in str(f.get("_id") or "").lower()
+                ),
+                None,
+            )
+
+        if not target:
+            # 若該新創剛結算成功上市，自動提示已上市
+            comp = await bot.api.get_company_detail(q, use_cache=True)
+            if comp:
+                cname = comp.get("companyName") or q
+                await interaction.followup.send(
+                    f"新創計畫 **{cname}** 已成功上市！請改用 `/stock` 查詢該公司資料。"
+                )
+                return
+            await interaction.followup.send(f"目前進行中的新創計畫中找不到符合「{raw_q}」的項目。")
+            return
+
+        uids = {str(f["founder"]) for f in items[:15] if f.get("founder")}
+        founder_map = await _resolve_foundation_user_names(uids)
+        embed = await build_foundation_detail_embed(target)
+        view = FoundationBrowserView(items, founder_map, selected_fid=str(target.get("_id") or ""))
+        await interaction.followup.send(embed=embed, view=view)
+        return
+
+    if not items:
+        await interaction.followup.send("目前沒有進行中的新創計畫。")
+        return
+
+    uids = {str(f["founder"]) for f in items[:15] if f.get("founder")}
+    founder_map = await _resolve_foundation_user_names(uids)
+    embed = _build_foundations_list_embed(items, founder_map)
+    view = FoundationBrowserView(items, founder_map, selected_fid=None)
+    await interaction.followup.send(embed=embed, view=view)
 
 
 @bot.tree.command(name="sub_foundation", description="訂閱本頻道的新創計畫通知（有新公司發起新創時自動 @通知你）")
@@ -4569,6 +5370,7 @@ MUSEUM_TOP3_TABS = {
     "lastPrice": ("📈 股價前 3", discord.Color.blue()),
     "profit": ("💰 營利前 3", discord.Color.green()),
     "capital": ("🏦 資本額前 3", discord.Color.purple()),
+    "wealth": ("👑 玩家財富前 3", discord.Color.gold()),
 }
 
 
@@ -4605,10 +5407,59 @@ def build_museum_top3_embeds(
     sort_key: str = "totalValue",
     title_prefix: str = "",
     user_map: dict[str, str] | None = None,
+    wealth_data: dict | None = None,
 ) -> list[discord.Embed]:
     rkey = round_info["round"]
     rtitle = round_info["title"]
     tab_title, tab_color = MUSEUM_TOP3_TABS.get(sort_key, MUSEUM_TOP3_TABS["totalValue"])
+    medals = ["🥇 第 1 名", "🥈 第 2 名", "🥉 第 3 名"]
+    medal_colors = [
+        discord.Color.from_rgb(241, 196, 15),   # 金
+        discord.Color.from_rgb(189, 195, 199),  # 銀
+        discord.Color.from_rgb(205, 127, 50),   # 銅
+    ]
+
+    if sort_key == "wealth":
+        rows = (wealth_data or {}).get("rows") or []
+        report_url = (wealth_data or {}).get("url") or f"{MUSEUM_BASE_URL}/{rkey}/seasonalReport/"
+        header = discord.Embed(
+            title=f"🏛️ {title_prefix}歷史博物館 {rtitle} — {tab_title}",
+            url=report_url,
+            description=(
+                f"資料來源：museum.acgn-stock.com（`{rkey}`）｜"
+                f"該賽季最終季報大富翁排行（共 `{len(rows)}` 位入榜玩家）"
+            ),
+            color=tab_color,
+        )
+        top3_players = rows[:3]
+        if not top3_players:
+            header.description = "本賽季查無最終季報玩家財富排行資料。"
+            _set_timed_footer(header, "點擊下方按鈕即時切換五榜")
+            return [header]
+
+        embeds: list[discord.Embed] = [header]
+        for idx, p in enumerate(top3_players):
+            uid = str(p.get("userId") or "")
+            uname = str(p.get("name") or (user_map or {}).get(uid) or uid[:8] or "未知玩家")
+            url = f"{MUSEUM_BASE_URL}/{rkey}/accountInfo/{uid}" if uid else report_url
+            total_w = p.get("totalWealth")
+            stocks_v = p.get("stocksValue")
+            money = p.get("money")
+            card = discord.Embed(
+                title=f"{medals[idx]}：{uname}",
+                url=url,
+                description=(
+                    f"• 總財富：**`${fmt_num(total_w)}`**\n"
+                    f"• 持股總值：`${fmt_num(stocks_v)}`｜現金餘額：`${fmt_num(money)}`"
+                ),
+                color=medal_colors[idx],
+            )
+            embeds.append(card)
+
+        footer_card = discord.Embed(color=tab_color)
+        _set_timed_footer(footer_card, "點擊玩家名稱可開啟博物館帳號頁｜點擊下方按鈕即時切換五榜")
+        embeds.append(footer_card)
+        return embeds
 
     # 排除查封公司（若有標記）並依指定欄位取前 3 名
     valid = [c for c in companies if not c.get("isSeal")]
@@ -4630,14 +5481,7 @@ def build_museum_top3_embeds(
         _set_timed_footer(header)
         return [header]
 
-    medals = ["🥇 第 1 名", "🥈 第 2 名", "🥉 第 3 名"]
-    medal_colors = [
-        discord.Color.from_rgb(241, 196, 15),   # 金
-        discord.Color.from_rgb(189, 195, 199),  # 銀
-        discord.Color.from_rgb(205, 127, 50),   # 銅
-    ]
-
-    embeds: list[discord.Embed] = [header]
+    embeds = [header]
     for idx, c in enumerate(ranked):
         cid = c.get("_id", "")
         cname = c.get("companyName") or cid
@@ -4668,14 +5512,14 @@ def build_museum_top3_embeds(
     footer_card = discord.Embed(
         color=tab_color,
     )
-    _set_timed_footer(footer_card, "點擊公司名稱可開啟博物館詳情頁｜點擊下方按鈕即時切換四榜")
+    _set_timed_footer(footer_card, "點擊公司名稱可開啟博物館詳情頁｜點擊下方按鈕即時切換五榜")
     embeds.append(footer_card)
 
     return embeds
 
 
 class MuseumTop3View(discord.ui.View):
-    """歷史博物館前 3 名四榜即時切換面板。"""
+    """歷史博物館前 3 名五榜即時切換面板（公司四榜＋玩家財富榜）。"""
 
     def __init__(
         self,
@@ -4683,18 +5527,21 @@ class MuseumTop3View(discord.ui.View):
         companies: list[dict],
         active_tab: str = "totalValue",
         user_map: dict[str, str] | None = None,
+        wealth_data: dict | None = None,
     ) -> None:
         super().__init__(timeout=300)
         self.round_info = round_info
         self.companies = companies
         self.active_tab = active_tab
         self.user_map = user_map or {}
+        self.wealth_data = wealth_data
 
         btn_specs = [
             ("totalValue", "總市值前 3"),
             ("lastPrice", "股價前 3"),
             ("profit", "營利前 3"),
             ("capital", "資本額前 3"),
+            ("wealth", "玩家財富前 3"),
         ]
         for key, label in btn_specs:
             btn = discord.ui.Button(
@@ -4708,10 +5555,18 @@ class MuseumTop3View(discord.ui.View):
     def _make_callback(self, target_tab: str):
         async def _callback(interaction: discord.Interaction) -> None:
             embeds = build_museum_top3_embeds(
-                self.round_info, self.companies, sort_key=target_tab, user_map=self.user_map
+                self.round_info,
+                self.companies,
+                sort_key=target_tab,
+                user_map=self.user_map,
+                wealth_data=self.wealth_data,
             )
             view = MuseumTop3View(
-                self.round_info, self.companies, active_tab=target_tab, user_map=self.user_map
+                self.round_info,
+                self.companies,
+                active_tab=target_tab,
+                user_map=self.user_map,
+                wealth_data=self.wealth_data,
             )
             await interaction.response.edit_message(embeds=embeds, view=view)
 
@@ -4720,7 +5575,7 @@ class MuseumTop3View(discord.ui.View):
 
 @bot.tree.command(
     name="museum_top3",
-    description="查看 ACGN 股市歷史博物館各賽季歷史前 3 名（總市值／股價／營利／資本額）",
+    description="查看 ACGN 股市歷史博物館各賽季歷史前 3 名（總市值／股價／營利／資本額／玩家財富）",
 )
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -4750,17 +5605,271 @@ async def cmd_museum_top3(
         else:
             round_info = rounds[0]
 
-        companies, user_map = await asyncio.gather(
+        companies, user_map, wealth_data = await asyncio.gather(
             bot.api.get_museum_round_companies(round_info["round"], use_cache=True),
             bot.api.get_museum_round_users(round_info["round"], use_cache=True),
+            bot.api.get_museum_round_wealth_rank(round_info["round"], use_cache=True),
         )
     except Exception as exc:
         await interaction.followup.send(f"查詢歷史博物館失敗：{exc}")
         return
 
-    embeds = build_museum_top3_embeds(round_info, companies, sort_key="totalValue", user_map=user_map)
-    view = MuseumTop3View(round_info, companies, active_tab="totalValue", user_map=user_map)
+    embeds = build_museum_top3_embeds(
+        round_info,
+        companies,
+        sort_key="totalValue",
+        user_map=user_map,
+        wealth_data=wealth_data,
+    )
+    view = MuseumTop3View(
+        round_info,
+        companies,
+        active_tab="totalValue",
+        user_map=user_map,
+        wealth_data=wealth_data,
+    )
     await interaction.followup.send(embeds=embeds, view=view)
+
+
+def build_museum_company_embed(
+    round_info: dict,
+    company: dict,
+    user_map: dict[str, str] | None = None,
+) -> discord.Embed:
+    """建立歷史博物館單一公司的詳細資料 Embed。"""
+    rkey = round_info["round"]
+    rtitle = round_info["title"]
+    cid = str(company.get("_id") or "")
+    cname = str(company.get("companyName") or cid)
+    url = f"{MUSEUM_BASE_URL}/{rkey}/company/detail/{cid}"
+
+    is_seal = bool(company.get("isSeal"))
+    status_badge = "⚠️ 已查封" if is_seal else "🏛️ 歷史存檔"
+    last_price = company.get("lastPrice")
+    list_price = company.get("listPrice")
+    total_val = company.get("totalValue")
+    capital = company.get("capital")
+    profit = company.get("profit")
+    release = company.get("totalRelease")
+    eps = company.get("eps")
+    emp_cnt = company.get("employeeCount")
+    emp_bonus = company.get("employeeBonusRatePercent")
+    mgr_bonus = company.get("managerBonusRatePercent")
+    cap_inc = company.get("capitalIncreaseRatePercent")
+
+    chair_title = str(company.get("chairmanTitle") or "董事長").strip() or "董事長"
+    chair_txt = _format_museum_user(company.get("chairman"), rkey, user_map)
+    mgr_txt = _format_museum_user(company.get("manager"), rkey, user_map)
+    founder_txt = _format_museum_user(company.get("founder"), rkey, user_map)
+
+    embed = discord.Embed(
+        title=f"🏛️ {rtitle}｜{cname}",
+        url=url,
+        description=f"狀態：**{status_badge}**｜賽季：`{rkey}`",
+        color=discord.Color.red() if is_seal else discord.Color.teal(),
+    )
+    pic_url = _extract_museum_picture_url(company)
+    if pic_url:
+        embed.set_thumbnail(url=pic_url)
+
+    embed.add_field(name="最後成交價", value=f"`${fmt_num(last_price)}`", inline=True)
+    embed.add_field(name="參考價", value=f"`${fmt_num(list_price)}`", inline=True)
+    embed.add_field(name="總市值", value=f"**`${fmt_num(total_val)}`**", inline=True)
+
+    embed.add_field(name="資本額", value=f"`${fmt_num(capital)}`", inline=True)
+    embed.add_field(name="本季營利", value=f"`${fmt_num(profit)}`", inline=True)
+    embed.add_field(name="總釋股數", value=f"`{fmt_num(release)}` 股", inline=True)
+
+    eps_txt = f"`${eps}`" if eps not in (None, "") else "`N/A`"
+    emp_txt = f"`{fmt_num(emp_cnt)}` 人" if emp_cnt is not None else "`N/A`"
+    ratio_parts = []
+    if emp_bonus is not None:
+        ratio_parts.append(f"員工 {emp_bonus}%")
+    if mgr_bonus is not None:
+        ratio_parts.append(f"經理 {mgr_bonus}%")
+    if cap_inc is not None:
+        ratio_parts.append(f"增資 {cap_inc}%")
+    ratio_txt = "｜".join(ratio_parts) if ratio_parts else "N/A"
+
+    embed.add_field(name="每股盈餘 (EPS)", value=eps_txt, inline=True)
+    embed.add_field(name="員工數", value=emp_txt, inline=True)
+    embed.add_field(name="分紅／增資比例", value=ratio_txt, inline=True)
+
+    embed.add_field(name=f"👑 {truncate_label(chair_title, 24)}", value=chair_txt, inline=True)
+    embed.add_field(name="📋 經理", value=mgr_txt, inline=True)
+    embed.add_field(name="🌱 創立人", value=founder_txt, inline=True)
+
+    created_raw = company.get("createdAt")
+    created_sec: int | None = None
+    if isinstance(created_raw, str) and created_raw.strip():
+        try:
+            dt = datetime.fromisoformat(created_raw.strip().replace("Z", "+00:00"))
+            created_sec = int(dt.timestamp())
+        except Exception:
+            created_sec = None
+    else:
+        created_sec = _ejson_unix_sec(created_raw)
+    if created_sec:
+        embed.add_field(
+            name="創立時間",
+            value=f"<t:{created_sec}:d> <t:{created_sec}:T>",
+            inline=False,
+        )
+
+    tags = company.get("tags") or []
+    if tags:
+        embed.add_field(
+            name="標籤",
+            value=truncate_label(", ".join(str(t) for t in tags), 300),
+            inline=False,
+        )
+
+    _set_timed_footer(embed, f"歷史博物館 {rkey}｜Company ID: {cid}")
+    return embed
+
+
+async def museum_company_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    rounds = bot.museum_rounds
+    if not rounds:
+        return []
+    ns_round = getattr(interaction.namespace, "round", None)
+    rkey = str(ns_round).strip() if ns_round else rounds[0]["round"]
+    if not any(r["round"] == rkey for r in rounds):
+        rkey = rounds[0]["round"]
+
+    try:
+        companies = await bot.api.get_museum_round_companies(rkey, use_cache=True)
+    except Exception:
+        return []
+
+    kw = current.strip().lower()
+    matched: list[dict] = []
+    for c in companies:
+        cname = str(c.get("companyName") or "")
+        cid = str(c.get("_id") or "")
+        tags_str = " ".join(str(t) for t in (c.get("tags") or []))
+        if not kw or kw in cname.lower() or kw in cid.lower() or kw in tags_str.lower():
+            matched.append(c)
+
+    matched.sort(key=lambda c: float(c.get("totalValue") or 0), reverse=True)
+    choices: list[app_commands.Choice[str]] = []
+    for c in matched[:25]:
+        cid = str(c.get("_id") or "")
+        cname = str(c.get("companyName") or cid)
+        price = c.get("lastPrice") if c.get("lastPrice") is not None else c.get("listPrice")
+        seal_tag = " [查封]" if c.get("isSeal") else ""
+        label = truncate_label(f"{cname}{seal_tag} (${fmt_num(price)})", 100)
+        choices.append(app_commands.Choice(name=label, value=cid))
+    return choices
+
+
+@bot.tree.command(
+    name="museum_stock",
+    description="查詢 ACGN 股市歷史博物館指定賽季的公司詳細資料（支援選單搜尋或貼上博物館網址）",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(
+    company="輸入公司名稱／ID、從下拉選單選取，或直接貼上博物館公司網址",
+    round="選填：從下拉選單選取歷史賽季（留空預設為最新一期歷史賽季；貼網址會自動辨識賽季）",
+)
+@app_commands.autocomplete(round=museum_round_autocomplete, company=museum_company_autocomplete)
+@app_commands.checks.cooldown(1, 5.0)
+async def cmd_museum_stock(
+    interaction: discord.Interaction,
+    company: str,
+    round: str | None = None,
+) -> None:
+    await interaction.response.defer()
+    try:
+        rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
+        bot.museum_rounds = rounds
+        if not rounds:
+            await interaction.followup.send("無法取得歷史博物館賽季清單。")
+            return
+
+        query = company.strip()
+        url_parsed = extract_museum_company_link(query)
+        if url_parsed:
+            url_rkey, url_cid = url_parsed
+            target_rkey = round.strip() if round else url_rkey
+            query = url_cid
+        else:
+            target_rkey = round.strip() if round else rounds[0]["round"]
+
+        round_info = next((r for r in rounds if r["round"] == target_rkey), None)
+        if not round_info:
+            await interaction.followup.send(f"找不到歷史賽季 `{target_rkey}`，請從下拉選單選取。")
+            return
+
+        companies, user_map = await asyncio.gather(
+            bot.api.get_museum_round_companies(round_info["round"], use_cache=True),
+            bot.api.get_museum_round_users(round_info["round"], use_cache=True),
+        )
+    except Exception as exc:
+        await interaction.followup.send(f"查詢歷史博物館公司失敗：{exc}")
+        return
+
+    q_low = query.lower()
+    target = next((c for c in companies if str(c.get("_id") or "") == query), None)
+    if not target:
+        target = next((c for c in companies if str(c.get("companyName") or "").lower() == q_low), None)
+    if not target:
+        fuzzy = [
+            c for c in companies
+            if q_low in str(c.get("companyName") or "").lower()
+            or q_low in str(c.get("_id") or "").lower()
+        ]
+        if fuzzy:
+            fuzzy.sort(key=lambda c: float(c.get("totalValue") or 0), reverse=True)
+            target = fuzzy[0]
+
+    if not target:
+        await interaction.followup.send(
+            f"在歷史博物館 **{round_info['title']}**（`{round_info['round']}`）中找不到符合「{query}」的公司。"
+        )
+        return
+
+    embed = build_museum_company_embed(round_info, target, user_map=user_map)
+    await interaction.followup.send(embed=embed)
+
+
+@bot.tree.context_menu(name="解析 ACGN 連結")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.checks.cooldown(1, 5.0)
+async def ctx_parse_acgn_links(
+    interaction: discord.Interaction,
+    message: discord.Message,
+) -> None:
+    links = _extract_links_from_message(message)
+    if not links:
+        await interaction.response.send_message(
+            "這則訊息中找不到可解析的 `acgn-stock.com` 連結（支援公司、玩家與新創頁面）。",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer()
+    embeds, view, notes = await build_acgn_link_previews(
+        links,
+        requester_id=interaction.user.id,
+        max_items=3,
+    )
+    note_text = "\n".join(f"ℹ️ {n}" for n in notes) if notes else None
+    if not embeds:
+        await interaction.followup.send(note_text or "無法解析訊息中的 ACGN 連結。", ephemeral=True)
+        return
+
+    kwargs: dict = {"embeds": embeds}
+    if note_text:
+        kwargs["content"] = note_text
+    if view is not None:
+        kwargs["view"] = view
+    await interaction.followup.send(**kwargs)
 
 
 @bot.tree.error
