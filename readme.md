@@ -118,8 +118,10 @@ DISCORD_BOT_TOKEN=你的_DISCORD_BOT_TOKEN
 # 選填：SQLite 資料庫路徑（預設為 acgn_bot.db）
 DB_PATH=acgn_bot.db
 
-# 選填：歷史博物館本地漸進式快取目錄（預設為 DB_PATH 同目錄下的 museum_cache/，查詢時自動以 gzip JSON 逐步儲存）
+# 選填：歷史博物館本地壓縮快取目錄（預設為 DB_PATH 同目錄下的 museum_cache/，支援啟動後背景自動低速預熱與查詢時漸進儲存）
 # MUSEUM_CACHE_DIR=museum_cache
+# MUSEUM_PREFETCH_ENABLED=true
+# MUSEUM_PREFETCH_DELAY_SEC=2.0
 
 # 選填：換賽季清理公告與歷史博物館更新通知頻道 ID（留空則不發送公告）
 ROUND_NOTIFY_CHANNEL_ID=
