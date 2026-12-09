@@ -7780,7 +7780,7 @@ def build_museum_company_profile_embed(
 async def search_museum_companies_across_rounds(
     rounds: list[dict],
     query: str,
-    limit: int = 25,
+    limit: int = 100,
 ) -> list[dict]:
     """跨所有歷史賽季串流模糊搜尋公司（每季於背景執行緒比對後即釋放記憶體，避免阻塞事件迴圈）。"""
     sem = asyncio.Semaphore(4)
@@ -7828,15 +7828,18 @@ class MuseumStockView(discord.ui.View):
         selected_cid: str,
         active_tab: str = "overview",
         selected_round: str | None = None,
+        matches_page: int = 0,
     ) -> None:
         super().__init__(timeout=300)
         self.round_info = round_info
-        self.matches = matches[:25]
+        self.matches = matches[:100]
         self.user_map = user_map
         self.selected_cid = selected_cid
         self.selected_round = selected_round or round_info["round"]
         self.selected_key = f"{self.selected_round}:{self.selected_cid}"
         self.active_tab = active_tab
+        self.matches_page = max(0, int(matches_page))
+        self.matches_total_pages = 1
 
         btn_overview = discord.ui.Button(
             label="公司總覽",
@@ -7889,15 +7892,51 @@ class MuseumStockView(discord.ui.View):
                 )
 
             if options:
+                self.matches_total_pages = max(1, (len(options) + 24) // 25)
+                self.matches_page = max(0, min(self.matches_page, self.matches_total_pages - 1))
+                start_i = self.matches_page * 25
+                page_opts = options[start_i : start_i + 25]
+                ph = (
+                    f"選單第 {self.matches_page + 1}/{self.matches_total_pages} 頁（共 {len(options)} 筆）— 點此切換…"
+                    if self.matches_total_pages > 1
+                    else f"找到 {len(options)} 筆相似公司，點此切換查看其他結果…"
+                )
                 select = discord.ui.Select(
-                    placeholder=f"找到 {len(options)} 筆相似公司，點此切換查看其他結果…",
+                    placeholder=ph,
                     min_values=1,
                     max_values=1,
-                    options=options,
+                    options=page_opts,
                     row=1,
                 )
                 select.callback = self._on_select
                 self.add_item(select)
+
+                if self.matches_total_pages > 1:
+                    btn_mprev = discord.ui.Button(
+                        label="⬅️ 選單上頁",
+                        style=discord.ButtonStyle.secondary,
+                        disabled=(self.matches_page <= 0),
+                        row=2,
+                    )
+                    btn_mprev.callback = self._on_matches_prev
+                    self.add_item(btn_mprev)
+
+                    btn_mpage = discord.ui.Button(
+                        label=f"選單 {self.matches_page + 1}/{self.matches_total_pages}",
+                        style=discord.ButtonStyle.secondary,
+                        disabled=True,
+                        row=2,
+                    )
+                    self.add_item(btn_mpage)
+
+                    btn_mnext = discord.ui.Button(
+                        label="選單下頁 ➡️",
+                        style=discord.ButtonStyle.secondary,
+                        disabled=(self.matches_page >= self.matches_total_pages - 1),
+                        row=2,
+                    )
+                    btn_mnext.callback = self._on_matches_next
+                    self.add_item(btn_mnext)
 
     def _find_match(self, key: str) -> tuple[dict, dict] | None:
         for c in self.matches:
@@ -7936,6 +7975,7 @@ class MuseumStockView(discord.ui.View):
                 selected_cid=cid,
                 active_tab=tab,
                 selected_round=rkey,
+                matches_page=self.matches_page,
             )
             await interaction.edit_original_response(embed=embed, view=view)
         else:
@@ -7947,6 +7987,7 @@ class MuseumStockView(discord.ui.View):
                 selected_cid=cid,
                 active_tab=tab,
                 selected_round=rkey,
+                matches_page=self.matches_page,
             )
             await interaction.response.edit_message(embed=embed, view=view)
 
@@ -7959,6 +8000,30 @@ class MuseumStockView(discord.ui.View):
     async def _on_select(self, interaction: discord.Interaction) -> None:
         key = interaction.data["values"][0]
         await self._render(interaction, key, self.active_tab)
+
+    async def _on_matches_prev(self, interaction: discord.Interaction) -> None:
+        new_view = MuseumStockView(
+            self.round_info,
+            self.matches,
+            self.user_map,
+            selected_cid=self.selected_cid,
+            active_tab=self.active_tab,
+            selected_round=self.selected_round,
+            matches_page=max(0, self.matches_page - 1),
+        )
+        await interaction.response.edit_message(view=new_view)
+
+    async def _on_matches_next(self, interaction: discord.Interaction) -> None:
+        new_view = MuseumStockView(
+            self.round_info,
+            self.matches,
+            self.user_map,
+            selected_cid=self.selected_cid,
+            active_tab=self.active_tab,
+            selected_round=self.selected_round,
+            matches_page=min(self.matches_total_pages - 1, self.matches_page + 1),
+        )
+        await interaction.response.edit_message(view=new_view)
 
 
 async def museum_company_autocomplete(
@@ -8153,7 +8218,7 @@ async def cmd_museum_stock(
             return
 
         # 跨全部歷史賽季模糊搜尋模式
-        matches = await search_museum_companies_across_rounds(rounds, query, limit=25)
+        matches = await search_museum_companies_across_rounds(rounds, query, limit=100)
         if not matches:
             await interaction.followup.send(
                 f"在歷史博物館全部 `{len(rounds)}` 個賽季中皆找不到符合「{query}」的公司。"
@@ -8422,7 +8487,7 @@ def build_museum_player_embed(
 async def search_museum_players_across_rounds(
     rounds: list[dict],
     query: str,
-    limit: int = 25,
+    limit: int = 100,
 ) -> list[tuple[dict, str, str]]:
     """
     跨所有歷史賽季串流搜尋玩家（O(1) 精確 ID 優先＋背景執行緒快速比對，
@@ -8496,10 +8561,11 @@ class MuseumPlayerView(discord.ui.View):
         active_tab: str = "overview",
         page: int = 0,
         total_pages: int = 1,
+        matches_page: int = 0,
     ) -> None:
         super().__init__(timeout=300)
         self.round_info = round_info
-        self.matches = matches[:25]
+        self.matches = matches[:100]
         self.user_map = user_map
         self.companies = companies
         self.wealth_data = wealth_data
@@ -8510,6 +8576,8 @@ class MuseumPlayerView(discord.ui.View):
         self.active_tab = active_tab
         self.page = max(0, min(page, max(1, total_pages) - 1))
         self.total_pages = max(1, total_pages)
+        self.matches_page = max(0, int(matches_page))
+        self.matches_total_pages = 1
 
         btn_overview = discord.ui.Button(
             label="👤 總覽與職位",
@@ -8576,15 +8644,51 @@ class MuseumPlayerView(discord.ui.View):
                     )
                 )
             if options:
+                self.matches_total_pages = max(1, (len(options) + 24) // 25)
+                self.matches_page = max(0, min(self.matches_page, self.matches_total_pages - 1))
+                start_i = self.matches_page * 25
+                page_opts = options[start_i : start_i + 25]
+                ph = (
+                    f"選單第 {self.matches_page + 1}/{self.matches_total_pages} 頁（共 {len(options)} 筆）— 點此切換…"
+                    if self.matches_total_pages > 1
+                    else "切換其他符合的歷史玩家..."
+                )
                 sel = discord.ui.Select(
-                    placeholder="切換其他符合的歷史玩家...",
-                    options=options,
+                    placeholder=ph,
+                    options=page_opts,
                     min_values=1,
                     max_values=1,
                     row=1,
                 )
                 sel.callback = self._on_select
                 self.add_item(sel)
+
+                if self.matches_total_pages > 1:
+                    btn_mprev = discord.ui.Button(
+                        label="⬅️ 選單上頁",
+                        style=discord.ButtonStyle.secondary,
+                        disabled=(self.matches_page <= 0),
+                        row=2,
+                    )
+                    btn_mprev.callback = self._on_matches_prev
+                    self.add_item(btn_mprev)
+
+                    btn_mpage = discord.ui.Button(
+                        label=f"選單 {self.matches_page + 1}/{self.matches_total_pages}",
+                        style=discord.ButtonStyle.secondary,
+                        disabled=True,
+                        row=2,
+                    )
+                    self.add_item(btn_mpage)
+
+                    btn_mnext = discord.ui.Button(
+                        label="選單下頁 ➡️",
+                        style=discord.ButtonStyle.secondary,
+                        disabled=(self.matches_page >= self.matches_total_pages - 1),
+                        row=2,
+                    )
+                    btn_mnext.callback = self._on_matches_next
+                    self.add_item(btn_mnext)
 
     async def _render_state(self, interaction: discord.Interaction, tab: str, new_page: int) -> None:
         embed, total_pages = build_museum_player_embed(
@@ -8609,6 +8713,7 @@ class MuseumPlayerView(discord.ui.View):
             active_tab=tab,
             page=max(0, min(new_page, total_pages - 1)),
             total_pages=total_pages,
+            matches_page=self.matches_page,
         )
         await interaction.response.edit_message(embed=embed, view=new_view)
 
@@ -8666,8 +8771,43 @@ class MuseumPlayerView(discord.ui.View):
             active_tab=self.active_tab,
             page=0,
             total_pages=total_pages,
+            matches_page=self.matches_page,
         )
         await interaction.edit_original_response(embed=embed, view=new_view)
+
+    async def _on_matches_prev(self, interaction: discord.Interaction) -> None:
+        new_view = MuseumPlayerView(
+            self.round_info,
+            self.matches,
+            user_map=self.user_map,
+            companies=self.companies,
+            wealth_data=self.wealth_data,
+            player_stocks=self.player_stocks,
+            selected_uid=self.selected_uid,
+            selected_round=self.selected_round,
+            active_tab=self.active_tab,
+            page=self.page,
+            total_pages=self.total_pages,
+            matches_page=max(0, self.matches_page - 1),
+        )
+        await interaction.response.edit_message(view=new_view)
+
+    async def _on_matches_next(self, interaction: discord.Interaction) -> None:
+        new_view = MuseumPlayerView(
+            self.round_info,
+            self.matches,
+            user_map=self.user_map,
+            companies=self.companies,
+            wealth_data=self.wealth_data,
+            player_stocks=self.player_stocks,
+            selected_uid=self.selected_uid,
+            selected_round=self.selected_round,
+            active_tab=self.active_tab,
+            page=self.page,
+            total_pages=self.total_pages,
+            matches_page=min(self.matches_total_pages - 1, self.matches_page + 1),
+        )
+        await interaction.response.edit_message(view=new_view)
 
     async def on_timeout(self) -> None:
         for child in self.children:
@@ -8887,9 +9027,9 @@ async def cmd_museum_player(
             return
 
         # 跨全部歷史賽季模糊搜尋模式
-        matches = await search_museum_players_across_rounds(rounds, raw_query, limit=25)
+        matches = await search_museum_players_across_rounds(rounds, raw_query, limit=100)
         if not matches and bound_fallback_name:
-            matches = await search_museum_players_across_rounds(rounds, bound_fallback_name, limit=25)
+            matches = await search_museum_players_across_rounds(rounds, bound_fallback_name, limit=100)
         if not matches:
             await interaction.followup.send(
                 f"在歷史博物館全部 `{len(rounds)}` 個賽季中皆找不到符合「`{raw_query}`」的玩家。"
