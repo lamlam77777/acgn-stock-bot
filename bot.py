@@ -2723,6 +2723,88 @@ class HoldingsActionView(discord.ui.View):
             return
         await interaction.followup.send(embed=embed)
 
+    @discord.ui.button(label="🏛️ 查詢歷史博物館", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_museum_player(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        await interaction.response.defer()
+        try:
+            rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
+            bot.museum_rounds = rounds
+            if not rounds:
+                await interaction.followup.send("無法取得歷史博物館賽季清單。", ephemeral=True)
+                return
+
+            matches = await search_museum_players_across_rounds(rounds, self.user_id, limit=None)
+            # 若精確 User ID 在歷屆博物館查無資料，嘗試以本地名冊名稱做跨賽季補查
+            fallback_name: str | None = None
+            if not matches:
+                try:
+                    with bot.store._connect() as conn:
+                        row = conn.execute(
+                            "SELECT name FROM saved_users WHERE user_id = ?",
+                            (self.user_id,),
+                        ).fetchone()
+                    if row and row["name"]:
+                        fallback_name = str(row["name"]).strip()
+                except Exception:
+                    fallback_name = None
+                if fallback_name:
+                    matches = await search_museum_players_across_rounds(rounds, fallback_name, limit=None)
+
+            if not matches:
+                await interaction.followup.send(
+                    f"在歷史博物館全部 `{len(rounds)}` 個賽季中皆找不到該玩家（ID: `{self.user_id}`）的歷史紀錄。",
+                    ephemeral=True,
+                )
+                return
+
+            first_round, first_uid, _ = matches[0]
+            companies, user_map, wealth_data, player_detail = await asyncio.gather(
+                bot.api.get_museum_round_companies(first_round["round"], use_cache=True),
+                bot.api.get_museum_round_users(first_round["round"], use_cache=True),
+                bot.api.get_museum_round_wealth_rank(first_round["round"], use_cache=True),
+                bot.api.get_museum_player_detail(first_round["round"], first_uid, use_cache=True),
+            )
+            player_stocks = player_detail.get("stocks") or []
+            player_wealth = player_detail.get("wealth") or {}
+            embed, total_pages = build_museum_player_embed(
+                first_round,
+                first_uid,
+                user_map=user_map,
+                companies=companies,
+                wealth_data=wealth_data,
+                player_stocks=player_stocks,
+                player_wealth=player_wealth,
+                active_tab="overview",
+                page=0,
+            )
+            matched_rounds_cnt = len({rinfo["round"] for rinfo, _, _ in matches})
+            view = MuseumPlayerView(
+                first_round,
+                matches,
+                user_map=user_map,
+                companies=companies,
+                wealth_data=wealth_data,
+                player_stocks=player_stocks,
+                player_wealth=player_wealth,
+                selected_uid=first_uid,
+                selected_round=first_round["round"],
+                active_tab="overview",
+                page=0,
+                total_pages=total_pages,
+            )
+            content = (
+                f"跨賽季共找到 `{len(matches)}` 筆歷史紀錄（涵蓋 `{matched_rounds_cnt}` 個歷史賽季），已顯示最新／最接近結果："
+                if len(matches) > 1
+                else None
+            )
+            await interaction.followup.send(content=content, embed=embed, view=view)
+        except Exception as exc:
+            await interaction.followup.send(f"查詢歷史博物館玩家失敗：{exc}", ephemeral=True)
+
     async def _on_select_fuzzy_player(self, interaction: discord.Interaction) -> None:
         picked_uid = interaction.data["values"][0]  # type: ignore[index]
         await interaction.response.defer()
