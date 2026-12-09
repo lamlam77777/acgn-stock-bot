@@ -1,5 +1,25 @@
+# 環境變數與機密
 .env
-acgn_bot.db
+.env.*
+!.env.example
+
+# 本機資料庫與 SQLite 暫存檔
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+# 歷史博物館本地壓縮快取
+museum_cache/
+
+# Python 虛擬環境與快取
 venv/
+.venv/
 __pycache__/
+*.py[cod]
+
+# 日誌與系統／編輯器雜檔
 *.log
+.DS_Store
+.vscode/
+.idea/
