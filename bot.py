@@ -3665,6 +3665,8 @@ class ACGNStockBot(discord.Client):
         env_ch = (os.getenv("SYSTEM_NOTIFY_CHANNEL_ID") or "").strip()
         if env_ch.isdigit():
             return {"channel_id": int(env_ch), "user_id": 0}
+        if ROUND_NOTIFY_CHANNEL_ID:
+            return {"channel_id": int(ROUND_NOTIFY_CHANNEL_ID), "user_id": 0}
         return None
 
     def set_system_notify_config(self, channel_id: int | None, user_id: int | None = None) -> None:
@@ -3995,15 +3997,20 @@ class ACGNStockBot(discord.Client):
         )
         view = MuseumTop3View(latest, companies, active_tab="totalValue", user_map=user_map)
 
-        if not ROUND_NOTIFY_CHANNEL_ID:
-            log.info("未設定 ROUND_NOTIFY_CHANNEL_ID，略過發送歷史博物館自動更新公告")
+        sys_cfg = self.get_system_notify_config()
+        if not sys_cfg:
+            log.info("未開啟系統監控通知頻道，略過發送歷史博物館自動更新公告")
             return
-        channel = self.get_channel(ROUND_NOTIFY_CHANNEL_ID) or await self.fetch_channel(ROUND_NOTIFY_CHANNEL_ID)
+        ch_id = sys_cfg["channel_id"]
+        uid = sys_cfg.get("user_id") or 0
+        mention_prefix = f"{format_mentions([uid])} " if uid else ""
+        channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
         if isinstance(channel, discord.abc.Messageable):
             await channel.send(
-                content="📢 新賽季已開始滿一個月，已自動更新歷史博物館賽季清單與最新一期歷史前 3 名：",
+                content=f"{mention_prefix}📢 新賽季已開始滿一個月，已自動更新歷史博物館賽季清單與最新一期歷史前 3 名：",
                 embeds=embeds,
                 view=view,
+                allowed_mentions=discord.AllowedMentions(users=True),
             )
 
     def _compute_next_round_wake(self, end_sec: int | None, now_ts: float | None = None) -> tuple[float, str]:
@@ -4125,12 +4132,10 @@ class ACGNStockBot(discord.Client):
         )
         _set_timed_footer(embed, "請於新賽季公司上市後重新訂閱所需通知。")
 
-        if not ROUND_NOTIFY_CHANNEL_ID:
-            log.info("未設定 ROUND_NOTIFY_CHANNEL_ID，略過發送換賽季公告")
+        if not self.get_system_notify_config():
+            log.info("未開啟系統監控通知頻道，略過發送換賽季公告")
             return begin_sec, end_sec
-        channel = self.get_channel(ROUND_NOTIFY_CHANNEL_ID) or await self.fetch_channel(ROUND_NOTIFY_CHANNEL_ID)
-        if isinstance(channel, discord.abc.Messageable):
-            await channel.send(embed=embed)
+        await self._send_system_status_notice(embed)
         return begin_sec, end_sec
 
     async def _run_round_scheduler(self) -> None:
@@ -7194,9 +7199,9 @@ def build_status_embed() -> discord.Embed:
                 else "• 下次博物館自動更新：待新賽季開始後自動排定\n"
             )
             + (
-                f"• 系統斷線／重啟／限流通知：🟢 已開啟（<#{sys_cfg['channel_id']}>）"
+                f"• 系統監控通知（斷線／重啟／限流／換季／博物館）：🟢 已開啟（<#{sys_cfg['channel_id']}>）"
                 if (sys_cfg := bot.get_system_notify_config())
-                else "• 系統斷線／重啟／限流通知：⚪ 未開啟（可點下方按鈕於此頻道一鍵開啟）"
+                else "• 系統監控通知（斷線／重啟／限流／換季／博物館）：⚪ 未開啟（可點下方按鈕於此頻道一鍵開啟）"
             )
         ),
         inline=False,
@@ -7213,10 +7218,10 @@ class StatusRefreshView(discord.ui.View):
     def _sync_sys_notify_btn(self) -> None:
         cfg = bot.get_system_notify_config()
         if cfg:
-            self.toggle_sys_notify_btn.label = "🔕 關閉斷線/重啟通知"
+            self.toggle_sys_notify_btn.label = "🔕 關閉系統監控通知"
             self.toggle_sys_notify_btn.style = discord.ButtonStyle.secondary
         else:
-            self.toggle_sys_notify_btn.label = "🔔 開啟此頻道斷線/重啟通知"
+            self.toggle_sys_notify_btn.label = "🔔 開啟此頻道系統監控通知"
             self.toggle_sys_notify_btn.style = discord.ButtonStyle.success
 
     @discord.ui.button(label="🔄 重新整理倒數與狀態", style=discord.ButtonStyle.secondary)
@@ -7288,25 +7293,28 @@ class StatusRefreshView(discord.ui.View):
                 ephemeral=True,
             )
 
-    @discord.ui.button(label="🔔 開啟此頻道斷線/重啟通知", style=discord.ButtonStyle.success, row=1)
+    @discord.ui.button(label="🔔 開啟此頻道系統監控通知", style=discord.ButtonStyle.success, row=1)
     async def toggle_sys_notify_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
         if not await bot.is_bot_owner(interaction.user.id):
             await interaction.response.send_message(
-                "⛔ 僅限 Bot 擁有者可設定系統斷線／重啟通知。", ephemeral=True
+                "⛔ 僅限 Bot 擁有者可設定系統監控通知。", ephemeral=True
             )
             return
         cur = bot.get_system_notify_config()
         if cur:
             bot.set_system_notify_config(None)
-            msg = "已關閉系統斷線／重啟通知。"
+            msg = "已關閉系統監控通知。"
         else:
             if not interaction.channel_id:
                 await interaction.response.send_message("無法取得目前頻道 ID。", ephemeral=True)
                 return
             bot.set_system_notify_config(interaction.channel_id, interaction.user.id)
-            msg = f"已開啟系統監控通知，後續 Bot 啟動、重啟、關閉、DDP 斷線／恢復與伺服器限流將通知於 <#{interaction.channel_id}>。"
+            msg = (
+                f"已開啟系統監控通知，後續 Bot 啟動／重啟／關閉、DDP 斷線／恢復、伺服器限流、"
+                f"換賽季清理公告與歷史博物館更新將通知於 <#{interaction.channel_id}>。"
+            )
         self._sync_sys_notify_btn()
         await interaction.response.edit_message(embed=build_status_embed(), view=self)
         await interaction.followup.send(msg, ephemeral=True)
