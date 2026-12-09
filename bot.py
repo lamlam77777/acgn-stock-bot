@@ -762,6 +762,7 @@ class CompanyDashboardView(discord.ui.View):
         director_options: list[discord.SelectOption] | None = None,
         directors_page: int = 0,
         directors_has_next: bool = False,
+        fuzzy_candidates: list[dict] | None = None,
     ) -> None:
         super().__init__(timeout=300)
         self.company_id = company_id
@@ -770,6 +771,7 @@ class CompanyDashboardView(discord.ui.View):
         self.active_tab = active_tab
         self.directors_page = max(0, int(directors_page))
         self.directors_has_next = bool(directors_has_next)
+        self.fuzzy_candidates: list[dict] = list(fuzzy_candidates or [])
 
         btn_overview = discord.ui.Button(
             label="總覽與本益比",
@@ -849,6 +851,40 @@ class CompanyDashboardView(discord.ui.View):
             next_btn.callback = self._on_directors_next
             self.add_item(next_btn)
 
+        if len(self.fuzzy_candidates) > 1:
+            seen_cids: set[str] = set()
+            f_opts: list[discord.SelectOption] = []
+            for c in self.fuzzy_candidates[:25]:
+                cid = str(c.get("_id") or "").strip()
+                if not cid or cid in seen_cids:
+                    continue
+                seen_cids.add(cid)
+                cname = str(c.get("companyName") or cid)
+                price = c.get("lastPrice")
+                f_opts.append(
+                    discord.SelectOption(
+                        label=truncate_label(cname, 100),
+                        value=cid[:100],
+                        description=truncate_label(f"最後價 ${fmt_num(price)} | ID: {cid}", 100),
+                        default=(cid == self.company_id),
+                    )
+                )
+            if len(f_opts) > 1:
+                fuzzy_select = discord.ui.Select(
+                    placeholder="切換其他模糊搜尋符合的公司…",
+                    min_values=1,
+                    max_values=1,
+                    options=f_opts,
+                    row=3,
+                )
+                fuzzy_select.callback = self._on_select_fuzzy_company
+                self.add_item(fuzzy_select)
+
+    async def _on_select_fuzzy_company(self, interaction: discord.Interaction) -> None:
+        picked_cid = interaction.data["values"][0]  # type: ignore[index]
+        self.company_id = picked_cid
+        await self._on_overview(interaction)
+
     async def _on_overview(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         try:
@@ -892,6 +928,7 @@ class CompanyDashboardView(discord.ui.View):
                 self.requester_id,
                 manual_vip_level=self.manual_vip_level,
                 active_tab="overview",
+                fuzzy_candidates=self.fuzzy_candidates,
             )
             await interaction.edit_original_response(embed=embed, view=view)
         except Exception as exc:
@@ -910,6 +947,7 @@ class CompanyDashboardView(discord.ui.View):
                 self.requester_id,
                 manual_vip_level=self.manual_vip_level,
                 active_tab="orders",
+                fuzzy_candidates=self.fuzzy_candidates,
             )
             await interaction.edit_original_response(embed=embed, view=view)
         except Exception as exc:
@@ -928,6 +966,7 @@ class CompanyDashboardView(discord.ui.View):
                 self.requester_id,
                 manual_vip_level=self.manual_vip_level,
                 active_tab="profile",
+                fuzzy_candidates=self.fuzzy_candidates,
             )
             await interaction.edit_original_response(embed=embed, view=view)
         except Exception as exc:
@@ -946,6 +985,7 @@ class CompanyDashboardView(discord.ui.View):
                 self.requester_id,
                 manual_vip_level=self.manual_vip_level,
                 active_tab="election",
+                fuzzy_candidates=self.fuzzy_candidates,
             )
             await interaction.edit_original_response(embed=embed, view=view)
         except Exception as exc:
@@ -970,6 +1010,7 @@ class CompanyDashboardView(discord.ui.View):
                 director_options=options,
                 directors_page=target_page,
                 directors_has_next=has_next,
+                fuzzy_candidates=self.fuzzy_candidates,
             )
             await interaction.edit_original_response(embed=embed, view=view)
         except Exception as exc:
@@ -2588,11 +2629,48 @@ class UnsubscribeView(discord.ui.View):
 
 
 class HoldingsActionView(discord.ui.View):
-    def __init__(self, user_id: str) -> None:
+    def __init__(
+        self,
+        user_id: str,
+        limit: int = 10,
+        fuzzy_candidates: list[SavedUser] | None = None,
+    ) -> None:
         super().__init__(timeout=180)
         self.user_id = user_id
+        self.limit = limit
+        self.fuzzy_candidates: list[SavedUser] = list(fuzzy_candidates or [])
 
-    @discord.ui.button(label="統計本季預估總分紅", style=discord.ButtonStyle.primary)
+        if len(self.fuzzy_candidates) > 1:
+            seen_uids: set[str] = set()
+            opts: list[discord.SelectOption] = []
+            for u in self.fuzzy_candidates[:25]:
+                uid = (u.user_id or "").strip()
+                if not uid or uid in seen_uids:
+                    continue
+                seen_uids.add(uid)
+                pin = "★ " if u.pinned else ""
+                rank_part = f"#{u.rank_pos} " if u.rank_pos is not None else ""
+                alias_part = f" [{u.alias}]" if u.alias else ""
+                opts.append(
+                    discord.SelectOption(
+                        label=truncate_label(f"{pin}{rank_part}{u.name}{alias_part}", 100),
+                        value=uid[:100],
+                        description=truncate_label(f"User ID: {uid}", 100),
+                        default=(uid == self.user_id),
+                    )
+                )
+            if len(opts) > 1:
+                sel = discord.ui.Select(
+                    placeholder="切換其他模糊搜尋符合的玩家…",
+                    min_values=1,
+                    max_values=1,
+                    options=opts,
+                    row=1,
+                )
+                sel.callback = self._on_select_fuzzy_player
+                self.add_item(sel)
+
+    @discord.ui.button(label="統計本季預估總分紅", style=discord.ButtonStyle.primary, row=0)
     async def btn_dividends(
         self,
         interaction: discord.Interaction,
@@ -2615,6 +2693,24 @@ class HoldingsActionView(discord.ui.View):
             await interaction.followup.send(err, ephemeral=True)
             return
         await interaction.followup.send(embed=embed)
+
+    async def _on_select_fuzzy_player(self, interaction: discord.Interaction) -> None:
+        picked_uid = interaction.data["values"][0]  # type: ignore[index]
+        await interaction.response.defer()
+        try:
+            embed, err = await build_holdings_embed(bot.api, bot.store, picked_uid, limit=self.limit)
+        except Exception as exc:
+            await interaction.followup.send(f"查詢玩家資料失敗：{exc}", ephemeral=True)
+            return
+        if not embed:
+            await interaction.followup.send(err, ephemeral=True)
+            return
+        new_view = HoldingsActionView(
+            picked_uid,
+            limit=self.limit,
+            fuzzy_candidates=self.fuzzy_candidates,
+        )
+        await interaction.edit_original_response(embed=embed, view=new_view)
 
 
 def _ejson_unix_sec(val: object) -> int | None:
@@ -4966,6 +5062,7 @@ async def cmd_stock(
 ) -> None:
     await interaction.response.defer()
     fuzzy_note: str | None = None
+    fuzzy_candidates: list[dict] = []
     try:
         raw_q = company.strip()
         url_cid = extract_acgn_company_id(raw_q)
@@ -4973,19 +5070,13 @@ async def cmd_stock(
         if url_cid or (len(raw_q) == 17 and raw_q.isalnum()):
             data = await bot.api.resolve_company(raw_q)
         else:
-            fuzzy_hits = search_museum_companies_fuzzy(bot.company_catalog, raw_q, limit=5) if bot.company_catalog else []
+            fuzzy_hits = search_museum_companies_fuzzy(bot.company_catalog, raw_q, limit=25) if bot.company_catalog else []
             if fuzzy_hits:
                 top_score = _score_museum_company_match(fuzzy_hits[0], raw_q)
                 data = await bot.api.get_company_detail(str(fuzzy_hits[0]["_id"]), use_cache=True)
-                if data and top_score < 950.0:
-                    picked_name = str(data.get("companyName") or data.get("_id") or "")
-                    others = [
-                        str(c.get("companyName") or c.get("_id") or "")
-                        for c in fuzzy_hits[1:4]
-                        if c.get("_id") != data.get("_id")
-                    ]
-                    other_txt = f"（其他相近：{'、'.join(others)}）" if others else ""
-                    fuzzy_note = f"🔍 模糊搜尋「{raw_q}」→ **{picked_name}**{other_txt}"
+                if data and top_score < 950.0 and len(fuzzy_hits) > 1:
+                    fuzzy_candidates = fuzzy_hits
+                    fuzzy_note = f"模糊搜尋「{raw_q}」共找到 `{len(fuzzy_hits)}` 家相近公司，已顯示最接近結果（可於下方選單切換）："
             if not data:
                 data = await bot.api.resolve_company(raw_q)
         if not data:
@@ -5032,6 +5123,7 @@ async def cmd_stock(
         requester_id=interaction.user.id,
         manual_vip_level=vip_level,
         active_tab="overview",
+        fuzzy_candidates=fuzzy_candidates,
     )
     await interaction.followup.send(content=fuzzy_note, embed=embed, view=view)
 
@@ -5257,6 +5349,7 @@ async def cmd_player(
 ) -> None:
     raw_q = user.strip() if user else ""
     fuzzy_note: str | None = None
+    fuzzy_candidates: list[SavedUser] = []
     target_uid: str | None = None
 
     if raw_q:
@@ -5266,14 +5359,13 @@ async def cmd_player(
             target_uid = norm_uid
         else:
             all_users = bot.store.search_users("", limit=5000)
-            matched_users = search_saved_users_fuzzy(all_users, raw_q, limit=5, allow_fuzzy=True)
+            matched_users = search_saved_users_fuzzy(all_users, raw_q, limit=25, allow_fuzzy=True)
             if matched_users:
                 picked = matched_users[0]
                 target_uid = picked.user_id
-                if _score_saved_user_match(picked, raw_q) < 100.0:
-                    others = [u.name for u in matched_users[1:4] if u.user_id != picked.user_id]
-                    other_txt = f"（其他相近：{'、'.join(others)}）" if others else ""
-                    fuzzy_note = f"🔍 模糊搜尋「{raw_q}」→ **{picked.name}**{other_txt}"
+                if _score_saved_user_match(picked, raw_q) < 100.0 and len(matched_users) > 1:
+                    fuzzy_candidates = matched_users
+                    fuzzy_note = f"模糊搜尋「{raw_q}」共找到 `{len(matched_users)}` 位相近玩家，已顯示最接近結果（可於下方選單切換）："
             else:
                 target_uid = norm_uid
     else:
@@ -5296,7 +5388,11 @@ async def cmd_player(
     if not embed:
         await interaction.followup.send(err)
         return
-    await interaction.followup.send(content=fuzzy_note, embed=embed, view=HoldingsActionView(target_uid))
+    await interaction.followup.send(
+        content=fuzzy_note,
+        embed=embed,
+        view=HoldingsActionView(target_uid, limit=limit, fuzzy_candidates=fuzzy_candidates),
+    )
 
 
 @bot.tree.command(name="user_add", description="從選單選取玩家並釘選置頂（可自訂別稱，亦支援直接貼上 User ID）")
@@ -6006,20 +6102,18 @@ async def cmd_foundations(
 
         best_score, _, target = scored[0]
         fuzzy_note: str | None = None
-        if not links and best_score < 950.0:
-            picked_name = str(target.get("companyName") or target.get("_id") or "")
-            others = [
-                str(f.get("companyName") or f.get("_id") or "")
-                for _, _, f in scored[1:4]
-                if f.get("_id") != target.get("_id")
+        ordered_items = items
+        if not links and best_score < 950.0 and len(scored) > 1:
+            matched_ids = {str(f.get("_id") or "") for _, _, f in scored}
+            ordered_items = [f for _, _, f in scored] + [
+                f for f in items if str(f.get("_id") or "") not in matched_ids
             ]
-            other_txt = f"（其他相近：{'、'.join(others)}）" if others else ""
-            fuzzy_note = f"🔍 模糊搜尋「{raw_q}」→ **{picked_name}**{other_txt}"
+            fuzzy_note = f"模糊搜尋「{raw_q}」共找到 `{len(scored)}` 項相近新創，已顯示最接近結果（可於下方選單切換）："
 
-        uids = {str(f["founder"]) for f in items[:15] if f.get("founder")}
+        uids = {str(f["founder"]) for f in ordered_items[:15] if f.get("founder")}
         founder_map = await _resolve_foundation_user_names(uids)
         embed = await build_foundation_detail_embed(target)
-        view = FoundationBrowserView(items, founder_map, selected_fid=str(target.get("_id") or ""))
+        view = FoundationBrowserView(ordered_items, founder_map, selected_fid=str(target.get("_id") or ""))
         await interaction.followup.send(content=fuzzy_note, embed=embed, view=view)
         return
 
