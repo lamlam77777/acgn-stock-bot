@@ -5849,8 +5849,68 @@ def search_museum_companies_fuzzy(
     return [item[2] for item in scored[:limit]]
 
 
-class MuseumStockPickerView(discord.ui.View):
-    """當 /museum_stock 模糊搜尋命中多筆公司時，提供下拉選單即時切換查看其他符合公司。"""
+def build_museum_company_profile_embed(
+    round_info: dict,
+    company: dict,
+    profile: dict[str, str],
+    user_map: dict[str, str] | None = None,
+) -> discord.Embed:
+    """建立 /museum_stock 的角色簡介分頁 Embed（完整介紹、大圖、經營團隊、標籤與萌娘百科連結）。"""
+    rkey = round_info["round"]
+    rtitle = round_info["title"]
+    cid = str(company.get("_id") or "")
+    cname = str(company.get("companyName") or cid)
+    url = f"{MUSEUM_BASE_URL}/{rkey}/company/detail/{cid}"
+
+    desc = str(profile.get("description") or "").strip()
+    if not desc:
+        desc = "（博物館頁面未提供此公司的角色簡介）"
+    elif len(desc) > 3800:
+        desc = desc[:3797] + "…"
+
+    embed = discord.Embed(
+        title=f"📖 {rtitle}｜{cname} — 角色簡介",
+        url=url,
+        description=desc,
+        color=discord.Color.teal(),
+    )
+
+    pic_big = str(profile.get("pictureBig") or "").strip()
+    if pic_big.startswith("//"):
+        pic_big = f"https:{pic_big}"
+    elif pic_big.startswith("/"):
+        pic_big = f"{MUSEUM_BASE_URL}{pic_big}"
+    pic_url = pic_big if pic_big.startswith(("http://", "https://")) else _extract_museum_picture_url(company)
+    if pic_url:
+        embed.set_image(url=pic_url)
+
+    chair_title = str(company.get("chairmanTitle") or "董事長").strip() or "董事長"
+    chair_txt = _format_museum_user(company.get("chairman"), rkey, user_map)
+    mgr_txt = _format_museum_user(company.get("manager"), rkey, user_map)
+    founder_txt = _format_museum_user(company.get("founder"), rkey, user_map)
+
+    embed.add_field(name=f"👑 {truncate_label(chair_title, 24)}", value=chair_txt, inline=True)
+    embed.add_field(name="📋 經理", value=mgr_txt, inline=True)
+    embed.add_field(name="🌱 創立人", value=founder_txt, inline=True)
+
+    tags = company.get("tags") or []
+    if tags:
+        embed.add_field(
+            name="🏷️ 標籤",
+            value=truncate_label("、".join(str(t) for t in tags), 900),
+            inline=False,
+        )
+
+    moegirl_txt = _moegirl_search_link(cname)
+    if moegirl_txt:
+        embed.add_field(name="📚 外部百科", value=moegirl_txt, inline=False)
+
+    _set_timed_footer(embed, f"歷史博物館 {rkey}｜Company ID: {cid}")
+    return embed
+
+
+class MuseumStockView(discord.ui.View):
+    """歷史博物館公司雙頁切換面板（公司總覽／角色簡介），命中多筆模糊結果時附帶切換選單。"""
 
     def __init__(
         self,
@@ -5858,51 +5918,98 @@ class MuseumStockPickerView(discord.ui.View):
         matches: list[dict],
         user_map: dict[str, str],
         selected_cid: str,
+        active_tab: str = "overview",
     ) -> None:
         super().__init__(timeout=300)
         self.round_info = round_info
         self.matches = matches[:25]
         self.user_map = user_map
         self.selected_cid = selected_cid
+        self.active_tab = active_tab
 
-        options: list[discord.SelectOption] = []
-        for c in self.matches:
-            cid = str(c.get("_id") or "")
-            if not cid:
-                continue
-            cname = str(c.get("companyName") or cid)
-            price = c.get("lastPrice") if c.get("lastPrice") is not None else c.get("listPrice")
-            total_val = c.get("totalValue")
-            seal_tag = " [查封]" if c.get("isSeal") else ""
-            options.append(
-                discord.SelectOption(
-                    label=truncate_label(f"{cname}{seal_tag}", 100),
-                    value=cid,
-                    description=truncate_label(f"股價 ${fmt_num(price)}｜市值 ${fmt_num(total_val)}", 100),
-                    default=(cid == selected_cid),
+        btn_overview = discord.ui.Button(
+            label="公司總覽",
+            style=discord.ButtonStyle.primary if active_tab == "overview" else discord.ButtonStyle.secondary,
+            row=0,
+        )
+        btn_overview.callback = self._on_overview
+        self.add_item(btn_overview)
+
+        btn_profile = discord.ui.Button(
+            label="角色簡介",
+            style=discord.ButtonStyle.primary if active_tab == "profile" else discord.ButtonStyle.secondary,
+            row=0,
+        )
+        btn_profile.callback = self._on_profile
+        self.add_item(btn_profile)
+
+        if len(self.matches) > 1:
+            options: list[discord.SelectOption] = []
+            for c in self.matches:
+                cid = str(c.get("_id") or "")
+                if not cid:
+                    continue
+                cname = str(c.get("companyName") or cid)
+                price = c.get("lastPrice") if c.get("lastPrice") is not None else c.get("listPrice")
+                total_val = c.get("totalValue")
+                seal_tag = " [查封]" if c.get("isSeal") else ""
+                options.append(
+                    discord.SelectOption(
+                        label=truncate_label(f"{cname}{seal_tag}", 100),
+                        value=cid,
+                        description=truncate_label(f"股價 ${fmt_num(price)}｜市值 ${fmt_num(total_val)}", 100),
+                        default=(cid == selected_cid),
+                    )
                 )
-            )
 
-        if options:
-            select = discord.ui.Select(
-                placeholder=f"找到 {len(self.matches)} 筆相似公司，點此切換查看其他結果…",
-                min_values=1,
-                max_values=1,
-                options=options,
-                row=0,
-            )
-            select.callback = self._on_select
-            self.add_item(select)
+            if options:
+                select = discord.ui.Select(
+                    placeholder=f"找到 {len(self.matches)} 筆相似公司，點此切換查看其他結果…",
+                    min_values=1,
+                    max_values=1,
+                    options=options,
+                    row=1,
+                )
+                select.callback = self._on_select
+                self.add_item(select)
 
-    async def _on_select(self, interaction: discord.Interaction) -> None:
-        cid = interaction.data["values"][0]
+    def _current_company(self) -> dict | None:
+        return next((c for c in self.matches if str(c.get("_id") or "") == self.selected_cid), None)
+
+    async def _render(self, interaction: discord.Interaction, cid: str, tab: str) -> None:
         target = next((c for c in self.matches if str(c.get("_id") or "") == cid), None)
         if not target:
             await interaction.response.send_message("找不到該筆公司資料。", ephemeral=True)
             return
-        embed = build_museum_company_embed(self.round_info, target, user_map=self.user_map)
-        view = MuseumStockPickerView(self.round_info, self.matches, self.user_map, selected_cid=cid)
-        await interaction.response.edit_message(embed=embed, view=view)
+
+        if tab == "profile":
+            await interaction.response.defer()
+            profile = await bot.api.get_museum_company_profile(
+                self.round_info["round"], cid, use_cache=True
+            )
+            embed = build_museum_company_profile_embed(
+                self.round_info, target, profile, user_map=self.user_map
+            )
+            view = MuseumStockView(
+                self.round_info, self.matches, self.user_map, selected_cid=cid, active_tab="profile"
+            )
+            await interaction.edit_original_response(embed=embed, view=view)
+        else:
+            embed = build_museum_company_embed(self.round_info, target, user_map=self.user_map)
+            view = MuseumStockView(
+                self.round_info, self.matches, self.user_map, selected_cid=cid, active_tab="overview"
+            )
+            await interaction.response.edit_message(embed=embed, view=view)
+
+    async def _on_overview(self, interaction: discord.Interaction) -> None:
+        await self._render(interaction, self.selected_cid, "overview")
+
+    async def _on_profile(self, interaction: discord.Interaction) -> None:
+        await self._render(interaction, self.selected_cid, "profile")
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        cid = interaction.data["values"][0]
+        await self._render(interaction, cid, self.active_tab)
 
 
 async def museum_company_autocomplete(
@@ -5983,8 +6090,16 @@ async def cmd_museum_stock(
 
     exact_by_id = next((c for c in companies if str(c.get("_id") or "") == query), None)
     if exact_by_id:
+        cid = str(exact_by_id.get("_id") or "")
         embed = build_museum_company_embed(round_info, exact_by_id, user_map=user_map)
-        await interaction.followup.send(embed=embed)
+        view = MuseumStockView(
+            round_info,
+            [exact_by_id],
+            user_map=user_map,
+            selected_cid=cid,
+            active_tab="overview",
+        )
+        await interaction.followup.send(embed=embed, view=view)
         return
 
     matches = search_museum_companies_fuzzy(companies, query, limit=25)
@@ -5996,16 +6111,14 @@ async def cmd_museum_stock(
 
     target = matches[0]
     embed = build_museum_company_embed(round_info, target, user_map=user_map)
-    if len(matches) > 1:
-        view = MuseumStockPickerView(
-            round_info,
-            matches,
-            user_map=user_map,
-            selected_cid=str(target.get("_id") or ""),
-        )
-        await interaction.followup.send(embed=embed, view=view)
-    else:
-        await interaction.followup.send(embed=embed)
+    view = MuseumStockView(
+        round_info,
+        matches,
+        user_map=user_map,
+        selected_cid=str(target.get("_id") or ""),
+        active_tab="overview",
+    )
+    await interaction.followup.send(embed=embed, view=view)
 
 
 @bot.tree.context_menu(name="解析 ACGN 連結")

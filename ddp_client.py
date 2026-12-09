@@ -108,6 +108,22 @@ def _decode_astro_props(val: Any) -> Any:
     if isinstance(val, dict):
         return {k: _decode_astro_props(v) for k, v in val.items()}
     return val
+
+
+def _html_to_plain_text(raw_html: str) -> str:
+    """將博物館角色簡介的 Markdown 渲染 HTML 轉為乾淨純文字。"""
+    if not raw_html:
+        return ""
+    text = re.sub(r"<br\s*/?>", "\n", raw_html, flags=re.IGNORECASE)
+    text = re.sub(r"<hr\s*/?>", "\n──────────\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"</(?:p|div|li|h[1-6]|blockquote|tr)>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"<li[^>]*>", "• ", text, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    lines = [line.rstrip() for line in text.splitlines()]
+    cleaned = "\n".join(lines).strip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned
 MUSEUM_SITES_TS_URL = "https://raw.githubusercontent.com/erase2004/acgn-stock-museum/main/src/configs/sites.ts"
 
 # 對應 config.js 中的預設營利分配與 VIP 加權參數
@@ -1250,6 +1266,68 @@ class ACGNStockClient:
                     break
 
             result = {"seasonId": season_id, "url": target_url, "rows": rows}
+            self._set_cached(cache_key, result, ttl=21600.0)
+            return result
+        except Exception:
+            return empty
+
+    async def get_museum_company_profile(
+        self,
+        round_key: str,
+        company_id: str,
+        use_cache: bool = True,
+    ) -> dict[str, str]:
+        """
+        從 museum.acgn-stock.com/<round>/company/detail/<companyId>/ 擷取完整角色簡介與大圖網址。
+        回傳 {"description": str, "pictureBig": str}。
+        """
+        cache_key = f"museum:profile:{round_key}:{company_id}"
+        if use_cache:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        url = f"{MUSEUM_BASE_URL}/{round_key}/company/detail/{company_id}/"
+        empty = {"description": "", "pictureBig": ""}
+        session = await self._get_http()
+        try:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    return empty
+                page = await resp.text()
+
+            pic_big = ""
+            intro_pos = page.find("角色簡介")
+            if intro_pos != -1:
+                head_chunk = page[max(0, intro_pos - 1200) : intro_pos]
+                imgs = re.findall(r'<img[^>]+src="([^"]+)"', head_chunk, re.IGNORECASE)
+                if imgs:
+                    pic_big = html.unescape(imgs[-1]).strip()
+
+            description = ""
+            m_desc = re.search(
+                r'角色簡介</h2>\s*<div[^>]*class="[^"]*markdown-container[^"]*"[^>]*>(.*?)</div>\s*</div>',
+                page,
+                re.IGNORECASE | re.DOTALL,
+            )
+            if not m_desc:
+                m_desc = re.search(
+                    r'<div[^>]*class="[^"]*markdown-container[^"]*"[^>]*>(.*?)</div>',
+                    page[max(0, intro_pos) :] if intro_pos != -1 else page,
+                    re.IGNORECASE | re.DOTALL,
+                )
+            if m_desc:
+                description = _html_to_plain_text(m_desc.group(1))
+            else:
+                m_og = re.search(
+                    r'<meta[^>]+property="og:description"[^>]+content="([^"]*)"',
+                    page,
+                    re.IGNORECASE,
+                )
+                if m_og:
+                    description = html.unescape(m_og.group(1)).strip()
+
+            result = {"description": description, "pictureBig": pic_big}
             self._set_cached(cache_key, result, ttl=21600.0)
             return result
         except Exception:
