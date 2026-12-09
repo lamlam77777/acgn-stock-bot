@@ -85,8 +85,6 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("acgn-stock-bot")
 
-_raw_round_notify_ch = os.getenv("ROUND_NOTIFY_CHANNEL_ID", "").strip()
-ROUND_NOTIFY_CHANNEL_ID: int | None = int(_raw_round_notify_ch) if _raw_round_notify_ch.isdigit() else None
 SCHEDULE_CHECK_SECONDS = max(15, int(os.getenv("SCHEDULE_CHECK_SECONDS", "30")))
 CATALOG_REFRESH_MINUTES = max(5, int(os.getenv("CATALOG_REFRESH_MINUTES", "15")))
 RANK_SYNC_HOURS = max(1, int(os.getenv("RANK_SYNC_HOURS", "6")))
@@ -3772,13 +3770,11 @@ class ACGNStockBot(discord.Client):
         env_ch = (os.getenv("SYSTEM_NOTIFY_CHANNEL_ID") or "").strip()
         if env_ch.isdigit():
             return {"channel_id": int(env_ch), "user_id": 0}
-        if ROUND_NOTIFY_CHANNEL_ID:
-            return {"channel_id": int(ROUND_NOTIFY_CHANNEL_ID), "user_id": 0}
         return None
 
     def set_system_notify_config(self, channel_id: int | None, user_id: int | None = None) -> None:
         if not channel_id:
-            # 明確寫入 disabled 標記，避免關閉後又退回 .env 的 ROUND_NOTIFY_CHANNEL_ID
+            # 明確寫入 disabled 標記，避免關閉後又退回 .env 的 SYSTEM_NOTIFY_CHANNEL_ID
             self.store.set_meta(
                 "system_status_notify",
                 json.dumps({"disabled": True}, separators=(",", ":")),
