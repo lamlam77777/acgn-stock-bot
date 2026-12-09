@@ -3117,7 +3117,7 @@ async def build_acgn_link_previews(
                 rkey, uid = item_id.split(":", 1)
                 rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
                 bot.museum_rounds = rounds
-                round_info = next((r for r in rounds if r["round"] == rkey), None)
+                round_info = _resolve_museum_round(rounds, rkey)
                 if not round_info:
                     notes.append(f"找不到博物館歷史賽季 `{rkey}`。")
                     continue
@@ -3158,7 +3158,7 @@ async def build_acgn_link_previews(
                 rkey = item_id
                 rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
                 bot.museum_rounds = rounds
-                round_info = next((r for r in rounds if r["round"] == rkey), None)
+                round_info = _resolve_museum_round(rounds, rkey)
                 if not round_info:
                     notes.append(f"找不到博物館歷史賽季 `{rkey}`。")
                     continue
@@ -7522,7 +7522,7 @@ async def cmd_museum_top3(
 
         if round:
             rkey = round.strip()
-            round_info = next((r for r in rounds if r["round"] == rkey), None)
+            round_info = _resolve_museum_round(rounds, rkey)
             if not round_info:
                 await interaction.followup.send(f"找不到歷史賽季 `{rkey}`，請從下拉選單選取。")
                 return
