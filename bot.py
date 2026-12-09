@@ -3121,12 +3121,14 @@ async def build_acgn_link_previews(
                 if not round_info:
                     notes.append(f"找不到博物館歷史賽季 `{rkey}`。")
                     continue
-                companies, user_map, wealth_data, player_stocks = await asyncio.gather(
+                companies, user_map, wealth_data, player_detail = await asyncio.gather(
                     bot.api.get_museum_round_companies(round_info["round"], use_cache=True),
                     bot.api.get_museum_round_users(round_info["round"], use_cache=True),
                     bot.api.get_museum_round_wealth_rank(round_info["round"], use_cache=True),
-                    bot.api.get_museum_player_stocks(round_info["round"], uid, use_cache=True),
+                    bot.api.get_museum_player_detail(round_info["round"], uid, use_cache=True),
                 )
+                player_stocks = player_detail.get("stocks") or []
+                player_wealth = player_detail.get("wealth") or {}
                 p_emb, p_total_pages = build_museum_player_embed(
                     round_info,
                     uid,
@@ -3134,6 +3136,7 @@ async def build_acgn_link_previews(
                     companies=companies,
                     wealth_data=wealth_data,
                     player_stocks=player_stocks,
+                    player_wealth=player_wealth,
                     active_tab="overview",
                     page=0,
                 )
@@ -3147,6 +3150,7 @@ async def build_acgn_link_previews(
                         companies=companies,
                         wealth_data=wealth_data,
                         player_stocks=player_stocks,
+                        player_wealth=player_wealth,
                         selected_uid=uid,
                         selected_round=round_info["round"],
                         active_tab="overview",
@@ -8476,6 +8480,7 @@ def build_museum_player_embed(
     companies: list[dict],
     wealth_data: dict | None = None,
     player_stocks: list[dict] | None = None,
+    player_wealth: dict[str, int] | None = None,
     active_tab: str = "overview",
     page: int = 0,
     per_page: int = 8,
@@ -8584,18 +8589,26 @@ def build_museum_player_embed(
         color=discord.Color.gold(),
     )
 
+    pw = player_wealth or {}
+    if "money" in pw:
+        est_total = int(pw["money"]) + total_stock_val
+        embed.add_field(name="💰 估算總資產", value=f"`${fmt_num(est_total)}`", inline=True)
+        embed.add_field(name="💵 賽季結算現金", value=f"`${fmt_num(pw['money'])}`", inline=True)
+        embed.add_field(name="📈 持股參考市值", value=f"`${fmt_num(total_stock_val)}`", inline=True)
+
     if w_row:
         embed.add_field(
-            name="最終季報財富排行",
-            value=f"第 **`#{w_rank}`** 名｜總財富 **`${fmt_num(w_row.get('totalWealth', 0))}`**",
+            name="🏆 最終季報財富排行",
+            value=(
+                f"第 **`#{w_rank}`** 名｜季報總財富 **`${fmt_num(w_row.get('totalWealth', 0))}`**"
+                f"（現金 `${fmt_num(w_row.get('money', 0))}` ＋ 持股 `${fmt_num(w_row.get('stocksValue', 0))}`）"
+            ),
             inline=False,
         )
-        embed.add_field(name="現金", value=f"`${fmt_num(w_row.get('money', 0))}`", inline=True)
-        embed.add_field(name="持股總值", value=f"`${fmt_num(w_row.get('stocksValue', 0))}`", inline=True)
     else:
         embed.add_field(
-            name="最終季報財富排行",
-            value="未進入最終季報大富翁前段榜單（或該季無季報財富資料）",
+            name="🏆 最終季報財富排行",
+            value="未進入最終季報大富翁前段榜單",
             inline=False,
         )
 
@@ -8715,6 +8728,7 @@ class MuseumPlayerView(discord.ui.View):
         page: int = 0,
         total_pages: int = 1,
         matches_page: int = 0,
+        player_wealth: dict[str, int] | None = None,
     ) -> None:
         super().__init__(timeout=300)
         self.round_info = round_info
@@ -8723,6 +8737,7 @@ class MuseumPlayerView(discord.ui.View):
         self.companies = companies
         self.wealth_data = wealth_data
         self.player_stocks = player_stocks or []
+        self.player_wealth = player_wealth or {}
         self.selected_uid = selected_uid
         self.selected_round = selected_round or round_info["round"]
         self.selected_key = f"{self.selected_round}:{self.selected_uid}"
@@ -8851,6 +8866,7 @@ class MuseumPlayerView(discord.ui.View):
             companies=self.companies,
             wealth_data=self.wealth_data,
             player_stocks=self.player_stocks,
+            player_wealth=self.player_wealth,
             active_tab=tab,
             page=new_page,
         )
@@ -8861,6 +8877,7 @@ class MuseumPlayerView(discord.ui.View):
             companies=self.companies,
             wealth_data=self.wealth_data,
             player_stocks=self.player_stocks,
+            player_wealth=self.player_wealth,
             selected_uid=self.selected_uid,
             selected_round=self.selected_round,
             active_tab=tab,
@@ -8892,15 +8909,17 @@ class MuseumPlayerView(discord.ui.View):
 
         await interaction.response.defer()
         if picked_rkey != self.round_info["round"]:
-            companies, user_map, wealth_data, player_stocks = await asyncio.gather(
+            companies, user_map, wealth_data, player_detail = await asyncio.gather(
                 bot.api.get_museum_round_companies(picked_rkey, use_cache=True),
                 bot.api.get_museum_round_users(picked_rkey, use_cache=True),
                 bot.api.get_museum_round_wealth_rank(picked_rkey, use_cache=True),
-                bot.api.get_museum_player_stocks(picked_rkey, picked_uid, use_cache=True),
+                bot.api.get_museum_player_detail(picked_rkey, picked_uid, use_cache=True),
             )
         else:
             companies, user_map, wealth_data = self.companies, self.user_map, self.wealth_data
-            player_stocks = await bot.api.get_museum_player_stocks(picked_rkey, picked_uid, use_cache=True)
+            player_detail = await bot.api.get_museum_player_detail(picked_rkey, picked_uid, use_cache=True)
+        player_stocks = player_detail.get("stocks") or []
+        player_wealth = player_detail.get("wealth") or {}
 
         embed, total_pages = build_museum_player_embed(
             picked_rinfo,
@@ -8909,6 +8928,7 @@ class MuseumPlayerView(discord.ui.View):
             companies=companies,
             wealth_data=wealth_data,
             player_stocks=player_stocks,
+            player_wealth=player_wealth,
             active_tab=self.active_tab,
             page=0,
         )
@@ -8919,6 +8939,7 @@ class MuseumPlayerView(discord.ui.View):
             companies=companies,
             wealth_data=wealth_data,
             player_stocks=player_stocks,
+            player_wealth=player_wealth,
             selected_uid=picked_uid,
             selected_round=picked_rkey,
             active_tab=self.active_tab,
@@ -8936,6 +8957,7 @@ class MuseumPlayerView(discord.ui.View):
             companies=self.companies,
             wealth_data=self.wealth_data,
             player_stocks=self.player_stocks,
+            player_wealth=self.player_wealth,
             selected_uid=self.selected_uid,
             selected_round=self.selected_round,
             active_tab=self.active_tab,
@@ -8953,6 +8975,7 @@ class MuseumPlayerView(discord.ui.View):
             companies=self.companies,
             wealth_data=self.wealth_data,
             player_stocks=self.player_stocks,
+            player_wealth=self.player_wealth,
             selected_uid=self.selected_uid,
             selected_round=self.selected_round,
             active_tab=self.active_tab,
@@ -9145,9 +9168,11 @@ async def cmd_museum_player(
 
             matches = [(round_info, uid, uname) for uid, uname in raw_matches]
             first_uid = matches[0][1]
-            player_stocks = await bot.api.get_museum_player_stocks(
+            player_detail = await bot.api.get_museum_player_detail(
                 round_info["round"], first_uid, use_cache=True
             )
+            player_stocks = player_detail.get("stocks") or []
+            player_wealth = player_detail.get("wealth") or {}
             embed, total_pages = build_museum_player_embed(
                 round_info,
                 first_uid,
@@ -9155,6 +9180,7 @@ async def cmd_museum_player(
                 companies=companies,
                 wealth_data=wealth_data,
                 player_stocks=player_stocks,
+                player_wealth=player_wealth,
                 active_tab="overview",
                 page=0,
             )
@@ -9165,6 +9191,7 @@ async def cmd_museum_player(
                 companies=companies,
                 wealth_data=wealth_data,
                 player_stocks=player_stocks,
+                player_wealth=player_wealth,
                 selected_uid=first_uid,
                 selected_round=round_info["round"],
                 active_tab="overview",
@@ -9190,12 +9217,14 @@ async def cmd_museum_player(
             return
 
         first_round, first_uid, _ = matches[0]
-        companies, user_map, wealth_data, player_stocks = await asyncio.gather(
+        companies, user_map, wealth_data, player_detail = await asyncio.gather(
             bot.api.get_museum_round_companies(first_round["round"], use_cache=True),
             bot.api.get_museum_round_users(first_round["round"], use_cache=True),
             bot.api.get_museum_round_wealth_rank(first_round["round"], use_cache=True),
-            bot.api.get_museum_player_stocks(first_round["round"], first_uid, use_cache=True),
+            bot.api.get_museum_player_detail(first_round["round"], first_uid, use_cache=True),
         )
+        player_stocks = player_detail.get("stocks") or []
+        player_wealth = player_detail.get("wealth") or {}
         embed, total_pages = build_museum_player_embed(
             first_round,
             first_uid,
@@ -9203,6 +9232,7 @@ async def cmd_museum_player(
             companies=companies,
             wealth_data=wealth_data,
             player_stocks=player_stocks,
+            player_wealth=player_wealth,
             active_tab="overview",
             page=0,
         )
@@ -9214,6 +9244,7 @@ async def cmd_museum_player(
             companies=companies,
             wealth_data=wealth_data,
             player_stocks=player_stocks,
+            player_wealth=player_wealth,
             selected_uid=first_uid,
             selected_round=first_round["round"],
             active_tab="overview",

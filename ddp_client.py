@@ -2019,32 +2019,56 @@ class ACGNStockClient:
         except Exception:
             return empty
 
-    async def get_museum_player_stocks(
+    async def get_museum_player_detail(
         self,
         round_key: str,
         user_id: str,
         use_cache: bool = True,
-    ) -> list[dict[str, Any]]:
+    ) -> dict[str, Any]:
         """
-        從 museum.acgn-stock.com/<round>/accountInfo/<userId>/ 解析 StockList Astro island，
-        取得該歷史賽季玩家的完整持股清單（companyId, companyName, stocks, isSeal）。
+        從 museum.acgn-stock.com/<round>/accountInfo/<userId>/ 一次解析：
+        - wealth: 上季度財富統計、賽季結算現金餘額、剩餘消費券、剩餘推薦票（BasicInfo.astro）
+        - stocks: 完整持股清單（StockList Astro island: companyId, companyName, stocks, isSeal）
+        共用 museum:player_stocks:{round}:{userId} 快取鍵，若遇舊版純 list 快取會自動重抓升級。
         """
         cache_key = f"museum:player_stocks:{round_key}:{user_id}"
         if use_cache:
             cached = await self._get_museum_cached(cache_key, ttl=10800.0)
-            if cached is not None:
+            if isinstance(cached, dict) and "stocks" in cached and "wealth" in cached:
                 return cached
 
         url = f"{MUSEUM_BASE_URL}/{round_key}/accountInfo/{user_id}/"
+        empty: dict[str, Any] = {"stocks": [], "wealth": {}}
         session = await self._get_http()
         stocks: list[dict[str, Any]] = []
+        wealth: dict[str, int] = {}
         try:
             async with session.get(url) as resp:
                 if resp.status != 200:
-                    return []
+                    return empty
                 page_html = await resp.text()
 
-            # 優先匹配 component-url 含 StockList 的 astro-island，再退回掃描所有含 stocks 鍵的 props
+            # 1. 解析 BasicInfo.astro 的財富統計欄位
+            def _extract_int(label: str) -> int | None:
+                m = re.search(rf"{re.escape(label)}：\s*\$?\s*(-?[\d,]+)", page_html)
+                if not m:
+                    return None
+                try:
+                    return int(m.group(1).replace(",", ""))
+                except ValueError:
+                    return None
+
+            for field_key, label in (
+                ("lastSeasonTotalWealth", "上季度財富統計"),
+                ("money", "帳號當前餘額"),
+                ("vouchers", "帳號剩餘消費券"),
+                ("voteTickets", "帳號剩餘推薦票"),
+            ):
+                val = _extract_int(label)
+                if val is not None:
+                    wealth[field_key] = val
+
+            # 2. 解析 StockList Astro island 持股清單
             island_matches = re.findall(
                 r'<astro-island[^>]*component-url="([^"]*)"[^>]*props="([^"]+)"',
                 page_html,
@@ -2082,10 +2106,21 @@ class ACGNStockClient:
                     stocks = parsed
                     break
 
-            await self._set_museum_cached(cache_key, stocks, ttl=10800.0)
-            return stocks
+            result: dict[str, Any] = {"stocks": stocks, "wealth": wealth}
+            await self._set_museum_cached(cache_key, result, ttl=10800.0)
+            return result
         except Exception:
-            return []
+            return empty
+
+    async def get_museum_player_stocks(
+        self,
+        round_key: str,
+        user_id: str,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        """相容包裝：回傳歷史博物館玩家的完整持股清單。"""
+        detail = await self.get_museum_player_detail(round_key, user_id, use_cache=use_cache)
+        return detail.get("stocks") or []
 
     async def get_museum_company_profile(
         self,
