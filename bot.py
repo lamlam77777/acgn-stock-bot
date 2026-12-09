@@ -70,13 +70,14 @@ from ddp_client import (
     VIP_PREVIOUS_SEASON_SCORE_WEIGHT,
     calculate_pe_ratios,
     estimate_next_season_capital,
+    extract_acgn_company_id,
     extract_acgn_links,
     extract_acgn_user_id,
     extract_museum_company_link,
     get_vip_thresholds,
     round_vip_score,
 )
-from storage import SubscriptionStore
+from storage import SavedUser, SubscriptionStore
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
