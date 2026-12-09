@@ -2285,12 +2285,14 @@ class DDPRealtimeWatcher:
         on_foundation_added: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_trade_added: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_variable_changed: Callable[[str, Any, Any, dict[str, Any]], Awaitable[None]] | None = None,
+        on_log_ready: Callable[[str, list[dict[str, Any]]], Awaitable[None]] | None = None,
     ) -> None:
         self.on_company_changed = on_company_changed
         self.on_order_added = on_order_added
         self.on_foundation_added = on_foundation_added
         self.on_trade_added = on_trade_added
         self.on_variable_changed = on_variable_changed
+        self.on_log_ready = on_log_ready
         self._log = logging.getLogger("acgn-ddp-realtime")
 
         # desired_subs: logical_key -> (pub_name, params)
@@ -2448,6 +2450,7 @@ class DDPRealtimeWatcher:
         self._active_subs.clear()
         self._id_to_key.clear()
         self._ready_keys.clear()
+        self.docs["log"].clear()
         for idx, (key, (pub_name, params)) in enumerate(list(self._desired_subs.items())):
             sub_id = str(uuid.uuid4())
             self._active_subs[key] = sub_id
@@ -2474,6 +2477,15 @@ class DDPRealtimeWatcher:
                         asyncio.create_task(
                             self.on_variable_changed("__ready__", None, None, self.get_variables_snapshot())
                         )
+                    elif key.startswith("log:") and self.on_log_ready:
+                        cid = key[4:]
+                        company_logs = [
+                            dict(d)
+                            for d in self.docs["log"].values()
+                            if str(d.get("companyId") or "") == cid
+                        ]
+                        company_logs.sort(key=lambda d: _ejson_date_ms(d.get("createdAt")))
+                        asyncio.create_task(self.on_log_ready(cid, company_logs))
             return
 
         if mtype == "nosub":
@@ -2531,6 +2543,7 @@ class DDPRealtimeWatcher:
                             "unitPrice": data.get("price"),
                             "amount": data.get("amount", 0),
                             "done": 0,
+                            "createdAt": fields.get("createdAt"),
                             "_source": "log",
                         }
                         asyncio.create_task(self.on_order_added(synth_order))

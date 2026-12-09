@@ -2749,6 +2749,18 @@ def _ejson_unix_sec(val: object) -> int | None:
     return None
 
 
+def _ejson_unix_ms(val: object) -> int:
+    if isinstance(val, dict) and "$date" in val:
+        return int(val["$date"])
+    if isinstance(val, (int, float)) and val > 0:
+        return int(val)
+    return 0
+
+
+CATCHUP_MAX_AGE_SEC = 6 * 3600
+CATCHUP_MAX_ITEMS_PER_COMPANY = 8
+
+
 def format_tax_summary(taxes: list[dict], not_pay_tax: bool = False) -> str:
     """格式化玩家稅務資訊（股票稅、現金稅、殭屍稅、罰金、已繳與繳稅期限）。"""
     status_prefix = "⚠️ **逾期未繳稅狀態**\n" if not_pay_tax else ""
@@ -3349,6 +3361,7 @@ class ACGNStockBot(discord.Client):
             on_foundation_added=self._on_realtime_foundation_added,
             on_trade_added=self._on_realtime_trade_added,
             on_variable_changed=self._on_realtime_variable_changed,
+            on_log_ready=self._on_realtime_log_ready,
         )
 
     async def is_bot_owner(self, user_id: int) -> bool:
@@ -4204,6 +4217,148 @@ class ACGNStockBot(discord.Client):
             log.warning("處理即時股價事件失敗 (%s): %s", cid, exc)
 
     # ---------- 即時長連線回呼 2：新買賣單推播 ----------
+    # ---------- 斷線／重啟通知補回水位管理 ----------
+    def _load_log_watermarks(self) -> dict[str, dict]:
+        raw = self.store.get_meta("catchup_log_watermarks")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_log_watermarks(self, watermarks: dict[str, dict]) -> None:
+        try:
+            self.store.set_meta(
+                "catchup_log_watermarks",
+                json.dumps(watermarks, ensure_ascii=False, separators=(",", ":")),
+            )
+        except Exception as exc:
+            log.warning("儲存通知補回水位失敗: %s", exc)
+
+    def _record_log_watermark(
+        self,
+        cid: str,
+        kind: str,  # "order" | "trade"
+        doc_id: str | None = None,
+        created_ms: int | None = None,
+    ) -> None:
+        if not cid:
+            return
+        wm = self._load_log_watermarks()
+        entry = wm.get(cid)
+        if not isinstance(entry, dict):
+            entry = {"last_order_ms": 0, "last_trade_ms": 0, "seen_ids": []}
+        ts_ms = int(created_ms or 0) or int(time.time() * 1000)
+        key_ms = "last_order_ms" if kind == "order" else "last_trade_ms"
+        if ts_ms > int(entry.get(key_ms) or 0):
+            entry[key_ms] = ts_ms
+        if doc_id:
+            seen = [str(x) for x in (entry.get("seen_ids") or []) if x]
+            if doc_id not in seen:
+                seen.append(doc_id)
+            entry["seen_ids"] = seen[-40:]
+        wm[cid] = entry
+        self._save_log_watermarks(wm)
+
+    def _load_market_begins(self) -> dict[str, int]:
+        raw = self.store.get_meta("catchup_market_begins")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+            return {str(k): int(v) for k, v in data.items() if v} if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_market_begins(self, begins: dict[str, int]) -> None:
+        try:
+            self.store.set_meta(
+                "catchup_market_begins",
+                json.dumps(begins, ensure_ascii=False, separators=(",", ":")),
+            )
+        except Exception as exc:
+            log.warning("儲存系統事件水位失敗: %s", exc)
+
+    async def _on_realtime_log_ready(self, cid: str, logs: list[dict]) -> None:
+        """
+        companyLog 訂閱就緒時，依 SQLite 水位時間戳自動補回斷線／重啟期間遺漏的：
+        1) 新買賣單（含公司釋股）
+        2) 即時成交紀錄
+        僅補回 CATCHUP_MAX_AGE_SEC（6 小時）內且未通知過的紀錄，避免首次訂閱或長時關機洗版。
+        """
+        try:
+            now_ms = int(time.time() * 1000)
+            min_allowed_ms = now_ms - CATCHUP_MAX_AGE_SEC * 1000
+            wm = self._load_log_watermarks()
+            entry = wm.get(cid) if isinstance(wm.get(cid), dict) else {}
+            seen_ids = set(str(x) for x in (entry.get("seen_ids") or []))
+            last_order_ms = int(entry.get("last_order_ms") or 0)
+            last_trade_ms = int(entry.get("last_trade_ms") or 0)
+
+            has_order_sub = any(s.company_id == cid for s in self.store.list_all_order_alerts())
+            has_trade_sub = any(s.company_id == cid for s in self.store.list_all_trade_alerts())
+
+            # 1) 補回新買賣單（含公司釋股）
+            if has_order_sub:
+                if last_order_ms > 0:
+                    cutoff_o = max(last_order_ms, min_allowed_ms)
+                    missed_orders: list[dict] = []
+                    for doc in logs:
+                        ltype = doc.get("logType")
+                        if ltype not in ("購買下單", "販賣下單", "公司釋股"):
+                            continue
+                        doc_id = str(doc.get("_id") or "")
+                        synth_id = f"log:{doc_id}"
+                        doc_ms = _ejson_unix_ms(doc.get("createdAt"))
+                        if not doc_id or doc_ms <= cutoff_o or synth_id in seen_ids:
+                            continue
+                        if ltype == "公司釋股":
+                            uid = "!system"
+                        else:
+                            raw_uids = doc.get("userId")
+                            uid = raw_uids[0] if isinstance(raw_uids, list) and raw_uids else str(raw_uids or "")
+                        data = doc.get("data") or {}
+                        missed_orders.append(
+                            {
+                                "_id": synth_id,
+                                "companyId": cid,
+                                "orderType": "購入" if ltype == "購買下單" else "賣出",
+                                "userId": str(uid),
+                                "unitPrice": data.get("price"),
+                                "amount": data.get("amount", 0),
+                                "done": 0,
+                                "createdAt": doc.get("createdAt"),
+                                "_source": "log",
+                                "_catchup": True,
+                            }
+                        )
+                    for item in missed_orders[-CATCHUP_MAX_ITEMS_PER_COMPANY:]:
+                        await self._on_realtime_order_added(item)
+                self._record_log_watermark(cid, "order", created_ms=now_ms)
+
+            # 2) 補回即時成交
+            if has_trade_sub:
+                if last_trade_ms > 0:
+                    cutoff_t = max(last_trade_ms, min_allowed_ms)
+                    missed_trades: list[dict] = []
+                    for doc in logs:
+                        if doc.get("logType") != "交易紀錄":
+                            continue
+                        doc_id = str(doc.get("_id") or "")
+                        doc_ms = _ejson_unix_ms(doc.get("createdAt"))
+                        if not doc_id or doc_ms <= cutoff_t or doc_id in seen_ids:
+                            continue
+                        item = dict(doc)
+                        item["_catchup"] = True
+                        missed_trades.append(item)
+                    for item in missed_trades[-CATCHUP_MAX_ITEMS_PER_COMPANY:]:
+                        await self._on_realtime_trade_added(item)
+                self._record_log_watermark(cid, "trade", created_ms=now_ms)
+        except Exception as exc:
+            log.warning("補回公司 %s 斷線期間掛單／成交紀錄失敗: %s", cid, exc)
+
     async def _on_realtime_order_added(self, order: dict) -> None:
         oid = str(order.get("_id") or "")
         cid = str(order.get("companyId") or "")
@@ -4273,8 +4428,10 @@ class ACGNStockBot(discord.Client):
                 label = "🔴 新增賣單（🏢 公司釋股）"
             else:
                 label = "🔴 新增賣單"
+            is_catchup = bool(order.get("_catchup"))
+            title_prefix = "[補發新單通知]" if is_catchup else "[即時新單通知]"
             embed = discord.Embed(
-                title=f"[即時新單通知] {cname}",
+                title=f"{title_prefix} {cname}",
                 url=f"{BASE_URL}/company/detail/{cid}",
                 color=discord.Color.green() if t_key == "buy" else discord.Color.red(),
             )
@@ -4307,6 +4464,12 @@ class ACGNStockBot(discord.Client):
             if oid not in current_ids:
                 current_ids.append(oid)
             self.store.update_order_alert_seen(cid, current_ids)
+            self._record_log_watermark(
+                cid,
+                "order",
+                doc_id=oid,
+                created_ms=_ejson_unix_ms(order.get("createdAt")) or int(time.time() * 1000),
+            )
         except Exception as exc:
             log.warning("處理即時新買賣單事件失敗 (%s): %s", cid, exc)
 
@@ -4379,10 +4542,17 @@ class ACGNStockBot(discord.Client):
             if pruned:
                 self._save_tracked_foundations(tracked)
 
-            # 2) 主動抓取一次盤面目前進行中的新創並排入到期檢查
+            # 2) 主動抓取一次盤面目前進行中的新創並排入到期檢查，同時補發斷線期間剛發起且未通知的新創
             items = await self.api.get_foundation_list(keyword="", offset=0, use_cache=False)
+            foundation_subs = self.store.list_all_foundation_alerts()
             for f in items:
                 self.schedule_foundation_end_check(f)
+                fid = str(f.get("_id") or "")
+                if fid and foundation_subs:
+                    if any(fid not in set(s.seen_foundation_ids) for s in foundation_subs):
+                        catchup_doc = dict(f)
+                        catchup_doc["_catchup"] = True
+                        await self._on_realtime_foundation_added(catchup_doc)
             if items:
                 log.info("已為盤面 %d 筆進行中新創計畫排定到期結果檢查。", len(items))
         except Exception as exc:
@@ -4549,8 +4719,9 @@ class ACGNStockBot(discord.Client):
             created_sec = _ejson_unix_sec(foundation.get("createdAt"))
             created_txt = f"<t:{created_sec}:d> <t:{created_sec}:T>（<t:{created_sec}:R>）" if created_sec else "剛剛"
 
+            found_prefix = "🌱 [補發新創通知]" if foundation.get("_catchup") else "🌱 [即時新創通知]"
             embed = discord.Embed(
-                title=f"🌱 [即時新創通知] {cname}",
+                title=f"{found_prefix} {cname}",
                 url=f"{BASE_URL}/foundation/view/{fid}",
                 description=desc or "無簡介",
                 color=discord.Color.brand_green(),
@@ -4600,6 +4771,11 @@ class ACGNStockBot(discord.Client):
         cid = str(trade_log.get("companyId") or "")
         if not cid:
             return
+        trade_id = str(trade_log.get("_id") or "")
+        if trade_id:
+            wm_entry = self._load_log_watermarks().get(cid) or {}
+            if trade_id in set(str(x) for x in (wm_entry.get("seen_ids") or [])):
+                return
         try:
             data = trade_log.get("data") or {}
             price = int(data.get("price") or 0)
@@ -4649,8 +4825,9 @@ class ACGNStockBot(discord.Client):
             created_sec = _ejson_unix_sec(trade_log.get("createdAt"))
             time_txt = f"<t:{created_sec}:T>" if created_sec else "剛剛"
 
+            trade_prefix = "🤝 [補發成交]" if trade_log.get("_catchup") else "🤝 [即時成交]"
             embed = discord.Embed(
-                title=f"🤝 [即時成交] {cname}",
+                title=f"{trade_prefix} {cname}",
                 url=f"{BASE_URL}/company/detail/{cid}",
                 color=discord.Color.gold(),
             )
@@ -4678,6 +4855,13 @@ class ACGNStockBot(discord.Client):
                         )
                 except Exception as ch_exc:
                     log.warning("即時成交通知發送至頻道 %s 失敗 (%s): %s", ch_id, cid, ch_exc)
+
+            self._record_log_watermark(
+                cid,
+                "trade",
+                doc_id=trade_id or None,
+                created_ms=_ejson_unix_ms(trade_log.get("createdAt")) or int(time.time() * 1000),
+            )
         except Exception as exc:
             log.warning("處理即時成交事件失敗 (%s): %s", cid, exc)
 
@@ -4691,6 +4875,7 @@ class ACGNStockBot(discord.Client):
         end_sec: int | None,
         snapshot: dict,
         lead_minutes: int | None = None,
+        is_catchup: bool = False,
     ) -> None:
         subs = [
             s
@@ -4714,10 +4899,16 @@ class ACGNStockBot(discord.Client):
         )
 
         if trigger_kind == "triggered":
+            trig_prefix = "✅ [補發系統事件]" if is_catchup else "✅ [系統事件觸發]"
+            trig_desc = (
+                "系統於機器人斷線／重啟期間已完成本次結算／釋股作業，以下為最新一輪隨機區間。"
+                if is_catchup
+                else "官方剛剛完成本次結算／釋股作業，並已更新下一輪隨機區間。"
+            )
             embed = discord.Embed(
-                title=f"✅ [系統事件觸發] {ev_label}已執行",
+                title=f"{trig_prefix} {ev_label}已執行",
                 url=BASE_URL,
-                description="官方剛剛完成本次結算／釋股作業，並已更新下一輪隨機區間。",
+                description=trig_desc,
                 color=discord.Color.green(),
             )
             embed.add_field(
@@ -4850,10 +5041,34 @@ class ACGNStockBot(discord.Client):
     ) -> None:
         try:
             if var_id == "__ready__":
+                saved_begins = self._load_market_begins()
+                updated_begins = dict(saved_begins)
+                now_sec = int(time.time())
                 for ev_key, meta in MARKET_EVENT_META.items():
                     b_sec = _var_unix_sec(snapshot.get(meta["begin_key"]))
                     e_sec = _var_unix_sec(snapshot.get(meta["end_key"]))
+                    prev_begin = saved_begins.get(ev_key)
+                    if (
+                        prev_begin
+                        and b_sec
+                        and b_sec > prev_begin
+                        and (now_sec - prev_begin) <= (CATCHUP_MAX_AGE_SEC * 2)
+                        and self._last_notified_market_begin.get(ev_key) != b_sec
+                    ):
+                        self._last_notified_market_begin[ev_key] = b_sec
+                        await self._dispatch_market_event_notice(
+                            event_type=ev_key,
+                            trigger_kind="triggered",
+                            begin_sec=b_sec,
+                            end_sec=e_sec,
+                            snapshot=snapshot,
+                            is_catchup=True,
+                        )
+                    if b_sec:
+                        updated_begins[ev_key] = b_sec
                     self._schedule_market_window_reminder(ev_key, b_sec, e_sec)
+                if updated_begins != saved_begins:
+                    self._save_market_begins(updated_begins)
                 return
 
             ev_key = MARKET_BEGIN_KEY_TO_EVENT.get(var_id)
@@ -4874,6 +5089,9 @@ class ACGNStockBot(discord.Client):
             if self._last_notified_market_begin.get(ev_key) == new_begin:
                 return
             self._last_notified_market_begin[ev_key] = new_begin
+            saved_begins = self._load_market_begins()
+            saved_begins[ev_key] = new_begin
+            self._save_market_begins(saved_begins)
 
             await self._dispatch_market_event_notice(
                 event_type=ev_key,
@@ -5903,6 +6121,7 @@ async def cmd_sub_orders(
         watch_type=wtype,
         seen_order_ids=seen_ids,
     )
+    bot._record_log_watermark(cid, "order", created_ms=int(time.time() * 1000))
     await bot.sync_realtime_watchers()
     await interaction.followup.send(
         f"已為 {interaction.user.mention} 開啟 **{comp.get('companyName')}** 新買賣單追蹤"
@@ -6360,6 +6579,7 @@ async def cmd_sub_trades(
         company_name=comp.get("companyName", cid),
         min_total=min_total,
     )
+    bot._record_log_watermark(cid, "trade", created_ms=int(time.time() * 1000))
     await bot.sync_realtime_watchers()
     cond_txt = f"成交總額 ≥ `${fmt_num(min_total)}`" if min_total > 0 else "全部成交"
     await interaction.followup.send(
