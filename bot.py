@@ -7848,12 +7848,13 @@ def build_museum_company_profile_embed(
 async def search_museum_companies_across_rounds(
     rounds: list[dict],
     query: str,
-    limit: int = 100,
+    limit: int | None = None,
 ) -> list[dict]:
-    """跨所有歷史賽季串流模糊搜尋公司（每季於背景執行緒比對後即釋放記憶體，避免阻塞事件迴圈）。"""
+    """跨所有歷史賽季串流模糊搜尋公司（上限隨本地可快取賽季數自動擴展，不設固定 100 筆截斷）。"""
     sem = asyncio.Semaphore(4)
     kw = query.strip()
     total_rounds = len(rounds)
+    per_round_cap = min(limit, 10) if limit is not None else 10
 
     def _score_round(rinfo: dict, recency: int, cos: list[dict]) -> list[tuple[float, int, float, dict]]:
         hits: list[tuple[float, int, float, dict]] = []
@@ -7864,7 +7865,7 @@ async def search_museum_companies_across_rounds(
                 tagged["_roundInfo"] = rinfo
                 hits.append((sc, recency, float(c.get("totalValue") or 0), tagged))
         hits.sort(key=lambda item: (item[0], item[2]), reverse=True)
-        return hits[:limit]
+        return hits[:per_round_cap]
 
     async def _scan_one(r_idx: int, rinfo: dict) -> list[tuple[float, int, float, dict]]:
         recency = total_rounds - r_idx
@@ -7882,7 +7883,7 @@ async def search_museum_companies_across_rounds(
     for hits in per_round_hits:
         merged.extend(hits)
     merged.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-    return [item[3] for item in merged[:limit]]
+    return [item[3] for item in (merged[:limit] if limit is not None else merged)]
 
 
 def build_museum_company_directors_embed(
@@ -7961,7 +7962,7 @@ class MuseumStockView(discord.ui.View):
     ) -> None:
         super().__init__(timeout=300)
         self.round_info = round_info
-        self.matches = matches[:100]
+        self.matches = list(matches)
         self.user_map = user_map
         self.selected_cid = selected_cid
         self.selected_round = selected_round or round_info["round"]
@@ -8413,7 +8414,7 @@ async def cmd_museum_stock(
             return
 
         # 跨全部歷史賽季模糊搜尋模式
-        matches = await search_museum_companies_across_rounds(rounds, query, limit=100)
+        matches = await search_museum_companies_across_rounds(rounds, query, limit=None)
         if not matches:
             await interaction.followup.send(
                 f"在歷史博物館全部 `{len(rounds)}` 個賽季中皆找不到符合「{query}」的公司。"
@@ -8697,7 +8698,7 @@ def build_museum_player_embed(
 async def search_museum_players_across_rounds(
     rounds: list[dict],
     query: str,
-    limit: int = 100,
+    limit: int | None = None,
 ) -> list[tuple[dict, str, str]]:
     """
     跨所有歷史賽季串流搜尋玩家（O(1) 精確 ID 優先＋背景執行緒快速比對，
@@ -8752,7 +8753,8 @@ async def search_museum_players_across_rounds(
     for hits in per_round_hits:
         merged.extend(hits)
     merged.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    return [(rinfo, uid, uname) for _, _, rinfo, uid, uname in merged[:limit]]
+    final_items = merged[:limit] if limit is not None else merged
+    return [(rinfo, uid, uname) for _, _, rinfo, uid, uname in final_items]
 
 
 class MuseumPlayerView(discord.ui.View):
@@ -8776,7 +8778,7 @@ class MuseumPlayerView(discord.ui.View):
     ) -> None:
         super().__init__(timeout=300)
         self.round_info = round_info
-        self.matches = matches[:100]
+        self.matches = list(matches)
         self.user_map = user_map
         self.companies = companies
         self.wealth_data = wealth_data
@@ -9251,9 +9253,9 @@ async def cmd_museum_player(
             return
 
         # 跨全部歷史賽季模糊搜尋模式
-        matches = await search_museum_players_across_rounds(rounds, raw_query, limit=100)
+        matches = await search_museum_players_across_rounds(rounds, raw_query, limit=None)
         if not matches and bound_fallback_name:
-            matches = await search_museum_players_across_rounds(rounds, bound_fallback_name, limit=100)
+            matches = await search_museum_players_across_rounds(rounds, bound_fallback_name, limit=None)
         if not matches:
             await interaction.followup.send(
                 f"在歷史博物館全部 `{len(rounds)}` 個賽季中皆找不到符合「`{raw_query}`」的玩家。"
