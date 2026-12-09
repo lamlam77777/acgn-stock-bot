@@ -49,6 +49,7 @@ import json
 import logging
 import math
 import os
+import signal
 import re
 import time
 from collections import defaultdict
@@ -3358,6 +3359,8 @@ class ACGNStockBot(discord.Client):
         self._mention_link_cooldowns: dict[int, float] = {}
         self._last_ddp_disconnect_notice_ts: float = 0.0
         self._last_rate_limit_notice_ts: dict[str, float] = {}
+        self._shutdown_notified: bool = False
+        self._sigterm_triggered: bool = False
         self.realtime = DDPRealtimeWatcher(
             on_company_changed=self._on_realtime_company_changed,
             on_order_added=self._on_realtime_order_added,
@@ -3498,6 +3501,17 @@ class ACGNStockBot(discord.Client):
         asyncio.create_task(self._bootstrap_foundation_schedules())
         if MUSEUM_PREFETCH_ENABLED:
             self.start_museum_prefetch(initial_delay=20.0)
+        try:
+            loop = asyncio.get_running_loop()
+            def _on_sigterm() -> None:
+                if self._sigterm_triggered:
+                    return
+                self._sigterm_triggered = True
+                log.info("收到 SIGTERM 訊號，開始執行優雅關機並發送系統關閉通知...")
+                asyncio.create_task(self.close())
+            loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
+        except (NotImplementedError, RuntimeError):
+            pass
         asyncio.create_task(self._notify_startup_ready())
         log.info("Slash commands synced, realtime DDP watcher & background tasks started. intervals=%s", cfg)
 
@@ -3816,7 +3830,8 @@ class ACGNStockBot(discord.Client):
     async def close(self) -> None:
         try:
             self.store.set_meta("last_alive_ts", str(int(time.time())))
-            if not self.is_closed() and self.get_system_notify_config():
+            if not self._shutdown_notified and not self.is_closed() and self.get_system_notify_config():
+                self._shutdown_notified = True
                 embed = discord.Embed(
                     title="🛑 [系統通知] Bot 正在關閉／重啟",
                     color=discord.Color.red(),
