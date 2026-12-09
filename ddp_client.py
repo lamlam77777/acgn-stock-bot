@@ -2426,6 +2426,24 @@ class DDPRealtimeWatcher:
             if idx < len(to_add) - 1:
                 await asyncio.sleep(0.35)
 
+    async def _retry_single_sub(self, key: str, delay: float = 20.0) -> None:
+        """若長連線訂閱因伺服器限流暫時遭拒（nosub），延遲後自動補訂，避免遺漏 companyLog／companyOrders 推送。"""
+        await asyncio.sleep(delay)
+        if not self._running or not self._connected or self._ws is None:
+            return
+        if key not in self._desired_subs or key in self._active_subs:
+            return
+        pub_name, params = self._desired_subs[key]
+        sub_id = str(uuid.uuid4())
+        self._active_subs[key] = sub_id
+        self._id_to_key[sub_id] = key
+        try:
+            await self._send_json({"msg": "sub", "id": sub_id, "name": pub_name, "params": params})
+            self._log.info("已自動重試補訂長連線：%s", key)
+        except Exception:
+            self._active_subs.pop(key, None)
+            self._id_to_key.pop(sub_id, None)
+
     async def _resubscribe_all(self) -> None:
         self._active_subs.clear()
         self._id_to_key.clear()
@@ -2467,6 +2485,8 @@ class DDPRealtimeWatcher:
             err = msg.get("error")
             if err:
                 self._log.warning("長連線訂閱被拒 (%s): %s", key, err)
+                if key in self._desired_subs and self._running:
+                    asyncio.create_task(self._retry_single_sub(key, delay=20.0))
             return
 
         col = msg.get("collection")

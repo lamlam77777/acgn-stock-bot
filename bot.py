@@ -4267,7 +4267,12 @@ class ACGNStockBot(discord.Client):
             for s in subs:
                 by_channel[s.channel_id].append(s)
 
-            label = "🟢 新增買單" if t_key == "buy" else "🔴 新增賣單"
+            if t_key == "buy":
+                label = "🟢 新增買單"
+            elif uid == "!system":
+                label = "🔴 新增賣單（🏢 公司釋股）"
+            else:
+                label = "🔴 新增賣單"
             embed = discord.Embed(
                 title=f"[即時新單通知] {cname}",
                 url=f"{BASE_URL}/company/detail/{cid}",
