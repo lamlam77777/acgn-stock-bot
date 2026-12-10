@@ -6,7 +6,8 @@ SQLite 持久化儲存模組（SubscriptionStore）。
                   order_alerts（新掛單）、trade_alerts（即時成交）、foundation_alerts（新創計畫）、
                   market_event_alerts（系統市場事件，跨賽季保留，含提早預警分鐘數 lead_minutes）
 - 使用者與名冊  ：user_bindings（Discord ↔ ACGN 帳號綁定）、saved_users（玩家選單名冊與身分徽章快取）
-- 系統運作狀態  ：bot_meta（賽季 ID 與起訖時間、待結算新創排程、排程週期設定、公司選單與博物館快取）
+- 系統運作狀態  ：bot_meta（賽季 ID 與起訖時間、待結算新創排程、排程週期設定、公司選單與博物館快取）、
+                  blacklisted_users（Bot 全域黑名單，跨伺服器封鎖）
 """
 
 from __future__ import annotations
@@ -105,6 +106,14 @@ class BoundAccount:
     acgn_user_id: str
     acgn_user_name: str
     updated_at: float
+
+
+@dataclass
+class BlacklistedUser:
+    user_id: int
+    reason: str
+    added_by: int
+    created_at: float
 
 
 class SubscriptionStore:
@@ -241,6 +250,16 @@ class SubscriptionStore:
                 CREATE TABLE IF NOT EXISTS bot_meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS blacklisted_users (
+                    user_id INTEGER PRIMARY KEY,
+                    reason TEXT NOT NULL DEFAULT '',
+                    added_by INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
                 )
                 """
             )
@@ -1388,3 +1407,106 @@ class SubscriptionStore:
             "indexes_ensured": indexes_ensured,
             "elapsed_ms": elapsed_ms,
         }
+
+    # ---------- Bot 黑名單（跨伺服器全域封鎖） ----------
+    def add_blacklisted_user(
+        self,
+        user_id: int,
+        reason: str = "",
+        added_by: int = 0,
+    ) -> bool:
+        """將 Discord User ID 加入全域黑名單；新加入回傳 True，已存在並更新備註回傳 False。"""
+        uid = int(user_id)
+        clean_reason = (reason or "").strip()[:200]
+        now = time.time()
+        with self._connect() as conn:
+            existed = (
+                conn.execute(
+                    "SELECT 1 FROM blacklisted_users WHERE user_id = ?",
+                    (uid,),
+                ).fetchone()
+                is not None
+            )
+            conn.execute(
+                """
+                INSERT INTO blacklisted_users (user_id, reason, added_by, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    reason = excluded.reason,
+                    added_by = excluded.added_by,
+                    created_at = excluded.created_at
+                """,
+                (uid, clean_reason, int(added_by), now),
+            )
+        return not existed
+
+    def remove_blacklisted_user(self, user_id: int) -> bool:
+        """將指定 Discord User ID 移出全域黑名單，若有移除回傳 True。"""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM blacklisted_users WHERE user_id = ?",
+                (int(user_id),),
+            )
+        return cur.rowcount > 0
+
+    def get_blacklisted_user(self, user_id: int) -> BlacklistedUser | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT user_id, reason, added_by, created_at
+                FROM blacklisted_users
+                WHERE user_id = ?
+                """,
+                (int(user_id),),
+            ).fetchone()
+        if not row:
+            return None
+        return BlacklistedUser(
+            user_id=int(row["user_id"]),
+            reason=str(row["reason"]),
+            added_by=int(row["added_by"]),
+            created_at=float(row["created_at"]),
+        )
+
+    def list_blacklisted_users(self) -> list[BlacklistedUser]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT user_id, reason, added_by, created_at
+                FROM blacklisted_users
+                ORDER BY created_at DESC, user_id ASC
+                """
+            ).fetchall()
+        return [
+            BlacklistedUser(
+                user_id=int(r["user_id"]),
+                reason=str(r["reason"]),
+                added_by=int(r["added_by"]),
+                created_at=float(r["created_at"]),
+            )
+            for r in rows
+        ]
+
+    def list_blacklisted_user_ids(self) -> set[int]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT user_id FROM blacklisted_users").fetchall()
+        return {int(r["user_id"]) for r in rows}
+
+    def remove_all_user_subscriptions(self, user_id: int) -> int:
+        """跨所有伺服器與頻道清除指定使用者的全部推播訂閱，回傳總清除筆數。"""
+        uid = int(user_id)
+        sub_tables = (
+            "scheduled_subs",
+            "price_alerts",
+            "target_price_alerts",
+            "order_alerts",
+            "foundation_alerts",
+            "trade_alerts",
+            "market_event_alerts",
+        )
+        total = 0
+        with self._connect() as conn:
+            for tbl in sub_tables:
+                cur = conn.execute(f"DELETE FROM {tbl} WHERE user_id = ?", (uid,))
+                total += int(cur.rowcount or 0)
+        return total

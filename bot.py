@@ -37,7 +37,7 @@ VIP 加權分紅試算、VIP 產品消費規劃與本季購買明細（含超額
 [玩家名冊與系統維運]
 - /user_add / /user_remove            : 管理玩家下拉選單名冊與自訂別稱
 - /sync_rank_users                    : 批次匯入最新大富翁排行至選單（全域 10 分鐘冷卻，Bot 擁有者豁免）
-- /set_intervals / /status / /db_optimize : 排程週期、運行狀態與賽季實時倒數（含博物館快取統計與一鍵清除）、資料庫壓縮優化（限團隊 Owner／Admin）
+- /set_intervals / /status / /db_optimize / /blacklist : 排程週期、運行狀態與賽季實時倒數（含博物館快取統計與一鍵清除）、資料庫壓縮優化與全域黑名單管理（限團隊 Owner／Admin）
 """
 
 from __future__ import annotations
@@ -3647,10 +3647,32 @@ def build_bot_help_embed(bot_user: discord.ClientUser | None = None) -> discord.
     return embed
 
 
+BLACKLIST_DENY_MESSAGE = "⛔ 你已被列入 Bot 黑名單，無法使用此機器人的任何功能。"
+
+
+class ACGNCommandTree(app_commands.CommandTree):
+    """全域指令樹：在所有斜線指令與右鍵選單執行前進行跨伺服器黑名單檢查。"""
+
+    async def interaction_check(self, interaction: discord.Interaction, /) -> bool:
+        client = self.client
+        if isinstance(client, ACGNStockBot) and interaction.user is not None:
+            if client.is_blacklisted(interaction.user.id) and not await client.is_bot_owner(interaction.user.id):
+                if not interaction.response.is_done():
+                    try:
+                        await interaction.response.send_message(
+                            BLACKLIST_DENY_MESSAGE,
+                            ephemeral=True,
+                        )
+                    except discord.HTTPException:
+                        pass
+                return False
+        return True
+
+
 class ACGNStockBot(discord.Client):
     def __init__(self) -> None:
         super().__init__(intents=discord.Intents.default())
-        self.tree = app_commands.CommandTree(self)
+        self.tree = ACGNCommandTree(self)
         db_path = os.getenv("DB_PATH", "acgn_bot.db")
         museum_cache_dir = os.getenv(
             "MUSEUM_CACHE_DIR",
@@ -3663,6 +3685,7 @@ class ACGNStockBot(discord.Client):
             on_rate_limited=self._on_rate_limited,
         )
         self.store = SubscriptionStore(db_path)
+        self.blacklisted_user_ids: set[int] = self.store.list_blacklisted_user_ids()
         self.company_catalog: list[dict] = self._load_json_meta("cache_company_catalog")
         self.api.register_company_thumbnails(self.company_catalog)
         self.museum_rounds: list[dict] = self._load_json_meta("cache_museum_rounds")
@@ -3736,6 +3759,13 @@ class ACGNStockBot(discord.Client):
                 log.warning("取得 Bot 擁有者資訊失敗: %s", exc)
             self._owner_ids = owners
         return int(user_id) in self._owner_ids
+
+    def is_blacklisted(self, user_id: int) -> bool:
+        """O(1) 檢查使用者是否在全域黑名單內（已快取的 Bot 擁有者／管理員永遠豁免）。"""
+        uid = int(user_id)
+        if self._owner_ids is not None and uid in self._owner_ids:
+            return False
+        return uid in self.blacklisted_user_ids
 
     def _load_json_meta(self, key: str) -> list[dict]:
         raw = self.store.get_meta(key)
@@ -3943,6 +3973,8 @@ class ACGNStockBot(discord.Client):
         is_dm = isinstance(message.channel, discord.DMChannel)
         is_mentioned = self.user in message.mentions
         if not (is_mentioned or is_dm):
+            return
+        if self.is_blacklisted(message.author.id) and not await self.is_bot_owner(message.author.id):
             return
 
         now = time.time()
@@ -5749,6 +5781,30 @@ class ACGNStockBot(discord.Client):
 
 bot = ACGNStockBot()
 
+# 全域攔截所有互動元件（按鈕、下拉選單）：黑名單成員即使點擊他人觸發的訊息亦完全無法互動
+_ORIG_VIEW_INTERACTION_CHECK = discord.ui.View.interaction_check
+
+
+async def _global_view_interaction_check(
+    self: discord.ui.View,
+    interaction: discord.Interaction,
+) -> bool:
+    if interaction.user is not None and bot.is_blacklisted(interaction.user.id):
+        if not await bot.is_bot_owner(interaction.user.id):
+            if not interaction.response.is_done():
+                try:
+                    await interaction.response.send_message(
+                        BLACKLIST_DENY_MESSAGE,
+                        ephemeral=True,
+                    )
+                except discord.HTTPException:
+                    pass
+            return False
+    return await _ORIG_VIEW_INTERACTION_CHECK(self, interaction)
+
+
+discord.ui.View.interaction_check = _global_view_interaction_check  # type: ignore[method-assign]
+
 
 # ==================== Autocomplete 下拉選單 ====================
 
@@ -5840,6 +5896,8 @@ async def company_autocomplete(
     - 直接從已持久化載入的記憶體快取即時模糊比對（支援公司名稱、標籤 Tags、多詞、跳字與錯字容錯），回應時間 < 5ms
     - 僅當快取已滿 60 家且本地完全無符合結果時，才以 1.2 秒超時向遠端補查，徹底消除手機端轉圈與載入失敗
     """
+    if bot.is_blacklisted(interaction.user.id):
+        return []
     try:
         q = current.strip()
         catalog = bot.company_catalog
@@ -5878,6 +5936,8 @@ async def user_autocomplete(
     interaction: discord.Interaction,
     current: str,
 ) -> list[app_commands.Choice[str]]:
+    if bot.is_blacklisted(interaction.user.id):
+        return []
     try:
         q = current.strip()
         if not q:
@@ -5910,6 +5970,8 @@ async def channel_schedule_autocomplete(
     interaction: discord.Interaction,
     current: str,
 ) -> list[app_commands.Choice[str]]:
+    if bot.is_blacklisted(interaction.user.id):
+        return []
     try:
         if interaction.channel_id is None:
             return []
@@ -5930,6 +5992,8 @@ async def channel_price_alert_autocomplete(
     interaction: discord.Interaction,
     current: str,
 ) -> list[app_commands.Choice[str]]:
+    if bot.is_blacklisted(interaction.user.id):
+        return []
     try:
         if interaction.channel_id is None:
             return []
@@ -5950,6 +6014,8 @@ async def channel_target_alert_autocomplete(
     interaction: discord.Interaction,
     current: str,
 ) -> list[app_commands.Choice[int]]:
+    if bot.is_blacklisted(interaction.user.id):
+        return []
     try:
         if interaction.channel_id is None:
             return []
@@ -5974,6 +6040,8 @@ async def channel_order_alert_autocomplete(
     interaction: discord.Interaction,
     current: str,
 ) -> list[app_commands.Choice[str]]:
+    if bot.is_blacklisted(interaction.user.id):
+        return []
     try:
         if interaction.channel_id is None:
             return []
@@ -6022,6 +6090,8 @@ async def museum_round_autocomplete(
     interaction: discord.Interaction,
     current: str,
 ) -> list[app_commands.Choice[str]]:
+    if bot.is_blacklisted(interaction.user.id):
+        return []
     try:
         rounds = bot.museum_rounds
         if not rounds:
@@ -6052,6 +6122,8 @@ async def channel_trade_alert_autocomplete(
     interaction: discord.Interaction,
     current: str,
 ) -> list[app_commands.Choice[str]]:
+    if bot.is_blacklisted(interaction.user.id):
+        return []
     try:
         if interaction.channel_id is None:
             return []
@@ -7050,6 +7122,8 @@ async def foundation_autocomplete(
     interaction: discord.Interaction,
     current: str,
 ) -> list[app_commands.Choice[str]]:
+    if bot.is_blacklisted(interaction.user.id):
+        return []
     docs = list(bot.realtime.docs["foundations"].values())
     if not docs:
         try:
@@ -7665,6 +7739,7 @@ def build_status_embed() -> discord.Embed:
             "foundation_alerts",
             "trade_alerts",
             "market_event_alerts",
+            "blacklisted_users",
         ):
             db_counts[tbl] = int(conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()["c"])
 
@@ -7732,7 +7807,7 @@ def build_status_embed() -> discord.Embed:
             f"• 預載公司選單：`{len(bot.company_catalog)}` 家｜金管會名單：`{len(bot.fsc_member_ids)}` 位｜待結算新創排程：`{len(bot._foundation_end_tasks)}` 筆｜總快取：`{m_stats['total_cache_entries']}` 筆\n"
             f"• 博物館記憶體快取：`{m_stats['total_museum_entries']}` 筆（公司 `{len(m_stats['company_rounds'])}` 期｜玩家 `{len(m_stats['user_rounds'])}` 期｜財富 `{len(m_stats['wealth_rounds'])}` 期｜持股 `{m_stats['player_stocks_count']}` 筆｜簡介 `{m_stats['profile_count']}` 筆{m_rounds_suffix}；賽季清單 `{len(bot.museum_rounds)}` 期）\n"
             f"• 博物館本地快取：`{m_stats['disk_files']}` 檔 / `{m_stats['disk_size_bytes'] / (1024 * 1024):.2f} MB`（公司 `{m_stats['disk_company_rounds']}` 期｜玩家 `{m_stats['disk_user_rounds']}` 期｜財富 `{m_stats['disk_wealth_rounds']}` 期｜持股 `{m_stats['disk_player_stocks_count']}` 筆｜簡介 `{m_stats['disk_profile_count']}` 筆）\n"
-            f"• 帳號綁定：`{db_counts['user_bindings']}`｜玩家名冊：`{db_counts['saved_users']}`\n"
+            f"• 帳號綁定：`{db_counts['user_bindings']}`｜玩家名冊：`{db_counts['saved_users']}`｜全域黑名單：`{db_counts['blacklisted_users']}`\n"
             f"• 訂閱數：定時 `{db_counts['scheduled_subs']}`｜股價 `{db_counts['price_alerts']}`｜"
             f"指定價 `{db_counts['target_price_alerts']}`｜買賣單 `{db_counts['order_alerts']}`｜成交 `{db_counts['trade_alerts']}`｜系統事件 `{db_counts['market_event_alerts']}`｜新創 `{db_counts['foundation_alerts']}`\n"
             f"• 資料庫大小：`{db_size_kb:.1f} KB`\n"
@@ -7969,6 +8044,178 @@ async def cmd_db_optimize(
     )
     _set_timed_footer(embed)
     await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+def _parse_discord_user_id(raw: str | None) -> int | None:
+    """解析純數字 Discord User ID 或 <@123456789> 提及字串。"""
+    if not raw:
+        return None
+    m = re.fullmatch(r"(?:<@!?)?(\d{15,22})>?", raw.strip())
+    return int(m.group(1)) if m else None
+
+
+async def blacklist_user_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    """僅限 Bot 擁有者／管理員補全目前已列於黑名單的 User ID。"""
+    if not await bot.is_bot_owner(interaction.user.id):
+        return []
+    q = current.strip().lower()
+    entries = bot.store.list_blacklisted_users()
+    choices: list[app_commands.Choice[str]] = []
+    for entry in entries:
+        uid_str = str(entry.user_id)
+        reason_txt = entry.reason or "未填原因"
+        if q and q not in uid_str and q not in reason_txt.lower():
+            continue
+        user_obj = bot.get_user(entry.user_id)
+        name_part = f" ({user_obj.display_name})" if user_obj else ""
+        label = f"{uid_str}{name_part}｜{reason_txt}"[:100]
+        choices.append(app_commands.Choice(name=label, value=uid_str))
+        if len(choices) >= 25:
+            break
+    return choices
+
+
+@bot.tree.command(
+    name="blacklist",
+    description="管理 Bot 全域黑名單（限 Bot 擁有者／管理員，被封鎖者跨伺服器無法使用任何功能）",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.choices(
+    action=[
+        app_commands.Choice(name="加入黑名單（跨伺服器封鎖）", value="add"),
+        app_commands.Choice(name="移出黑名單（解除封鎖）", value="remove"),
+        app_commands.Choice(name="查看目前黑名單", value="list"),
+    ]
+)
+@app_commands.describe(
+    action="要執行的操作：加入、移出或查看黑名單",
+    user_id="目標 Discord User ID（可直接貼上數字 ID 或 @提及；移出時可由選單挑選）",
+    reason="封鎖原因備註（選填，最多 200 字，僅加入時使用）",
+    clear_subs="加入黑名單時是否順便清除該使用者跨所有伺服器的既有訂閱（預設 True）",
+)
+@app_commands.autocomplete(user_id=blacklist_user_autocomplete)
+async def cmd_blacklist(
+    interaction: discord.Interaction,
+    action: app_commands.Choice[str],
+    user_id: str | None = None,
+    reason: str | None = None,
+    clear_subs: bool = True,
+) -> None:
+    if not await bot.is_bot_owner(interaction.user.id):
+        await interaction.response.send_message(
+            "⛔ 此指令僅限 Bot 擁有者／管理員使用。",
+            ephemeral=True,
+        )
+        return
+
+    act = action.value
+    if act == "list":
+        entries = bot.store.list_blacklisted_users()
+        if not entries:
+            await interaction.response.send_message(
+                "📋 目前全域黑名單為空。",
+                ephemeral=True,
+            )
+            return
+        lines: list[str] = []
+        for idx, entry in enumerate(entries[:25], start=1):
+            reason_part = f"｜原因：`{entry.reason}`" if entry.reason else ""
+            by_part = f"｜操作：<@{entry.added_by}>" if entry.added_by else ""
+            ts_part = f"<t:{int(entry.created_at)}:d>"
+            lines.append(f"`{idx}.` <@{entry.user_id}> (`{entry.user_id}`){reason_part}{by_part}（{ts_part}）")
+        if len(entries) > 25:
+            lines.append(f"…其餘 `{len(entries) - 25}` 位未列出（共 `{len(entries)}` 位）。")
+        embed = discord.Embed(
+            title=f"🚫 Bot 全域黑名單（共 {len(entries)} 位）",
+            description="\n".join(lines),
+            color=discord.Color.red(),
+        )
+        _set_timed_footer(embed)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        return
+
+    target_id = _parse_discord_user_id(user_id)
+    if target_id is None:
+        await interaction.response.send_message(
+            "❌ 請提供有效的 Discord User ID（純數字 15～22 位，或直接 `@提及` 該使用者）。",
+            ephemeral=True,
+        )
+        return
+
+    if act == "add":
+        if bot.user is not None and target_id == bot.user.id:
+            await interaction.response.send_message(
+                "⛔ 無法將 Bot 本身加入黑名單。",
+                ephemeral=True,
+            )
+            return
+        if await bot.is_bot_owner(target_id):
+            await interaction.response.send_message(
+                "⛔ 無法將 Bot 擁有者／管理員加入黑名單。",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        clean_reason = (reason or "").strip()[:200]
+        is_new = bot.store.add_blacklisted_user(
+            target_id,
+            reason=clean_reason,
+            added_by=interaction.user.id,
+        )
+        bot.blacklisted_user_ids.add(target_id)
+
+        removed_subs = 0
+        if clear_subs:
+            removed_subs = bot.store.remove_all_user_subscriptions(target_id)
+            if removed_subs > 0:
+                await bot.sync_realtime_watchers()
+
+        user_label = f"<@{target_id}> (`{target_id}`)"
+        u_obj = bot.get_user(target_id)
+        if u_obj is not None:
+            user_label = f"<@{target_id}>（{u_obj.display_name} / `{target_id}`）"
+
+        status_title = "🚫 已加入 Bot 全域黑名單" if is_new else "🚫 已更新黑名單備註"
+        desc_lines = [
+            f"• 對象：{user_label}",
+            f"• 生效範圍：跨所有伺服器、私訊與個人安裝（禁止指令、按鈕選單、下拉補全與 `@Bot` 預覽）",
+            f"• 原因：`{clean_reason}`" if clean_reason else "• 原因：未填寫",
+            (
+                f"• 既有訂閱清理：已清除 `{removed_subs}` 筆跨伺服器訂閱"
+                if clear_subs
+                else "• 既有訂閱清理：未啟用（`clear_subs=False`）"
+            ),
+        ]
+        embed = discord.Embed(
+            title=status_title,
+            description="\n".join(desc_lines),
+            color=discord.Color.red(),
+        )
+        _set_timed_footer(embed)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+        return
+
+    if act == "remove":
+        removed = bot.store.remove_blacklisted_user(target_id)
+        bot.blacklisted_user_ids.discard(target_id)
+        if not removed:
+            await interaction.response.send_message(
+                f"ℹ️ <@{target_id}> (`{target_id}`) 目前不在黑名單中。",
+                ephemeral=True,
+            )
+            return
+        embed = discord.Embed(
+            title="✅ 已移出 Bot 全域黑名單",
+            description=f"已解除 <@{target_id}> (`{target_id}`) 的封鎖，該使用者現已可正常使用 Bot 功能。",
+            color=discord.Color.green(),
+        )
+        _set_timed_footer(embed)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 SEASON_REPORT_TABS = {
@@ -9215,6 +9462,8 @@ async def museum_company_autocomplete(
     current: str,
 ) -> list[app_commands.Choice[str]]:
     """指定賽季時補全該季公司；留空或選 all 時於已快取的跨賽季清單即時補全（避免超時）。"""
+    if bot.is_blacklisted(interaction.user.id):
+        return []
     rounds = bot.museum_rounds
     if not rounds:
         return []
@@ -10058,6 +10307,8 @@ async def museum_player_autocomplete(
     current: str,
 ) -> list[app_commands.Choice[str]]:
     """指定賽季時補全該季玩家；留空或選 all 時於已快取的跨賽季名單即時補全（避免超時）。"""
+    if bot.is_blacklisted(interaction.user.id):
+        return []
     try:
         rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
         bot.museum_rounds = rounds
@@ -10363,6 +10614,8 @@ async def on_app_command_error(
     interaction: discord.Interaction,
     error: app_commands.AppCommandError,
 ) -> None:
+    if isinstance(error, app_commands.CheckFailure) and interaction.response.is_done():
+        return
     if isinstance(error, app_commands.CommandOnCooldown):
         msg = f"指令冷卻中，請在 `{error.retry_after:.1f}` 秒後再試。"
     else:
