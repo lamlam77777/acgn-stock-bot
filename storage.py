@@ -392,20 +392,52 @@ class SubscriptionStore:
         discord_user_id: int,
         acgn_user_id: str,
         acgn_user_name: str,
-    ) -> None:
+    ) -> tuple[str, BoundAccount | None]:
+        """
+        1 對 1 綁定 Discord 帳號與 ACGN 帳號（禁止重複綁定）。
+        回傳 (status, existing_binding)：
+        - ("ok", None)                 : 綁定成功
+        - ("already_bound_same", row)  : 此 Discord 帳號已綁定同一個 ACGN 帳號
+        - ("already_bound_other", row) : 此 Discord 帳號已綁定其他 ACGN 帳號（須先 /unbind）
+        - ("acgn_taken", row)          : 此 ACGN 帳號已被其他 Discord 帳號綁定
+        """
+        uid = int(discord_user_id)
         now = time.time()
         with self._connect() as conn:
+            self_row = conn.execute(
+                """
+                SELECT discord_user_id, acgn_user_id, acgn_user_name, updated_at
+                FROM user_bindings
+                WHERE discord_user_id = ?
+                """,
+                (uid,),
+            ).fetchone()
+            if self_row:
+                existing = BoundAccount(**dict(self_row))
+                if existing.acgn_user_id == acgn_user_id:
+                    return ("already_bound_same", existing)
+                return ("already_bound_other", existing)
+
+            other_row = conn.execute(
+                """
+                SELECT discord_user_id, acgn_user_id, acgn_user_name, updated_at
+                FROM user_bindings
+                WHERE acgn_user_id = ? AND discord_user_id != ?
+                LIMIT 1
+                """,
+                (acgn_user_id, uid),
+            ).fetchone()
+            if other_row:
+                return ("acgn_taken", BoundAccount(**dict(other_row)))
+
             conn.execute(
                 """
                 INSERT INTO user_bindings (discord_user_id, acgn_user_id, acgn_user_name, updated_at)
                 VALUES (?, ?, ?, ?)
-                ON CONFLICT(discord_user_id) DO UPDATE SET
-                    acgn_user_id = excluded.acgn_user_id,
-                    acgn_user_name = excluded.acgn_user_name,
-                    updated_at = excluded.updated_at
                 """,
-                (int(discord_user_id), acgn_user_id, acgn_user_name, now),
+                (uid, acgn_user_id, acgn_user_name, now),
             )
+        return ("ok", None)
 
     def unbind_account(self, discord_user_id: int) -> bool:
         with self._connect() as conn:
@@ -1221,6 +1253,7 @@ class SubscriptionStore:
             "CREATE INDEX IF NOT EXISTS idx_saved_users_rank ON saved_users(pinned DESC, rank_pos)",
             "CREATE INDEX IF NOT EXISTS idx_target_company_trig ON target_price_alerts(company_id, triggered)",
             "CREATE INDEX IF NOT EXISTS idx_target_channel_user ON target_price_alerts(channel_id, user_id)",
+            "CREATE INDEX IF NOT EXISTS idx_user_bindings_acgn_user_id ON user_bindings(acgn_user_id)",
         ]
         for ddl in index_ddls:
             conn.execute(ddl)

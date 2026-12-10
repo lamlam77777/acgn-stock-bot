@@ -6229,7 +6229,7 @@ async def cmd_stock(
     await interaction.followup.send(content=fuzzy_note, embed=embed, view=view)
 
 
-@bot.tree.command(name="bind", description="綁定你的 ACGN 帳號，查詢 /stock 時自動帶入持股數、VIP 等級與分紅估算")
+@bot.tree.command(name="bind", description="綁定你的 ACGN 帳號（1 對 1 唯一綁定，查詢 /stock 時自動帶入持股與 VIP 分紅）")
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(user="從下拉選單選取你的 ACGN 帳號（或直接貼上帳號網址／User ID）")
@@ -6237,6 +6237,23 @@ async def cmd_stock(
 async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
     await interaction.response.defer(ephemeral=True)
     uid = _normalize_user_id_input(user)
+
+    # 先檢查自己是否已有綁定（免多打一次外部 API）
+    existing_self = bot.store.get_bound_account(interaction.user.id)
+    if existing_self is not None:
+        if existing_self.acgn_user_id == uid:
+            await interaction.followup.send(
+                f"ℹ️ 你目前已經綁定 ACGN 帳號 **{existing_self.acgn_user_name}**（`{existing_self.acgn_user_id}`），無需重複綁定。",
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(
+            f"⛔ 你目前已綁定 ACGN 帳號 **{existing_self.acgn_user_name}**（`{existing_self.acgn_user_id}`），禁止重複綁定。\n"
+            "若要更換綁定帳號，請先執行 `/unbind` 解除現有綁定後再重新 `/bind`。",
+            ephemeral=True,
+        )
+        return
+
     info = await bot.api.get_user_info_http(uid)
     if not info or not info.get("name"):
         await interaction.followup.send(
@@ -6246,11 +6263,31 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
         return
 
     acgn_name = info["name"]
-    bot.store.bind_account(
+    status, conflict = bot.store.bind_account(
         discord_user_id=interaction.user.id,
         acgn_user_id=uid,
         acgn_user_name=acgn_name,
     )
+    if status == "already_bound_same" and conflict is not None:
+        await interaction.followup.send(
+            f"ℹ️ 你目前已經綁定 ACGN 帳號 **{conflict.acgn_user_name}**（`{conflict.acgn_user_id}`），無需重複綁定。",
+            ephemeral=True,
+        )
+        return
+    if status == "already_bound_other" and conflict is not None:
+        await interaction.followup.send(
+            f"⛔ 你目前已綁定 ACGN 帳號 **{conflict.acgn_user_name}**（`{conflict.acgn_user_id}`），禁止重複綁定。\n"
+            "若要更換綁定帳號，請先執行 `/unbind` 解除現有綁定後再重新 `/bind`。",
+            ephemeral=True,
+        )
+        return
+    if status == "acgn_taken":
+        await interaction.followup.send(
+            f"⛔ ACGN 帳號 **{acgn_name}**（`{uid}`）已被其他 Discord 帳號綁定，禁止重複綁定。",
+            ephemeral=True,
+        )
+        return
+
     bot.store.upsert_user(user_id=uid, name=acgn_name, pinned=True)
     await interaction.followup.send(
         f"已成功綁定 ACGN 帳號 **{acgn_name}**（`{uid}`）。\n"
