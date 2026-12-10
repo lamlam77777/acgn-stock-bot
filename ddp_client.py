@@ -2628,8 +2628,8 @@ class DDPRealtimeWatcher:
                 async with websockets.connect(
                     DDP_URL,
                     open_timeout=15.0,
-                    ping_interval=30.0,
-                    ping_timeout=20.0,
+                    ping_interval=20.0,
+                    ping_timeout=15.0,
                 ) as ws:
                     self._ws = ws
                     await self._send_json({"msg": "connect", "version": "1", "support": ["1"]})
