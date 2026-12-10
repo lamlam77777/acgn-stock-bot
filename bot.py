@@ -37,7 +37,7 @@ VIP 加權分紅試算、VIP 產品消費規劃與本季購買明細（含超額
 [玩家名冊與系統維運]
 - /user_add / /user_remove            : 管理玩家下拉選單名冊與自訂別稱
 - /sync_rank_users                    : 批次匯入最新大富翁排行至選單（全域 10 分鐘冷卻，Bot 擁有者豁免）
-- /set_intervals / /status / /db_optimize / /blacklist : 排程週期、運行狀態與賽季實時倒數（含博物館快取統計與一鍵清除）、資料庫壓縮優化與全域黑名單管理（限團隊 Owner／Admin）
+- /set_intervals / /status / /db_optimize / /blacklist / 右鍵「管理 Bot 黑名單」 : 排程週期、運行狀態與賽季實時倒數（含博物館快取統計與一鍵清除）、資料庫壓縮優化與全域黑名單管理（限團隊 Owner／Admin）
 """
 
 from __future__ import annotations
@@ -10607,6 +10607,226 @@ async def ctx_parse_acgn_links(
     if view is not None:
         kwargs["view"] = view
     await interaction.followup.send(**kwargs)
+
+
+def _parse_yes_no_flag(raw: str | None, default: bool = True) -> bool:
+    val = (raw or "").strip().lower()
+    if not val:
+        return default
+    if val in ("n", "no", "false", "0", "否", "不", "不要", "保留"):
+        return False
+    if val in ("y", "yes", "true", "1", "是", "要", "清除"):
+        return True
+    return default
+
+
+class BlacklistReasonModal(discord.ui.Modal):
+    """透過右鍵／長按「應用程式 → 管理 Bot 黑名單」彈出的封鎖原因輸入視窗。"""
+
+    def __init__(
+        self,
+        target: discord.abc.User,
+        *,
+        is_update: bool = False,
+        current_reason: str = "",
+    ) -> None:
+        super().__init__(
+            title="✏️ 更新黑名單封鎖原因" if is_update else "🚫 加入 Bot 全域黑名單"
+        )
+        self.target = target
+        self.is_update = is_update
+        self.reason_input: discord.ui.TextInput = discord.ui.TextInput(
+            label=f"封鎖對象：{target.display_name[:35]}（原因選填）",
+            placeholder="輸入封鎖原因備註（最多 200 字，留空亦可）",
+            default=current_reason[:200],
+            required=False,
+            max_length=200,
+            style=discord.TextStyle.short,
+        )
+        self.add_item(self.reason_input)
+        self.clear_subs_input: discord.ui.TextInput | None = None
+        if not is_update:
+            self.clear_subs_input = discord.ui.TextInput(
+                label="是否一併清除該使用者跨伺服器既有訂閱？（是／否）",
+                placeholder="輸入 是 或 否（預設為 是）",
+                default="是",
+                required=False,
+                max_length=10,
+                style=discord.TextStyle.short,
+            )
+            self.add_item(self.clear_subs_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await bot.is_bot_owner(interaction.user.id):
+            await interaction.response.send_message(
+                "⛔ 此功能僅限 Bot 擁有者／管理員使用。",
+                ephemeral=True,
+            )
+            return
+
+        target_id = int(self.target.id)
+        if (bot.user is not None and target_id == bot.user.id) or await bot.is_bot_owner(target_id):
+            await interaction.response.send_message(
+                "⛔ 無法將 Bot 或 Bot 擁有者／管理員加入黑名單。",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        clean_reason = str(self.reason_input.value or "").strip()[:200]
+        clear_subs = (
+            _parse_yes_no_flag(str(self.clear_subs_input.value or ""), default=True)
+            if self.clear_subs_input is not None
+            else False
+        )
+        is_new = bot.store.add_blacklisted_user(
+            target_id,
+            reason=clean_reason,
+            added_by=interaction.user.id,
+        )
+        bot.blacklisted_user_ids.add(target_id)
+
+        removed_subs = 0
+        if clear_subs:
+            removed_subs = bot.store.remove_all_user_subscriptions(target_id)
+            if removed_subs > 0:
+                await bot.sync_realtime_watchers()
+
+        user_label = f"<@{target_id}>（{self.target.display_name} / `{target_id}`）"
+        status_title = "🚫 已加入 Bot 全域黑名單" if is_new else "🚫 已更新黑名單備註"
+        desc_lines = [
+            f"• 對象：{user_label}",
+            "• 生效範圍：跨所有伺服器、私訊與個人安裝（禁止指令、按鈕選單、下拉補全與 `@Bot` 預覽）",
+            f"• 原因：`{clean_reason}`" if clean_reason else "• 原因：未填寫",
+        ]
+        if not self.is_update:
+            desc_lines.append(
+                f"• 既有訂閱清理：已清除 `{removed_subs}` 筆跨伺服器訂閱"
+                if clear_subs
+                else "• 既有訂閱清理：未啟用（保留既有訂閱）"
+            )
+        embed = discord.Embed(
+            title=status_title,
+            description="\n".join(desc_lines),
+            color=discord.Color.red(),
+        )
+        _set_timed_footer(embed)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+class BlacklistManageView(discord.ui.View):
+    """對象已在黑名單中時，提供一鍵移出或修改原因的私密管理面板。"""
+
+    def __init__(self, target: discord.abc.User, current_reason: str = "") -> None:
+        super().__init__(timeout=180)
+        self.target = target
+        self.current_reason = current_reason
+
+    @discord.ui.button(label="✅ 移出黑名單", style=discord.ButtonStyle.success)
+    async def remove_btn(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if not await bot.is_bot_owner(interaction.user.id):
+            await interaction.response.send_message(
+                "⛔ 此功能僅限 Bot 擁有者／管理員使用。",
+                ephemeral=True,
+            )
+            return
+        target_id = int(self.target.id)
+        removed = bot.store.remove_blacklisted_user(target_id)
+        bot.blacklisted_user_ids.discard(target_id)
+        for child in self.children:
+            if hasattr(child, "disabled"):
+                child.disabled = True
+        if removed:
+            embed = discord.Embed(
+                title="✅ 已移出 Bot 全域黑名單",
+                description=f"已解除 <@{target_id}>（{self.target.display_name} / `{target_id}`）的封鎖，該使用者現已可正常使用 Bot 功能。",
+                color=discord.Color.green(),
+            )
+        else:
+            embed = discord.Embed(
+                title="ℹ️ 目前不在黑名單中",
+                description=f"<@{target_id}> (`{target_id}`) 先前已被移出黑名單。",
+                color=discord.Color.blurple(),
+            )
+        _set_timed_footer(embed)
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(label="✏️ 修改原因", style=discord.ButtonStyle.secondary)
+    async def edit_reason_btn(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if not await bot.is_bot_owner(interaction.user.id):
+            await interaction.response.send_message(
+                "⛔ 此功能僅限 Bot 擁有者／管理員使用。",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_modal(
+            BlacklistReasonModal(
+                self.target,
+                is_update=True,
+                current_reason=self.current_reason,
+            )
+        )
+
+
+@bot.tree.context_menu(name="管理 Bot 黑名單")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+async def ctx_manage_blacklist(
+    interaction: discord.Interaction,
+    member: discord.User,
+) -> None:
+    if not await bot.is_bot_owner(interaction.user.id):
+        await interaction.response.send_message(
+            "⛔ 此功能僅限 Bot 擁有者／管理員使用。",
+            ephemeral=True,
+        )
+        return
+
+    target_id = int(member.id)
+    if bot.user is not None and target_id == bot.user.id:
+        await interaction.response.send_message(
+            "⛔ 無法將 Bot 本身加入黑名單。",
+            ephemeral=True,
+        )
+        return
+    if await bot.is_bot_owner(target_id):
+        await interaction.response.send_message(
+            "⛔ 無法將 Bot 擁有者／管理員加入黑名單。",
+            ephemeral=True,
+        )
+        return
+
+    existing = bot.store.get_blacklisted_user(target_id)
+    if existing is None:
+        await interaction.response.send_modal(BlacklistReasonModal(member))
+        return
+
+    reason_txt = f"`{existing.reason}`" if existing.reason else "未填寫"
+    by_txt = f"<@{existing.added_by}>" if existing.added_by else "未知"
+    embed = discord.Embed(
+        title="🚫 此使用者已在 Bot 全域黑名單中",
+        description=(
+            f"• 對象：<@{target_id}>（{member.display_name} / `{target_id}`）\n"
+            f"• 原因：{reason_txt}\n"
+            f"• 操作者：{by_txt}（<t:{int(existing.created_at)}:f>）\n\n"
+            "可點擊下方按鈕移出黑名單或修改封鎖原因。"
+        ),
+        color=discord.Color.red(),
+    )
+    _set_timed_footer(embed)
+    await interaction.response.send_message(
+        embed=embed,
+        view=BlacklistManageView(member, current_reason=existing.reason),
+        ephemeral=True,
+    )
 
 
 @bot.tree.error
