@@ -37,7 +37,7 @@ VIP 加權分紅試算、VIP 產品消費規劃與本季購買明細（含超額
 [玩家名冊與系統維運]
 - /user_add / /user_remove            : 管理玩家下拉選單名冊與自訂別稱
 - /sync_rank_users                    : 批次匯入最新大富翁排行至選單（全域 10 分鐘冷卻，Bot 擁有者豁免）
-- /set_intervals / /status / /db_optimize / /blacklist / 右鍵「管理 Bot 黑名單」 / /force_bind / /force_unbind : 排程週期、運行狀態與賽季實時倒數（含博物館快取統計與一鍵清除）、資料庫壓縮優化、全域黑名單管理與強制綁定／解綁帳號（限團隊 Owner／Admin）
+- /set_intervals / /status / /db_optimize / /blacklist / 右鍵「管理 Bot 黑名單」 / /force_bind / /force_unbind / 右鍵「強制解除 ACGN 綁定」 : 排程週期、運行狀態與賽季實時倒數（含博物館快取統計與一鍵清除）、資料庫壓縮優化、全域黑名單管理與強制綁定／解綁帳號（限團隊 Owner／Admin）
 """
 
 from __future__ import annotations
@@ -11293,6 +11293,114 @@ async def ctx_manage_blacklist(
     await interaction.response.send_message(
         embed=embed,
         view=BlacklistManageView(member, current_reason=existing.reason),
+        ephemeral=True,
+    )
+
+
+class ForceUnbindConfirmView(discord.ui.View):
+    """透過右鍵／長按「應用程式 → 強制解除 ACGN 綁定」彈出的二次確認面板。"""
+
+    def __init__(self, target: discord.abc.User, acgn_user_id: str, acgn_user_name: str) -> None:
+        super().__init__(timeout=120)
+        self.target = target
+        self.acgn_user_id = acgn_user_id
+        self.acgn_user_name = acgn_user_name
+
+    def _disable_all(self) -> None:
+        for child in self.children:
+            if hasattr(child, "disabled"):
+                child.disabled = True
+
+    @discord.ui.button(label="🔓 確認強制解綁", style=discord.ButtonStyle.danger)
+    async def confirm_btn(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if not await bot.is_bot_owner(interaction.user.id):
+            await interaction.response.send_message(
+                "⛔ 此功能僅限 Bot 擁有者／管理員使用。",
+                ephemeral=True,
+            )
+            return
+        target_id = int(self.target.id)
+        removed = bot.store.unbind_account(target_id)
+        self._disable_all()
+        if removed:
+            embed = discord.Embed(
+                title="🔓 已強制解除帳號綁定",
+                description=(
+                    f"• Discord：<@{target_id}>（{self.target.display_name} / `{target_id}`）\n"
+                    f"• ACGN：**{self.acgn_user_name}** (`{self.acgn_user_id}`)"
+                ),
+                color=discord.Color.green(),
+            )
+        else:
+            embed = discord.Embed(
+                title="ℹ️ 目前已無綁定紀錄",
+                description=f"<@{target_id}> (`{target_id}`) 先前已解除綁定。",
+                color=discord.Color.blurple(),
+            )
+        _set_timed_footer(embed)
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(label="❌ 取消", style=discord.ButtonStyle.secondary)
+    async def cancel_btn(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if not await bot.is_bot_owner(interaction.user.id):
+            await interaction.response.send_message(
+                "⛔ 此功能僅限 Bot 擁有者／管理員使用。",
+                ephemeral=True,
+            )
+            return
+        self._disable_all()
+        await interaction.response.edit_message(
+            content="已取消強制解綁操作。",
+            embed=None,
+            view=self,
+        )
+
+
+@bot.tree.context_menu(name="強制解除 ACGN 綁定")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+async def ctx_force_unbind(
+    interaction: discord.Interaction,
+    member: discord.User,
+) -> None:
+    if not await bot.is_bot_owner(interaction.user.id):
+        await interaction.response.send_message(
+            "⛔ 此功能僅限 Bot 擁有者／管理員使用。",
+            ephemeral=True,
+        )
+        return
+
+    target_id = int(member.id)
+    existing = bot.store.get_bound_account(target_id)
+    if existing is None:
+        await interaction.response.send_message(
+            f"ℹ️ <@{target_id}>（{member.display_name} / `{target_id}`）目前尚未綁定任何 ACGN 帳號。",
+            ephemeral=True,
+        )
+        return
+
+    embed = discord.Embed(
+        title="⚠️ 確認強制解除 ACGN 帳號綁定？",
+        description=(
+            f"• Discord：<@{target_id}>（{member.display_name} / `{target_id}`）\n"
+            f"• 已綁定 ACGN：**{existing.acgn_user_name}** (`{existing.acgn_user_id}`)\n"
+            f"• 綁定時間：<t:{int(existing.updated_at)}:f>\n\n"
+            "解除後該 ACGN 帳號將可重新被綁定。"
+        ),
+        color=discord.Color.orange(),
+    )
+    _set_timed_footer(embed)
+    await interaction.response.send_message(
+        embed=embed,
+        view=ForceUnbindConfirmView(member, existing.acgn_user_id, existing.acgn_user_name),
         ephemeral=True,
     )
 
