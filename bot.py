@@ -6404,7 +6404,22 @@ class BindVerifyView(discord.ui.View):
             color=discord.Color.green(),
         )
         _set_timed_footer(ok_embed)
-        await interaction.edit_original_response(embed=ok_embed, view=self)
+        await interaction.edit_original_response(content=None, embed=ok_embed, view=self)
+
+    @discord.ui.button(label="📋 單獨顯示驗證碼", style=discord.ButtonStyle.primary)
+    async def copy_code_btn(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if interaction.user.id != self.discord_user_id:
+            await interaction.response.send_message(
+                "⛔ 此按鈕僅限發起 `/bind` 的本人使用。",
+                ephemeral=True,
+            )
+            return
+        # 僅發送純文字驗證碼（無多餘字元與 Markdown），方便手機版長按直接「複製文字」
+        await interaction.response.send_message(self.code, ephemeral=True)
 
     @discord.ui.button(label="❌ 取消驗證", style=discord.ButtonStyle.secondary)
     async def cancel_btn(
@@ -6522,6 +6537,7 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
             f"**步驟 2**：將以下驗證碼貼到「**個人簡介**」任一處並按下儲存：\n"
             f"```\n{code}\n```"
             f"**步驟 3**：儲存後回到這裡，點擊下方「**✅ 我已貼上，立即驗證**」。\n\n"
+            "• 📱 **手機版快速複製**：直接長按本訊息選「複製文字」，或點下方「**📋 單獨顯示驗證碼**」取得純文字驗證碼。\n"
             f"• 有效期限：<t:{int(expires_at)}:R>（10 分鐘內有效）\n"
             "• 驗證完成後即可把個人簡介裡的驗證碼刪除。"
         ),
@@ -6535,7 +6551,7 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
         code=code,
         expires_at=expires_at,
     )
-    await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+    await interaction.followup.send(content=code, embed=embed, view=view, ephemeral=True)
 
 
 @bot.tree.command(name="unbind", description="解除目前 Discord 帳號與 ACGN 帳號的綁定")
