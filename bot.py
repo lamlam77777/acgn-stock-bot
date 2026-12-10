@@ -2334,8 +2334,13 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
         ),
     )
 
-    def who(uid: int) -> str:
-        return f" · <@{uid}>" if uid > 0 else ""
+    def fmt_users(uids: list[int]) -> str:
+        seen: list[int] = []
+        for u in uids:
+            if u not in seen:
+                seen.append(u)
+        parts = [f"<@{u}>" if u > 0 else "全頻道" for u in seen]
+        return f" · {'、'.join(parts)}" if parts else ""
 
     def clamp(lines: list[str]) -> str:
         txt = "\n".join(lines)
@@ -2356,77 +2361,110 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
         _set_timed_footer(embed)
         return embed
 
+    # 1) 股價更新通知：同公司合併 @提及
+    alert_groups: dict[tuple, list] = {}
+    for a in alerts:
+        alert_groups.setdefault((a.company_id, a.company_name), []).append(a)
+    alert_lines = [
+        f"• **{grp[0].company_name}**｜`${fmt_num(grp[0].last_price)}` / `${fmt_num(grp[0].list_price)}`"
+        f"{fmt_users([x.user_id for x in grp])}"
+        for grp in alert_groups.values()
+    ]
+
+    # 2) 指定價位通知：同公司與同條件合併 @提及（保留全部 #ID 方便辨識）
+    target_groups: dict[tuple, list] = {}
+    for t in targets:
+        target_groups.setdefault(
+            (t.company_id, t.company_name, t.price_field, t.direction, t.target_price, t.one_shot),
+            [],
+        ).append(t)
+    target_lines = [
+        f"• `{' '.join(f'#{x.id}' for x in grp)}` **{grp[0].company_name}**｜"
+        f"{short_price_field.get(grp[0].price_field, grp[0].price_field)} "
+        f"{short_dir.get(grp[0].direction, grp[0].direction)} `${fmt_num(grp[0].target_price)}`"
+        f"（{'單次' if grp[0].one_shot else '持續'}）{fmt_users([x.user_id for x in grp])}"
+        for grp in target_groups.values()
+    ]
+
+    # 3) 新買賣單追蹤：同公司與同方向合併 @提及
+    order_groups: dict[tuple, list] = {}
+    for o in order_subs:
+        order_groups.setdefault((o.company_id, o.company_name, o.watch_type), []).append(o)
+    order_lines = [
+        f"• **{grp[0].company_name}**｜{short_order.get(grp[0].watch_type, grp[0].watch_type)}"
+        f"{fmt_users([x.user_id for x in grp])}"
+        for grp in order_groups.values()
+    ]
+
+    # 4) 即時成交追蹤：同公司與同門檻合併 @提及
+    trade_groups: dict[tuple, list] = {}
+    for t in trade_subs:
+        trade_groups.setdefault((t.company_id, t.company_name, t.min_total), []).append(t)
+    trade_lines = [
+        f"• **{grp[0].company_name}**｜"
+        + (f"≥ `${fmt_num(grp[0].min_total)}`" if grp[0].min_total > 0 else "全部成交")
+        + fmt_users([x.user_id for x in grp])
+        for grp in trade_groups.values()
+    ]
+
+    # 5) 定時推播通知：同公司與同週期合併 @提及（顯示最近一次排定時間）
+    now_ts = time.time()
+    sched_groups: dict[tuple, list] = {}
+    for s in sched:
+        sched_groups.setdefault((s.company_id, s.company_name, s.interval_minutes), []).append(s)
+    sched_lines: list[str] = []
+    for grp in sched_groups.values():
+        next_times = [
+            int(x.last_sent_ts + x.interval_minutes * 60)
+            for x in grp
+            if x.last_sent_ts > 0 and (x.last_sent_ts + x.interval_minutes * 60) > now_ts
+        ]
+        next_txt = (
+            f"｜下次 <t:{min(next_times)}:d> <t:{min(next_times)}:T>（<t:{min(next_times)}:R>）"
+            if next_times
+            else "｜下次 `即將推播`"
+        )
+        sched_lines.append(
+            f"• **{grp[0].company_name}**｜每 `{_fmt_interval_label(grp[0].interval_minutes)}`"
+            f"{next_txt}{fmt_users([x.user_id for x in grp])}"
+        )
+
+    # 6) 系統市場事件：先合併同事件同設定的用戶，再把「模式＋提早分鐘＋訂閱者集合」完全相同的事件合併成同一行
+    mkt_by_rule: dict[tuple, list[int]] = {}
+    for m in market_subs:
+        lead = m.lead_minutes if (m.lead_minutes > 0 and m.notify_mode in ("both", "window_start")) else 0
+        mkt_by_rule.setdefault((m.event_type, m.notify_mode, lead), []).append(m.user_id)
+    mkt_merged: dict[tuple, list[str]] = {}
+    for (ev_type, mode, lead), uids in mkt_by_rule.items():
+        dedup_uids = tuple(dict.fromkeys(uids))
+        mkt_merged.setdefault((mode, lead, dedup_uids), []).append(ev_type)
+    market_lines: list[str] = []
+    for (mode, lead, dedup_uids), ev_types in mkt_merged.items():
+        ev_names = "／".join(
+            MARKET_EVENT_META.get(et, {}).get("short", et) for et in ev_types
+        )
+        lead_txt = f"（提早 `{lead}` 分）" if lead > 0 else ""
+        market_lines.append(
+            f"• **{ev_names}**｜{MARKET_NOTIFY_MODE_LABEL.get(mode, mode)}{lead_txt}"
+            f"{fmt_users(list(dedup_uids))}"
+        )
+
+    # 7) 新創計畫通知：全體訂閱者合併一行
+    found_uids = list(dict.fromkeys(f.user_id for f in found_subs))
+    found_lines = (
+        ["• " + "、".join(f"<@{u}>" if u > 0 else "全頻道" for u in found_uids)]
+        if found_uids
+        else []
+    )
+
     sections: list[tuple[str, list[str]]] = [
-        (
-            f"📈 股價更新通知（{len(alerts)}）",
-            [
-                f"• **{a.company_name}**｜`${fmt_num(a.last_price)}` / `${fmt_num(a.list_price)}`{who(a.user_id)}"
-                for a in alerts
-            ],
-        ),
-        (
-            f"🎯 指定價位通知（{len(targets)}）",
-            [
-                f"• `#{t.id}` **{t.company_name}**｜"
-                f"{short_price_field.get(t.price_field, t.price_field)} "
-                f"{short_dir.get(t.direction, t.direction)} `${fmt_num(t.target_price)}`"
-                f"（{'單次' if t.one_shot else '持續'}）{who(t.user_id)}"
-                for t in targets
-            ],
-        ),
-        (
-            f"📋 新買賣單追蹤（{len(order_subs)}）",
-            [
-                f"• **{o.company_name}**｜{short_order.get(o.watch_type, o.watch_type)}{who(o.user_id)}"
-                for o in order_subs
-            ],
-        ),
-        (
-            f"🤝 即時成交追蹤（{len(trade_subs)}）",
-            [
-                f"• **{t.company_name}**｜"
-                + (f"≥ `${fmt_num(t.min_total)}`" if t.min_total > 0 else "全部成交")
-                + who(t.user_id)
-                for t in trade_subs
-            ],
-        ),
-        (
-            f"⏰ 定時推播通知（{len(sched)}）",
-            [
-                f"• **{s.company_name}**｜每 `{_fmt_interval_label(s.interval_minutes)}`"
-                + (
-                    f"｜下次 <t:{int(s.last_sent_ts + s.interval_minutes * 60)}:d> "
-                    f"<t:{int(s.last_sent_ts + s.interval_minutes * 60)}:T>"
-                    f"（<t:{int(s.last_sent_ts + s.interval_minutes * 60)}:R>）"
-                    if (s.last_sent_ts > 0 and (s.last_sent_ts + s.interval_minutes * 60) > time.time())
-                    else "｜下次 `即將推播`"
-                )
-                + f"{who(s.user_id)}"
-                for s in sched
-            ],
-        ),
-        (
-            f"⚡ 系統市場事件（{len(market_subs)}）",
-            [
-                f"• **{MARKET_EVENT_META.get(m.event_type, {}).get('short', m.event_type)}**｜"
-                f"{MARKET_NOTIFY_MODE_LABEL.get(m.notify_mode, m.notify_mode)}"
-                + (
-                    f"（提早 `{m.lead_minutes}` 分）"
-                    if (m.lead_minutes > 0 and m.notify_mode in ("both", "window_start"))
-                    else ""
-                )
-                + f"{who(m.user_id)}"
-                for m in market_subs
-            ],
-        ),
-        (
-            f"🌱 新創計畫通知（{len(found_subs)}）",
-            [
-                "• " + "、".join(f"<@{f.user_id}>" if f.user_id > 0 else "全頻道" for f in found_subs)
-            ]
-            if found_subs
-            else [],
-        ),
+        (f"📈 股價更新通知（{len(alerts)}）", alert_lines),
+        (f"🎯 指定價位通知（{len(targets)}）", target_lines),
+        (f"📋 新買賣單追蹤（{len(order_subs)}）", order_lines),
+        (f"🤝 即時成交追蹤（{len(trade_subs)}）", trade_lines),
+        (f"⏰ 定時推播通知（{len(sched)}）", sched_lines),
+        (f"⚡ 系統市場事件（{len(market_subs)}）", market_lines),
+        (f"🌱 新創計畫通知（{len(found_subs)}）", found_lines),
     ]
 
     for sec_name, sec_lines in sections:
