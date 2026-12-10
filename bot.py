@@ -6405,6 +6405,10 @@ class BindVerifyView(discord.ui.View):
         )
         _set_timed_footer(ok_embed)
         await interaction.edit_original_response(content=None, embed=ok_embed, view=self)
+        await interaction.followup.send(
+            f"✅ 驗證通過！已成功綁定 ACGN 帳號 **{self.acgn_name}**（`{self.acgn_user_id}`），現在可以回 ACGN 個人簡介把驗證碼刪除了。",
+            ephemeral=True,
+        )
 
     @discord.ui.button(label="📋 單獨顯示驗證碼", style=discord.ButtonStyle.primary)
     async def copy_code_btn(
