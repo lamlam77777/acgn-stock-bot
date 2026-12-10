@@ -2589,6 +2589,93 @@ def build_unsubscribe_options(
     return options[:25]
 
 
+def _is_discord_moderator(member: discord.Member | discord.User | None) -> bool:
+    """判斷成員是否具備 Discord 伺服器管理人員權限（管理員／管理伺服器／管理頻道／管理訊息或伺服器擁有者）。"""
+    if not isinstance(member, discord.Member):
+        return False
+    if member.guild and member.id == member.guild.owner_id:
+        return True
+    perms = member.guild_permissions
+    return bool(
+        perms.administrator
+        or perms.manage_guild
+        or perms.manage_channels
+        or perms.manage_messages
+    )
+
+
+async def _fetch_guild_member_checked(
+    guild: discord.Guild | None,
+    user_id: int,
+) -> tuple[discord.Member | None, bool]:
+    """查詢伺服器成員並回傳 (member, verified)。成員已離開伺服器視為 verified=True、member=None；API 失敗則 verified=False。"""
+    if guild is None or user_id <= 0:
+        return None, False
+    cached = guild.get_member(user_id)
+    if cached is not None:
+        return cached, True
+    try:
+        fetched = await guild.fetch_member(user_id)
+        return fetched, True
+    except discord.NotFound:
+        return None, True
+    except (discord.Forbidden, discord.HTTPException):
+        return None, False
+
+
+def _list_channel_subscriber_ids(store: SubscriptionStore, channel_id: int) -> list[int]:
+    """列出本頻道所有擁有訂閱紀錄的不重複 Discord User ID（> 0）。"""
+    seen: list[int] = []
+    seen_set: set[int] = set()
+    all_rows = (
+        list(store.list_channel_price_alerts(channel_id))
+        + list(store.list_channel_target_price_alerts(channel_id))
+        + list(store.list_channel_order_alerts(channel_id))
+        + list(store.list_channel_trade_alerts(channel_id))
+        + list(store.list_channel_scheduled_subs(channel_id))
+        + list(store.list_channel_market_event_alerts(channel_id))
+        + list(store.list_channel_foundation_alerts(channel_id))
+    )
+    for row in all_rows:
+        uid = int(getattr(row, "user_id", 0) or 0)
+        if uid > 0 and uid not in seen_set:
+            seen_set.add(uid)
+            seen.append(uid)
+    return seen
+
+
+async def build_mod_non_admin_member_options(
+    store: SubscriptionStore,
+    guild: discord.Guild | None,
+    channel_id: int,
+    actor_id: int,
+) -> list[discord.SelectOption]:
+    """為伺服器管理人員建立本頻道內『其他非管理人員（含已離開成員）』的下拉選項。"""
+    if guild is None:
+        return []
+    other_uids = [u for u in _list_channel_subscriber_ids(store, channel_id) if u != actor_id]
+    if not other_uids:
+        return []
+    results = await asyncio.gather(*(_fetch_guild_member_checked(guild, uid) for uid in other_uids[:25]))
+    opts: list[discord.SelectOption] = []
+    for uid, (member, verified) in zip(other_uids[:25], results):
+        if not verified:
+            continue
+        if member is not None and _is_discord_moderator(member):
+            continue
+        cnt = len(build_unsubscribe_options(store, channel_id, uid, category="all"))
+        if cnt <= 0:
+            continue
+        if member is not None:
+            label = truncate_label(f"{member.display_name}（{cnt} 筆訂閱）", 100)
+            desc = truncate_label(f"@{member.name}｜User ID: {uid}", 100)
+        else:
+            label = truncate_label(f"已離開成員 {uid}（{cnt} 筆訂閱）", 100)
+            desc = truncate_label(f"該成員已不在本伺服器｜User ID: {uid}", 100)
+        opts.append(discord.SelectOption(label=label, value=str(uid), description=desc))
+    return opts[:25]
+
+
 class UnsubscribeView(discord.ui.View):
     def __init__(
         self,
@@ -2597,38 +2684,141 @@ class UnsubscribeView(discord.ui.View):
         options: list[discord.SelectOption],
         category: str = "all",
         refresh_channel_embed: bool = False,
+        target_user_id: int | None = None,
+        target_label: str | None = None,
+        mod_member_options: list[discord.SelectOption] | None = None,
     ) -> None:
         super().__init__(timeout=180)
         self.channel_id = channel_id
         self.owner_id = owner_id
+        self.target_user_id = target_user_id if target_user_id is not None else owner_id
+        self.target_label = target_label
         self.category = category
         self.refresh_channel_embed = refresh_channel_embed
+        self.mod_member_options = list(mod_member_options or [])
 
-        placeholder_map = {
-            "all": "選取要取消的訂閱（可多選）…",
-            "sched": "選取要取消的定時推播（可多選）…",
-            "price": "選取要取消的股價更新通知（可多選）…",
-            "target": "選取要取消的指定價位通知（可多選）…",
-            "order": "選取要取消的新買賣單追蹤通知（可多選）…",
-            "trade": "選取要取消的即時成交追蹤通知（可多選）…",
-            "market": "選取要取消的系統市場事件通知（可多選）…",
-        }
-        select = discord.ui.Select(
-            placeholder=placeholder_map.get(category, "選取要取消的訂閱（可多選）…"),
-            min_values=1,
-            max_values=len(options),
-            options=options,
+        if options:
+            if self.target_user_id != self.owner_id:
+                placeholder = f"選取要替 {truncate_label(self.target_label or str(self.target_user_id), 25)} 取消的訂閱（可多選）…"
+            else:
+                placeholder_map = {
+                    "all": "選取要取消的訂閱（可多選）…",
+                    "sched": "選取要取消的定時推播（可多選）…",
+                    "price": "選取要取消的股價更新通知（可多選）…",
+                    "target": "選取要取消的指定價位通知（可多選）…",
+                    "order": "選取要取消的新買賣單追蹤通知（可多選）…",
+                    "trade": "選取要取消的即時成交追蹤通知（可多選）…",
+                    "market": "選取要取消的系統市場事件通知（可多選）…",
+                }
+                placeholder = placeholder_map.get(category, "選取要取消的訂閱（可多選）…")
+            select = discord.ui.Select(
+                placeholder=truncate_label(placeholder, 150),
+                min_values=1,
+                max_values=len(options),
+                options=options,
+                row=0,
+            )
+            select.callback = self._on_select
+            self.add_item(select)
+
+        if self.mod_member_options:
+            mod_select = discord.ui.Select(
+                placeholder="🛡️ 管理人員：選取要管理訂閱的非管理成員…",
+                min_values=1,
+                max_values=1,
+                options=self.mod_member_options,
+                row=1 if options else 0,
+            )
+            mod_select.callback = self._on_mod_select_member
+            self.add_item(mod_select)
+
+    async def _on_mod_select_member(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "這個選單僅限發起指令的管理人員操作；請重新輸入 `/subscriptions`。",
+                ephemeral=True,
+            )
+            return
+        if not _is_discord_moderator(interaction.user):
+            await interaction.response.send_message(
+                "⛔ 僅限伺服器管理人員可管理其他非管理人員的訂閱。",
+                ephemeral=True,
+            )
+            return
+
+        picked_raw = interaction.data["values"][0]  # type: ignore[index]
+        if not str(picked_raw).isdigit():
+            await interaction.response.send_message("無法識別目標成員 ID。", ephemeral=True)
+            return
+        target_uid = int(picked_raw)
+
+        member, verified = await _fetch_guild_member_checked(interaction.guild, target_uid)
+        if not verified:
+            await interaction.response.send_message(
+                "暫時無法驗證目標成員權限，請稍後再試。",
+                ephemeral=True,
+            )
+            return
+        if member is not None and _is_discord_moderator(member):
+            await interaction.response.send_message(
+                f"⛔ 無法取消其他管理人員（{member.mention}）的訂閱，僅可取消非管理人員的訂閱。",
+                ephemeral=True,
+            )
+            return
+
+        target_opts = build_unsubscribe_options(bot.store, self.channel_id, target_uid, category="all")
+        if not target_opts:
+            await interaction.response.send_message(
+                f"<@{target_uid}> 在本頻道目前沒有任何訂閱項目。",
+                ephemeral=True,
+            )
+            return
+
+        target_name = member.display_name if member is not None else f"已離開成員 {target_uid}"
+        view = UnsubscribeView(
+            self.channel_id,
+            self.owner_id,
+            target_opts,
+            category="all",
+            refresh_channel_embed=False,
+            target_user_id=target_uid,
+            target_label=target_name,
         )
-        select.callback = self._on_select
-        self.add_item(select)
+        await interaction.response.send_message(
+            f"🛡️ 管理人員模式：請勾選要替 <@{target_uid}>（{target_name}）取消的訂閱項目（支援多選）：",
+            view=view,
+            ephemeral=True,
+        )
 
     async def _on_select(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message(
-                "這個選單僅限發起指令的訂閱者操作；請輸入 `/unsubscribe` 或 `/subscriptions` 開啟你的專屬取消選單。",
+                "這個選單僅限發起指令的操作者使用；請輸入 `/unsubscribe` 或 `/subscriptions` 開啟你的專屬取消選單。",
                 ephemeral=True,
             )
             return
+
+        is_mod_action = self.target_user_id != self.owner_id
+        if is_mod_action:
+            if not _is_discord_moderator(interaction.user):
+                await interaction.response.send_message(
+                    "⛔ 僅限伺服器管理人員可取消其他成員的訂閱。",
+                    ephemeral=True,
+                )
+                return
+            member, verified = await _fetch_guild_member_checked(interaction.guild, self.target_user_id)
+            if not verified:
+                await interaction.response.send_message(
+                    "暫時無法驗證目標成員權限，請稍後再試。",
+                    ephemeral=True,
+                )
+                return
+            if member is not None and _is_discord_moderator(member):
+                await interaction.response.send_message(
+                    f"⛔ 無法取消其他管理人員（{member.mention}）的訂閱，僅可取消非管理人員的訂閱。",
+                    ephemeral=True,
+                )
+                return
 
         selected_values: list[str] = interaction.data["values"]  # type: ignore[index]
         removed_count = 0
@@ -2636,25 +2826,25 @@ class UnsubscribeView(discord.ui.View):
         for val in selected_values:
             kind, key = val.split(":", 1)
             if kind == "sched":
-                if bot.store.remove_scheduled_sub(self.channel_id, self.owner_id, key):
+                if bot.store.remove_scheduled_sub(self.channel_id, self.target_user_id, key):
                     removed_count += 1
             elif kind == "price":
-                if bot.store.remove_price_alert(self.channel_id, self.owner_id, key):
+                if bot.store.remove_price_alert(self.channel_id, self.target_user_id, key):
                     removed_count += 1
             elif kind == "target":
-                if bot.store.remove_target_price_alert(self.channel_id, self.owner_id, int(key)):
+                if bot.store.remove_target_price_alert(self.channel_id, self.target_user_id, int(key)):
                     removed_count += 1
             elif kind == "order":
-                if bot.store.remove_order_alert(self.channel_id, self.owner_id, key):
+                if bot.store.remove_order_alert(self.channel_id, self.target_user_id, key):
                     removed_count += 1
             elif kind == "trade":
-                if bot.store.remove_trade_alert(self.channel_id, self.owner_id, key):
+                if bot.store.remove_trade_alert(self.channel_id, self.target_user_id, key):
                     removed_count += 1
             elif kind == "mkt":
-                if bot.store.remove_market_event_alert(self.channel_id, self.owner_id, key):
+                if bot.store.remove_market_event_alert(self.channel_id, self.target_user_id, key):
                     removed_count += 1
             elif kind == "foundation":
-                if bot.store.remove_foundation_alert(self.channel_id, self.owner_id):
+                if bot.store.remove_foundation_alert(self.channel_id, self.target_user_id):
                     removed_count += 1
 
         if removed_count > 0:
@@ -2663,8 +2853,15 @@ class UnsubscribeView(discord.ui.View):
         remaining_options = build_unsubscribe_options(
             bot.store,
             self.channel_id,
-            self.owner_id,
+            self.target_user_id,
             category=self.category,
+        )
+        refreshed_mod_opts = (
+            await build_mod_non_admin_member_options(
+                bot.store, interaction.guild, self.channel_id, self.owner_id
+            )
+            if (self.refresh_channel_embed and _is_discord_moderator(interaction.user))
+            else []
         )
         new_view = (
             UnsubscribeView(
@@ -2673,8 +2870,11 @@ class UnsubscribeView(discord.ui.View):
                 remaining_options,
                 category=self.category,
                 refresh_channel_embed=self.refresh_channel_embed,
+                target_user_id=self.target_user_id,
+                target_label=self.target_label,
+                mod_member_options=refreshed_mod_opts,
             )
-            if remaining_options
+            if (remaining_options or refreshed_mod_opts)
             else None
         )
 
@@ -2685,6 +2885,12 @@ class UnsubscribeView(discord.ui.View):
                 embed=embed,
                 view=new_view,
             )
+        elif is_mod_action:
+            msg = (
+                f"🛡️ 管理人員已取消 <@{self.target_user_id}> 的 **{removed_count}** 筆訂閱。"
+                + ("（該成員在本頻道已無其他訂閱）" if not remaining_options else "（可繼續勾選取消該成員其他項目）")
+            )
+            await interaction.response.edit_message(content=msg, view=new_view)
         else:
             msg = (
                 f"已取消 **{removed_count}** 筆訂閱。"
@@ -7196,44 +7402,109 @@ async def cmd_unsub_market_events(
         await interaction.response.send_message("你在這個頻道沒有對應的系統市場事件訂閱。", ephemeral=True)
 
 
-@bot.tree.command(name="unsubscribe", description="開啟互動多選選單，一次勾選取消你在本頻道的各項訂閱")
+@bot.tree.command(name="unsubscribe", description="開啟互動多選選單取消本頻道訂閱（管理人員可指定取消非管理成員的訂閱）")
 @app_commands.allowed_installs(guilds=True, users=False)
 @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
-async def cmd_unsubscribe(interaction: discord.Interaction) -> None:
+@app_commands.describe(
+    member="選填（限管理人員）：指定要取消訂閱的非管理成員，留空則管理自己的訂閱",
+)
+async def cmd_unsubscribe(
+    interaction: discord.Interaction,
+    member: discord.Member | None = None,
+) -> None:
+    target_uid = interaction.user.id
+    target_label: str | None = None
+    is_mod_action = False
+
+    if member is not None and member.id != interaction.user.id:
+        if not _is_discord_moderator(interaction.user):
+            await interaction.response.send_message(
+                "⛔ 僅限伺服器管理人員（具備管理員／管理伺服器／管理頻道／管理訊息權限）可取消其他成員的訂閱。",
+                ephemeral=True,
+            )
+            return
+        if _is_discord_moderator(member):
+            await interaction.response.send_message(
+                f"⛔ 無法取消其他管理人員（{member.mention}）的訂閱，僅可取消非管理人員的訂閱。",
+                ephemeral=True,
+            )
+            return
+        target_uid = member.id
+        target_label = member.display_name
+        is_mod_action = True
+
     options = build_unsubscribe_options(
-        bot.store, interaction.channel_id, interaction.user.id, category="all"
+        bot.store, interaction.channel_id, target_uid, category="all"
     )
     if not options:
-        await interaction.response.send_message("你在本頻道目前沒有任何訂閱項目。", ephemeral=True)
+        if is_mod_action:
+            await interaction.response.send_message(
+                f"<@{target_uid}> 在本頻道目前沒有任何訂閱項目。", ephemeral=True
+            )
+        else:
+            await interaction.response.send_message("你在本頻道目前沒有任何訂閱項目。", ephemeral=True)
         return
 
-    view = UnsubscribeView(interaction.channel_id, interaction.user.id, options, category="all")
+    view = UnsubscribeView(
+        interaction.channel_id,
+        interaction.user.id,
+        options,
+        category="all",
+        target_user_id=target_uid,
+        target_label=target_label,
+    )
+    prompt = (
+        f"🛡️ 管理人員模式：請勾選要替 <@{target_uid}>（{target_label}）取消的訂閱項目（支援一次多選）："
+        if is_mod_action
+        else "請從下方選單勾選要取消的訂閱項目（支援一次多選）："
+    )
     await interaction.response.send_message(
-        "請從下方選單勾選要取消的訂閱項目（支援一次多選）：",
+        prompt,
         view=view,
         ephemeral=True,
     )
 
 
-@bot.tree.command(name="subscriptions", description="列出本頻道所有訂閱，並附互動選單可直接取消自己的訂閱")
+@bot.tree.command(name="subscriptions", description="列出本頻道所有訂閱，並附互動選單可直接取消自己（管理人員可管理非管理成員）的訂閱")
 @app_commands.allowed_installs(guilds=True, users=False)
 @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 async def cmd_subscriptions(interaction: discord.Interaction) -> None:
+    is_mod = _is_discord_moderator(interaction.user)
+    if is_mod:
+        await interaction.response.defer()
     embed = build_subscriptions_embed(bot.store, interaction.channel_id)
     options = build_unsubscribe_options(
         bot.store, interaction.channel_id, interaction.user.id, category="all"
     )
-    if options:
-        view = UnsubscribeView(
+    mod_member_options = (
+        await build_mod_non_admin_member_options(
+            bot.store, interaction.guild, interaction.channel_id, interaction.user.id
+        )
+        if is_mod
+        else []
+    )
+    view = (
+        UnsubscribeView(
             interaction.channel_id,
             interaction.user.id,
             options,
             category="all",
             refresh_channel_embed=True,
+            mod_member_options=mod_member_options,
         )
-        await interaction.response.send_message(embed=embed, view=view)
+        if (options or mod_member_options)
+        else None
+    )
+    if is_mod:
+        if view is not None:
+            await interaction.followup.send(embed=embed, view=view)
+        else:
+            await interaction.followup.send(embed=embed)
     else:
-        await interaction.response.send_message(embed=embed)
+        if view is not None:
+            await interaction.response.send_message(embed=embed, view=view)
+        else:
+            await interaction.response.send_message(embed=embed)
 
 
 @bot.tree.command(
