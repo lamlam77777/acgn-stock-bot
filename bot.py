@@ -2735,7 +2735,7 @@ class UnsubscribeView(discord.ui.View):
     async def _on_mod_select_member(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message(
-                "這個選單僅限發起指令的管理人員操作；請重新輸入 `/subscriptions`。",
+                "這個選單僅限發起指令的管理人員操作；請重新輸入 `/unsubscribe`。",
                 ephemeral=True,
             )
             return
@@ -2860,7 +2860,7 @@ class UnsubscribeView(discord.ui.View):
             await build_mod_non_admin_member_options(
                 bot.store, interaction.guild, self.channel_id, self.owner_id
             )
-            if (self.refresh_channel_embed and _is_discord_moderator(interaction.user))
+            if (self.mod_member_options and not is_mod_action and _is_discord_moderator(interaction.user))
             else []
         )
         new_view = (
@@ -7402,11 +7402,11 @@ async def cmd_unsub_market_events(
         await interaction.response.send_message("你在這個頻道沒有對應的系統市場事件訂閱。", ephemeral=True)
 
 
-@bot.tree.command(name="unsubscribe", description="開啟互動多選選單取消本頻道訂閱（管理人員可指定取消非管理成員的訂閱）")
+@bot.tree.command(name="unsubscribe", description="開啟私密多選選單取消本頻道訂閱（管理人員可管理非管理成員的訂閱）")
 @app_commands.allowed_installs(guilds=True, users=False)
 @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 @app_commands.describe(
-    member="選填（限管理人員）：指定要取消訂閱的非管理成員，留空則管理自己的訂閱",
+    member="選填（限管理人員）：指定要取消訂閱的非管理成員，留空則開啟個人（及管理人員私密）選單",
 )
 async def cmd_unsubscribe(
     interaction: discord.Interaction,
@@ -7415,9 +7415,10 @@ async def cmd_unsubscribe(
     target_uid = interaction.user.id
     target_label: str | None = None
     is_mod_action = False
+    is_mod = _is_discord_moderator(interaction.user)
 
     if member is not None and member.id != interaction.user.id:
-        if not _is_discord_moderator(interaction.user):
+        if not is_mod:
             await interaction.response.send_message(
                 "⛔ 僅限伺服器管理人員（具備管理員／管理伺服器／管理頻道／管理訊息權限）可取消其他成員的訂閱。",
                 ephemeral=True,
@@ -7432,6 +7433,39 @@ async def cmd_unsubscribe(
         target_uid = member.id
         target_label = member.display_name
         is_mod_action = True
+
+    # 管理人員未指定 member 時，額外於僅當事人可見的私密選單附上「非管理成員」管理下拉選單
+    if is_mod and not is_mod_action:
+        await interaction.response.defer(ephemeral=True)
+        options = build_unsubscribe_options(
+            bot.store, interaction.channel_id, target_uid, category="all"
+        )
+        mod_member_options = await build_mod_non_admin_member_options(
+            bot.store, interaction.guild, interaction.channel_id, interaction.user.id
+        )
+        if not options and not mod_member_options:
+            await interaction.followup.send("你在本頻道目前沒有任何訂閱項目。", ephemeral=True)
+            return
+        view = UnsubscribeView(
+            interaction.channel_id,
+            interaction.user.id,
+            options,
+            category="all",
+            target_user_id=target_uid,
+            target_label=target_label,
+            mod_member_options=mod_member_options,
+        )
+        prompt = (
+            "請從下方選單勾選要取消的訂閱項目（支援一次多選），或使用下方管理選單管理非管理成員："
+            if (options and mod_member_options)
+            else (
+                "🛡️ 管理人員模式：你在本頻道目前無個人訂閱，可從下方選單管理其他非管理成員的訂閱："
+                if mod_member_options
+                else "請從下方選單勾選要取消的訂閱項目（支援一次多選）："
+            )
+        )
+        await interaction.followup.send(prompt, view=view, ephemeral=True)
+        return
 
     options = build_unsubscribe_options(
         bot.store, interaction.channel_id, target_uid, category="all"
@@ -7465,46 +7499,25 @@ async def cmd_unsubscribe(
     )
 
 
-@bot.tree.command(name="subscriptions", description="列出本頻道所有訂閱，並附互動選單可直接取消自己（管理人員可管理非管理成員）的訂閱")
+@bot.tree.command(name="subscriptions", description="列出本頻道所有訂閱，並附互動選單可直接取消自己的訂閱")
 @app_commands.allowed_installs(guilds=True, users=False)
 @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 async def cmd_subscriptions(interaction: discord.Interaction) -> None:
-    is_mod = _is_discord_moderator(interaction.user)
-    if is_mod:
-        await interaction.response.defer()
     embed = build_subscriptions_embed(bot.store, interaction.channel_id)
     options = build_unsubscribe_options(
         bot.store, interaction.channel_id, interaction.user.id, category="all"
     )
-    mod_member_options = (
-        await build_mod_non_admin_member_options(
-            bot.store, interaction.guild, interaction.channel_id, interaction.user.id
-        )
-        if is_mod
-        else []
-    )
-    view = (
-        UnsubscribeView(
+    if options:
+        view = UnsubscribeView(
             interaction.channel_id,
             interaction.user.id,
             options,
             category="all",
             refresh_channel_embed=True,
-            mod_member_options=mod_member_options,
         )
-        if (options or mod_member_options)
-        else None
-    )
-    if is_mod:
-        if view is not None:
-            await interaction.followup.send(embed=embed, view=view)
-        else:
-            await interaction.followup.send(embed=embed)
+        await interaction.response.send_message(embed=embed, view=view)
     else:
-        if view is not None:
-            await interaction.response.send_message(embed=embed, view=view)
-        else:
-            await interaction.response.send_message(embed=embed)
+        await interaction.response.send_message(embed=embed)
 
 
 @bot.tree.command(
