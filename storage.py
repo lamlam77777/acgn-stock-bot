@@ -461,6 +461,102 @@ class SubscriptionStore:
             return None
         return BoundAccount(**dict(row))
 
+    def get_bound_account_by_acgn_id(self, acgn_user_id: str) -> BoundAccount | None:
+        """依 ACGN User ID 查詢是否已被任一 Discord 帳號綁定。"""
+        aid = (acgn_user_id or "").strip()
+        if not aid:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT discord_user_id, acgn_user_id, acgn_user_name, updated_at
+                FROM user_bindings
+                WHERE acgn_user_id = ?
+                LIMIT 1
+                """,
+                (aid,),
+            ).fetchone()
+        if not row:
+            return None
+        return BoundAccount(**dict(row))
+
+    def force_bind_account(
+        self,
+        discord_user_id: int,
+        acgn_user_id: str,
+        acgn_user_name: str,
+        overwrite: bool = False,
+    ) -> tuple[str, list[BoundAccount]]:
+        """
+        限 Bot 擁有者／管理員使用的強制綁定（免簡介驗證）。
+        - overwrite=False：維持 1 對 1 唯一檢查，衝突時不覆蓋並回傳衝突紀錄。
+        - overwrite=True ：自動解除雙方衝突的既有綁定後建立新的 1 對 1 綁定，並回傳被覆蓋的舊紀錄清單。
+        """
+        if not overwrite:
+            status, conflict = self.bind_account(discord_user_id, acgn_user_id, acgn_user_name)
+            return (status, [conflict] if conflict is not None else [])
+
+        uid = int(discord_user_id)
+        aid = acgn_user_id.strip()
+        now = time.time()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT discord_user_id, acgn_user_id, acgn_user_name, updated_at
+                FROM user_bindings
+                WHERE discord_user_id = ? OR acgn_user_id = ?
+                """,
+                (uid, aid),
+            ).fetchall()
+            replaced = [BoundAccount(**dict(r)) for r in rows]
+            if rows:
+                conn.execute(
+                    "DELETE FROM user_bindings WHERE discord_user_id = ? OR acgn_user_id = ?",
+                    (uid, aid),
+                )
+            conn.execute(
+                """
+                INSERT INTO user_bindings (discord_user_id, acgn_user_id, acgn_user_name, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (uid, aid, acgn_user_name, now),
+            )
+        return ("ok", replaced)
+
+    def unbind_by_acgn_user_id(self, acgn_user_id: str) -> list[BoundAccount]:
+        """依 ACGN User ID 強制解除對應的所有 Discord 綁定紀錄，回傳已移除清單。"""
+        aid = (acgn_user_id or "").strip()
+        if not aid:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT discord_user_id, acgn_user_id, acgn_user_name, updated_at
+                FROM user_bindings
+                WHERE acgn_user_id = ?
+                """,
+                (aid,),
+            ).fetchall()
+            if not rows:
+                return []
+            conn.execute(
+                "DELETE FROM user_bindings WHERE acgn_user_id = ?",
+                (aid,),
+            )
+        return [BoundAccount(**dict(r)) for r in rows]
+
+    def list_bound_accounts(self) -> list[BoundAccount]:
+        """列出所有已綁定帳號紀錄（依更新時間由新到舊，供 Bot 擁有者管理與補全使用）。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT discord_user_id, acgn_user_id, acgn_user_name, updated_at
+                FROM user_bindings
+                ORDER BY updated_at DESC, discord_user_id ASC
+                """
+            ).fetchall()
+        return [BoundAccount(**dict(r)) for r in rows]
+
     # ---------- 玩家選單名冊 ----------
     def upsert_user(
         self,

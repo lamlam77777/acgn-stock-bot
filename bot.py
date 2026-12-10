@@ -9,7 +9,7 @@ VIP 加權分紅試算、VIP 產品消費規劃與本季購買明細（含超額
 支援指令：
 [市場、帳號與持股查詢（支援公會／使用者安裝，皆支援直接貼網址查詢）]
 - /stock <company> [vip_level]        : 五頁互動儀表板（總覽與本益比／即時買賣單／股東持股排行分頁／Markdown 角色簡介＋百科搜尋／經理人競選）
-- /bind <user> / /unbind              : 綁定或解除自己的 ACGN 帳號
+- /bind <user> / /unbind              : 透過個人簡介驗證碼先驗證後綁定（1 對 1 唯一），或解除自己的 ACGN 帳號
 - /me                                 : 快速查看自己已綁定帳號的財富、餘額、消費券與持股
 - /dividends [user]                   : 一次統計所有持股公司的本季預估總分紅（含個人 VIP 加權）
 - /vip_plan [user] [company] [mode]   : 四頁互動規劃（保級／升下一級／逐階升級試算 Lv.0→Lv.5／本季購買明細），合併 VIP 與 Lv.0 持股並支援指定單一公司試算
@@ -37,7 +37,7 @@ VIP 加權分紅試算、VIP 產品消費規劃與本季購買明細（含超額
 [玩家名冊與系統維運]
 - /user_add / /user_remove            : 管理玩家下拉選單名冊與自訂別稱
 - /sync_rank_users                    : 批次匯入最新大富翁排行至選單（全域 10 分鐘冷卻，Bot 擁有者豁免）
-- /set_intervals / /status / /db_optimize / /blacklist / 右鍵「管理 Bot 黑名單」 : 排程週期、運行狀態與賽季實時倒數（含博物館快取統計與一鍵清除）、資料庫壓縮優化與全域黑名單管理（限團隊 Owner／Admin）
+- /set_intervals / /status / /db_optimize / /blacklist / 右鍵「管理 Bot 黑名單」 / /force_bind / /force_unbind : 排程週期、運行狀態與賽季實時倒數（含博物館快取統計與一鍵清除）、資料庫壓縮優化、全域黑名單管理與強制綁定／解綁帳號（限團隊 Owner／Admin）
 """
 
 from __future__ import annotations
@@ -51,6 +51,7 @@ import math
 import os
 import signal
 import re
+import secrets
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -3709,6 +3710,7 @@ class ACGNStockBot(discord.Client):
         self._market_window_tasks: dict[tuple[str, int], asyncio.Task] = {}
         self._last_notified_market_begin: dict[str, int] = {}
         self._mention_link_cooldowns: dict[int, float] = {}
+        self._pending_binds: dict[int, dict[str, object]] = {}
         self._last_ddp_disconnect_notice_ts: float = 0.0
         self._last_rate_limit_notice_ts: dict[str, float] = {}
         self._shutdown_notified: bool = False
@@ -5960,6 +5962,24 @@ async def user_autocomplete(
             )
             label = truncate_label(f"{pin}{rank_part}{disp_name}{alias_part} ({uid[:6]})")
             choices.append(app_commands.Choice(name=label, value=uid[:100]))
+
+        # 若使用者輸入原始 ACGN User ID 或個人頁網址且尚未出現在選單中，補上「直接使用 ID」選項（避免手機端顯示無選項）
+        if q:
+            norm_uid = _normalize_user_id_input(q)
+            existing_vals = {c.value for c in choices}
+            is_from_url = norm_uid != q
+            looks_like_id = bool(re.fullmatch(r"[A-Za-z0-9_-]{8,32}", norm_uid))
+            if norm_uid and norm_uid not in existing_vals and (is_from_url or looks_like_id):
+                direct_choice = app_commands.Choice(
+                    name=truncate_label(f"🆔 直接使用 ID：{norm_uid}"),
+                    value=norm_uid[:100],
+                )
+                if not choices:
+                    choices.append(direct_choice)
+                elif len(choices) < 25:
+                    choices.append(direct_choice)
+                else:
+                    choices[-1] = direct_choice
         return choices
     except Exception as exc:
         log.warning("user_autocomplete 發生例外: %s", exc)
@@ -6229,16 +6249,196 @@ async def cmd_stock(
     await interaction.followup.send(content=fuzzy_note, embed=embed, view=view)
 
 
-@bot.tree.command(name="bind", description="綁定你的 ACGN 帳號（1 對 1 唯一綁定，查詢 /stock 時自動帶入持股與 VIP 分紅）")
+BIND_VERIFY_TTL_SEC = 600.0
+BIND_VERIFY_COOLDOWN_SEC = 10.0
+_BIND_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def _generate_bind_verify_code() -> str:
+    """產生 6 碼高可讀性隨機驗證碼（排除 0/O/1/I）。"""
+    token = "".join(secrets.choice(_BIND_CODE_ALPHABET) for _ in range(6))
+    return f"ACGN-{token}"
+
+
+async def _resolve_acgn_account_name(candidate_id: str) -> str | None:
+    """透過 HTTP /userInfo 與 DDP accountInfo 雙軌驗證 ACGN User ID 並取得玩家名稱。"""
+    try:
+        http_info = await bot.api.get_user_info_http(candidate_id)
+        if http_info and http_info.get("name"):
+            return str(http_info["name"]).strip()
+    except Exception as exc:
+        log.debug("get_user_info_http(%s) 失敗，改以 DDP 補查: %s", candidate_id, exc)
+    try:
+        ddp_acct = await bot.api.get_account_info(candidate_id, use_cache=True)
+        if ddp_acct:
+            prof = ddp_acct.get("profile") or {}
+            nm = str(prof.get("name") or ddp_acct.get("username") or "").strip()
+            if nm:
+                return nm
+    except Exception as exc:
+        log.debug("get_account_info(%s) 失敗: %s", candidate_id, exc)
+    return None
+
+
+class BindVerifyView(discord.ui.View):
+    """個人簡介驗證碼（Bio Challenge-Response）互動按鈕：點擊後即時抓取 accountInfo 驗證並完成綁定。"""
+
+    def __init__(
+        self,
+        *,
+        discord_user_id: int,
+        acgn_user_id: str,
+        acgn_name: str,
+        code: str,
+        expires_at: float,
+    ) -> None:
+        super().__init__(timeout=BIND_VERIFY_TTL_SEC + 30.0)
+        self.discord_user_id = int(discord_user_id)
+        self.acgn_user_id = acgn_user_id
+        self.acgn_name = acgn_name
+        self.code = code
+        self.expires_at = expires_at
+        self._last_check_ts: float = 0.0
+
+    def _disable_all(self) -> None:
+        for child in self.children:
+            if hasattr(child, "disabled"):
+                child.disabled = True
+
+    @discord.ui.button(label="✅ 我已貼上，立即驗證", style=discord.ButtonStyle.success)
+    async def verify_btn(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if interaction.user.id != self.discord_user_id:
+            await interaction.response.send_message(
+                "⛔ 此驗證按鈕僅限發起 `/bind` 的本人使用。",
+                ephemeral=True,
+            )
+            return
+
+        now = time.time()
+        pending = bot._pending_binds.get(self.discord_user_id)
+        if not pending or pending.get("code") != self.code or now > self.expires_at:
+            bot._pending_binds.pop(self.discord_user_id, None)
+            self._disable_all()
+            await interaction.response.edit_message(
+                content="⌛ 此驗證碼已過期或已被新的 `/bind` 請求取代，請重新執行 `/bind` 取得新驗證碼。",
+                embed=None,
+                view=self,
+            )
+            return
+
+        elapsed = now - self._last_check_ts
+        if elapsed < BIND_VERIFY_COOLDOWN_SEC:
+            remain = max(1, math.ceil(BIND_VERIFY_COOLDOWN_SEC - elapsed))
+            await interaction.response.send_message(
+                f"⏳ 請稍候 `{remain}` 秒後再點擊驗證（避免觸發 ACGN 伺服器查詢限流）。",
+                ephemeral=True,
+            )
+            return
+
+        self._last_check_ts = now
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            acct = await bot.api.get_account_info(self.acgn_user_id, use_cache=False)
+        except Exception as exc:
+            await interaction.followup.send(
+                f"⚠️ 讀取 ACGN 個人資訊失敗，請稍後再點一次驗證：{exc}",
+                ephemeral=True,
+            )
+            return
+
+        about_desc = str(((acct or {}).get("about") or {}).get("description") or "")
+        if self.code not in about_desc:
+            await interaction.followup.send(
+                f"❌ 尚未在 **{self.acgn_name}** 的「個人簡介」中偵測到驗證碼 `{self.code}`。\n"
+                f"請確認已在 [ACGN 個人資訊頁]({BASE_URL}/accountInfo/{self.acgn_user_id}) 貼上驗證碼並按下儲存，約 2～3 秒後再點擊上方按鈕（驗證碼於 <t:{int(self.expires_at)}:R> 到期）。",
+                ephemeral=True,
+            )
+            return
+
+        # 驗證通過 → 寫入資料庫（維持嚴格 1 對 1 唯一檢查防搶綁）
+        bot._pending_binds.pop(self.discord_user_id, None)
+        self._disable_all()
+        status, conflict = bot.store.bind_account(
+            discord_user_id=self.discord_user_id,
+            acgn_user_id=self.acgn_user_id,
+            acgn_user_name=self.acgn_name,
+        )
+        if status == "already_bound_same" and conflict is not None:
+            await interaction.edit_original_response(
+                content=f"ℹ️ 你目前已經綁定 ACGN 帳號 **{conflict.acgn_user_name}**（`{conflict.acgn_user_id}`）。",
+                embed=None,
+                view=self,
+            )
+            return
+        if status == "already_bound_other" and conflict is not None:
+            await interaction.edit_original_response(
+                content=(
+                    f"⛔ 你目前已綁定 ACGN 帳號 **{conflict.acgn_user_name}**（`{conflict.acgn_user_id}`），禁止重複綁定。\n"
+                    "若要更換綁定帳號，請先執行 `/unbind` 後再重新 `/bind`。"
+                ),
+                embed=None,
+                view=self,
+            )
+            return
+        if status == "acgn_taken":
+            await interaction.edit_original_response(
+                content=f"⛔ ACGN 帳號 **{self.acgn_name}**（`{self.acgn_user_id}`）剛被其他 Discord 帳號綁定，無法重複綁定。",
+                embed=None,
+                view=self,
+            )
+            return
+
+        bot.store.upsert_user(user_id=self.acgn_user_id, name=self.acgn_name, pinned=True)
+        ok_embed = discord.Embed(
+            title="✅ 驗證通過，已完成帳號綁定",
+            description=(
+                f"已成功綁定 ACGN 帳號 **{self.acgn_name}**（`{self.acgn_user_id}`）。\n\n"
+                "• 現在可以回到 ACGN 個人資訊頁將簡介裡的驗證碼刪除了。\n"
+                "• 之後執行 `/stock` 會自動帶入持股與 VIP 試算分紅，也可用 `/me`、`/dividends` 或 `/vip_plan` 查看總資產與分紅規劃。"
+            ),
+            color=discord.Color.green(),
+        )
+        _set_timed_footer(ok_embed)
+        await interaction.edit_original_response(embed=ok_embed, view=self)
+
+    @discord.ui.button(label="❌ 取消驗證", style=discord.ButtonStyle.secondary)
+    async def cancel_btn(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if interaction.user.id != self.discord_user_id:
+            await interaction.response.send_message(
+                "⛔ 此按鈕僅限發起 `/bind` 的本人使用。",
+                ephemeral=True,
+            )
+            return
+        pending = bot._pending_binds.get(self.discord_user_id)
+        if pending and pending.get("code") == self.code:
+            bot._pending_binds.pop(self.discord_user_id, None)
+        self._disable_all()
+        await interaction.response.edit_message(
+            content="已取消本次帳號綁定驗證。",
+            embed=None,
+            view=self,
+        )
+
+
+@bot.tree.command(name="bind", description="透過個人簡介驗證碼綁定你的 ACGN 帳號（1 對 1 唯一綁定）")
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-@app_commands.describe(user="從下拉選單選取你的 ACGN 帳號（或直接貼上帳號網址／User ID）")
+@app_commands.describe(user="輸入 ACGN User ID、貼上個人頁網址，或從下拉選單選取你的帳號")
 @app_commands.autocomplete(user=user_autocomplete)
 async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
     await interaction.response.defer(ephemeral=True)
     uid = _normalize_user_id_input(user)
 
-    # 先檢查自己是否已有綁定（免多打一次外部 API）
+    # 1) 先檢查自己是否已有綁定（免多打外部 API）
     existing_self = bot.store.get_bound_account(interaction.user.id)
     if existing_self is not None:
         if existing_self.acgn_user_id == uid:
@@ -6254,46 +6454,88 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
         )
         return
 
-    info = await bot.api.get_user_info_http(uid)
-    if not info or not info.get("name"):
+    # 2) 解析並確認 ACGN 帳號存在
+    acgn_name = await _resolve_acgn_account_name(uid)
+    if not acgn_name:
+        all_saved = bot.store.search_users("", limit=5000)
+        q_low = uid.lower()
+        exact_saved = [
+            u for u in all_saved
+            if (u.name or "").strip().lower() == q_low
+            or ((u.alias or "").strip().lower() == q_low and u.alias.strip())
+        ]
+        if len(exact_saved) == 1:
+            uid = exact_saved[0].user_id
+            acgn_name = await _resolve_acgn_account_name(uid) or exact_saved[0].name
+
+    if not acgn_name:
         await interaction.followup.send(
-            f"找不到 ACGN 帳號 `{uid}`，請從選單選取或確認 User ID 是否正確。",
+            f"找不到 ACGN 帳號 `{uid}`，請確認 ACGN User ID（個人頁網址 `/accountInfo/` 後方的字串）是否正確，或從下拉選單選取。",
             ephemeral=True,
         )
         return
 
-    acgn_name = info["name"]
-    status, conflict = bot.store.bind_account(
-        discord_user_id=interaction.user.id,
-        acgn_user_id=uid,
-        acgn_user_name=acgn_name,
-    )
-    if status == "already_bound_same" and conflict is not None:
-        await interaction.followup.send(
-            f"ℹ️ 你目前已經綁定 ACGN 帳號 **{conflict.acgn_user_name}**（`{conflict.acgn_user_id}`），無需重複綁定。",
-            ephemeral=True,
-        )
-        return
-    if status == "already_bound_other" and conflict is not None:
-        await interaction.followup.send(
-            f"⛔ 你目前已綁定 ACGN 帳號 **{conflict.acgn_user_name}**（`{conflict.acgn_user_id}`），禁止重複綁定。\n"
-            "若要更換綁定帳號，請先執行 `/unbind` 解除現有綁定後再重新 `/bind`。",
-            ephemeral=True,
-        )
-        return
-    if status == "acgn_taken":
+    # 3) 檢查目標 ACGN 帳號是否已被其他 Discord 帳號綁定
+    existing_acgn = bot.store.get_bound_account_by_acgn_id(uid)
+    if existing_acgn is not None and existing_acgn.discord_user_id != interaction.user.id:
         await interaction.followup.send(
             f"⛔ ACGN 帳號 **{acgn_name}**（`{uid}`）已被其他 Discord 帳號綁定，禁止重複綁定。",
             ephemeral=True,
         )
         return
 
-    bot.store.upsert_user(user_id=uid, name=acgn_name, pinned=True)
-    await interaction.followup.send(
-        f"已成功綁定 ACGN 帳號 **{acgn_name}**（`{uid}`）。\n"
-        "之後執行 `/stock` 會自動帶入持股與 VIP 試算分紅，也可用 `/me` 或 `/dividends` 查看總資產與本季預估總分紅。",
-        ephemeral=True,
+    # 4) 檢查是否遭金管會禁止編輯個人簡介
+    try:
+        acct = await bot.api.get_account_info(uid, use_cache=True)
+        ban_list = (acct.get("profile") or {}).get("ban") or [] if acct else []
+        if "editUserAbout" in ban_list:
+            await interaction.followup.send(
+                f"⛔ ACGN 帳號 **{acgn_name}**（`{uid}`）目前被金融管理會禁止編輯個人簡介，無法透過簡介驗證碼自動綁定。\n"
+                "請聯繫 Bot 開發者協助人工驗證與綁定。",
+                ephemeral=True,
+            )
+            return
+    except Exception as exc:
+        log.debug("檢查 profile.ban 失敗（略過不阻擋驗證流程）: %s", exc)
+
+    # 5) 產生 10 分鐘有效的個人簡介驗證碼（僅存記憶體，不寫入資料庫）
+    now = time.time()
+    if len(bot._pending_binds) > 500:
+        bot._pending_binds = {
+            k: v for k, v in bot._pending_binds.items()
+            if float(v.get("expires_at", 0.0)) > now
+        }
+    code = _generate_bind_verify_code()
+    expires_at = now + BIND_VERIFY_TTL_SEC
+    bot._pending_binds[interaction.user.id] = {
+        "acgn_user_id": uid,
+        "acgn_name": acgn_name,
+        "code": code,
+        "expires_at": expires_at,
+    }
+
+    embed = discord.Embed(
+        title="🔐 請先驗證 ACGN 帳號所有權",
+        description=(
+            f"欲綁定帳號：**{acgn_name}**（`{uid}`）\n\n"
+            f"**步驟 1**：前往 [ACGN 個人資訊頁]({BASE_URL}/accountInfo/{uid})，點擊編輯個人資訊。\n"
+            f"**步驟 2**：將以下驗證碼貼到「**個人簡介**」任一處並按下儲存：\n"
+            f"```\n{code}\n```"
+            f"**步驟 3**：儲存後回到這裡，點擊下方「**✅ 我已貼上，立即驗證**」。\n\n"
+            f"• 有效期限：<t:{int(expires_at)}:R>（10 分鐘內有效）\n"
+            "• 驗證完成後即可把個人簡介裡的驗證碼刪除。"
+        ),
+        color=discord.Color.blurple(),
     )
+    _set_timed_footer(embed)
+    view = BindVerifyView(
+        discord_user_id=interaction.user.id,
+        acgn_user_id=uid,
+        acgn_name=acgn_name,
+        code=code,
+        expires_at=expires_at,
+    )
+    await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
 
 @bot.tree.command(name="unbind", description="解除目前 Discord 帳號與 ACGN 帳號的綁定")
@@ -8253,6 +8495,175 @@ async def cmd_blacklist(
         )
         _set_timed_footer(embed)
         await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+async def bound_account_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    """僅限 Bot 擁有者／管理員補全目前已綁定的 Discord ↔ ACGN 帳號紀錄。"""
+    if not await bot.is_bot_owner(interaction.user.id):
+        return []
+    q = current.strip().lower()
+    bindings = bot.store.list_bound_accounts()
+    choices: list[app_commands.Choice[str]] = []
+    for b in bindings:
+        did_str = str(b.discord_user_id)
+        u_obj = bot.get_user(b.discord_user_id)
+        d_name = u_obj.display_name if u_obj else ""
+        haystack = f"{b.acgn_user_name} {b.acgn_user_id} {d_name} {did_str}".lower()
+        if q and q not in haystack:
+            continue
+        d_part = f"{d_name} ({did_str})" if d_name else did_str
+        label = truncate_label(f"{b.acgn_user_name} ({b.acgn_user_id[:6]}) ↔ {d_part}", 100)
+        choices.append(app_commands.Choice(name=label, value=did_str))
+        if len(choices) >= 25:
+            break
+    return choices
+
+
+@bot.tree.command(
+    name="force_bind",
+    description="強制綁定指定 Discord 帳號與 ACGN 帳號，略過簡介驗證（限 Bot 擁有者／管理員）",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(
+    discord_user_id="目標 Discord User ID 或 @提及",
+    acgn_user="目標 ACGN User ID、個人頁網址或從選單選取",
+    overwrite="若雙方已有衝突綁定，是否強制覆蓋舊紀錄（預設 False）",
+)
+@app_commands.autocomplete(acgn_user=user_autocomplete)
+async def cmd_force_bind(
+    interaction: discord.Interaction,
+    discord_user_id: str,
+    acgn_user: str,
+    overwrite: bool = False,
+) -> None:
+    if not await bot.is_bot_owner(interaction.user.id):
+        await interaction.response.send_message(
+            "⛔ 此指令僅限 Bot 擁有者／管理員使用。",
+            ephemeral=True,
+        )
+        return
+
+    target_discord_id = _parse_discord_user_id(discord_user_id)
+    if target_discord_id is None:
+        await interaction.response.send_message(
+            "❌ 請提供有效的 Discord User ID（純數字 15～22 位，或直接 `@提及`）。",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    uid = _normalize_user_id_input(acgn_user)
+    acgn_name = await _resolve_acgn_account_name(uid)
+    if not acgn_name:
+        await interaction.followup.send(
+            f"❌ 找不到 ACGN 帳號 `{uid}`，請確認 ACGN User ID 或個人頁網址是否正確。",
+            ephemeral=True,
+        )
+        return
+
+    status, conflicts = bot.store.force_bind_account(
+        discord_user_id=target_discord_id,
+        acgn_user_id=uid,
+        acgn_user_name=acgn_name,
+        overwrite=overwrite,
+    )
+    if status != "ok":
+        conflict_lines = [
+            f"• Discord：<@{b.discord_user_id}> (`{b.discord_user_id}`) ↔ ACGN：**{b.acgn_user_name}** (`{b.acgn_user_id}`)"
+            for b in conflicts
+        ]
+        await interaction.followup.send(
+            "⛔ 偵測到既有綁定衝突（未啟用 `overwrite=True`）：\n"
+            + "\n".join(conflict_lines)
+            + "\n若確認要覆蓋，請將 `overwrite` 設為 `True` 後重新執行。",
+            ephemeral=True,
+        )
+        return
+
+    bot._pending_binds.pop(target_discord_id, None)
+    bot.store.upsert_user(user_id=uid, name=acgn_name, pinned=True)
+    desc_lines = [
+        f"• Discord：<@{target_discord_id}> (`{target_discord_id}`)",
+        f"• ACGN：**{acgn_name}** (`{uid}`)",
+    ]
+    if conflicts:
+        replaced_txt = "\n".join(
+            f"  - <@{b.discord_user_id}> (`{b.discord_user_id}`) ↔ **{b.acgn_user_name}** (`{b.acgn_user_id}`)"
+            for b in conflicts
+        )
+        desc_lines.append(f"• 已覆蓋舊綁定（`{len(conflicts)}` 筆）：\n{replaced_txt}")
+    embed = discord.Embed(
+        title="🔗 已完成強制帳號綁定",
+        description="\n".join(desc_lines),
+        color=discord.Color.green(),
+    )
+    _set_timed_footer(embed)
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(
+    name="force_unbind",
+    description="強制解除指定 Discord 或 ACGN 帳號的綁定紀錄（限 Bot 擁有者／管理員）",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(
+    target="從選單挑選，或直接輸入 Discord User ID／@提及、ACGN User ID 或個人頁網址",
+)
+@app_commands.autocomplete(target=bound_account_autocomplete)
+async def cmd_force_unbind(
+    interaction: discord.Interaction,
+    target: str,
+) -> None:
+    if not await bot.is_bot_owner(interaction.user.id):
+        await interaction.response.send_message(
+            "⛔ 此指令僅限 Bot 擁有者／管理員使用。",
+            ephemeral=True,
+        )
+        return
+
+    raw = target.strip()
+    if not raw:
+        await interaction.response.send_message(
+            "❌ 請提供要強制解綁的 Discord User ID、@提及，或 ACGN User ID／個人頁網址。",
+            ephemeral=True,
+        )
+        return
+
+    removed_records = []
+    discord_id = _parse_discord_user_id(raw)
+    if discord_id is not None:
+        existing = bot.store.get_bound_account(discord_id)
+        if existing is not None and bot.store.unbind_account(discord_id):
+            removed_records.append(existing)
+
+    if not removed_records:
+        acgn_id = _normalize_user_id_input(raw)
+        if acgn_id:
+            removed_records = bot.store.unbind_by_acgn_user_id(acgn_id)
+
+    if not removed_records:
+        await interaction.response.send_message(
+            f"ℹ️ 找不到與 `{raw}` 相符的帳號綁定紀錄。",
+            ephemeral=True,
+        )
+        return
+
+    lines = [
+        f"• Discord：<@{b.discord_user_id}> (`{b.discord_user_id}`) ↔ ACGN：**{b.acgn_user_name}** (`{b.acgn_user_id}`)"
+        for b in removed_records
+    ]
+    embed = discord.Embed(
+        title=f"🔓 已強制解除帳號綁定（共 {len(removed_records)} 筆）",
+        description="\n".join(lines),
+        color=discord.Color.green(),
+    )
+    _set_timed_footer(embed)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 SEASON_REPORT_TABS = {
