@@ -2371,7 +2371,7 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
         for grp in alert_groups.values()
     ]
 
-    # 2) 指定價位通知：同公司與同條件合併 @提及（保留全部 #ID 方便辨識）
+    # 2) 指定價位通知：同公司與同條件合併 @提及（取消時可於下方互動選單檢視 #ID）
     target_groups: dict[tuple, list] = {}
     for t in targets:
         target_groups.setdefault(
@@ -2379,7 +2379,7 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
             [],
         ).append(t)
     target_lines = [
-        f"• `{' '.join(f'#{x.id}' for x in grp)}` **{grp[0].company_name}**｜"
+        f"• **{grp[0].company_name}**｜"
         f"{short_price_field.get(grp[0].price_field, grp[0].price_field)} "
         f"{short_dir.get(grp[0].direction, grp[0].direction)} `${fmt_num(grp[0].target_price)}`"
         f"（{'單次' if grp[0].one_shot else '持續'}）{fmt_users([x.user_id for x in grp])}"
