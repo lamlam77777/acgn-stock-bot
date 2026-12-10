@@ -60,8 +60,8 @@
 | `/sub_trades` / `/unsub_trades` | 訂閱或取消公司即時成交紀錄追蹤（可設最低成交金額門檻） | 
 | `/sub_market_events` / `/unsub_market_events` | 訂閱或取消股價更新、高價釋股與低量釋股通知（支援剛觸發＋進區間提早 0～60 分鐘預警） |
 | `/sub_foundation` / `/unsub_foundation` | 訂閱或取消新創計畫發起與結果通知 | 
-| `/subscriptions` | 列出本頻道所有訂閱，並附互動選單可直接取消自己的訂閱 | 
-| `/unsubscribe` | 開啟互動多選選單，一次勾選取消你在本頻道的各項訂閱 | 
+| `/subscriptions` | 列出本頻道所有訂閱，並附互動選單可直接取消自己的訂閱（Discord 管理人員可額外選取取消非管理成員的訂閱） | 
+| `/unsubscribe` | 開啟互動多選選單，一次勾選取消你在本頻道的各項訂閱（Discord 管理人員可指定 `member` 取消非管理成員的訂閱） | 
 
 ### 玩家名冊與系統管理
 
@@ -84,6 +84,7 @@
 ├── requirements.txt            # Python 相依套件清單
 ├── terms.md                    # 服務條款
 ├── privacy.md                  # 隱私權政策
+├── .github/dependabot.yml      # Dependabot 每週相依套件與 Actions 自動更新檢查
 └── .github/workflows/deploy.yml # GitHub Actions 自動語法檢查與 SSH 部署工作流程
 
 ```
