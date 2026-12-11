@@ -8018,7 +8018,7 @@ def build_status_embed() -> discord.Embed:
 
     cfg = bot.get_current_intervals()
     m_stats = bot.api.get_museum_cache_stats()
-    _cr = m_stats['company_rounds']
+    _cr = m_stats["company_rounds"]
     m_rounds_suffix = (
         f"；已載入 {', '.join(_cr[:5])}{'…' if len(_cr) > 5 else ''}"
         if _cr
@@ -8042,55 +8042,78 @@ def build_status_embed() -> discord.Embed:
         ):
             db_counts[tbl] = int(conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()["c"])
 
+    total_subs = sum(
+        db_counts[t]
+        for t in (
+            "scheduled_subs",
+            "price_alerts",
+            "target_price_alerts",
+            "order_alerts",
+            "foundation_alerts",
+            "trade_alerts",
+            "market_event_alerts",
+        )
+    )
+
     db_size_kb = (
         os.path.getsize(bot.store.db_path) / 1024.0
         if os.path.exists(bot.store.db_path)
         else 0.0
     )
 
-    def loop_state(loop_obj: tasks.Loop, label: str) -> str:
-        icon = "🟢" if loop_obj.is_running() else "🔴"
-        return f"{icon} {label}"
-
     rt_icon = "🟢" if bot.realtime.is_connected else "🟡"
     rt_state = "連線中" if bot.realtime.is_connected else "重連中"
     rs_running = bot.is_round_scheduler_running()
     rs_icon = "🟢" if rs_running else "🔴"
-    rs_detail = (
-        f"下次：<t:{int(bot._round_next_wake_ts)}:d> <t:{int(bot._round_next_wake_ts)}:T>（<t:{int(bot._round_next_wake_ts)}:R>）｜{bot._round_next_event_label}"
-        if bot._round_next_wake_ts
-        else bot._round_next_event_label
+    if bot._round_next_wake_ts:
+        rs_line = (
+            f"{rs_icon} **換季與博物館**：下次 <t:{int(bot._round_next_wake_ts)}:d> <t:{int(bot._round_next_wake_ts)}:T>（<t:{int(bot._round_next_wake_ts)}:R>）\n"
+            f"　└ {bot._round_next_event_label}"
+        )
+    else:
+        rs_line = f"{rs_icon} **換季與博物館**：{bot._round_next_event_label}"
+
+    prefetch_icon = (
+        "🟢"
+        if (bot.is_museum_prefetch_running() or bot._museum_prefetch_state.startswith("已完成"))
+        else "⚪"
     )
+
+    periodic_loops = (
+        (bot.scheduled_push_loop, f"定時 `{cfg['schedule_check_sec']}秒`"),
+        (bot.refresh_company_catalog_loop, f"公司 `{cfg['catalog_refresh_min']}分`"),
+        (bot.refresh_rank_users_loop, f"排行 `{cfg['rank_sync_hours']}時`"),
+    )
+    if all(lp.is_running() for lp, _ in periodic_loops):
+        periodic_line = "🟢 **週期排程**：" + "｜".join(lbl for _, lbl in periodic_loops)
+    else:
+        periodic_line = "｜".join(
+            f"{'🟢' if lp.is_running() else '🔴'} {lbl}" for lp, lbl in periodic_loops
+        )
+
     tasks_text = "\n".join(
         [
-            f"{rt_icon} DDP 常駐長連線即時推播（{rt_state}｜常駐訂閱 `{bot.realtime.active_sub_count}` 項｜0 次/分）",
-            f"{rs_icon} 新賽季與博物館自動排程（{rs_detail}）",
-            f"{'🟢' if (bot.is_museum_prefetch_running() or bot._museum_prefetch_state.startswith('已完成')) else '⚪'} 博物館本地快取背景預熱（{bot._museum_prefetch_state}）",
-            loop_state(bot.scheduled_push_loop, f"定時推播排程（每 `{cfg['schedule_check_sec']}` 秒）"),
-            loop_state(bot.refresh_company_catalog_loop, f"公司選單快取（每 `{cfg['catalog_refresh_min']}` 分鐘）"),
-            loop_state(bot.refresh_rank_users_loop, f"排行榜玩家同步（每 `{cfg['rank_sync_hours']}` 小時）"),
+            f"{rt_icon} **DDP 長連線**：{rt_state}（訂閱 `{bot.realtime.active_sub_count}` 項｜0 次/分）",
+            rs_line,
+            f"{prefetch_icon} **博物館預熱**：{bot._museum_prefetch_state}",
+            periodic_line,
         ]
     )
 
     all_running = bot.realtime.is_connected and rs_running and all(
-        lp.is_running()
-        for lp in (
-            bot.scheduled_push_loop,
-            bot.refresh_company_catalog_loop,
-            bot.refresh_rank_users_loop,
-        )
+        lp.is_running() for lp, _ in periodic_loops
     )
 
     embed = discord.Embed(
         title="🤖 ACGN Stock Bot 運行狀態",
         color=discord.Color.green() if all_running else discord.Color.orange(),
     )
-    embed.add_field(name="Discord 延遲", value=f"`{latency_ms} ms`", inline=True)
-    embed.add_field(name="記憶體佔用", value=mem_txt, inline=True)
-    embed.add_field(name="所在伺服器數", value=f"`{len(bot.guilds)}` 個", inline=True)
+    embed.add_field(name="📡 Discord 延遲", value=f"`{latency_ms} ms`", inline=True)
+    embed.add_field(name="💾 記憶體佔用", value=mem_txt, inline=True)
+    embed.add_field(name="🌐 所在伺服器", value=f"`{len(bot.guilds)}` 個", inline=True)
 
     embed.add_field(
-        name="連續運行時間",
+        name="⏱️ 連續運行時間",
         value=f"`{uptime_txt}`（啟動於 <t:{start_unix}:d> <t:{start_unix}:T>）",
         inline=False,
     )
@@ -8099,30 +8122,56 @@ def build_status_embed() -> discord.Embed:
         value=_build_round_countdown_text(now),
         inline=False,
     )
-    embed.add_field(name="背景排程狀態", value=tasks_text, inline=False)
+    embed.add_field(name="⚙️ 背景排程狀態", value=tasks_text, inline=False)
+
+    # 資料庫與訂閱統計
+    db_text = (
+        f"• **基本資料**：綁定 `{db_counts['user_bindings']}`｜名冊 `{db_counts['saved_users']}`｜黑名單 `{db_counts['blacklisted_users']}`｜大小 `{db_size_kb:.1f} KB`\n"
+        f"• **推播訂閱（共 `{total_subs}` 筆）**：\n"
+        f"　└ 定時 `{db_counts['scheduled_subs']}`｜股價 `{db_counts['price_alerts']}`｜指定價 `{db_counts['target_price_alerts']}`｜買賣單 `{db_counts['order_alerts']}`｜成交 `{db_counts['trade_alerts']}`｜事件 `{db_counts['market_event_alerts']}`｜新創 `{db_counts['foundation_alerts']}`"
+    )
+    embed.add_field(name="🗄️ 資料庫與訂閱統計", value=db_text, inline=False)
+
+    # 快取統計
+    mem_has_detail = any(
+        (
+            len(m_stats["company_rounds"]),
+            len(m_stats["user_rounds"]),
+            len(m_stats["wealth_rounds"]),
+            m_stats["player_stocks_count"],
+            m_stats["profile_count"],
+        )
+    )
+    mem_detail_line = (
+        f"\n　└ 公司/玩家/財富 `{len(m_stats['company_rounds'])}/{len(m_stats['user_rounds'])}/{len(m_stats['wealth_rounds'])}` 期｜持股 `{m_stats['player_stocks_count']}`｜簡介 `{m_stats['profile_count']}`{m_rounds_suffix}"
+        if mem_has_detail
+        else ""
+    )
+    cache_text = (
+        f"• **即時快取**：公司 `{len(bot.company_catalog)}` 家｜金管會 `{len(bot.fsc_member_ids)}` 位｜新創排程 `{len(bot._foundation_end_tasks)}` 筆｜總計 `{m_stats['total_cache_entries']}` 筆\n"
+        f"• **博物館記憶體**：`{m_stats['total_museum_entries']}` 筆（賽季清單 `{len(bot.museum_rounds)}` 期）{mem_detail_line}\n"
+        f"• **博物館本地**：`{m_stats['disk_files']}` 檔 / `{m_stats['disk_size_bytes'] / (1024 * 1024):.2f} MB`\n"
+        f"　└ 公司/玩家/財富 `{m_stats['disk_company_rounds']}/{m_stats['disk_user_rounds']}/{m_stats['disk_wealth_rounds']}` 期｜持股 `{m_stats['disk_player_stocks_count']}`｜簡介 `{m_stats['disk_profile_count']}`"
+    )
+    embed.add_field(name="📦 快取統計", value=cache_text, inline=False)
+
+    # 維運與監控
+    museum_due_line = (
+        f"• **博物館自動更新**：<t:{int(float(museum_due))}:d> <t:{int(float(museum_due))}:T>（<t:{int(float(museum_due))}:R>）"
+        if (museum_due := bot.store.get_meta("museum_refresh_due_ts"))
+        else "• **博物館自動更新**：待新賽季開始後自動排定"
+    )
+    sys_notify_line = (
+        f"• **系統監控通知**：🟢 已開啟（<#{sys_cfg['channel_id']}>）"
+        if (sys_cfg := bot.get_system_notify_config())
+        else "• **系統監控通知**：⚪ 未開啟（點下方按鈕於此頻道開啟）"
+    )
     embed.add_field(
-        name="快取與資料庫統計",
-        value=(
-            f"• 預載公司選單：`{len(bot.company_catalog)}` 家｜金管會名單：`{len(bot.fsc_member_ids)}` 位｜待結算新創排程：`{len(bot._foundation_end_tasks)}` 筆｜總快取：`{m_stats['total_cache_entries']}` 筆\n"
-            f"• 博物館記憶體快取：`{m_stats['total_museum_entries']}` 筆（公司 `{len(m_stats['company_rounds'])}` 期｜玩家 `{len(m_stats['user_rounds'])}` 期｜財富 `{len(m_stats['wealth_rounds'])}` 期｜持股 `{m_stats['player_stocks_count']}` 筆｜簡介 `{m_stats['profile_count']}` 筆{m_rounds_suffix}；賽季清單 `{len(bot.museum_rounds)}` 期）\n"
-            f"• 博物館本地快取：`{m_stats['disk_files']}` 檔 / `{m_stats['disk_size_bytes'] / (1024 * 1024):.2f} MB`（公司 `{m_stats['disk_company_rounds']}` 期｜玩家 `{m_stats['disk_user_rounds']}` 期｜財富 `{m_stats['disk_wealth_rounds']}` 期｜持股 `{m_stats['disk_player_stocks_count']}` 筆｜簡介 `{m_stats['disk_profile_count']}` 筆）\n"
-            f"• 帳號綁定：`{db_counts['user_bindings']}`｜玩家名冊：`{db_counts['saved_users']}`｜全域黑名單：`{db_counts['blacklisted_users']}`\n"
-            f"• 訂閱數：定時 `{db_counts['scheduled_subs']}`｜股價 `{db_counts['price_alerts']}`｜"
-            f"指定價 `{db_counts['target_price_alerts']}`｜買賣單 `{db_counts['order_alerts']}`｜成交 `{db_counts['trade_alerts']}`｜系統事件 `{db_counts['market_event_alerts']}`｜新創 `{db_counts['foundation_alerts']}`\n"
-            f"• 資料庫大小：`{db_size_kb:.1f} KB`\n"
-            + (
-                f"• 下次博物館自動更新：<t:{int(float(museum_due))}:d> <t:{int(float(museum_due))}:T>（<t:{int(float(museum_due))}:R>）\n"
-                if (museum_due := bot.store.get_meta("museum_refresh_due_ts"))
-                else "• 下次博物館自動更新：待新賽季開始後自動排定\n"
-            )
-            + (
-                f"• 系統監控通知（斷線／重啟／限流／換季／博物館）：🟢 已開啟（<#{sys_cfg['channel_id']}>）"
-                if (sys_cfg := bot.get_system_notify_config())
-                else "• 系統監控通知（斷線／重啟／限流／換季／博物館）：⚪ 未開啟（可點下方按鈕於此頻道一鍵開啟）"
-            )
-        ),
+        name="🔔 維運與監控",
+        value=f"{sys_notify_line}\n{museum_due_line}",
         inline=False,
     )
+
     _set_timed_footer(embed)
     return embed
 
