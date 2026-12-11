@@ -178,8 +178,6 @@ class SubscriptionStore:
                 CREATE TABLE IF NOT EXISTS saved_users (
                     user_id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
-                    alias TEXT NOT NULL DEFAULT '',
-                    pinned INTEGER NOT NULL DEFAULT 0,
                     rank_pos INTEGER,
                     rank_wealth INTEGER NOT NULL DEFAULT 0,
                     roles TEXT NOT NULL DEFAULT '[]',
@@ -279,7 +277,6 @@ class SubscriptionStore:
                 conn.execute(
                     "ALTER TABLE market_event_alerts ADD COLUMN lead_minutes INTEGER NOT NULL DEFAULT 0"
                 )
-            self._ensure_indexes(conn)
 
             # 向下相容舊版資料庫自動遷移
             if "user_id" not in self._table_columns(conn, "scheduled_subs"):
@@ -342,6 +339,30 @@ class SubscriptionStore:
                 conn.execute("ALTER TABLE saved_users ADD COLUMN rank_wealth INTEGER NOT NULL DEFAULT 0")
             if "roles" not in saved_cols:
                 conn.execute("ALTER TABLE saved_users ADD COLUMN roles TEXT NOT NULL DEFAULT '[]'")
+            if "alias" in saved_cols or "pinned" in saved_cols:
+                conn.execute(
+                    """
+                    CREATE TABLE saved_users_new (
+                        user_id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        rank_pos INTEGER,
+                        rank_wealth INTEGER NOT NULL DEFAULT 0,
+                        roles TEXT NOT NULL DEFAULT '[]',
+                        updated_at REAL NOT NULL DEFAULT 0
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO saved_users_new (user_id, name, rank_pos, rank_wealth, roles, updated_at)
+                    SELECT user_id, name, rank_pos, rank_wealth, roles, updated_at
+                    FROM saved_users
+                    """
+                )
+                conn.execute("DROP TABLE saved_users")
+                conn.execute("ALTER TABLE saved_users_new RENAME TO saved_users")
+
+            self._ensure_indexes(conn)
 
     # ---------- 系統狀態與賽季自動清理 ----------
     def get_meta(self, key: str) -> str | None:
@@ -1391,7 +1412,7 @@ class SubscriptionStore:
     def _ensure_indexes(self, conn: sqlite3.Connection) -> int:
         index_ddls = [
             "CREATE INDEX IF NOT EXISTS idx_saved_users_name ON saved_users(name COLLATE NOCASE)",
-            "CREATE INDEX IF NOT EXISTS idx_saved_users_rank ON saved_users(pinned DESC, rank_pos)",
+            "CREATE INDEX IF NOT EXISTS idx_saved_users_rank ON saved_users(rank_pos)",
             "CREATE INDEX IF NOT EXISTS idx_target_company_trig ON target_price_alerts(company_id, triggered)",
             "CREATE INDEX IF NOT EXISTS idx_target_channel_user ON target_price_alerts(channel_id, user_id)",
             "CREATE INDEX IF NOT EXISTS idx_user_bindings_acgn_user_id ON user_bindings(acgn_user_id)",
