@@ -10561,7 +10561,7 @@ async def search_museum_players_across_rounds(
 
 
 class MuseumPlayerView(discord.ui.View):
-    """歷史博物館玩家互動面板（總覽與職位／歷史持股明細雙頁切換＋分頁瀏覽＋單／跨賽季玩家切換）。"""
+    """歷史博物館玩家互動面板（總覽與職位／歷史持股明細雙頁切換＋分頁瀏覽＋一鍵查詢本賽季資料＋單／跨賽季玩家切換）。"""
 
     def __init__(
         self,
@@ -10631,6 +10631,14 @@ class MuseumPlayerView(discord.ui.View):
             )
             btn_next.callback = self._on_next
             self.add_item(btn_next)
+
+        btn_current_season = discord.ui.Button(
+            label="📊 查詢本賽季資料",
+            style=discord.ButtonStyle.secondary,
+            row=0,
+        )
+        btn_current_season.callback = self._on_current_season
+        self.add_item(btn_current_season)
 
         if len(self.matches) > 1:
             round_keys = {rinfo["round"] for rinfo, _, _ in self.matches}
@@ -10747,6 +10755,25 @@ class MuseumPlayerView(discord.ui.View):
 
     async def _on_next(self, interaction: discord.Interaction) -> None:
         await self._render_state(interaction, self.active_tab, min(self.total_pages - 1, self.page + 1))
+
+    async def _on_current_season(self, interaction: discord.Interaction) -> None:
+        """從歷史博物館玩家頁一鍵查詢該玩家於本賽季的即時資料與持股。"""
+        await interaction.response.defer(thinking=True)
+        try:
+            embed, err = await build_holdings_embed(bot.api, bot.store, self.selected_uid, limit=10)
+        except Exception as exc:
+            await interaction.followup.send(f"查詢本賽季玩家資料失敗：{exc}", ephemeral=True)
+            return
+        if not embed:
+            await interaction.followup.send(
+                err or f"在本賽季中找不到該玩家（ID: `{self.selected_uid}`）的資料。",
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(
+            embed=embed,
+            view=HoldingsActionView(self.selected_uid, limit=10),
+        )
 
     async def _on_select(self, interaction: discord.Interaction) -> None:
         picked_key = interaction.data["values"][0]
