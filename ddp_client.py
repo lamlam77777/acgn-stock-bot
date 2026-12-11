@@ -37,6 +37,10 @@ import websockets
 
 DDP_URL = "wss://acgn-stock.com/websocket"
 BASE_URL = "https://acgn-stock.com"
+DDP_WS_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 MUSEUM_BASE_URL = "https://museum.acgn-stock.com"
 
 ACGN_LINK_RE = re.compile(
@@ -2491,6 +2495,8 @@ class DDPRealtimeWatcher:
         if mtype == "ping":
             await self._send_json({"msg": "pong", "id": msg.get("id")})
             return
+        if mtype == "pong":
+            return
 
         if mtype == "ready":
             for sid in msg.get("subs", []):
@@ -2622,11 +2628,14 @@ class DDPRealtimeWatcher:
             self.docs[col].pop(doc_id, None)
 
     async def _run_loop(self) -> None:
-        backoff = 2.0
+        backoff = 1.0
         while self._running:
+            keepalive_task: asyncio.Task[None] | None = None
             try:
                 async with websockets.connect(
                     DDP_URL,
+                    origin=BASE_URL,
+                    user_agent_header=DDP_WS_USER_AGENT,
                     open_timeout=15.0,
                     ping_interval=20.0,
                     ping_timeout=15.0,
@@ -2643,9 +2652,25 @@ class DDPRealtimeWatcher:
                             await self._send_json({"msg": "pong", "id": msg.get("id")})
 
                     self._connected = True
-                    backoff = 2.0
+                    backoff = 1.0
                     self._log.info("Meteor DDP 常駐長連線已建立，開始同步 %d 項訂閱。", len(self._desired_subs))
                     await self._resubscribe_all()
+
+                    # 每 25 秒發送 Meteor DDP 應用層文字心跳，避免清晨無交易時被上游代理因無文字封包回收連線
+                    async def _ddp_keepalive_loop() -> None:
+                        seq = 0
+                        while self._running and self._connected and self._ws is ws:
+                            await asyncio.sleep(25.0)
+                            if not (self._running and self._connected and self._ws is ws):
+                                break
+                            seq += 1
+                            try:
+                                await self._send_json({"msg": "ping", "id": f"ka-{seq}"})
+                            except Exception:
+                                break
+
+                    keepalive_task = asyncio.create_task(_ddp_keepalive_loop())
+
                     if self._has_connected_once:
                         downtime = max(0.0, time.time() - (self._disconnected_at or time.time()))
                         self._disconnected_at = None
@@ -2671,6 +2696,12 @@ class DDPRealtimeWatcher:
                 if self.on_connection_state and self._running:
                     asyncio.create_task(self.on_connection_state("disconnected", str(exc), backoff))
             finally:
+                if keepalive_task is not None and not keepalive_task.done():
+                    keepalive_task.cancel()
+                    try:
+                        await keepalive_task
+                    except asyncio.CancelledError:
+                        pass
                 self._connected = False
                 self._ws = None
                 self._active_subs.clear()
