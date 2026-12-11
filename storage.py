@@ -122,7 +122,7 @@ class SubscriptionStore:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -1476,6 +1476,7 @@ class SubscriptionStore:
         deleted_stale_foundations = 0
         trimmed_seen_rows = 0
         deleted_dead_channel_subs = 0
+        deleted_orphan_roster_prefs = 0
         indexes_ensured = 0
         integrity = "ok"
         freelist_before = 0
@@ -1567,12 +1568,25 @@ class SubscriptionStore:
                             dead_chs,
                         )
 
+            # 6) 清理無效或已不存在於公開名冊的個人名冊孤兒紀錄
+            orphan_pref_where = (
+                "(pinned = 0 AND TRIM(COALESCE(alias, '')) = '') "
+                "OR user_id NOT IN (SELECT user_id FROM saved_users)"
+            )
+            deleted_orphan_roster_prefs = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM user_roster_prefs WHERE {orphan_pref_where}"
+                ).fetchone()[0]
+            )
+            if not dry_run and deleted_orphan_roster_prefs > 0:
+                conn.execute(f"DELETE FROM user_roster_prefs WHERE {orphan_pref_where}")
+
             if not dry_run:
                 indexes_ensured = self._ensure_indexes(conn)
 
-        # 6) 獨立 autocommit 連線執行 ANALYZE / PRAGMA optimize / VACUUM（避免交易內執行 VACUUM 報錯）
+        # 7) 獨立 autocommit 連線執行 ANALYZE / PRAGMA optimize / VACUUM（避免交易內執行 VACUUM 報錯）
         if not dry_run:
-            vconn = sqlite3.connect(self.db_path, isolation_level=None)
+            vconn = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
             try:
                 vconn.execute("ANALYZE")
                 vconn.execute("PRAGMA optimize")
@@ -1599,6 +1613,7 @@ class SubscriptionStore:
             "deleted_stale_foundations": deleted_stale_foundations,
             "trimmed_seen_rows": trimmed_seen_rows,
             "deleted_dead_channel_subs": deleted_dead_channel_subs,
+            "deleted_orphan_roster_prefs": deleted_orphan_roster_prefs,
             "dead_channels_count": len(dead_chs),
             "indexes_ensured": indexes_ensured,
             "elapsed_ms": elapsed_ms,

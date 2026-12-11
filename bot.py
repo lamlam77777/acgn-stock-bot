@@ -8402,6 +8402,7 @@ async def cmd_db_optimize(
             f"• 過期舊版系統設定鍵：`{stats['deleted_deprecated_meta']}` 筆\n"
             f"• 過期未結算新創快取：`{stats['deleted_stale_foundations']}` 筆\n"
             f"• 修剪過長歷史 ID 快照：`{stats['trimmed_seen_rows']}` 筆\n"
+            f"• 無效／孤兒個人名冊設定：`{stats['deleted_orphan_roster_prefs']}` 筆\n"
             + (
                 f"• 失效頻道幽靈訂閱：`{stats['deleted_dead_channel_subs']}` 筆（`{stats['dead_channels_count']}` 個頻道）"
                 if prune_dead_channels
