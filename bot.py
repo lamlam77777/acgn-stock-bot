@@ -288,6 +288,18 @@ def format_mentions(user_ids: list[int]) -> str | None:
     return " ".join(unique) if unique else None
 
 
+def _build_push_content(embed: discord.Embed, mentions: str | None) -> str | None:
+    """組合推播訊息本文（摘要標題置前＋@mention），讓手機端彈出通知時直接辨識通知類型與對象。"""
+    title = str(embed.title or "").strip()
+    if title and mentions:
+        text = f"{title} {mentions}"
+    elif title:
+        text = title
+    else:
+        text = mentions or ""
+    return text[:2000] if text else None
+
+
 async def resolve_company_officers(
     api: ACGNStockClient,
     store: SubscriptionStore,
@@ -4081,7 +4093,7 @@ class ACGNStockBot(discord.Client):
             if isinstance(channel, discord.abc.Messageable):
                 await asyncio.wait_for(
                     channel.send(
-                        content=mentions,
+                        content=_build_push_content(embed, mentions),
                         embed=embed,
                         allowed_mentions=discord.AllowedMentions(users=True),
                     ),
@@ -4389,11 +4401,11 @@ class ACGNStockBot(discord.Client):
             return
         ch_id = sys_cfg["channel_id"]
         uid = sys_cfg.get("user_id") or 0
-        mention_prefix = f"{format_mentions([uid])} " if uid else ""
+        mention_suffix = f" {format_mentions([uid])}" if uid else ""
         channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
         if isinstance(channel, discord.abc.Messageable):
             await channel.send(
-                content=f"{mention_prefix}📢 新賽季已開始滿一個月，已自動更新歷史博物館賽季清單與最新一期歷史前 3 名：",
+                content=f"📢 [博物館自動更新] 新賽季已滿一個月，已更新歷史博物館賽季清單與最新一期歷史前 3 名{mention_suffix}",
                 embeds=embeds,
                 view=view,
                 allowed_mentions=discord.AllowedMentions(users=True),
@@ -4596,7 +4608,7 @@ class ACGNStockBot(discord.Client):
                             mentions = format_mentions([s.user_id for s in ch_subs])
                             if isinstance(channel, discord.abc.Messageable):
                                 await channel.send(
-                                    content=mentions,
+                                    content=_build_push_content(embed, mentions),
                                     embed=embed,
                                     allowed_mentions=discord.AllowedMentions(users=True),
                                 )
@@ -4711,7 +4723,7 @@ class ACGNStockBot(discord.Client):
                         mentions = format_mentions([s.user_id for s in ch_subs])
                         if isinstance(channel, discord.abc.Messageable):
                             await channel.send(
-                                content=mentions,
+                                content=_build_push_content(embed, mentions),
                                 embed=embed,
                                 allowed_mentions=discord.AllowedMentions(users=True),
                             )
@@ -4761,7 +4773,7 @@ class ACGNStockBot(discord.Client):
                         mentions = format_mentions([alert.user_id])
                         if isinstance(channel, discord.abc.Messageable):
                             await channel.send(
-                                content=mentions,
+                                content=_build_push_content(embed, mentions),
                                 embed=embed,
                                 allowed_mentions=discord.AllowedMentions(users=True),
                             )
@@ -5106,7 +5118,7 @@ class ACGNStockBot(discord.Client):
                     mentions = format_mentions([s.user_id for s in ch_subs])
                     if isinstance(channel, discord.abc.Messageable):
                         msg_obj = await channel.send(
-                            content=mentions,
+                            content=_build_push_content(embed, mentions),
                             embed=embed,
                             allowed_mentions=discord.AllowedMentions(users=True),
                         )
@@ -5347,7 +5359,7 @@ class ACGNStockBot(discord.Client):
                         mentions = format_mentions([s.user_id for s in ch_subs])
                         if isinstance(channel, discord.abc.Messageable):
                             await channel.send(
-                                content=mentions,
+                                content=_build_push_content(embed, mentions),
                                 embed=embed,
                                 allowed_mentions=discord.AllowedMentions(users=True),
                             )
@@ -5429,7 +5441,7 @@ class ACGNStockBot(discord.Client):
                     mentions = format_mentions([s.user_id for s in ch_subs])
                     if isinstance(channel, discord.abc.Messageable):
                         await channel.send(
-                            content=mentions,
+                            content=_build_push_content(embed, mentions),
                             embed=embed,
                             allowed_mentions=discord.AllowedMentions(users=True),
                         )
@@ -5527,7 +5539,7 @@ class ACGNStockBot(discord.Client):
                     mentions = format_mentions([s.user_id for s in ch_subs])
                     if isinstance(channel, discord.abc.Messageable):
                         await channel.send(
-                            content=mentions,
+                            content=_build_push_content(embed, mentions),
                             embed=embed,
                             allowed_mentions=discord.AllowedMentions(users=True),
                         )
@@ -5633,7 +5645,7 @@ class ACGNStockBot(discord.Client):
                 mentions = format_mentions([s.user_id for s in ch_subs])
                 if isinstance(channel, discord.abc.Messageable):
                     await channel.send(
-                        content=mentions,
+                        content=_build_push_content(embed, mentions),
                         embed=embed,
                         allowed_mentions=discord.AllowedMentions(users=True),
                     )
