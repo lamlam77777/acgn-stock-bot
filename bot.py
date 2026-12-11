@@ -35,7 +35,7 @@ VIP 加權分紅試算、VIP 產品消費規劃與本季購買明細（含超額
 - /subscriptions / /unsubscribe       : 查看本頻道所有訂閱並透過互動多選選單一鍵取消
 
 [玩家名冊與系統維運]
-- /user_add / /user_remove            : 管理玩家下拉選單名冊與自訂別稱
+- /user_add / /user_remove            : 每位 Discord 使用者獨立管理個人玩家釘選置頂與自訂別稱（跨伺服器與私訊共用、互不影響）
 - /sync_rank_users                    : 批次匯入最新大富翁排行至選單（全域 10 分鐘冷卻，Bot 擁有者豁免）
 - /set_intervals / /status / /db_optimize / /blacklist / 右鍵「管理 Bot 黑名單」 / /force_bind / /force_unbind / 右鍵「強制解除 ACGN 綁定」 : 排程週期、運行狀態與賽季實時倒數（含博物館快取統計與一鍵清除）、資料庫壓縮優化、全域黑名單管理與強制綁定／解綁帳號（限團隊 Owner／Admin）
 """
@@ -330,7 +330,7 @@ async def resolve_company_officers(
                 uinfo = await asyncio.wait_for(api.get_user_info_http(uid), timeout=2.0)
                 raw_name = (uinfo or {}).get("name")
                 if raw_name:
-                    store.upsert_user(user_id=uid, name=raw_name, pinned=False)
+                    store.upsert_user(user_id=uid, name=raw_name)
             except Exception:
                 raw_name = None
         disp = format_user_display(
@@ -390,7 +390,7 @@ async def build_company_profile_embed(
                 uinfo = await asyncio.wait_for(api.get_user_info_http(uid), timeout=2.0)
                 raw_name = (uinfo or {}).get("name")
                 if raw_name:
-                    store.upsert_user(user_id=uid, name=raw_name, pinned=False)
+                    store.upsert_user(user_id=uid, name=raw_name)
             except Exception:
                 raw_name = None
         disp = format_user_display(
@@ -675,7 +675,7 @@ async def build_orders_embed(
             uname = (info or {}).get("name")
             user_map[uid] = uname or ""
             if uname:
-                store.upsert_user(user_id=uid, name=uname, pinned=False)
+                store.upsert_user(user_id=uid, name=uname)
 
     def format_orders(orders: list[dict]) -> str:
         if not orders:
@@ -736,7 +736,7 @@ async def build_directors_embed_and_options(
         uname = (info or {}).get("name")
         user_map[uid] = uname or ""
         if uname:
-            store.upsert_user(user_id=uid, name=uname, pinned=False)
+            store.upsert_user(user_id=uid, name=uname)
 
     start_rank = offset + 1
     end_rank = offset + len(page_items)
@@ -1864,7 +1864,7 @@ async def fetch_vip_plan_context(
     profile = (account_doc or {}).get("profile") or {}
     player_name = profile.get("name") or (user_http or {}).get("name") or user_id
     if profile.get("name") or (user_http or {}).get("name"):
-        store.upsert_user(user_id=user_id, name=player_name, pinned=False)
+        store.upsert_user(user_id=user_id, name=player_name)
 
     cur_season = seasons[0] if seasons else {}
     season_id = str(cur_season.get("_id") or "")
@@ -2099,7 +2099,7 @@ async def build_single_company_vip_embed(
         vouchers = profile.get("vouchers")
         money = profile.get("money")
         if profile.get("name") or (user_http or {}).get("name"):
-            store.upsert_user(user_id=user_id, name=player_name, pinned=False)
+            store.upsert_user(user_id=user_id, name=player_name)
 
         for v in vip_rows:
             if str(v.get("companyId") or "") == cid:
@@ -2250,7 +2250,7 @@ async def build_portfolio_dividends_embed(
 
     player_name = (user_http or {}).get("name") or user_id
     if (user_http or {}).get("name"):
-        store.upsert_user(user_id=user_id, name=player_name, pinned=False)
+        store.upsert_user(user_id=user_id, name=player_name)
 
     if summary["totalHeldCount"] == 0:
         return None, f"玩家 **{player_name}** 目前查無持股資料。"
@@ -3174,7 +3174,7 @@ async def build_holdings_embed(
         fsc_member_ids=bot.fsc_member_ids,
     )
     if player_name and not is_special_account_id(user_id):
-        store.upsert_user(user_id=user_id, name=player_name, pinned=False, roles=roles)
+        store.upsert_user(user_id=user_id, name=player_name, roles=roles)
         if roles:
             bot.user_roles_map[user_id] = list(roles)
 
@@ -3441,7 +3441,7 @@ async def build_acgn_link_previews(
                             uinfo = await bot.api.get_user_info_http(f_uid)
                             if uinfo and uinfo.get("name"):
                                 founder_name = str(uinfo["name"])
-                                bot.store.upsert_user(user_id=f_uid, name=founder_name, pinned=False)
+                                bot.store.upsert_user(user_id=f_uid, name=founder_name)
                     embeds.append(
                         build_foundation_preview_embed(
                             foundation,
@@ -4321,7 +4321,7 @@ class ACGNStockBot(discord.Client):
                 profile = (acc or {}).get("profile") or {}
                 roles = [str(r) for r in (profile.get("roles") or []) if r]
                 real_name = profile.get("name") or name or uid[:8]
-                self.store.upsert_user(user_id=uid, name=real_name, pinned=False, roles=roles)
+                self.store.upsert_user(user_id=uid, name=real_name, roles=roles)
                 if roles:
                     self.user_roles_map[uid] = roles
                     updated += 1
@@ -5068,7 +5068,7 @@ class ACGNStockBot(discord.Client):
                         uinfo = await asyncio.wait_for(self.api.get_user_info_http(uid), timeout=1.2)
                         raw_uname = (uinfo or {}).get("name")
                         if raw_uname:
-                            self.store.upsert_user(user_id=uid, name=raw_uname, pinned=False)
+                            self.store.upsert_user(user_id=uid, name=raw_uname)
                     except Exception:
                         raw_uname = None
             uname = format_user_display(uid, raw_uname, fsc_member_ids=self.fsc_member_ids, user_roles_map=self.user_roles_map)
@@ -5397,7 +5397,7 @@ class ACGNStockBot(discord.Client):
             uinfo = await self.api.get_user_info_http(f_uid) if f_uid else None
             founder_name = (uinfo or {}).get("name") or (f_uid[:8] if f_uid else "未知")
             if (uinfo or {}).get("name") and f_uid:
-                self.store.upsert_user(user_id=f_uid, name=founder_name, pinned=False)
+                self.store.upsert_user(user_id=f_uid, name=founder_name)
 
             cname = foundation.get("companyName") or fid
             invest_list = foundation.get("invest") or []
@@ -5494,7 +5494,7 @@ class ACGNStockBot(discord.Client):
                     uname = (info or {}).get("name")
                     name_map[u] = uname or u[:8]
                     if uname:
-                        self.store.upsert_user(user_id=u, name=uname, pinned=False)
+                        self.store.upsert_user(user_id=u, name=uname)
 
             buyer_name = format_user_display(
                 buyer_uid,
@@ -5955,9 +5955,9 @@ async def user_autocomplete(
     try:
         q = current.strip()
         if not q:
-            users = bot.store.search_users("", limit=25)
+            users = bot.store.search_users("", limit=25, discord_user_id=interaction.user.id)
         else:
-            all_users = bot.store.search_users("", limit=5000)
+            all_users = bot.store.search_users("", limit=5000, discord_user_id=interaction.user.id)
             users = search_saved_users_fuzzy(
                 all_users, q, limit=25, allow_fuzzy=(len(all_users) <= 3000)
             )
@@ -6405,7 +6405,7 @@ class BindVerifyView(discord.ui.View):
             )
             return
 
-        bot.store.upsert_user(user_id=self.acgn_user_id, name=self.acgn_name, pinned=True)
+        bot.store.upsert_user(user_id=self.acgn_user_id, name=self.acgn_name)
         ok_embed = discord.Embed(
             title="✅ 驗證通過，已完成帳號綁定",
             description=(
@@ -6488,7 +6488,7 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
     # 2) 解析並確認 ACGN 帳號存在
     acgn_name = await _resolve_acgn_account_name(uid)
     if not acgn_name:
-        all_saved = bot.store.search_users("", limit=5000)
+        all_saved = bot.store.search_users("", limit=5000, discord_user_id=interaction.user.id)
         q_low = uid.lower()
         exact_saved = [
             u for u in all_saved
@@ -6770,7 +6770,7 @@ async def cmd_player(
         if links or (len(norm_uid) == 17 and norm_uid.isalnum()) or norm_uid.startswith("!"):
             target_uid = norm_uid
         else:
-            all_users = bot.store.search_users("", limit=5000)
+            all_users = bot.store.search_users("", limit=5000, discord_user_id=interaction.user.id)
             matched_users = search_saved_users_fuzzy(all_users, raw_q, limit=25, allow_fuzzy=True)
             if matched_users:
                 picked = matched_users[0]
@@ -6807,12 +6807,12 @@ async def cmd_player(
     )
 
 
-@bot.tree.command(name="user_add", description="從選單選取玩家並釘選置頂（可自訂別稱，亦支援直接貼上 User ID）")
+@bot.tree.command(name="user_add", description="為個人名冊獨立釘選玩家置頂並設定別稱（亦支援直接貼上 User ID）")
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
     user="從排行榜／名冊下拉選單選取玩家（或直接貼上玩家網址／User ID）",
-    alias="選填：自訂備註或別稱（方便選單搜尋）",
+    alias="選填：僅對你本人可見的自訂備註或別稱（跨伺服器與私訊同步）",
 )
 @app_commands.autocomplete(user=user_autocomplete)
 async def cmd_user_add(
@@ -6822,33 +6822,41 @@ async def cmd_user_add(
 ) -> None:
     await interaction.response.defer(ephemeral=True)
     uid = _normalize_user_id_input(user)
-    info = await bot.api.get_user_info_http(uid)
-    if not info or not info.get("name"):
+    acgn_name = await _resolve_acgn_account_name(uid)
+    if not acgn_name:
         await interaction.followup.send(
             f"找不到玩家 `{uid}`，請從選單選取或確認 User ID 是否正確。",
             ephemeral=True,
         )
         return
 
-    bot.store.upsert_user(user_id=uid, name=info["name"], alias=alias, pinned=True)
-    alias_txt = f"（別稱：`{alias}`）" if alias.strip() else ""
+    bot.store.upsert_user(user_id=uid, name=acgn_name)
+    bot.store.set_user_roster_pref(discord_user_id=interaction.user.id, user_id=uid, alias=alias, pinned=True)
+    alias_txt = f"（別稱：`{alias.strip()}`）" if alias.strip() else ""
     await interaction.followup.send(
-        f"已釘選玩家 ★ **{info['name']}**{alias_txt}，往後會優先顯示在 `/player` 下拉選單最上方。",
+        f"已於你的**個人名冊**釘選玩家 ★ **{acgn_name}**{alias_txt}，往後在任何伺服器與私訊都會優先顯示於你的下拉選單最上方（不影響其他使用者）。",
         ephemeral=True,
     )
 
 
-@bot.tree.command(name="user_remove", description="從下拉選單名冊移除玩家")
+@bot.tree.command(name="user_remove", description="取消個人名冊中的玩家釘選與自訂別稱（不影響其他使用者）")
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-@app_commands.describe(user="從下拉選單選取要移除的玩家")
+@app_commands.describe(user="從下拉選單選取要取消釘選／移除別稱的玩家")
 @app_commands.autocomplete(user=user_autocomplete)
 async def cmd_user_remove(interaction: discord.Interaction, user: str) -> None:
-    removed = bot.store.remove_user(_normalize_user_id_input(user))
+    uid = _normalize_user_id_input(user)
+    removed = bot.store.remove_user_roster_pref(discord_user_id=interaction.user.id, user_id=uid)
     if removed:
-        await interaction.response.send_message(f"已從選單名冊移除玩家 `{user}`。", ephemeral=True)
+        await interaction.response.send_message(
+            f"已從你的**個人名冊**取消玩家 `{uid}` 的釘選與自訂別稱（不影響其他使用者）。",
+            ephemeral=True,
+        )
     else:
-        await interaction.response.send_message("名冊中找不到該玩家。", ephemeral=True)
+        await interaction.response.send_message(
+            "你的個人名冊中目前沒有該玩家的釘選或自訂別稱紀錄。",
+            ephemeral=True,
+        )
 
 
 SYNC_RANK_GLOBAL_COOLDOWN_SEC = 600.0  # 全域 10 分鐘冷卻（防止多人連按觸發官方限流）
@@ -7209,7 +7217,7 @@ async def _resolve_foundation_user_names(uids: set[str]) -> dict[str, str]:
                 info = await asyncio.wait_for(bot.api.get_user_info_http(uid), timeout=2.0)
                 name = (info or {}).get("name")
                 if name:
-                    bot.store.upsert_user(user_id=uid, name=str(name), pinned=False)
+                    bot.store.upsert_user(user_id=uid, name=str(name))
                 return uid, str(name) if name else None
             except Exception:
                 return uid, None
@@ -8666,7 +8674,7 @@ async def cmd_force_bind(
         return
 
     bot._pending_binds.pop(target_discord_id, None)
-    bot.store.upsert_user(user_id=uid, name=acgn_name, pinned=True)
+    bot.store.upsert_user(user_id=uid, name=acgn_name)
     desc_lines = [
         f"• Discord：<@{target_discord_id}> (`{target_discord_id}`)",
         f"• ACGN：**{acgn_name}** (`{uid}`)",
@@ -8953,7 +8961,7 @@ class SeasonReportView(discord.ui.View):
                     uname = (info or {}).get("name")
                     self.user_names[u] = uname or u[:8]
                     if uname:
-                        bot.store.upsert_user(user_id=u, name=uname, pinned=False)
+                        bot.store.upsert_user(user_id=u, name=uname)
         else:
             missing_cids = [
                 r["companyId"]
@@ -9072,7 +9080,7 @@ async def cmd_season_report(
             uname = (info or {}).get("name")
             user_names[uid] = uname or uid[:8]
             if uname:
-                bot.store.upsert_user(user_id=uid, name=uname, pinned=False)
+                bot.store.upsert_user(user_id=uid, name=uname)
     except Exception as exc:
         await interaction.followup.send(f"查詢商業季度報告失敗：{exc}")
         return

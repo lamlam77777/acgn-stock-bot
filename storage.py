@@ -5,7 +5,7 @@ SQLite 持久化儲存模組（SubscriptionStore）。
 - 推播與追蹤訂閱：scheduled_subs（定時推播）、price_alerts（股價變動）、target_price_alerts（指定價位）、
                   order_alerts（新掛單）、trade_alerts（即時成交）、foundation_alerts（新創計畫）、
                   market_event_alerts（系統市場事件，跨賽季保留，含提早預警分鐘數 lead_minutes）
-- 使用者與名冊  ：user_bindings（Discord ↔ ACGN 帳號綁定）、saved_users（玩家選單名冊與身分徽章快取）
+- 使用者與名冊  ：user_bindings（Discord ↔ ACGN 帳號綁定）、saved_users（全域公開玩家名冊與身分徽章快取）、user_roster_prefs（每位 Discord 使用者獨立玩家釘選與別稱）
 - 系統運作狀態  ：bot_meta（賽季 ID 與起訖時間、待結算新創排程、排程週期設定、公司選單與博物館快取）、
                   blacklisted_users（Bot 全域黑名單，跨伺服器封鎖）
 """
@@ -263,6 +263,18 @@ class SubscriptionStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_roster_prefs (
+                    discord_user_id INTEGER NOT NULL,
+                    user_id TEXT NOT NULL,
+                    alias TEXT NOT NULL DEFAULT '',
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (discord_user_id, user_id)
+                )
+                """
+            )
             if "lead_minutes" not in self._table_columns(conn, "market_event_alerts"):
                 conn.execute(
                     "ALTER TABLE market_event_alerts ADD COLUMN lead_minutes INTEGER NOT NULL DEFAULT 0"
@@ -352,7 +364,7 @@ class SubscriptionStore:
         新賽季自動清理：
         - 清空 scheduled_subs、price_alerts、target_price_alerts
         - 保留 user_bindings（帳號綁定）
-        - 保留 saved_users 中已釘選（pinned=1）、有自訂別稱（alias!=''）或已綁定帳號的紀錄，
+        - 保留 saved_users 中已被任何使用者於 user_roster_prefs 釘選／設定別稱，或已綁定帳號的紀錄，
           僅清除其過期排行榜名次/財富，其餘一般名冊紀錄全數刪除。
         """
         with self._connect() as conn:
@@ -364,9 +376,11 @@ class SubscriptionStore:
             del_users = conn.execute(
                 """
                 DELETE FROM saved_users
-                WHERE pinned = 0
-                  AND TRIM(COALESCE(alias, '')) = ''
-                  AND user_id NOT IN (SELECT acgn_user_id FROM user_bindings)
+                WHERE user_id NOT IN (SELECT acgn_user_id FROM user_bindings)
+                  AND user_id NOT IN (
+                      SELECT user_id FROM user_roster_prefs
+                      WHERE pinned = 1 OR TRIM(COALESCE(alias, '')) != ''
+                  )
                 """
             ).rowcount
             conn.execute("UPDATE saved_users SET rank_pos = NULL, rank_wealth = 0")
@@ -562,23 +576,20 @@ class SubscriptionStore:
         self,
         user_id: str,
         name: str,
-        alias: str = "",
-        pinned: bool = False,
         rank_pos: int | None = None,
         rank_wealth: int = 0,
         roles: list[str] | None = None,
     ) -> None:
+        """寫入或更新全域公開玩家名冊（不含個人釘選與別稱）。"""
         now = time.time()
         roles_json = json.dumps(list(roles), ensure_ascii=False) if roles is not None else None
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO saved_users (user_id, name, alias, pinned, rank_pos, rank_wealth, roles, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO saved_users (user_id, name, rank_pos, rank_wealth, roles, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     name = excluded.name,
-                    alias = CASE WHEN excluded.alias != '' THEN excluded.alias ELSE saved_users.alias END,
-                    pinned = CASE WHEN excluded.pinned = 1 THEN 1 ELSE saved_users.pinned END,
                     rank_pos = COALESCE(excluded.rank_pos, saved_users.rank_pos),
                     rank_wealth = CASE WHEN excluded.rank_wealth > 0 THEN excluded.rank_wealth ELSE saved_users.rank_wealth END,
                     roles = CASE WHEN ? IS NOT NULL THEN ? ELSE saved_users.roles END,
@@ -587,8 +598,6 @@ class SubscriptionStore:
                 (
                     user_id,
                     name,
-                    alias.strip(),
-                    1 if pinned else 0,
                     rank_pos,
                     int(rank_wealth),
                     roles_json if roles_json is not None else "[]",
@@ -622,8 +631,8 @@ class SubscriptionStore:
             conn.execute("UPDATE saved_users SET rank_pos = NULL")
             conn.executemany(
                 """
-                INSERT INTO saved_users (user_id, name, alias, pinned, rank_pos, rank_wealth, updated_at)
-                VALUES (?, ?, '', 0, ?, ?, ?)
+                INSERT INTO saved_users (user_id, name, rank_pos, rank_wealth, updated_at)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     name = excluded.name,
                     rank_pos = excluded.rank_pos,
@@ -643,41 +652,77 @@ class SubscriptionStore:
             )
         return len(rank_users)
 
-    def remove_user(self, user_id: str) -> bool:
+    def set_user_roster_pref(
+        self,
+        discord_user_id: int,
+        user_id: str,
+        alias: str = "",
+        pinned: bool = True,
+    ) -> None:
+        """為指定 Discord 使用者獨立設定個人玩家釘選與別稱。"""
+        now = time.time()
+        clean_alias = alias.strip()
         with self._connect() as conn:
-            cur = conn.execute("DELETE FROM saved_users WHERE user_id = ?", (user_id,))
+            conn.execute(
+                """
+                INSERT INTO user_roster_prefs (discord_user_id, user_id, alias, pinned, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(discord_user_id, user_id) DO UPDATE SET
+                    alias = CASE WHEN excluded.alias != '' THEN excluded.alias ELSE user_roster_prefs.alias END,
+                    pinned = CASE WHEN excluded.pinned = 1 THEN 1 ELSE user_roster_prefs.pinned END,
+                    updated_at = excluded.updated_at
+                """,
+                (int(discord_user_id), user_id, clean_alias, 1 if pinned else 0, now),
+            )
+
+    def remove_user_roster_pref(self, discord_user_id: int, user_id: str) -> bool:
+        """移除指定 Discord 使用者的個人玩家釘選與別稱（不影響其他使用者或全域公開名冊）。"""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM user_roster_prefs WHERE discord_user_id = ? AND user_id = ?",
+                (int(discord_user_id), user_id),
+            )
             return cur.rowcount > 0
 
-    def search_users(self, query: str = "", limit: int = 25) -> list[SavedUser]:
+    def search_users(
+        self,
+        query: str = "",
+        limit: int = 25,
+        *,
+        discord_user_id: int,
+    ) -> list[SavedUser]:
+        """搜尋玩家名冊，並自 user_roster_prefs 獨立讀取該 Discord 使用者的釘選與別稱。"""
         q = query.strip()
-        order_clause = (
-            "ORDER BY pinned DESC, "
-            "CASE WHEN rank_pos IS NULL THEN 1 ELSE 0 END ASC, "
-            "rank_pos ASC, updated_at DESC"
-        )
+        where_clause = ""
+        params: list[object] = [int(discord_user_id)]
+        if q:
+            like = f"%{q}%"
+            where_clause = "WHERE s.name LIKE ? OR COALESCE(p.alias, '') LIKE ? OR s.user_id LIKE ?"
+            params.extend([like, like, like])
+        params.append(limit)
         with self._connect() as conn:
-            if q:
-                like = f"%{q}%"
-                rows = conn.execute(
-                    f"""
-                    SELECT user_id, name, alias, pinned, rank_pos, rank_wealth, roles, updated_at
-                    FROM saved_users
-                    WHERE name LIKE ? OR alias LIKE ? OR user_id LIKE ?
-                    {order_clause}
-                    LIMIT ?
-                    """,
-                    (like, like, like, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    f"""
-                    SELECT user_id, name, alias, pinned, rank_pos, rank_wealth, roles, updated_at
-                    FROM saved_users
-                    {order_clause}
-                    LIMIT ?
-                    """,
-                    (limit,),
-                ).fetchall()
+            rows = conn.execute(
+                f"""
+                SELECT
+                    s.user_id,
+                    s.name,
+                    COALESCE(p.alias, '') AS alias,
+                    COALESCE(p.pinned, 0) AS pinned,
+                    s.rank_pos,
+                    s.rank_wealth,
+                    s.roles,
+                    s.updated_at
+                FROM saved_users s
+                LEFT JOIN user_roster_prefs p
+                  ON p.user_id = s.user_id AND p.discord_user_id = ?
+                {where_clause}
+                ORDER BY COALESCE(p.pinned, 0) DESC,
+                    CASE WHEN s.rank_pos IS NULL THEN 1 ELSE 0 END ASC,
+                    s.rank_pos ASC, s.updated_at DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
         return [
             SavedUser(
                 user_id=r["user_id"],
@@ -1350,6 +1395,7 @@ class SubscriptionStore:
             "CREATE INDEX IF NOT EXISTS idx_target_company_trig ON target_price_alerts(company_id, triggered)",
             "CREATE INDEX IF NOT EXISTS idx_target_channel_user ON target_price_alerts(channel_id, user_id)",
             "CREATE INDEX IF NOT EXISTS idx_user_bindings_acgn_user_id ON user_bindings(acgn_user_id)",
+            "CREATE INDEX IF NOT EXISTS idx_user_roster_prefs_owner_pin ON user_roster_prefs(discord_user_id, pinned DESC)",
         ]
         for ddl in index_ddls:
             conn.execute(ddl)
