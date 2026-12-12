@@ -3858,6 +3858,9 @@ class ACGNStockBot(discord.Client):
         self._pending_binds: dict[int, dict[str, object]] = {}
         self._last_ddp_disconnect_notice_ts: float = 0.0
         self._last_ddp_partial_failure_notice_ts: float = 0.0
+        self._ddp_sync_pending_since_mono: float = 0.0
+        self._ddp_sync_stalled_alerted: bool = False
+        self._last_ddp_sync_stalled_notice_ts: float = 0.0
         self._last_delivery_prune_ts: float = 0.0
         self._last_rate_limit_notice_ts: dict[str, float] = {}
         self._shutdown_notified: bool = False
@@ -4374,6 +4377,10 @@ class ACGNStockBot(discord.Client):
         self._write_health_status()
         if state == "synced":
             self._last_ddp_partial_failure_notice_ts = 0.0
+            if getattr(self, "_ddp_sync_stalled_alerted", False):
+                await self._check_ddp_sync_watchdog()
+            else:
+                self._ddp_sync_pending_since_mono = 0.0
             return
         if state in ("connected", "sync_progress"):
             return
@@ -4432,6 +4439,102 @@ class ACGNStockBot(discord.Client):
                 embed.add_field(name="失敗明細", value="\n".join(detail_lines), inline=False)
             _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
             await self._send_system_status_notice(embed)
+
+    @staticmethod
+    def _calc_ddp_sync_timeout_sec(desired_subs: int) -> float:
+        """依 DDP 每分鐘 18 條訂閱限流推算批次完整同步的合理超時門檻（至少 300 秒）。"""
+        desired = max(1, int(desired_subs))
+        return max(300.0, math.ceil(desired / 18) * 60.0 + 180.0)
+
+    async def _check_ddp_sync_watchdog(
+        self,
+        *,
+        now_mono: float | None = None,
+        now_wall: float | None = None,
+    ) -> str:
+        """監察 DDP 已連線後的批次訂閱同步進度，逾時未達 synced 時主動告警並於完成後回報恢復。"""
+        realtime = getattr(self, "realtime", None)
+        mono = time.monotonic() if now_mono is None else float(now_mono)
+        wall = time.time() if now_wall is None else float(now_wall)
+        if not realtime or not bool(getattr(realtime, "is_connected", False)):
+            self._ddp_sync_pending_since_mono = 0.0
+            self._ddp_sync_stalled_alerted = False
+            return "inactive"
+
+        desired_cnt = int(getattr(realtime, "desired_sub_count", 0))
+        ready_cnt = int(getattr(realtime, "ready_sub_count", 0))
+        failed_cnt = int(getattr(realtime, "failed_sub_count", 0))
+        resub_state = str(getattr(realtime, "resub_state", "idle"))
+        is_synced = bool(getattr(realtime, "is_subscriptions_synced", False))
+
+        if desired_cnt <= 0:
+            self._ddp_sync_pending_since_mono = 0.0
+            self._ddp_sync_stalled_alerted = False
+            return "inactive"
+
+        if is_synced:
+            if getattr(self, "_ddp_sync_stalled_alerted", False):
+                started_mono = float(getattr(self, "_ddp_sync_pending_since_mono", 0.0))
+                elapsed = max(0.0, mono - started_mono) if started_mono > 0.0 else 0.0
+                self._ddp_sync_pending_since_mono = 0.0
+                self._ddp_sync_stalled_alerted = False
+                self._last_ddp_sync_stalled_notice_ts = 0.0
+                log.info("DDP 批次訂閱已完成完整同步（%d/%d，耗時 %.0fs）", ready_cnt, desired_cnt, elapsed)
+                if self.get_system_notify_config():
+                    embed = discord.Embed(
+                        title="✅ [系統恢復] DDP 批次即時訂閱已完成同步",
+                        color=discord.Color.green(),
+                        description="所有背景批次即時訂閱均已就緒，推播監控恢復完整覆蓋。",
+                    )
+                    embed.add_field(name="訂閱就緒進度", value=f"`{ready_cnt}/{desired_cnt}` 項", inline=True)
+                    embed.add_field(name="同步耗時", value=f"`{_fmt_uptime(elapsed)}`", inline=True)
+                    _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
+                    await self._send_system_status_notice(embed)
+                return "recovered"
+            self._ddp_sync_pending_since_mono = 0.0
+            return "synced"
+
+        started_mono = float(getattr(self, "_ddp_sync_pending_since_mono", 0.0))
+        if started_mono <= 0.0:
+            self._ddp_sync_pending_since_mono = mono
+            return "pending"
+
+        elapsed = max(0.0, mono - started_mono)
+        timeout_sec = self._calc_ddp_sync_timeout_sec(desired_cnt)
+        if elapsed < timeout_sec:
+            return "pending"
+
+        last_notice = float(getattr(self, "_last_ddp_sync_stalled_notice_ts", 0.0))
+        if last_notice > 0.0 and (wall - last_notice) < 600.0:
+            return "stalled_throttled"
+
+        self._ddp_sync_stalled_alerted = True
+        self._last_ddp_sync_stalled_notice_ts = wall
+        log.warning(
+            "DDP 批次訂閱同步超時：已持續 %.0fs（門檻 %.0fs），就緒 %d/%d（失敗 %d，狀態=%s）",
+            elapsed,
+            timeout_sec,
+            ready_cnt,
+            desired_cnt,
+            failed_cnt,
+            resub_state,
+        )
+        if self.get_system_notify_config():
+            embed = discord.Embed(
+                title="⚠️ [系統警報] DDP 批次即時訂閱同步超時",
+                color=discord.Color.orange(),
+                description=(
+                    "DDP 連線正常，但背景批次訂閱在預期時間內尚未全部就緒，"
+                    "部分公司的即時推播可能暫時延遲。系統仍會持續重試並於完成後通知。"
+                ),
+            )
+            embed.add_field(name="訂閱就緒進度", value=f"`{ready_cnt}/{desired_cnt}` 項", inline=True)
+            embed.add_field(name="失敗數量", value=f"`{failed_cnt}` 項", inline=True)
+            embed.add_field(name="同步狀態", value=f"`{resub_state}`", inline=True)
+            embed.add_field(name="已等待時間", value=f"`{_fmt_uptime(elapsed)}`", inline=True)
+            _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
+            await self._send_system_status_notice(embed)
+        return "stalled_alerted"
 
     async def _on_rate_limited(
         self,
@@ -4954,6 +5057,7 @@ class ACGNStockBot(discord.Client):
         try:
             self.store.set_meta("last_alive_ts", str(int(time.time())))
             self._write_health_status()
+            await self._check_ddp_sync_watchdog()
             await self._retry_pending_deliveries()
             due_subs = self.store.list_due_scheduled_subs()
             if not due_subs:
