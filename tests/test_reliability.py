@@ -2333,7 +2333,9 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
 
         slow_ch = _SlowChannel()
         bot_inst.get_channel = lambda ch_id: slow_ch  # type: ignore[method-assign]
-        bot_inst.user = None
+        bot_inst._connection = types.SimpleNamespace(user=None)
+        if not isinstance(getattr(type(bot_inst), "user", None), property):
+            bot_inst.user = None
 
         orig_bot = bot_mod.bot
         bot_mod.bot = bot_inst
