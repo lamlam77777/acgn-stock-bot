@@ -3417,11 +3417,34 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cnt2, 1)
             self.assertEqual(save_calls["n"], 1)
 
-            # 股價變動後第三次刷新應重新寫入
+            # 股價變動後第三次刷新：模擬 SQLite 暫時寫入失敗，記憶體更新但持久化不得標記完成
             sample[0]["lastPrice"] = 120
+            orig_set_meta = store.set_meta
+            fail_once = {"fail": True}
+
+            def _flaky_set_meta(k: str, v: str) -> None:
+                if fail_once["fail"]:
+                    fail_once["fail"] = False
+                    raise RuntimeError("sqlite busy")
+                orig_set_meta(k, v)
+
+            store.set_meta = _flaky_set_meta  # type: ignore[method-assign]
             cnt3 = await bot_inst._refresh_company_catalog_once()
             self.assertEqual(cnt3, 1)
+            self.assertEqual(bot_inst.company_catalog[0]["lastPrice"], 120)
             self.assertEqual(save_calls["n"], 2)
+
+            # 第四次刷新資料未再變動，但因前次持久化失敗必須自動重試寫入並成功落地
+            cnt4 = await bot_inst._refresh_company_catalog_once()
+            self.assertEqual(cnt4, 1)
+            self.assertEqual(save_calls["n"], 3)
+            persisted_json = json.loads(store.get_meta("cache_company_catalog") or "[]")
+            self.assertEqual(persisted_json[0]["lastPrice"], 120)
+
+            # 第五次刷新資料仍相同且已成功持久化，應略過重複寫入
+            cnt5 = await bot_inst._refresh_company_catalog_once()
+            self.assertEqual(cnt5, 1)
+            self.assertEqual(save_calls["n"], 3)
 
 if __name__ == "__main__":
     unittest.main()
