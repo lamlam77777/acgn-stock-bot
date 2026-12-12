@@ -2530,5 +2530,91 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(retry_task, timeout=2.0)
         self.assertNotIn(("companyDetail", ["c_narrow"]), sent_subs)
 
+    async def test_is_bot_owner_fails_closed_after_max_stale_and_keeps_env_owner(self) -> None:
+        """Discord API 連續失敗超過 max_stale 寬限期時，過期 Team 管理員必須失效，但環境變數 BOT_OWNER_ID 仍有效。"""
+        import os
+        import time as _time
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst._owner_ids = None
+        bot_inst._owner_ids_fetched_at = 0.0
+        bot_inst._owner_ids_next_retry_at = 0.0
+        bot_inst._owner_refresh_lock = None
+        bot_inst.blacklisted_user_ids = {2002}
+        bot_inst.OWNER_CACHE_TTL_SEC = 10.0
+        bot_inst.OWNER_CACHE_MAX_STALE_SEC = 30.0
+
+        should_fail = {"flag": False}
+
+        async def _fake_app_info():
+            if should_fail["flag"]:
+                raise RuntimeError("Discord API outage")
+            return types.SimpleNamespace(
+                team=types.SimpleNamespace(
+                    owner_id=1001,
+                    members=[types.SimpleNamespace(id=2002, membership_state="accepted", role="admin")],
+                )
+            )
+
+        bot_inst.application_info = _fake_app_info  # type: ignore[method-assign]
+        old_env = os.environ.get("BOT_OWNER_ID")
+        os.environ["BOT_OWNER_ID"] = "9009"
+        try:
+            self.assertTrue(await bot_inst.is_bot_owner(2002))
+            self.assertFalse(bot_inst.is_blacklisted(2002))
+
+            # 超過 TTL 但在 max_stale 內：API 失敗仍暫時保留寬限
+            should_fail["flag"] = True
+            bot_inst._owner_ids_fetched_at = _time.monotonic() - 15.0
+            bot_inst._owner_ids_next_retry_at = 0.0
+            self.assertTrue(await bot_inst.is_bot_owner(2002))
+
+            # 超過 max_stale 寬限期仍失敗：fail-closed 撤銷過期 Team 管理員，且環境變數擁有者仍有效
+            bot_inst._owner_ids_fetched_at = _time.monotonic() - 40.0
+            bot_inst._owner_ids_next_retry_at = 0.0
+            self.assertFalse(await bot_inst.is_bot_owner(2002))
+            self.assertTrue(bot_inst.is_blacklisted(2002))
+            self.assertTrue(await bot_inst.is_bot_owner(9009))
+            self.assertFalse(bot_inst.is_blacklisted(9009))
+        finally:
+            if old_env is None:
+                os.environ.pop("BOT_OWNER_ID", None)
+            else:
+                os.environ["BOT_OWNER_ID"] = old_env
+
+    async def test_is_bot_owner_coalesces_concurrent_refreshes_with_lock(self) -> None:
+        """快取過期時多個併發 is_bot_owner() 呼叫必須由鎖合併為單一次 application_info() 請求。"""
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst._owner_ids = None
+        bot_inst._owner_ids_fetched_at = 0.0
+        bot_inst._owner_ids_next_retry_at = 0.0
+        bot_inst._owner_refresh_lock = None
+        bot_inst.OWNER_CACHE_TTL_SEC = 600.0
+
+        calls = {"n": 0}
+
+        async def _slow_app_info():
+            calls["n"] += 1
+            await asyncio.sleep(0.04)
+            return types.SimpleNamespace(owner=types.SimpleNamespace(id=3003), team=None)
+
+        bot_inst.application_info = _slow_app_info  # type: ignore[method-assign]
+        results = await asyncio.gather(*(bot_inst.is_bot_owner(3003) for _ in range(5)))
+        self.assertEqual(results, [True] * 5)
+        self.assertEqual(calls["n"], 1)
+
+    def test_storage_connect_closes_connection_without_resource_warning(self) -> None:
+        """SubscriptionStore._connect() 離開 with 區塊後必須確實關閉 SQLite 連線，不觸發 ResourceWarning。"""
+        import gc
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            self.store.set_meta("close_check", "ok")
+            self.assertEqual(self.store.get_meta("close_check"), "ok")
+            gc.collect()
+        res_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(res_warnings, [])
+
 if __name__ == "__main__":
     unittest.main()
