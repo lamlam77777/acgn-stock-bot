@@ -172,7 +172,7 @@ class TestSubscriptionStore(unittest.TestCase):
         real = self.store.optimize_database(dead_channel_ids={999}, dry_run=False)
         self.assertEqual(real["integrity"], "ok")
         self.assertEqual(real["deleted_orphan_roster_prefs"], 2)
-        self.assertEqual(real["indexes_ensured"], 7)
+        self.assertEqual(real["indexes_ensured"], 8)
 
         second = self.store.optimize_database(dead_channel_ids={999}, dry_run=False)
         self.assertEqual(second["deleted_triggered_targets"], 0)
@@ -224,6 +224,52 @@ class TestSubscriptionStore(unittest.TestCase):
         real = self.store.optimize_database(dry_run=False)
         self.assertEqual(real["deleted_old_deliveries"], 1)
         self.assertEqual(self.store.get_delivered_channel_ids(ev), {1001, 1002, 1003})
+
+
+    def test_persisted_payload_queue_fairness_and_dead_letter(self) -> None:
+        payload_old = json.dumps({"content": "old", "embed": {"title": "Old Alert"}})
+        payload_new = json.dumps({"content": "new", "embed": {"title": "New Alert"}})
+
+        # 寫入兩筆 pending（模擬跨重啟：重新建立 SubscriptionStore）
+        self.store.mark_notification_delivery(
+            "market:price_update:triggered:100:0", 1001, "pending",
+            payload_json=payload_old, retry_delay_sec=0.0,
+        )
+        self.store.mark_notification_delivery(
+            "price:c1:100:110", 1002, "pending",
+            payload_json=payload_new, retry_delay_sec=0.0,
+        )
+
+        # 模擬 Bot 重啟重新開啟同一 SQLite 檔案
+        restarted = SubscriptionStore(self.db_path)
+        due = restarted.list_due_pending_deliveries(limit=10)
+        self.assertEqual(len(due), 2)
+        self.assertEqual(due[0]["payload_json"], payload_old)
+
+        # 舊事件再次失敗 -> next_retry_at 往後退避（60s），不阻塞新事件
+        st = restarted.mark_notification_delivery(
+            "market:price_update:triggered:100:0", 1001, "pending",
+            retry_delay_sec=120.0, max_retries=3,
+        )
+        self.assertEqual(st, "pending")
+        due_after_backoff = restarted.list_due_pending_deliveries(limit=10)
+        self.assertEqual([r["event_key"] for r in due_after_backoff], ["price:c1:100:110"])
+
+        # 舊事件達重試上限（第 3 次）自動轉 dead_letter 並清空 payload
+        st3 = restarted.mark_notification_delivery(
+            "market:price_update:triggered:100:0", 1001, "pending",
+            max_retries=3,
+        )
+        self.assertEqual(st3, "dead_letter")
+        self.assertFalse(restarted.has_pending_delivery("market:price_update:triggered:100:0"))
+
+        # 新事件送達後立即清空 payload_json
+        restarted.mark_notification_delivery("price:c1:100:110", 1002, "delivered")
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT status, payload_json FROM notification_deliveries WHERE event_key='price:c1:100:110' AND channel_id=1002"
+            ).fetchone()
+            self.assertEqual(row, ("delivered", ""))
 
 
 if __name__ == "__main__":
