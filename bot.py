@@ -3861,6 +3861,7 @@ class ACGNStockBot(discord.Client):
         self._ddp_sync_pending_since_mono: float = 0.0
         self._ddp_sync_stalled_alerted: bool = False
         self._last_ddp_sync_stalled_notice_ts: float = 0.0
+        self._last_ddp_sync_stalled_log_ts: float = 0.0
         self._last_delivery_prune_ts: float = 0.0
         self._last_rate_limit_notice_ts: dict[str, float] = {}
         self._shutdown_notified: bool = False
@@ -4073,6 +4074,7 @@ class ACGNStockBot(discord.Client):
         self.refresh_rank_users_loop.start()
         self._round_scheduler_task = asyncio.create_task(self._run_round_scheduler())
         self.scheduled_push_loop.start()
+        self.ddp_sync_watchdog_loop.start()
         asyncio.create_task(self._preload_museum_rounds())
         asyncio.create_task(self._preload_fsc_members())
         asyncio.create_task(self._bootstrap_foundation_schedules())
@@ -4465,6 +4467,7 @@ class ACGNStockBot(discord.Client):
             self._ddp_sync_pending_since_mono = 0.0
             self._ddp_sync_stalled_alerted = False
             self._last_ddp_sync_stalled_notice_ts = 0.0
+            self._last_ddp_sync_stalled_log_ts = 0.0
             return "inactive"
 
         desired_cnt = int(getattr(realtime, "desired_sub_count", 0))
@@ -4477,6 +4480,7 @@ class ACGNStockBot(discord.Client):
             self._ddp_sync_pending_since_mono = 0.0
             self._ddp_sync_stalled_alerted = False
             self._last_ddp_sync_stalled_notice_ts = 0.0
+            self._last_ddp_sync_stalled_log_ts = 0.0
             return "inactive"
 
         if is_synced:
@@ -4499,9 +4503,11 @@ class ACGNStockBot(discord.Client):
                 self._ddp_sync_pending_since_mono = 0.0
                 self._ddp_sync_stalled_alerted = False
                 self._last_ddp_sync_stalled_notice_ts = 0.0
+                self._last_ddp_sync_stalled_log_ts = 0.0
                 return "recovered"
             self._ddp_sync_pending_since_mono = 0.0
             self._last_ddp_sync_stalled_notice_ts = 0.0
+            self._last_ddp_sync_stalled_log_ts = 0.0
             return "synced"
 
         # 僅監察仍在進行中或暫時降級的同步狀態；partial_failure 已有專屬失敗警報，idle 則非同步中
@@ -4509,6 +4515,7 @@ class ACGNStockBot(discord.Client):
             self._ddp_sync_pending_since_mono = 0.0
             self._ddp_sync_stalled_alerted = False
             self._last_ddp_sync_stalled_notice_ts = 0.0
+            self._last_ddp_sync_stalled_log_ts = 0.0
             return f"ignored:{resub_state}"
 
         started_mono = float(getattr(self, "_ddp_sync_pending_since_mono", 0.0))
@@ -4521,11 +4528,11 @@ class ACGNStockBot(discord.Client):
         if elapsed < timeout_sec:
             return "pending"
 
-        last_notice = float(getattr(self, "_last_ddp_sync_stalled_notice_ts", 0.0))
-        if last_notice > 0.0 and (wall - last_notice) < 600.0:
-            return "stalled_throttled"
-
+        # Discord 通知節流與無通知時的日誌節流各自獨立，避免關閉通知期間的日誌阻擋重新開啟後的首次告警
         if self.get_system_notify_config():
+            last_notice = float(getattr(self, "_last_ddp_sync_stalled_notice_ts", 0.0))
+            if last_notice > 0.0 and (wall - last_notice) < 600.0:
+                return "stalled_throttled"
             embed = discord.Embed(
                 title="⚠️ [系統警報] DDP 批次即時訂閱同步超時",
                 color=discord.Color.orange(),
@@ -4561,8 +4568,11 @@ class ACGNStockBot(discord.Client):
             )
             return "stalled_alerted"
 
-        # 系統通知未啟用：僅寫入節流後的 warning 日誌，不標記已發送 Discord 警報
-        self._last_ddp_sync_stalled_notice_ts = wall
+        # 系統通知未啟用：僅寫入獨立節流後的 warning 日誌，不影響日後開啟通知時的首次告警
+        last_log = float(getattr(self, "_last_ddp_sync_stalled_log_ts", 0.0))
+        if last_log > 0.0 and (wall - last_log) < 600.0:
+            return "stalled_throttled"
+        self._last_ddp_sync_stalled_log_ts = wall
         log.warning(
             "DDP 批次訂閱同步超時（系統通知未啟用）：已持續 %.0fs（門檻 %.0fs），就緒 %d/%d（失敗 %d，狀態=%s）",
             elapsed,
@@ -4641,6 +4651,7 @@ class ACGNStockBot(discord.Client):
                 t.cancel()
         self._market_window_tasks.clear()
         self.scheduled_push_loop.cancel()
+        self.ddp_sync_watchdog_loop.cancel()
         await self.api.close()
         await super().close()
 
@@ -5095,7 +5106,6 @@ class ACGNStockBot(discord.Client):
         try:
             self.store.set_meta("last_alive_ts", str(int(time.time())))
             self._write_health_status()
-            await self._check_ddp_sync_watchdog()
             await self._retry_pending_deliveries()
             due_subs = self.store.list_due_scheduled_subs()
             if not due_subs:
@@ -5164,6 +5174,19 @@ class ACGNStockBot(discord.Client):
 
     @scheduled_push_loop.before_loop
     async def before_scheduled_push(self) -> None:
+        await self.wait_until_ready()
+
+    @tasks.loop(seconds=30)
+    async def ddp_sync_watchdog_loop(self) -> None:
+        """固定 30 秒週期監察 DDP 批次訂閱同步與健康狀態，不受 /set_intervals 推播週期影響。"""
+        try:
+            self._write_health_status()
+            await self._check_ddp_sync_watchdog()
+        except Exception as exc:
+            log.exception("ddp_sync_watchdog_loop 發生未預期例外: %s", exc)
+
+    @ddp_sync_watchdog_loop.before_loop
+    async def before_ddp_sync_watchdog(self) -> None:
         await self.wait_until_ready()
 
     # ---------- 即時長連線回呼 1：股價更新 + 指定價位達標（毫秒級推播，0 重複訂閱） ----------
