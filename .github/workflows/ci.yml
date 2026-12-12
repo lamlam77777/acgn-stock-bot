@@ -23,10 +23,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
@@ -43,9 +43,17 @@ jobs:
 
   test:
     name: test
+    if: ${{ always() }}
     needs: test-matrix
     runs-on: ubuntu-latest
 
     steps:
       - name: Verify matrix passed
-        run: echo "All Python 3.11, 3.12, and 3.13 test suites passed."
+        env:
+          MATRIX_RESULT: ${{ needs.test-matrix.result }}
+        run: |
+          if [ "$MATRIX_RESULT" != "success" ]; then
+            echo "Test matrix did not succeed: $MATRIX_RESULT"
+            exit 1
+          fi
+          echo "All Python 3.11, 3.12, and 3.13 test suites passed."
