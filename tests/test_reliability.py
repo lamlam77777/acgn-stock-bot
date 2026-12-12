@@ -662,11 +662,13 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         prev_id = os.environ.pop("BOT_OWNER_ID", None)
         prev_ids = os.environ.pop("BOT_OWNER_IDS", None)
         try:
-            # 第一次呼叫失敗：應回傳 False，但 _owner_ids 必須維持 None 以便下次重試
+            # 第一次呼叫失敗：應回傳 False，_owner_ids 維持 None 並進入重試退避
             self.assertFalse(await bot_inst.is_bot_owner(999001))
             self.assertIsNone(bot_inst._owner_ids)
+            self.assertGreater(bot_inst._owner_ids_next_retry_at, 0.0)
 
-            # 第二次呼叫成功：應正確識別擁有者並快取結果
+            # 退避到期後第二次呼叫成功：應正確識別擁有者並快取結果
+            bot_inst._owner_ids_next_retry_at = 0.0
             self.assertTrue(await bot_inst.is_bot_owner(999001))
             self.assertEqual(bot_inst._owner_ids, {999001})
             self.assertEqual(calls["n"], 2)
@@ -2615,6 +2617,52 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             gc.collect()
         res_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
         self.assertEqual(res_warnings, [])
+
+    async def test_is_bot_owner_enforces_backoff_on_initial_and_post_stale_outages(self) -> None:
+        """Discord API 持續故障時，不論首次失敗併發或超過 max_stale 清空快取後，皆必須遵守退避間隔不反覆呼叫。"""
+        import time as _time
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst._owner_ids = None
+        bot_inst._owner_ids_fetched_at = 0.0
+        bot_inst._owner_ids_next_retry_at = 0.0
+        bot_inst._owner_refresh_lock = None
+        bot_inst.OWNER_CACHE_TTL_SEC = 60.0
+        bot_inst.OWNER_CACHE_MAX_STALE_SEC = 120.0
+        bot_inst.OWNER_CACHE_RETRY_BACKOFF_SEC = 30.0
+
+        calls = {"n": 0}
+
+        async def _always_fail():
+            calls["n"] += 1
+            await asyncio.sleep(0.02)
+            raise RuntimeError("Discord API down")
+
+        bot_inst.application_info = _always_fail  # type: ignore[method-assign]
+
+        # 1) 首次無快取且 5 個併發請求同時抵達：鎖合併 + 設定退避，只應呼叫 1 次 API
+        res1 = await asyncio.gather(*(bot_inst.is_bot_owner(4004) for _ in range(5)))
+        self.assertEqual(res1, [False] * 5)
+        self.assertEqual(calls["n"], 1)
+
+        # 2) 退避期間再次呼叫：不得重複呼叫 API
+        self.assertFalse(await bot_inst.is_bot_owner(4004))
+        self.assertEqual(calls["n"], 1)
+
+        # 3) force_refresh=True 可明確略過退避並重新嘗試
+        self.assertFalse(await bot_inst.is_bot_owner(4004, force_refresh=True))
+        self.assertEqual(calls["n"], 2)
+
+        # 4) 舊快取超過 max_stale 後刷新失敗：應清空 _owner_ids（fail-closed）且保留退避不重複打 API
+        bot_inst._owner_ids = {4004}
+        bot_inst._owner_ids_fetched_at = _time.monotonic() - 200.0
+        bot_inst._owner_ids_next_retry_at = 0.0
+        res2 = await asyncio.gather(*(bot_inst.is_bot_owner(4004) for _ in range(4)))
+        self.assertEqual(res2, [False] * 4)
+        self.assertIsNone(bot_inst._owner_ids)
+        self.assertEqual(calls["n"], 3)
+        self.assertFalse(await bot_inst.is_bot_owner(4004))
+        self.assertEqual(calls["n"], 3)
 
 if __name__ == "__main__":
     unittest.main()
