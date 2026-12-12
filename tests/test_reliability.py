@@ -3768,7 +3768,8 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         bot_inst.application_info = AsyncMock(side_effect=RuntimeError("discord timeout"))  # type: ignore[method-assign]
         self.assertIsNone(await bot_inst.get_approximate_user_install_count())
 
-        # 2. 正常取得後應快取於 TTL 內，不重複呼叫 Discord API
+        # 2. 正常取得後應快取於 TTL 內，不重複呼叫 Discord API（重設失敗退避視窗）
+        bot_inst._user_install_count_next_retry_at = 0.0
         app_info_obj = types.SimpleNamespace(
             approximate_user_install_count=42,
             owner=types.SimpleNamespace(id=999),
@@ -3793,6 +3794,57 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await bot_inst.is_bot_owner(999, force_refresh=True))
         self.assertEqual(await bot_inst.get_approximate_user_install_count(), 58)
         self.assertEqual(bot_inst.application_info.await_count, 1)
+
+        # 5. API 失敗後於退避期間不重複呼叫 Discord API
+        bot_inst._user_install_count_cache = None
+        bot_inst._user_install_count_fetched_at = 0.0
+        bot_inst._user_install_count_next_retry_at = 0.0
+        bot_inst.application_info = AsyncMock(side_effect=asyncio.TimeoutError())  # type: ignore[method-assign]
+        self.assertIsNone(await bot_inst.get_approximate_user_install_count())
+        self.assertIsNone(await bot_inst.get_approximate_user_install_count())
+        self.assertEqual(bot_inst.application_info.await_count, 1)
+
+        # 6. cmd_status 與 StatusRefreshView.refresh_btn 必須先 defer 再執行 build_status_embed（避免 3 秒互動超時）
+        from unittest.mock import patch
+
+        order_log: list[str] = []
+
+        class _FakeStatusResponse:
+            async def defer(self, **kwargs) -> None:
+                order_log.append(f"defer:{kwargs.get('thinking', False)}")
+
+        class _FakeStatusFollowup:
+            async def send(self, *args, **kwargs) -> None:
+                order_log.append("followup_send")
+
+        class _FakeStatusInteraction:
+            user = types.SimpleNamespace(id=999)
+            response = _FakeStatusResponse()
+            followup = _FakeStatusFollowup()
+
+            async def edit_original_response(self, **kwargs) -> None:
+                order_log.append("edit_original_response")
+
+        async def _slow_embed():
+            order_log.append("build_status_embed")
+            return bot_mod.discord.Embed(title="status")
+
+        cmd_cb = getattr(bot_mod.cmd_status, "callback", bot_mod.cmd_status)
+        refresh_cb = getattr(bot_mod.StatusRefreshView.refresh_btn, "callback", bot_mod.StatusRefreshView.refresh_btn)
+        view_inst = bot_mod.StatusRefreshView.__new__(bot_mod.StatusRefreshView)
+
+        with (
+            patch.object(bot_mod.bot, "is_bot_owner", new=AsyncMock(return_value=True)),
+            patch.object(bot_mod.bot, "_run_db", new=AsyncMock(return_value=None)),
+            patch.object(bot_mod, "build_status_embed", side_effect=_slow_embed),
+            patch.object(bot_mod.StatusRefreshView, "_sync_sys_notify_btn", return_value=None),
+        ):
+            await cmd_cb(_FakeStatusInteraction())
+            self.assertEqual(order_log, ["defer:True", "build_status_embed", "followup_send"])
+
+            order_log.clear()
+            await refresh_cb(view_inst, _FakeStatusInteraction(), None)
+            self.assertEqual(order_log, ["defer:False", "build_status_embed", "edit_original_response"])
 
 
 if __name__ == "__main__":
