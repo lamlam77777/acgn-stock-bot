@@ -284,10 +284,21 @@ class SubscriptionStore:
                     channel_id INTEGER NOT NULL,
                     status TEXT NOT NULL DEFAULT 'delivered',
                     updated_at REAL NOT NULL DEFAULT 0,
+                    payload_json TEXT NOT NULL DEFAULT '',
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    next_retry_at REAL NOT NULL DEFAULT 0,
                     PRIMARY KEY (event_key, channel_id)
                 )
                 """
             )
+            deliv_cols = self._table_columns(conn, "notification_deliveries")
+            if "payload_json" not in deliv_cols:
+                conn.execute("ALTER TABLE notification_deliveries ADD COLUMN payload_json TEXT NOT NULL DEFAULT ''")
+            if "retry_count" not in deliv_cols:
+                conn.execute("ALTER TABLE notification_deliveries ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0")
+            if "next_retry_at" not in deliv_cols:
+                conn.execute("ALTER TABLE notification_deliveries ADD COLUMN next_retry_at REAL NOT NULL DEFAULT 0")
+
             if "lead_minutes" not in self._table_columns(conn, "market_event_alerts"):
                 conn.execute(
                     "ALTER TABLE market_event_alerts ADD COLUMN lead_minutes INTEGER NOT NULL DEFAULT 0"
@@ -1496,55 +1507,158 @@ class SubscriptionStore:
         event_key: str,
         channel_id: int,
         status: str = "delivered",
-    ) -> None:
-        """記錄單一事件對單一頻道的送達狀態（delivered / pending / permanent）。"""
+        payload_json: str | None = None,
+        retry_delay_sec: float | None = None,
+        max_retries: int = 10,
+    ) -> str:
+        """記錄單一事件對單一頻道的送達狀態（delivered / pending / permanent / dead_letter）。
+        - pending：持久化 payload_json、保留首次 updated_at、遞增 retry_count 並以指數退避設定 next_retry_at；
+          超過 max_retries 自動轉為 dead_letter 並清空 payload。
+        - delivered / permanent / dead_letter：立即清空 payload_json 與 next_retry_at。
+        """
         if not event_key:
-            return
+            return status
         now = time.time()
+        ch_id = int(channel_id)
         with self._connect() as conn:
+            if status == "pending":
+                existing = conn.execute(
+                    """
+                    SELECT status, updated_at, retry_count, payload_json
+                    FROM notification_deliveries
+                    WHERE event_key = ? AND channel_id = ?
+                    """,
+                    (event_key, ch_id),
+                ).fetchone()
+                if existing and existing["status"] == "pending":
+                    new_retry = int(existing["retry_count"] or 0) + 1
+                    orig_ts = float(existing["updated_at"] or now)
+                    kept_payload = payload_json if payload_json else str(existing["payload_json"] or "")
+                    if new_retry >= max(1, int(max_retries)):
+                        conn.execute(
+                            """
+                            UPDATE notification_deliveries
+                            SET status = 'dead_letter', updated_at = ?, payload_json = '', retry_count = ?, next_retry_at = 0
+                            WHERE event_key = ? AND channel_id = ?
+                            """,
+                            (now, new_retry, event_key, ch_id),
+                        )
+                        return "dead_letter"
+                    delay = (
+                        float(retry_delay_sec)
+                        if retry_delay_sec is not None
+                        else min(1800.0, 60.0 * (2 ** min(new_retry - 1, 5)))
+                    )
+                    conn.execute(
+                        """
+                        UPDATE notification_deliveries
+                        SET status = 'pending', updated_at = ?, payload_json = ?, retry_count = ?, next_retry_at = ?
+                        WHERE event_key = ? AND channel_id = ?
+                        """,
+                        (orig_ts, kept_payload, new_retry, now + max(0.0, delay), event_key, ch_id),
+                    )
+                    return "pending"
+
+                delay = float(retry_delay_sec) if retry_delay_sec is not None else 60.0
+                conn.execute(
+                    """
+                    INSERT INTO notification_deliveries (
+                        event_key, channel_id, status, updated_at, payload_json, retry_count, next_retry_at
+                    )
+                    VALUES (?, ?, 'pending', ?, ?, 1, ?)
+                    ON CONFLICT(event_key, channel_id) DO UPDATE SET
+                        status = 'pending',
+                        updated_at = excluded.updated_at,
+                        payload_json = excluded.payload_json,
+                        retry_count = 1,
+                        next_retry_at = excluded.next_retry_at
+                    """,
+                    (event_key, ch_id, now, payload_json or "", now + max(0.0, delay)),
+                )
+                return "pending"
+
             conn.execute(
                 """
-                INSERT INTO notification_deliveries (event_key, channel_id, status, updated_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO notification_deliveries (
+                    event_key, channel_id, status, updated_at, payload_json, retry_count, next_retry_at
+                )
+                VALUES (?, ?, ?, ?, '', 0, 0)
                 ON CONFLICT(event_key, channel_id) DO UPDATE SET
                     status = excluded.status,
-                    updated_at = CASE
-                        WHEN notification_deliveries.status = 'pending' AND excluded.status = 'pending'
-                        THEN notification_deliveries.updated_at
-                        ELSE excluded.updated_at
-                    END
+                    updated_at = excluded.updated_at,
+                    payload_json = '',
+                    next_retry_at = 0
                 """,
-                (event_key, int(channel_id), status, now),
+                (event_key, ch_id, status, now),
             )
+            return status
 
     def list_pending_delivery_event_keys(
         self,
         max_age_sec: int = 6 * 3600,
         limit: int = 20,
     ) -> list[str]:
-        """列出視窗內仍有暫時失敗待補發（pending）的事件鍵（由舊到新）。"""
+        """列出視窗內仍有暫時失敗待補發（pending）的事件鍵（由最早到期排序）。"""
         cutoff = time.time() - max(60, int(max_age_sec))
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT event_key, MIN(updated_at) AS first_ts
+                SELECT event_key, MIN(next_retry_at) AS due_ts
                 FROM notification_deliveries
                 WHERE status = 'pending' AND updated_at >= ?
                 GROUP BY event_key
-                ORDER BY first_ts ASC
+                ORDER BY due_ts ASC
                 LIMIT ?
                 """,
                 (cutoff, int(limit)),
             ).fetchall()
         return [str(r["event_key"]) for r in rows]
 
+    def list_due_pending_deliveries(
+        self,
+        max_age_sec: int = 6 * 3600,
+        limit: int = 20,
+    ) -> list[dict[str, object]]:
+        """取出已達 next_retry_at 且尚未過期的待補發通知（含持久化 payload_json），避免舊事件阻塞新事件。"""
+        now = time.time()
+        cutoff = now - max(60, int(max_age_sec))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT event_key, channel_id, payload_json, retry_count, updated_at, next_retry_at
+                FROM notification_deliveries
+                WHERE status = 'pending'
+                  AND updated_at >= ?
+                  AND next_retry_at <= ?
+                ORDER BY next_retry_at ASC, updated_at ASC
+                LIMIT ?
+                """,
+                (cutoff, now, int(limit)),
+            ).fetchall()
+        return [
+            {
+                "event_key": str(r["event_key"]),
+                "channel_id": int(r["channel_id"]),
+                "payload_json": str(r["payload_json"] or ""),
+                "retry_count": int(r["retry_count"] or 0),
+                "updated_at": float(r["updated_at"] or 0.0),
+                "next_retry_at": float(r["next_retry_at"] or 0.0),
+            }
+            for r in rows
+        ]
+
     def expire_stale_pending_deliveries(self, max_age_sec: int = 6 * 3600) -> int:
-        """清除超過補發視窗的過期 pending 紀錄，避免無限期重試。"""
-        cutoff = time.time() - max(60, int(max_age_sec))
+        """將超過補發視窗的過期 pending 紀錄轉為 dead_letter 並清空 payload，避免無限期重試。"""
+        now = time.time()
+        cutoff = now - max(60, int(max_age_sec))
         with self._connect() as conn:
             return conn.execute(
-                "DELETE FROM notification_deliveries WHERE status = 'pending' AND updated_at < ?",
-                (cutoff,),
+                """
+                UPDATE notification_deliveries
+                SET status = 'dead_letter', updated_at = ?, payload_json = '', next_retry_at = 0
+                WHERE status = 'pending' AND updated_at < ?
+                """,
+                (now, cutoff),
             ).rowcount
 
     def prune_old_notification_deliveries(self, max_age_sec: int = 7 * 86400) -> int:
@@ -1566,6 +1680,7 @@ class SubscriptionStore:
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_user_bindings_acgn_user_id ON user_bindings(acgn_user_id)",
             "CREATE INDEX IF NOT EXISTS idx_user_roster_prefs_owner_pin ON user_roster_prefs(discord_user_id, pinned DESC)",
             "CREATE INDEX IF NOT EXISTS idx_notification_deliveries_updated ON notification_deliveries(updated_at)",
+            "CREATE INDEX IF NOT EXISTS idx_notification_deliveries_pending_due ON notification_deliveries(status, next_retry_at)",
         ]
         for ddl in index_ddls:
             conn.execute(ddl)

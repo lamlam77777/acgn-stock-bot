@@ -2366,8 +2366,9 @@ class DDPRealtimeWatcher:
         self._running: bool = False
         self._task: asyncio.Task | None = None
         self._send_lock = asyncio.Lock()
-        self._callback_sem = asyncio.Semaphore(10)
-        self._callback_tasks: set[asyncio.Task[Any]] = set()
+        self._callback_worker_count: int = 10
+        self._callback_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=256)
+        self._callback_workers: list[asyncio.Task[Any]] = []
 
     @property
     def is_connected(self) -> bool:
@@ -2387,9 +2388,28 @@ class DDPRealtimeWatcher:
             for k, v in self.docs["variables"].items()
         }
 
+    def _ensure_callback_workers(self) -> None:
+        self._callback_workers = [t for t in self._callback_workers if not t.done()]
+        while len(self._callback_workers) < self._callback_worker_count:
+            self._callback_workers.append(asyncio.create_task(self._callback_worker_loop()))
+
+    async def _callback_worker_loop(self) -> None:
+        """固定數量的事件回呼 Worker，搭配有界 Queue 提供背壓保護。"""
+        while True:
+            coro = await self._callback_queue.get()
+            try:
+                await coro
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._log.warning("DDP 事件回呼執行失敗: %s", exc)
+            finally:
+                self._callback_queue.task_done()
+
     def start(self) -> None:
         if self._task is None or self._task.done():
             self._running = True
+            self._ensure_callback_workers()
             self._task = asyncio.create_task(self._run_loop())
 
     async def stop(self) -> None:
@@ -2405,28 +2425,30 @@ class DDPRealtimeWatcher:
                 await self._task
             except asyncio.CancelledError:
                 pass
-        pending_cbs = [t for t in list(self._callback_tasks) if not t.done()]
-        for t in pending_cbs:
+        workers = [t for t in self._callback_workers if not t.done()]
+        for t in workers:
             t.cancel()
-        if pending_cbs:
-            await asyncio.gather(*pending_cbs, return_exceptions=True)
-        self._callback_tasks.clear()
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
+        self._callback_workers.clear()
+        while not self._callback_queue.empty():
+            try:
+                coro = self._callback_queue.get_nowait()
+                if hasattr(coro, "close"):
+                    coro.close()
+                self._callback_queue.task_done()
+            except asyncio.QueueEmpty:
+                break
 
-    def _spawn_callback(self, coro: Any) -> asyncio.Task[Any]:
-        """以 Semaphore 限制同時執行中的事件回呼上限，避免尖峰事件暴增造成記憶體與 CPU 壓力。"""
-        async def _runner() -> None:
-            async with self._callback_sem:
-                try:
-                    await coro
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    self._log.warning("DDP 事件回呼執行失敗: %s", exc)
-
-        task = asyncio.create_task(_runner())
-        self._callback_tasks.add(task)
-        task.add_done_callback(self._callback_tasks.discard)
-        return task
+    def _spawn_callback(self, coro: Any) -> None:
+        """將事件回呼排入有界佇列（上限 256）由固定 10 個 Worker 消費，避免高峰累積無限 Task。"""
+        self._ensure_callback_workers()
+        try:
+            self._callback_queue.put_nowait(coro)
+        except asyncio.QueueFull:
+            if hasattr(coro, "close"):
+                coro.close()
+            self._log.warning("DDP 事件回呼佇列已滿（上限 %d），略過過載事件回呼", self._callback_queue.maxsize)
 
     async def _send_json(self, payload: dict[str, Any]) -> None:
         ws = self._ws

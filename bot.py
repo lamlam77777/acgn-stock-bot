@@ -3745,7 +3745,6 @@ class ACGNStockBot(discord.Client):
         # 跨來源新單指紋配對去重（容許下單瞬間部分成交導致 orders 剩餘股數小於 companyLog 原始股數）
         self._recent_order_fingerprints: list[dict[str, Any]] = []
         self._in_flight_events: set[str] = set()
-        self._pending_event_payloads: dict[str, dict[str, Any]] = {}
         self._market_window_tasks: dict[tuple[str, int], asyncio.Task] = {}
         self._last_notified_market_begin: dict[str, int] = {}
         self._mention_link_cooldowns: dict[int, float] = {}
@@ -4593,81 +4592,58 @@ class ACGNStockBot(discord.Client):
 
     # ---------- 背景任務 1：定時推播（同頻道合併卡片並 @所有到期訂閱者） ----------
     async def _retry_pending_deliveries(self) -> None:
-        """定期主動補發先前暫時性發送失敗（pending）的掛單／成交通知，無須等待 DDP 斷線重連。"""
+        """從 SQLite 持久化送達佇列定期補發所有到期（next_retry_at <= now）的失敗通知（跨重啟有效，涵蓋全部 6 類推播）。"""
         try:
             self.store.expire_stale_pending_deliveries(max_age_sec=CATCHUP_MAX_AGE_SEC)
-            pending_keys = self.store.list_pending_delivery_event_keys(
+            due_rows = self.store.list_due_pending_deliveries(
                 max_age_sec=CATCHUP_MAX_AGE_SEC,
                 limit=20,
             )
-            pending_set = set(pending_keys)
-            for cached_k in list(self._pending_event_payloads.keys()):
-                if cached_k not in pending_set and not self.store.has_pending_delivery(cached_k):
-                    self._pending_event_payloads.pop(cached_k, None)
-            if not pending_keys:
+            if not due_rows:
                 return
-            for ev_key in pending_keys:
-                if ev_key in self._in_flight_events:
+            for row in due_rows:
+                ev_key = str(row["event_key"])
+                ch_id = int(row["channel_id"])
+                lock_key = f"{ev_key}#{ch_id}"
+                if ev_key in self._in_flight_events or lock_key in self._in_flight_events:
                     continue
-                cached_payload = self._pending_event_payloads.get(ev_key)
-                if ev_key.startswith("foundation:"):
-                    fid = ev_key.split(":", 1)[1]
-                    doc = cached_payload or self.realtime.docs["foundations"].get(fid)
-                    if not doc:
-                        continue
-                    item = dict(doc)
-                    item["_catchup"] = True
-                    await self._on_realtime_foundation_added(item)
+                raw_payload = str(row.get("payload_json") or "")
+                if not raw_payload:
+                    self.store.mark_notification_delivery(ev_key, ch_id, "dead_letter")
+                    log.warning("通知 %s（頻道 %s）缺少持久化 payload，已轉為 dead_letter", ev_key, ch_id)
                     continue
-                parts = ev_key.split(":", 2)
-                if len(parts) != 3:
+                try:
+                    data = json.loads(raw_payload)
+                    embed_dict = data.get("embed")
+                    if not isinstance(embed_dict, dict):
+                        raise ValueError("missing embed dict")
+                    embed = discord.Embed.from_dict(embed_dict)
+                    content = data.get("content")
+                except Exception as parse_exc:
+                    self.store.mark_notification_delivery(ev_key, ch_id, "dead_letter")
+                    log.warning("通知 %s（頻道 %s）payload 解析失敗，已轉為 dead_letter: %s", ev_key, ch_id, parse_exc)
                     continue
-                kind, cid, raw_id = parts
-                if kind == "trade":
-                    doc = cached_payload or self.realtime.docs["log"].get(raw_id)
-                    if not doc:
-                        continue
-                    item = dict(doc)
-                    item["_catchup"] = True
-                    await self._on_realtime_trade_added(item)
-                elif kind == "order":
-                    if cached_payload:
-                        item = dict(cached_payload)
-                        item["_catchup"] = True
-                        await self._on_realtime_order_added(item)
-                    elif raw_id.startswith("log:"):
-                        doc = self.realtime.docs["log"].get(raw_id[4:])
-                        if not doc:
-                            continue
-                        ltype = doc.get("logType")
-                        if ltype not in ("購買下單", "販賣下單", "公司釋股"):
-                            continue
-                        if ltype == "公司釋股":
-                            uid = "!system"
-                        else:
-                            raw_uids = doc.get("userId")
-                            uid = raw_uids[0] if isinstance(raw_uids, list) and raw_uids else str(raw_uids or "")
-                        data = doc.get("data") or {}
-                        synth_order = {
-                            "_id": raw_id,
-                            "companyId": cid,
-                            "orderType": "購入" if ltype == "購買下單" else "賣出",
-                            "userId": str(uid),
-                            "unitPrice": data.get("price"),
-                            "amount": data.get("amount", 0),
-                            "done": 0,
-                            "createdAt": doc.get("createdAt"),
-                            "_source": "log",
-                            "_catchup": True,
-                        }
-                        await self._on_realtime_order_added(synth_order)
+
+                self._in_flight_events.add(lock_key)
+                try:
+                    _, send_status = await self._send_channel_notification(
+                        ch_id,
+                        content=content,
+                        embed=embed,
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    )
+                    if send_status == "ok":
+                        self.store.mark_notification_delivery(ev_key, ch_id, "delivered")
+                        log.info("背景補發成功：%s → 頻道 %s", ev_key, ch_id)
+                    elif send_status == "permanent":
+                        self.store.mark_notification_delivery(ev_key, ch_id, "permanent")
+                        log.warning("背景補發頻道 %s 永久失效（403/404），停止重試 (%s)", ch_id, ev_key)
                     else:
-                        doc = self.realtime.docs["orders"].get(raw_id)
-                        if not doc:
-                            continue
-                        item = dict(doc)
-                        item["_catchup"] = True
-                        await self._on_realtime_order_added(item)
+                        final_st = self.store.mark_notification_delivery(ev_key, ch_id, "pending")
+                        if final_st == "dead_letter":
+                            log.warning("通知 %s（頻道 %s）已達重試上限，轉為 dead_letter", ev_key, ch_id)
+                finally:
+                    self._in_flight_events.discard(lock_key)
         except Exception as exc:
             log.warning("背景補發 pending 通知時發生錯誤: %s", exc)
 
@@ -4824,10 +4800,11 @@ class ACGNStockBot(discord.Client):
                 for sub in changed_subs:
                     by_channel[sub.channel_id].append(sub)
 
-                price_had_transient = False
+                price_event_key = f"price:{cid}:{new_last}:{new_list}"
                 for ch_id, ch_subs in by_channel.items():
                     mentions = format_mentions([s.user_id for s in ch_subs])
-                    _, send_status = await self._send_channel_notification(
+                    _, send_status = await self._deliver_to_channel(
+                        price_event_key,
                         ch_id,
                         content=_build_push_content(embed, mentions),
                         embed=embed,
@@ -4835,11 +4812,8 @@ class ACGNStockBot(discord.Client):
                     )
                     if send_status == "permanent":
                         log.warning("即時股價通知頻道 %s 無法存取（已刪除或無權限）(%s)", ch_id, cid)
-                    elif send_status == "transient":
-                        price_had_transient = True
 
-                if not price_had_transient:
-                    self.store.update_price_alert_snapshot(cid, new_last, new_list)
+                self.store.update_price_alert_snapshot(cid, new_last, new_list)
 
             # 2) 指定價位達標通知
             need_resync = False
@@ -4878,7 +4852,9 @@ class ACGNStockBot(discord.Client):
                         + ("（單次觸發，已自動移除此提醒）" if alert.one_shot else "（持續監控中）")
                     )
                     mentions = format_mentions([alert.user_id])
-                    _, send_status = await self._send_channel_notification(
+                    target_event_key = f"target:{alert.id}:{current_val}:{int(time.time())}"
+                    _, send_status = await self._deliver_to_channel(
+                        target_event_key,
                         alert.channel_id,
                         content=_build_push_content(embed, mentions),
                         embed=embed,
@@ -4886,12 +4862,11 @@ class ACGNStockBot(discord.Client):
                     )
                     if send_status == "permanent":
                         log.warning("指定價位通知頻道 %s 無法存取（已刪除或無權限）(%s)", alert.channel_id, cid)
-                    if send_status != "transient":
-                        if alert.one_shot:
-                            self.store.delete_target_price_alert_by_id(alert.id)
-                            need_resync = True
-                        else:
-                            self.store.set_target_price_triggered(alert.id, True)
+                    if alert.one_shot:
+                        self.store.delete_target_price_alert_by_id(alert.id)
+                        need_resync = True
+                    else:
+                        self.store.set_target_price_triggered(alert.id, True)
                 elif not hit and alert.triggered:
                     self.store.set_target_price_triggered(alert.id, False)
 
@@ -5109,6 +5084,41 @@ class ACGNStockBot(discord.Client):
         log.warning("頻道 %s 通知重試 %d 次後仍暫時失敗: %s", channel_id, max_attempts, last_exc)
         return (None, "transient")
 
+    async def _deliver_to_channel(
+        self,
+        event_key: str,
+        channel_id: int,
+        *,
+        content: str | None = None,
+        embed: discord.Embed,
+        allowed_mentions: discord.AllowedMentions | None = None,
+    ) -> tuple[discord.Message | None, str]:
+        """統一單頻道發送與 SQLite 持久化送達狀態寫入（失敗時自動持久化 content+embed 供跨重啟補發）。"""
+        msg_obj, send_status = await self._send_channel_notification(
+            channel_id,
+            content=content,
+            embed=embed,
+            allowed_mentions=allowed_mentions,
+        )
+        if event_key:
+            if send_status == "ok":
+                self.store.mark_notification_delivery(event_key, channel_id, "delivered")
+            elif send_status == "permanent":
+                self.store.mark_notification_delivery(event_key, channel_id, "permanent")
+            else:
+                payload_json = json.dumps(
+                    {"content": content, "embed": embed.to_dict()},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                self.store.mark_notification_delivery(
+                    event_key,
+                    channel_id,
+                    "pending",
+                    payload_json=payload_json,
+                )
+        return (msg_obj, send_status)
+
     async def _on_realtime_order_added(self, order: dict) -> bool:
         oid = str(order.get("_id") or "")
         cid = str(order.get("companyId") or "")
@@ -5193,8 +5203,7 @@ class ACGNStockBot(discord.Client):
                     self.store.mark_notification_delivery(event_key, ch_id, "delivered")
                 for ch_id in matched_entry.get("permanent_channels") or []:
                     self.store.mark_notification_delivery(event_key, ch_id, "permanent")
-                for ch_id in matched_entry.get("pending_channels") or []:
-                    self.store.mark_notification_delivery(event_key, ch_id, "pending")
+                # pending 由第一來源 event_key 持久化 payload 負責背景補發，不另建重複 pending
                 if not matched_entry.get("had_transient_failure"):
                     try:
                         self._record_log_watermark(
@@ -5319,7 +5328,8 @@ class ACGNStockBot(discord.Client):
                     succeeded_chs.append(ch_id)
                     continue
                 mentions = format_mentions([s.user_id for s in ch_subs])
-                msg_obj, send_status = await self._send_channel_notification(
+                msg_obj, send_status = await self._deliver_to_channel(
+                    event_key,
                     ch_id,
                     content=_build_push_content(embed, mentions),
                     embed=embed,
@@ -5328,15 +5338,12 @@ class ACGNStockBot(discord.Client):
                 if send_status == "ok" and msg_obj is not None:
                     sent_msgs.append(msg_obj)
                     succeeded_chs.append(ch_id)
-                    self.store.mark_notification_delivery(event_key, ch_id, "delivered")
                 elif send_status == "permanent":
                     permanent_chs.append(ch_id)
-                    self.store.mark_notification_delivery(event_key, ch_id, "permanent")
                     log.warning("即時新單通知頻道 %s 無法存取（已刪除或無權限，略過重試）(%s)", ch_id, cid)
                 else:
                     had_transient_failure = True
                     pending_chs.append(ch_id)
-                    self.store.mark_notification_delivery(event_key, ch_id, "pending")
 
             fp_entry["sent_messages"] = sent_msgs
             fp_entry["succeeded_channels"] = succeeded_chs
@@ -5352,8 +5359,7 @@ class ACGNStockBot(discord.Client):
                     self.store.mark_notification_delivery(p_key, ch_id, "delivered")
                 for ch_id in permanent_chs:
                     self.store.mark_notification_delivery(p_key, ch_id, "permanent")
-                for ch_id in pending_chs:
-                    self.store.mark_notification_delivery(p_key, ch_id, "pending")
+                # pending 由主事件 event_key 持久化 payload 負責背景補發，避免重複排入兩筆 pending
 
             # 若另一來源恰好在 channel.send 進行期間完成配對，補做一次原地更新
             late_merged = fp_entry.get("merged_qty")
@@ -5390,12 +5396,8 @@ class ACGNStockBot(discord.Client):
                         created_ms=_ejson_unix_ms(order.get("createdAt")) or int(time.time() * 1000),
                     )
                 self.store.update_order_alert_seen(cid, current_ids)
-                self._pending_event_payloads.pop(event_key, None)
-                for p_oid in list(fp_entry.get("partner_ids") or []):
-                    self._pending_event_payloads.pop(f"order:{cid}:{p_oid}", None)
                 return True
-            self._pending_event_payloads[event_key] = dict(order)
-            log.warning("即時新單 %s (%s) 仍有頻道暫時發送失敗，保留 pending 狀態與快取待下次補發", oid, cid)
+            log.warning("即時新單 %s (%s) 仍有頻道暫時發送失敗，已持久化 pending 佇列待背景補發", oid, cid)
             return False
         except Exception as exc:
             log.warning("處理即時新買賣單事件失敗 (%s): %s", cid, exc)
@@ -5686,30 +5688,25 @@ class ACGNStockBot(discord.Client):
                     if ch_id in already_done_chs:
                         continue
                     mentions = format_mentions([s.user_id for s in ch_subs])
-                    _, send_status = await self._send_channel_notification(
+                    _, send_status = await self._deliver_to_channel(
+                        f_event_key,
                         ch_id,
                         content=_build_push_content(embed, mentions),
                         embed=embed,
                         allowed_mentions=discord.AllowedMentions(users=True),
                     )
-                    if send_status == "ok":
-                        self.store.mark_notification_delivery(f_event_key, ch_id, "delivered")
-                    elif send_status == "permanent":
-                        self.store.mark_notification_delivery(f_event_key, ch_id, "permanent")
+                    if send_status == "permanent":
                         log.warning("即時新創通知頻道 %s 無法存取（已刪除或無權限）(%s)", ch_id, fid)
-                    else:
+                    elif send_status == "transient":
                         had_transient_failure = True
-                        self.store.mark_notification_delivery(f_event_key, ch_id, "pending")
 
                 if not had_transient_failure:
                     current_ids = [str(k) for k in self.realtime.docs["foundations"].keys()]
                     if fid not in current_ids:
                         current_ids.append(fid)
                     self.store.update_all_foundation_seen(current_ids)
-                    self._pending_event_payloads.pop(f_event_key, None)
                 else:
-                    self._pending_event_payloads[f_event_key] = dict(foundation)
-                    log.warning("即時新創 %s 仍有頻道暫時發送失敗，保留 pending 狀態待下次補發", fid)
+                    log.warning("即時新創 %s 仍有頻道暫時發送失敗，已持久化 pending 佇列待背景補發", fid)
             finally:
                 self._in_flight_events.discard(f_event_key)
         except Exception as exc:
@@ -5807,23 +5804,17 @@ class ACGNStockBot(discord.Client):
                 if ch_id in already_done_chs:
                     continue
                 mentions = format_mentions([s.user_id for s in ch_subs])
-                _, send_status = await self._send_channel_notification(
+                _, send_status = await self._deliver_to_channel(
+                    event_key,
                     ch_id,
                     content=_build_push_content(embed, mentions),
                     embed=embed,
                     allowed_mentions=discord.AllowedMentions(users=True),
                 )
-                if send_status == "ok":
-                    if event_key:
-                        self.store.mark_notification_delivery(event_key, ch_id, "delivered")
-                elif send_status == "permanent":
-                    if event_key:
-                        self.store.mark_notification_delivery(event_key, ch_id, "permanent")
+                if send_status == "permanent":
                     log.warning("即時成交通知頻道 %s 無法存取（已刪除或無權限，略過重試）(%s)", ch_id, cid)
-                else:
+                elif send_status == "transient":
                     had_transient_failure = True
-                    if event_key:
-                        self.store.mark_notification_delivery(event_key, ch_id, "pending")
 
             if not had_transient_failure:
                 self._record_log_watermark(
@@ -5832,12 +5823,8 @@ class ACGNStockBot(discord.Client):
                     doc_id=trade_id or None,
                     created_ms=_ejson_unix_ms(trade_log.get("createdAt")) or int(time.time() * 1000),
                 )
-                if event_key:
-                    self._pending_event_payloads.pop(event_key, None)
                 return True
-            if event_key:
-                self._pending_event_payloads[event_key] = dict(trade_log)
-            log.warning("即時成交 %s (%s) 仍有頻道暫時發送失敗，保留 pending 狀態與快取待下次補發", trade_id or "-", cid)
+            log.warning("即時成交 %s (%s) 仍有頻道暫時發送失敗，已持久化 pending 佇列待背景補發", trade_id or "-", cid)
             return False
         except Exception as exc:
             log.warning("處理即時成交事件失敗 (%s): %s", cid, exc)
@@ -5930,9 +5917,14 @@ class ACGNStockBot(discord.Client):
         for s in subs:
             by_channel[s.channel_id].append(s)
 
+        mkt_event_key = f"market:{event_type}:{trigger_kind}:{begin_sec or 0}:{lead_minutes or 0}"
+        already_done_chs = self.store.get_delivered_channel_ids(mkt_event_key)
         for ch_id, ch_subs in by_channel.items():
+            if ch_id in already_done_chs:
+                continue
             mentions = format_mentions([s.user_id for s in ch_subs])
-            _, send_status = await self._send_channel_notification(
+            _, send_status = await self._deliver_to_channel(
+                mkt_event_key,
                 ch_id,
                 content=_build_push_content(embed, mentions),
                 embed=embed,
