@@ -87,6 +87,7 @@
 ├── requirements.txt            # Python 相依套件清單
 ├── terms.md                    # 服務條款
 ├── privacy.md                  # 隱私權政策
+├── tests/test_storage.py       # 核心資料庫單元測試（綁定、個人名冊、黑名單、換季與優化）
 ├── .github/dependabot.yml      # Dependabot 每週相依套件與 Actions 自動更新檢查
 └── .github/workflows/deploy.yml # GitHub Actions 自動語法檢查與 SSH 部署工作流程
 
