@@ -9585,18 +9585,19 @@ class StatusLogView(discord.ui.View):
     async def download_log_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
         if not await bot.is_bot_owner(interaction.user.id):
-            await interaction.response.send_message("⛔ 僅限 Bot 擁有者可下載系統日誌。", ephemeral=True)
+            await interaction.followup.send("⛔ 僅限 Bot 擁有者可下載系統日誌。", ephemeral=True)
             return
         lines = MEMORY_LOG_HANDLER.get_lines(warnings_only=self.warnings_only)
         if not lines:
-            await interaction.response.send_message("目前沒有可下載的日誌紀錄。", ephemeral=True)
+            await interaction.followup.send("目前沒有可下載的日誌紀錄。", ephemeral=True)
             return
         payload = ("\n".join(lines) + "\n").encode("utf-8")
-        ts_str = datetime.now(TAIPEI_TZ).strftime("%Y%m%d-%H%M%S")
+        ts_str = datetime.now(TZ_HKT).strftime("%Y%m%d-%H%M%S")
         suffix = "warn" if self.warnings_only else "all"
         file_obj = discord.File(io.BytesIO(payload), filename=f"acgn-bot-logs-{suffix}-{ts_str}.txt")
-        await interaction.response.send_message(
+        await interaction.followup.send(
             content=f"已匯出 `{len(lines)}` 筆{'警告／錯誤' if self.warnings_only else '完整'}日誌：",
             file=file_obj,
             ephemeral=True,
