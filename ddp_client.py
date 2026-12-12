@@ -2474,6 +2474,9 @@ class DDPRealtimeWatcher:
         self._id_to_key: dict[str, str] = {}
         # 已收到 ready 的 logical_key 集合（ready 之前的 added 屬於初始快照，不視為新單）
         self._ready_keys: set[str] = set()
+        # logical_key -> monotonic 送出時間（監控單項訂閱 READY ACK 超時）
+        self._sub_sent_at: dict[str, float] = {}
+        self._sub_ready_timeout_sec: float = 45.0
 
         # 本地即時資料鏡像：collection -> {doc_id: doc_dict}
         self.docs: dict[str, dict[str, dict[str, Any]]] = {
@@ -2720,6 +2723,7 @@ class DDPRealtimeWatcher:
             for key in to_remove:
                 sub_id = self._active_subs.pop(key, None)
                 self._ready_keys.discard(key)
+                self._sub_sent_at.pop(key, None)
                 if sub_id:
                     self._id_to_key.pop(sub_id, None)
                     try:
@@ -2759,6 +2763,7 @@ class DDPRealtimeWatcher:
             sub_id = str(uuid.uuid4())
             self._active_subs[key] = sub_id
             self._id_to_key[sub_id] = key
+            self._sub_sent_at[key] = time.monotonic()
             try:
                 await self._send_json(
                     {"msg": "sub", "id": sub_id, "name": pub_name, "params": params}
@@ -2766,6 +2771,7 @@ class DDPRealtimeWatcher:
             except Exception:
                 self._active_subs.pop(key, None)
                 self._id_to_key.pop(sub_id, None)
+                self._sub_sent_at.pop(key, None)
                 raise
             return True
 
@@ -2789,6 +2795,7 @@ class DDPRealtimeWatcher:
             self._active_subs.clear()
             self._id_to_key.clear()
             self._ready_keys.clear()
+            self._sub_sent_at.clear()
             self._sub_retry_attempts.clear()
             self.docs["log"].clear()
             keys = list(self._desired_subs.keys())
@@ -2796,6 +2803,51 @@ class DDPRealtimeWatcher:
             sent = await self._send_sub_if_desired(key)
             if sent and idx < len(keys) - 1:
                 await asyncio.sleep(0.35)
+
+    async def _check_sub_ready_timeouts(self) -> int:
+        """檢查已送出 sub 但超過 _sub_ready_timeout_sec 仍未收到 ready/nosub 的訂閱，執行 unsub 並有限次補償重試。"""
+        if not self._connected or self._ws is None:
+            return 0
+        now_mono = time.monotonic()
+        timed_out: list[tuple[str, str]] = []
+        async with self._sub_sync_lock:
+            for key, sub_id in list(self._active_subs.items()):
+                if key in self._ready_keys:
+                    self._sub_sent_at.pop(key, None)
+                    continue
+                sent_ts = self._sub_sent_at.get(key)
+                if sent_ts is not None and (now_mono - sent_ts) >= self._sub_ready_timeout_sec:
+                    self._active_subs.pop(key, None)
+                    self._id_to_key.pop(sub_id, None)
+                    self._sub_sent_at.pop(key, None)
+                    timed_out.append((key, sub_id))
+        if not timed_out:
+            return 0
+        for key, sub_id in timed_out:
+            try:
+                await self._send_json({"msg": "unsub", "id": sub_id})
+            except Exception:
+                pass
+            if key not in self._desired_subs:
+                continue
+            attempt = self._sub_retry_attempts.get(key, 0) + 1
+            if attempt <= 3 and self._running:
+                self._sub_retry_attempts[key] = attempt
+                self._resub_state = "degraded"
+                retry_delay = min(30.0, 5.0 * (2 ** (attempt - 1)))
+                self._log.warning(
+                    "DDP 訂閱等待 READY ACK 超時 (%s)，第 %d/3 次將於 %.0f 秒後重試",
+                    key,
+                    attempt,
+                    retry_delay,
+                )
+                asyncio.create_task(self._retry_single_sub(key, delay=retry_delay))
+            else:
+                self._sub_retry_attempts.pop(key, None)
+                self._failed_subs[key] = "READY ACK timeout"
+                self._log.warning("DDP 訂閱多次等待 READY ACK 超時，標記為失敗: %s", key)
+        self._refresh_resub_state()
+        return len(timed_out)
 
     async def _handle_message(self, msg: dict[str, Any]) -> None:
         mtype = msg.get("msg")
@@ -2807,10 +2859,14 @@ class DDPRealtimeWatcher:
             return
 
         if mtype == "ready":
+            ready_added = False
             for sid in msg.get("subs", []):
                 key = self._id_to_key.get(sid)
                 if key:
+                    if key not in self._ready_keys:
+                        ready_added = True
                     self._ready_keys.add(key)
+                    self._sub_sent_at.pop(key, None)
                     self._failed_subs.pop(key, None)
                     self._sub_retry_attempts.pop(key, None)
                     if key == "variables" and self.on_variable_changed:
@@ -2826,7 +2882,10 @@ class DDPRealtimeWatcher:
                         ]
                         company_logs.sort(key=lambda d: _ejson_date_ms(d.get("createdAt")))
                         await self._enqueue_callback(self.on_log_ready(cid, company_logs))
-            self._refresh_resub_state()
+            prev_state = self._resub_state
+            new_state = self._refresh_resub_state()
+            if ready_added and not (new_state != prev_state and new_state in ("synced", "partial_failure")):
+                self._emit_connection_state("sync_progress", None, 0.0)
             return
 
         if mtype == "nosub":
@@ -2835,6 +2894,7 @@ class DDPRealtimeWatcher:
             if key:
                 self._active_subs.pop(key, None)
                 self._ready_keys.discard(key)
+                self._sub_sent_at.pop(key, None)
             err = msg.get("error")
             if err:
                 self._log.warning("長連線訂閱被拒 (%s): %s", key, err)
@@ -3057,18 +3117,25 @@ class DDPRealtimeWatcher:
 
                     resub_task = asyncio.create_task(_run_resubscribe())
 
-                    # 每 25 秒發送 Meteor DDP 應用層文字心跳，避免清晨無交易時被上游代理因無文字封包回收連線
+                    # 每 15 秒檢查單項訂閱 READY ACK 超時，並維持約每 25 秒發送 Meteor DDP 應用層文字心跳
                     async def _ddp_keepalive_loop() -> None:
                         seq = 0
+                        last_ping = time.monotonic()
                         while self._running and self._connected and self._ws is ws:
-                            await asyncio.sleep(25.0)
+                            await asyncio.sleep(15.0)
                             if not (self._running and self._connected and self._ws is ws):
                                 break
-                            seq += 1
                             try:
-                                await self._send_json({"msg": "ping", "id": f"ka-{seq}"})
-                            except Exception:
-                                break
+                                await self._check_sub_ready_timeouts()
+                            except Exception as to_exc:
+                                self._log.debug("檢查 DDP READY ACK 超時失敗: %s", to_exc)
+                            if (time.monotonic() - last_ping) >= 25.0:
+                                seq += 1
+                                last_ping = time.monotonic()
+                                try:
+                                    await self._send_json({"msg": "ping", "id": f"ka-{seq}"})
+                                except Exception:
+                                    break
 
                     keepalive_task = asyncio.create_task(_ddp_keepalive_loop())
 
@@ -3110,6 +3177,7 @@ class DDPRealtimeWatcher:
                 self._active_subs.clear()
                 self._id_to_key.clear()
                 self._ready_keys.clear()
+                self._sub_sent_at.clear()
                 self._failed_subs.clear()
 
             if self._running:
