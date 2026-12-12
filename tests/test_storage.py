@@ -205,6 +205,8 @@ class TestSubscriptionStore(unittest.TestCase):
                 "VALUES ('order:c1:o_stale', 1002, 'pending', ?)",
                 (stale_ts,),
             )
+        # 重複標記 pending 不應刷新原始 updated_at，確保 6 小時後能正確過期
+        self.store.mark_notification_delivery("order:c1:o_stale", 1002, "pending")
         self.assertEqual(self.store.expire_stale_pending_deliveries(max_age_sec=6 * 3600), 1)
         self.assertFalse(self.store.has_pending_delivery("order:c1:o_stale"))
         self.assertEqual(self.store.get_delivered_channel_ids(ev), {1001, 1002, 1003})
