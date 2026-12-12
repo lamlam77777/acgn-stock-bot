@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import json
+
 import asyncio
 import os
 import sys
@@ -390,6 +392,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         bot_inst.store = self.store
         bot_inst.company_catalog = [{"_id": "comp_1", "lastPrice": 100, "listPrice": 100}]
         bot_inst._company_price_locks = defaultdict(asyncio.Lock)
+        bot_inst.company_catalog = []
         bot_inst._in_flight_events = set()
 
         timeline: list[str] = []
@@ -909,7 +912,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
         bot_inst.store = self.store
         bot_inst._in_flight_events = set()
-        bot_inst._channel_delivery_locks = defaultdict(asyncio.Lock)
+        bot_inst._delivery_lock_stripes = tuple(asyncio.Lock() for _ in range(256))
         bot_inst._last_delivery_prune_ts = 10**12  # 避免測試中額外跑定期清理
 
         send_count = {"n": 0}
@@ -956,7 +959,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
         bot_inst.store = self.store
         bot_inst._in_flight_events = set()
-        bot_inst._channel_delivery_locks = defaultdict(asyncio.Lock)
+        bot_inst._delivery_lock_stripes = tuple(asyncio.Lock() for _ in range(256))
         bot_inst.fsc_member_ids = set()
         bot_inst.user_roles_map = {}
         bot_inst.realtime = DDPRealtimeWatcher()
@@ -998,6 +1001,213 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         # 確認額外送出 1 張超額摘要卡
         self.assertEqual(len(overflow_events), 1)
         self.assertIn("補發超額摘要", overflow_events[0][1])
+
+
+    async def test_price_event_key_does_not_collide_on_repeated_price_state(self) -> None:
+        """股價來回波動（100 -> 110 -> 100 -> 110）時，第二次回到 110 不得與先前事件 ID 碰撞而被抑制。"""
+        self.store.upsert_price_alert(
+            channel_id=8001,
+            user_id=81,
+            company_id="comp_price",
+            company_name="波動公司",
+            last_price=100,
+            list_price=100,
+        )
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._in_flight_events = set()
+        bot_inst._delivery_lock_stripes = tuple(asyncio.Lock() for _ in range(256))
+        bot_inst._company_price_locks = defaultdict(asyncio.Lock)
+        bot_inst.company_catalog = []
+
+        delivered_keys: list[str] = []
+
+        async def _fake_send(ch_id: int, **kwargs):
+            return (object(), "ok")
+
+        bot_inst._send_channel_notification = _fake_send
+
+        orig_deliver = bot_inst._deliver_to_channel
+
+        async def _spy_deliver(event_key: str, ch_id: int, **kwargs):
+            res = await orig_deliver(event_key, ch_id, **kwargs)
+            delivered_keys.append(event_key)
+            return res
+
+        bot_inst._deliver_to_channel = _spy_deliver
+
+        prev = 100
+        for price in (110, 100, 110):
+            await asyncio.sleep(0.005)
+            await bot_inst._on_realtime_company_changed(
+                {"_id": "comp_price", "companyName": "波動公司", "lastPrice": price, "listPrice": price},
+                prev,
+                prev,
+            )
+            prev = price
+
+        self.assertEqual(len(delivered_keys), 3)
+        self.assertEqual(len(set(delivered_keys)), 3)
+
+    def test_direct_unsubscribe_prunes_pending_and_catchup_overflow(self) -> None:
+        """直接退訂 remove_order_alert / remove_trade_alert 必須同步清理一般與超額摘要 pending 通知。"""
+        self.store.upsert_order_alert(channel_id=8101, user_id=91, company_id="comp_u", company_name="測試公司", watch_type="all")
+        self.store.upsert_trade_alert(channel_id=8101, user_id=91, company_id="comp_u", company_name="測試公司")
+
+        for ev_key in (
+            "order:comp_u:ord_1",
+            "catchup_overflow:order:comp_u:1000:ord_0",
+            "trade:comp_u:tr_1",
+            "catchup_overflow:trade:comp_u:1000:tr_0",
+        ):
+            payload = json.dumps(
+                {
+                    "content": "通知 <@91> <@92>",
+                    "content_without_mentions": "通知",
+                    "recipient_user_ids": [91, 92],
+                    "embed": {"title": ev_key},
+                },
+                ensure_ascii=False,
+            )
+            self.store.mark_notification_delivery(ev_key, 8101, "pending", payload_json=payload)
+
+        self.assertTrue(self.store.remove_order_alert(8101, 91, "comp_u"))
+        self.assertTrue(self.store.remove_trade_alert(8101, 91, "comp_u"))
+
+        with self.store._connect() as conn:
+            rows = conn.execute(
+                "SELECT event_key, payload_json FROM notification_deliveries WHERE channel_id = 8101 AND status = 'pending'"
+            ).fetchall()
+        self.assertEqual(len(rows), 4)
+        for row in rows:
+            data = json.loads(row["payload_json"])
+            self.assertEqual(data["recipient_user_ids"], [92])
+            self.assertNotIn("<@91>", data["content"])
+            self.assertIn("<@92>", data["content"])
+
+    async def test_log_ready_extra_page_failure_preserves_watermark_and_marks_may_have_more(self) -> None:
+        """補查第二頁 companyLog 失敗時，不得將水位推進到 now_ms，且超額摘要應標記 may_have_more=True。"""
+        import time as _time
+
+        self.store.upsert_trade_alert(channel_id=8201, user_id=82, company_id="comp_p2", company_name="分頁失敗公司")
+        now_ms = int(_time.time() * 1000)
+        init_wm = now_ms - 600_000
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._in_flight_events = set()
+        bot_inst._delivery_lock_stripes = tuple(asyncio.Lock() for _ in range(256))
+        bot_inst.fsc_member_ids = set()
+        bot_inst.user_roles_map = {}
+        bot_inst.realtime = DDPRealtimeWatcher()
+
+        async def _fail_extra_page(cid: str, offset: int = 30):
+            raise RuntimeError("DDP timeout")
+
+        async def _fake_user_info(uid):
+            return {"name": uid}
+
+        bot_inst.api = types.SimpleNamespace(
+            get_company_logs_page=_fail_extra_page,
+            get_user_info_http=_fake_user_info,
+        )
+        bot_inst._record_log_watermark("comp_p2", "trade", created_ms=init_wm)
+
+        overflow_flags: list[bool] = []
+
+        async def _fake_deliver(event_key: str, ch_id: int, *, embed, **kwargs):
+            self.store.mark_notification_delivery(event_key, ch_id, "delivered")
+            return (object(), "ok")
+
+        async def _spy_overflow(**kwargs):
+            overflow_flags.append(bool(kwargs.get("may_have_more")))
+
+        bot_inst._deliver_to_channel = _fake_deliver
+        bot_inst._send_catchup_overflow_summary = _spy_overflow
+
+        # 30 筆都在水位之後（觸發補查 offset=30，且超過 8 筆上限）
+        logs = [
+            {
+                "_id": f"p2_tr_{i}",
+                "logType": "交易紀錄",
+                "companyId": "comp_p2",
+                "userId": ["b1", "s1"],
+                "data": {"price": 50, "amount": 1},
+                "createdAt": {"$date": now_ms - (30 - i) * 5_000},
+            }
+            for i in range(30)
+        ]
+        await bot_inst._on_realtime_log_ready("comp_p2", logs)
+
+        wm_after = bot_inst._load_log_watermarks().get("comp_p2", {})
+        self.assertEqual(int(wm_after.get("last_trade_ms") or 0), init_wm)
+        self.assertEqual(overflow_flags, [True])
+
+    async def test_ddp_sync_skips_stale_sub_after_rate_limit_wait(self) -> None:
+        """等待限流額度期間若訂閱已被移除，取得額度後不得再送出已失效的 sub 請求。"""
+        watcher = DDPRealtimeWatcher()
+        watcher._connected = True
+        watcher._running = True
+        watcher._ws = object()
+
+        sent_msgs: list[dict] = []
+
+        async def _fake_send(payload: dict) -> None:
+            sent_msgs.append(payload)
+
+        wait_gate = asyncio.Event()
+        entered_wait = asyncio.Event()
+
+        async def _slow_acquire() -> None:
+            entered_wait.set()
+            await wait_gate.wait()
+
+        watcher._send_json = _fake_send
+        watcher._acquire_sub_slot = _slow_acquire
+
+        # 啟動 sync，將會在等待限流時暫停
+        sync_task = asyncio.create_task(
+            watcher.sync_subscriptions(
+                company_ids={"comp_stale"},
+                order_watches={},
+                watch_foundations=False,
+            )
+        )
+        await entered_wait.wait()
+
+        # 等待期間退訂 comp_stale
+        watcher._desired_subs.pop("company:comp_stale", None)
+        wait_gate.set()
+        await sync_task
+
+        sub_names = [(m.get("name"), m.get("params")) for m in sent_msgs if m.get("msg") == "sub"]
+        self.assertNotIn(("companyDetail", ["comp_stale"]), sub_names)
+        self.assertNotIn("company:comp_stale", watcher._active_subs)
+
+    async def test_ddp_nosub_non_rate_limit_does_not_trigger_backoff(self) -> None:
+        """非限流性質的 nosub 錯誤不應觸發 on_rate_limited 回呼或退避計數。"""
+        rl_calls: list[tuple] = []
+
+        async def _on_rl(source: str, key: str, reason: str, delay: float) -> None:
+            rl_calls.append((source, key, reason, delay))
+
+        watcher = DDPRealtimeWatcher(on_rate_limited=_on_rl)
+        watcher._running = True
+        watcher._desired_subs["company:c_bad"] = ("companyDetail", ["c_bad"])
+        watcher._active_subs["company:c_bad"] = "sid_bad"
+        watcher._id_to_key["sid_bad"] = "company:c_bad"
+
+        await watcher._handle_message(
+            {
+                "msg": "nosub",
+                "id": "sid_bad",
+                "error": {"error": 403, "reason": "Access denied"},
+            }
+        )
+        self.assertEqual(rl_calls, [])
+        self.assertNotIn("company:c_bad", watcher._sub_retry_attempts)
+        self.assertNotIn("company:c_bad", watcher._active_subs)
 
 
 if __name__ == "__main__":
