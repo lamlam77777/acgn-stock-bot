@@ -3898,6 +3898,32 @@ class ACGNStockBot(discord.Client):
             self._owner_refresh_lock = lock
         return lock
 
+    USER_INSTALL_COUNT_CACHE_TTL_SEC: float = 300.0
+
+    def _cache_user_install_count_from_app_info(self, app_info: object, now_mono: float | None = None) -> int | None:
+        """從 Discord AppInfo 萃取並快取 approximate_user_install_count。"""
+        raw_cnt = getattr(app_info, "approximate_user_install_count", None)
+        if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 0:
+            self._user_install_count_cache = raw_cnt
+            self._user_install_count_fetched_at = time.monotonic() if now_mono is None else now_mono
+            return raw_cnt
+        return getattr(self, "_user_install_count_cache", None)
+
+    async def get_approximate_user_install_count(self, *, force_refresh: bool = False) -> int | None:
+        """取得 Discord Bot 個人應用程式安裝（User Install）估計人數，含短期快取與逾時降級保護。"""
+        ttl = float(getattr(self, "USER_INSTALL_COUNT_CACHE_TTL_SEC", 300.0))
+        now_mono = time.monotonic()
+        cached = getattr(self, "_user_install_count_cache", None)
+        fetched_at = float(getattr(self, "_user_install_count_fetched_at", 0.0))
+        if cached is not None and not force_refresh and (now_mono - fetched_at) < ttl:
+            return cached
+        try:
+            app_info = await asyncio.wait_for(self.application_info(), timeout=2.0)
+            return self._cache_user_install_count_from_app_info(app_info, time.monotonic())
+        except Exception as exc:
+            log.debug("取得 Discord 使用者安裝估計人數失敗，沿用快取或顯示未知: %s", exc)
+            return cached
+
     async def is_bot_owner(self, user_id: int, *, force_refresh: bool = False) -> bool:
         """檢查使用者是否為 Bot 擁有者／Developer Team 管理員。
         環境變數指定的擁有者獨立常駐有效；Discord Team 名單依 TTL 刷新並設最長寬限期（超時未刷新則 fail-closed）。
@@ -3926,6 +3952,7 @@ class ACGNStockBot(discord.Client):
                     app_info_ok = False
                     try:
                         app_info = await self.application_info()
+                        self._cache_user_install_count_from_app_info(app_info, now_mono)
                         team = getattr(app_info, "team", None)
                         if team:
                             team_owner_id = getattr(team, "owner_id", None)
@@ -9308,7 +9335,13 @@ async def build_status_embed() -> discord.Embed:
     )
     embed.add_field(name="📡 Discord 延遲", value=f"`{latency_ms} ms`", inline=True)
     embed.add_field(name="💾 記憶體佔用", value=mem_txt, inline=True)
-    embed.add_field(name="🌐 所在伺服器", value=f"`{len(bot.guilds)}` 個", inline=True)
+    user_install_count = await bot.get_approximate_user_install_count()
+    user_install_txt = f"約 `{user_install_count}` 人" if user_install_count is not None else "`未知`"
+    embed.add_field(
+        name="🌐 安裝規模",
+        value=f"伺服器 `{len(bot.guilds)}` 個｜個人 {user_install_txt}",
+        inline=True,
+    )
 
     embed.add_field(
         name="⏱️ 連續運行時間",
