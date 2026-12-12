@@ -25,3 +25,4 @@ __pycache__/
 .idea/
 bot_health.json
 bot_health.json.tmp
+.env.example
