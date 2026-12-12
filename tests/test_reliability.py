@@ -3289,17 +3289,33 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             await bot_inst._run_db(bot_inst._merge_market_begins, {"stock_price": 1_800_000_100})
             self.assertEqual(bot_inst._load_market_begins()["stock_price"], 1_800_000_400)
 
-            # /status 的資料庫大小應於背景執行緒的 get_status_db_counts 內一併回傳（含主庫 + WAL + SHM）
-            status_counts = await bot_inst._run_db(store.get_status_db_counts)
-            self.assertGreater(status_counts["db_size_bytes"], 0)
-            self.assertGreaterEqual(status_counts["db_wal_size_bytes"], 0)
-            self.assertGreaterEqual(status_counts["db_shm_size_bytes"], 0)
-            self.assertEqual(
-                status_counts["db_total_size_bytes"],
-                status_counts["db_size_bytes"]
-                + status_counts["db_wal_size_bytes"]
-                + status_counts["db_shm_size_bytes"],
-            )
+            # /status 的資料庫大小應於背景執行緒的 get_status_db_counts 內一併回傳（含非零主庫 + WAL + SHM）
+            import sqlite3 as _sqlite3
+            hold_conn = _sqlite3.connect(store.db_path)
+            try:
+                hold_conn.execute("PRAGMA journal_mode=WAL;")
+                hold_conn.execute("SELECT 1 FROM bot_meta LIMIT 1;").fetchall()
+                store.set_meta("wal_probe", "1")
+                status_counts = await bot_inst._run_db(store.get_status_db_counts)
+                wal_path = Path(f"{store.db_path}-wal")
+                shm_path = Path(f"{store.db_path}-shm")
+                self.assertTrue(wal_path.exists())
+                self.assertTrue(shm_path.exists())
+                expected_wal = wal_path.stat().st_size
+                expected_shm = shm_path.stat().st_size
+                self.assertGreater(status_counts["db_size_bytes"], 0)
+                self.assertGreater(expected_wal, 0)
+                self.assertGreater(expected_shm, 0)
+                self.assertEqual(status_counts["db_wal_size_bytes"], expected_wal)
+                self.assertEqual(status_counts["db_shm_size_bytes"], expected_shm)
+                self.assertEqual(
+                    status_counts["db_total_size_bytes"],
+                    status_counts["db_size_bytes"]
+                    + status_counts["db_wal_size_bytes"]
+                    + status_counts["db_shm_size_bytes"],
+                )
+            finally:
+                hold_conn.close()
 
             cache_dir = Path(tmpdir) / "museum_cache"
             (cache_dir / "companies").mkdir(parents=True, exist_ok=True)
