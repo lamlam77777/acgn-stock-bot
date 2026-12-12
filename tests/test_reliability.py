@@ -1745,5 +1745,211 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("connected", state_names)
 
 
+
+    async def test_blacklist_fence_blocks_in_flight_retry_and_waits_for_active_send(self) -> None:
+        """黑名單必須阻斷重試中的 @mention，並在有在途 channel.send() 時等待其結束才回報成功。"""
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._user_delivery_lock_stripes = tuple(asyncio.Lock() for _ in range(64))
+
+        async def _noop_sync() -> None:
+            return None
+
+        bot_inst.sync_realtime_watchers = _noop_sync
+
+        # 情境 A：第一次發送暫時失敗、重試前將 801 加入黑名單 -> 第二次重試不得再提及 801，僅保留 802
+        sent_payloads: list[str] = []
+        attempt_no = {"n": 0}
+
+        class _RetryChannel(bot_mod.discord.abc.Messageable):
+            async def send(self, *, content=None, embed=None, allowed_mentions=None):
+                attempt_no["n"] += 1
+                if attempt_no["n"] == 1:
+                    # 模擬第一次發送遇到暫時錯誤，同時 801 被加入黑名單
+                    bot_inst.blacklisted_user_ids.add(801)
+                    raise RuntimeError("temporary 503")
+                sent_payloads.append(str(content or ""))
+                return object()
+
+        bot_inst.get_channel = lambda ch_id: _RetryChannel()
+        orig_sleep = asyncio.sleep
+        asyncio.sleep = lambda _d: orig_sleep(0)  # type: ignore[assignment]
+        try:
+            _, status = await bot_inst._send_channel_notification(
+                9801,
+                content="通知 <@801> <@802>",
+                embed=bot_mod.discord.Embed(title="重試競態測試"),
+                recipient_user_ids=[801, 802],
+                content_without_mentions="通知",
+            )
+        finally:
+            asyncio.sleep = orig_sleep  # type: ignore[assignment]
+
+        self.assertEqual(status, "ok")
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertNotIn("<@801>", sent_payloads[0])
+        self.assertIn("<@802>", sent_payloads[0])
+
+        # 情境 B：在途 channel.send() 正在執行時呼叫 add_user_to_blacklist_and_sync(803) 必須等待送出完成
+        entered_send = asyncio.Event()
+        release_send = asyncio.Event()
+        timeline: list[str] = []
+
+        class _SlowChannel(bot_mod.discord.abc.Messageable):
+            async def send(self, *, content=None, embed=None, allowed_mentions=None):
+                timeline.append("send_start")
+                entered_send.set()
+                await release_send.wait()
+                timeline.append("send_done")
+                return object()
+
+        bot_inst.get_channel = lambda ch_id: _SlowChannel()
+        send_task = asyncio.create_task(
+            bot_inst._send_channel_notification(
+                9802,
+                content="通知 <@803>",
+                embed=bot_mod.discord.Embed(title="在途發送測試"),
+                recipient_user_ids=[803],
+            )
+        )
+        await entered_send.wait()
+
+        bl_task = asyncio.create_task(
+            bot_inst.add_user_to_blacklist_and_sync(803, reason="abuse", added_by=1, clear_subs=False)
+        )
+        await asyncio.sleep(0.03)
+        # 在途 send 尚未結束前，黑名單同步不得提前返回
+        self.assertFalse(bl_task.done())
+        release_send.set()
+        await asyncio.gather(send_task, bl_task)
+        self.assertEqual(timeline, ["send_start", "send_done"])
+        self.assertIn(803, bot_inst.blacklisted_user_ids)
+
+    async def test_consecutive_retry_db_errors_do_not_consume_retry_quota(self) -> None:
+        """連續發生 15 次 SQLite 暫時性錯誤（超過預設 10 次上限）時，不得消耗 retry_count 或誤轉 dead_letter。"""
+        ev_key = "trade:comp_db15:tr_db_15"
+        ch_id = 9811
+        payload = json.dumps(
+            {
+                "content": "成交 <@811>",
+                "content_without_mentions": "成交",
+                "recipient_user_ids": [811],
+                "embed": {"title": "連續DB錯誤測試"},
+            },
+            ensure_ascii=False,
+        )
+        self.store.mark_notification_delivery(ev_key, ch_id, "pending", payload_json=payload, retry_delay_sec=0)
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._in_flight_events = set()
+        bot_inst._delivery_lock_stripes = tuple(asyncio.Lock() for _ in range(256))
+        bot_inst._user_delivery_lock_stripes = tuple(asyncio.Lock() for _ in range(64))
+        bot_inst._last_delivery_prune_ts = 10**12
+
+        orig_bl = self.store.list_blacklisted_user_ids
+
+        def _raise_locked():
+            raise RuntimeError("database is locked")
+
+        self.store.list_blacklisted_user_ids = _raise_locked  # type: ignore[method-assign]
+        try:
+            for _ in range(15):
+                with self.store._connect() as conn:
+                    conn.execute(
+                        "UPDATE notification_deliveries SET next_retry_at = 0 WHERE event_key = ? AND channel_id = ?",
+                        (ev_key, ch_id),
+                    )
+                await bot_inst._retry_pending_deliveries()
+        finally:
+            self.store.list_blacklisted_user_ids = orig_bl  # type: ignore[method-assign]
+
+        with self.store._connect() as conn:
+            row = conn.execute(
+                "SELECT status, retry_count, payload_json FROM notification_deliveries WHERE event_key = ? AND channel_id = ?",
+                (ev_key, ch_id),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["status"], "pending")
+        # 首次建立 pending 時 retry_count=1；連續 15 次 DB 錯誤後必須維持為 1（0 次消耗）
+        self.assertEqual(int(row["retry_count"]), 1)
+        self.assertIn("連續DB錯誤測試", row["payload_json"])
+
+    async def test_ddp_resubscribe_state_and_compensation_retry(self) -> None:
+        """背景重訂遇非取消例外時應標記 degraded 並自動補償補訂，完成後轉為 synced。"""
+        import ddp_client as ddp_mod
+
+        watcher = DDPRealtimeWatcher()
+        watcher._desired_subs["company:c_comp"] = ("companyDetail", ["c_comp"])
+        watcher._running = True
+
+        fail_once = {"failed": False}
+        synced_ev = asyncio.Event()
+        orig_resub = watcher._resubscribe_all
+
+        async def _flaky_resub() -> None:
+            if not fail_once["failed"]:
+                fail_once["failed"] = True
+                raise RuntimeError("transient send hiccup")
+            await orig_resub()
+
+        orig_send_if_desired = watcher._send_sub_if_desired
+
+        async def _spy_send_sub(key: str, *, require_running: bool = False) -> bool:
+            ok = await orig_send_if_desired(key, require_running=require_running)
+            if ok and all(k in watcher._active_subs for k in watcher._desired_subs):
+                synced_ev.set()
+            return ok
+
+        watcher._resubscribe_all = _flaky_resub  # type: ignore[method-assign]
+        watcher._send_sub_if_desired = _spy_send_sub  # type: ignore[method-assign]
+
+        class _FakeWS:
+            async def send(self, raw: str) -> None:
+                return None
+
+            async def recv(self) -> str:
+                return json.dumps({"msg": "connected", "session": "s_comp"})
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self) -> str:
+                await synced_ev.wait()
+                # 等待 _run_resubscribe 更新 _resub_state = "synced"
+                await asyncio.sleep(0.02)
+                self_synced_snapshot["synced"] = watcher.is_subscriptions_synced
+                self_synced_snapshot["state"] = watcher.resub_state
+                watcher._running = False
+                raise StopAsyncIteration
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        self_synced_snapshot: dict[str, object] = {}
+        orig_connect = ddp_mod.websockets.connect
+        orig_sleep = asyncio.sleep
+
+        async def _fast_sleep(delay: float) -> None:
+            await orig_sleep(0.01 if delay >= 1.0 else delay)
+
+        ddp_mod.websockets.connect = lambda *a, **kw: _FakeWS()  # type: ignore[assignment]
+        ddp_mod.asyncio.sleep = _fast_sleep  # type: ignore[assignment]
+        try:
+            await asyncio.wait_for(watcher._run_loop(), timeout=2.0)
+        finally:
+            ddp_mod.websockets.connect = orig_connect  # type: ignore[assignment]
+            ddp_mod.asyncio.sleep = orig_sleep  # type: ignore[assignment]
+
+        self.assertTrue(fail_once["failed"])
+        self.assertTrue(self_synced_snapshot.get("synced"))
+        self.assertEqual(self_synced_snapshot.get("state"), "synced")
+
+
 if __name__ == "__main__":
     unittest.main()
