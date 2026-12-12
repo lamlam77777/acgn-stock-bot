@@ -2724,6 +2724,8 @@ class DDPRealtimeWatcher:
                 sub_id = self._active_subs.pop(key, None)
                 self._ready_keys.discard(key)
                 self._sub_sent_at.pop(key, None)
+                self._sub_retry_attempts.pop(key, None)
+                self._failed_subs.pop(key, None)
                 if sub_id:
                     self._id_to_key.pop(sub_id, None)
                     try:
