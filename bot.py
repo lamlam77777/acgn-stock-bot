@@ -45,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import difflib
 import gc
+import io
 import json
 import logging
 import math
@@ -53,7 +54,7 @@ import signal
 import re
 import secrets
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote as url_quote
@@ -84,6 +85,30 @@ from storage import SavedUser, SubscriptionStore
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+
+
+class _MemoryLogHandler(logging.Handler):
+    """常駐於記憶體的環形日誌緩衝區，供 /status 面板即時檢視與下載（不寫磁碟）。"""
+
+    def __init__(self, maxlen: int = 500) -> None:
+        super().__init__()
+        self.records: deque[tuple[int, str]] = deque(maxlen=maxlen)
+        self.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", "%m/%d %H:%M:%S"))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record)
+            self.records.append((record.levelno, msg))
+        except Exception:
+            pass
+
+    def get_lines(self, *, warnings_only: bool = False) -> list[str]:
+        min_lvl = logging.WARNING if warnings_only else logging.NOTSET
+        return [line for lvl, line in list(self.records) if lvl >= min_lvl]
+
+
+MEMORY_LOG_HANDLER = _MemoryLogHandler(maxlen=500)
+logging.getLogger().addHandler(MEMORY_LOG_HANDLER)
 log = logging.getLogger("acgn-stock-bot")
 
 SCHEDULE_CHECK_SECONDS = max(15, int(os.getenv("SCHEDULE_CHECK_SECONDS", "30")))
@@ -8423,6 +8448,120 @@ class StatusRefreshView(discord.ui.View):
         self._sync_sys_notify_btn()
         await interaction.response.edit_message(embed=build_status_embed(), view=self)
         await interaction.followup.send(msg, ephemeral=True)
+
+    @discord.ui.button(label="📜 查看最近日誌", style=discord.ButtonStyle.secondary, row=1)
+    async def view_logs_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await bot.is_bot_owner(interaction.user.id):
+            await interaction.response.send_message(
+                "⛔ 僅限 Bot 擁有者可查看系統日誌。", ephemeral=True
+            )
+            return
+        view = StatusLogView(warnings_only=False)
+        await interaction.response.send_message(
+            embed=build_status_log_embed(warnings_only=False),
+            view=view,
+            ephemeral=True,
+        )
+
+
+def build_status_log_embed(*, warnings_only: bool = False) -> discord.Embed:
+    """組裝 /status 日誌檢視面板 Embed（最新訊息置底，自動安全截斷以符合 Discord 字數上限）。"""
+    lines = MEMORY_LOG_HANDLER.get_lines(warnings_only=warnings_only)
+    mode_title = "⚠️ 最近警告／錯誤日誌" if warnings_only else "📜 最近系統運行日誌"
+    if not lines:
+        body = "（目前沒有符合條件的日誌紀錄）"
+        shown_cnt = 0
+    else:
+        max_chars = 3800
+        picked: list[str] = []
+        total_len = 0
+        for raw in reversed(lines):
+            safe_line = raw.replace("```", "`​``")
+            add_len = len(safe_line) + 1
+            if picked and (total_len + add_len) > max_chars:
+                break
+            picked.append(safe_line)
+            total_len += add_len
+        picked.reverse()
+        shown_cnt = len(picked)
+        body = "```log\n" + "\n".join(picked) + "\n```"
+
+    embed = discord.Embed(
+        title=mode_title,
+        description=body,
+        color=discord.Color.orange() if warnings_only else discord.Color.blurple(),
+    )
+    _set_timed_footer(
+        embed,
+        f"顯示最新 {shown_cnt} / 符合 {len(lines)} 筆（緩衝區 {len(MEMORY_LOG_HANDLER.records)}/{MEMORY_LOG_HANDLER.records.maxlen} 筆）",
+    )
+    return embed
+
+
+class StatusLogView(discord.ui.View):
+    """限 Bot 擁有者使用的即時日誌檢視與下載面板。"""
+
+    def __init__(self, *, warnings_only: bool = False) -> None:
+        super().__init__(timeout=300)
+        self.warnings_only = warnings_only
+        self._sync_filter_btn()
+
+    def _sync_filter_btn(self) -> None:
+        if self.warnings_only:
+            self.toggle_filter_btn.label = "📋 顯示全部日誌"
+            self.toggle_filter_btn.style = discord.ButtonStyle.primary
+        else:
+            self.toggle_filter_btn.label = "⚠️ 僅看警告／錯誤"
+            self.toggle_filter_btn.style = discord.ButtonStyle.secondary
+
+    @discord.ui.button(label="🔄 重新整理日誌", style=discord.ButtonStyle.secondary, row=0)
+    async def refresh_log_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await bot.is_bot_owner(interaction.user.id):
+            await interaction.response.send_message("⛔ 僅限 Bot 擁有者可查看系統日誌。", ephemeral=True)
+            return
+        await interaction.response.edit_message(
+            embed=build_status_log_embed(warnings_only=self.warnings_only),
+            view=self,
+        )
+
+    @discord.ui.button(label="⚠️ 僅看警告／錯誤", style=discord.ButtonStyle.secondary, row=0)
+    async def toggle_filter_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await bot.is_bot_owner(interaction.user.id):
+            await interaction.response.send_message("⛔ 僅限 Bot 擁有者可查看系統日誌。", ephemeral=True)
+            return
+        self.warnings_only = not self.warnings_only
+        self._sync_filter_btn()
+        await interaction.response.edit_message(
+            embed=build_status_log_embed(warnings_only=self.warnings_only),
+            view=self,
+        )
+
+    @discord.ui.button(label="📥 下載完整日誌 (.txt)", style=discord.ButtonStyle.primary, row=0)
+    async def download_log_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not await bot.is_bot_owner(interaction.user.id):
+            await interaction.response.send_message("⛔ 僅限 Bot 擁有者可下載系統日誌。", ephemeral=True)
+            return
+        lines = MEMORY_LOG_HANDLER.get_lines(warnings_only=self.warnings_only)
+        if not lines:
+            await interaction.response.send_message("目前沒有可下載的日誌紀錄。", ephemeral=True)
+            return
+        payload = ("\n".join(lines) + "\n").encode("utf-8")
+        ts_str = datetime.now(TAIPEI_TZ).strftime("%Y%m%d-%H%M%S")
+        suffix = "warn" if self.warnings_only else "all"
+        file_obj = discord.File(io.BytesIO(payload), filename=f"acgn-bot-logs-{suffix}-{ts_str}.txt")
+        await interaction.response.send_message(
+            content=f"已匯出 `{len(lines)}` 筆{'警告／錯誤' if self.warnings_only else '完整'}日誌：",
+            file=file_obj,
+            ephemeral=True,
+        )
 
 
 @bot.tree.command(name="status", description="查看 Bot 連線狀態、記憶體、背景排程健康度與資料庫統計（限 Bot 擁有者）")
