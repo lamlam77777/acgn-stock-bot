@@ -2781,5 +2781,123 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot_inst._ddp_sync_pending_since_mono, 0.0)
 
 
+    async def test_ddp_batch_sync_watchdog_ignores_partial_failure_and_idle(self) -> None:
+        """partial_failure 與 idle 狀態不得觸發批次同步超時警報，且應重設同步計時避免重複告警。"""
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst._ddp_sync_pending_since_mono = 1000.0
+        bot_inst._ddp_sync_stalled_alerted = True
+        bot_inst._last_ddp_sync_stalled_notice_ts = 5000.0
+        bot_inst.get_system_notify_config = lambda: (100, 200)  # type: ignore[method-assign]
+
+        sent_titles: list[str] = []
+
+        async def _fake_notice(embed) -> bool:
+            sent_titles.append(str(getattr(embed, "title", "")))
+            return True
+
+        bot_inst._send_system_status_notice = _fake_notice  # type: ignore[method-assign]
+
+        # partial_failure：已有專屬失敗警報，watchdog 不應再發逾時警報
+        bot_inst.realtime = types.SimpleNamespace(
+            is_connected=True,
+            desired_sub_count=36,
+            ready_sub_count=34,
+            failed_sub_count=2,
+            resub_state="partial_failure",
+            is_subscriptions_synced=False,
+        )
+        self.assertEqual(
+            await bot_inst._check_ddp_sync_watchdog(now_mono=1600.0, now_wall=6000.0),
+            "ignored:partial_failure",
+        )
+        self.assertEqual(bot_inst._ddp_sync_pending_since_mono, 0.0)
+        self.assertFalse(bot_inst._ddp_sync_stalled_alerted)
+        self.assertEqual(sent_titles, [])
+
+        # idle：非同步中狀態不應計時或告警
+        bot_inst.realtime.resub_state = "idle"
+        bot_inst.realtime.failed_sub_count = 0
+        self.assertEqual(
+            await bot_inst._check_ddp_sync_watchdog(now_mono=1700.0, now_wall=6100.0),
+            "ignored:idle",
+        )
+        self.assertEqual(sent_titles, [])
+
+        # degraded：仍屬持續追蹤狀態，逾時後應告警
+        bot_inst.realtime.resub_state = "degraded"
+        self.assertEqual(await bot_inst._check_ddp_sync_watchdog(now_mono=2000.0, now_wall=7000.0), "pending")
+        self.assertEqual(await bot_inst._check_ddp_sync_watchdog(now_mono=2301.0, now_wall=7301.0), "stalled_alerted")
+        self.assertEqual(len(sent_titles), 1)
+        self.assertIn("超時", sent_titles[0])
+
+    async def test_ddp_batch_sync_watchdog_notify_disabled_and_send_failure_retry(self) -> None:
+        """系統通知關閉時僅節流寫日誌；通知開啟但發送失敗時不寫節流時間戳並於下次重試（含恢復通知）。"""
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst._ddp_sync_pending_since_mono = 0.0
+        bot_inst._ddp_sync_stalled_alerted = False
+        bot_inst._last_ddp_sync_stalled_notice_ts = 0.0
+        bot_inst.realtime = types.SimpleNamespace(
+            is_connected=True,
+            desired_sub_count=20,
+            ready_sub_count=18,
+            failed_sub_count=0,
+            resub_state="syncing",
+            is_subscriptions_synced=False,
+        )
+
+        # 1. 系統通知關閉：超時僅記錄日誌並節流，不標記已發送 Discord 警報
+        bot_inst.get_system_notify_config = lambda: None  # type: ignore[method-assign]
+        self.assertEqual(await bot_inst._check_ddp_sync_watchdog(now_mono=100.0, now_wall=1000.0), "pending")
+        self.assertEqual(await bot_inst._check_ddp_sync_watchdog(now_mono=401.0, now_wall=1301.0), "stalled_logged")
+        self.assertFalse(bot_inst._ddp_sync_stalled_alerted)
+        self.assertEqual(await bot_inst._check_ddp_sync_watchdog(now_mono=450.0, now_wall=1350.0), "stalled_throttled")
+
+        # 2. 系統通知開啟但發送失敗：不節流、不標記已告警，下次排程立即重試成功
+        bot_inst._last_ddp_sync_stalled_notice_ts = 0.0
+        bot_inst.get_system_notify_config = lambda: (100, 200)  # type: ignore[method-assign]
+        send_outcomes = iter([False, True, False, True])
+        sent_titles: list[str] = []
+
+        async def _flaky_notice(embed) -> bool:
+            ok = next(send_outcomes)
+            if ok:
+                sent_titles.append(str(getattr(embed, "title", "")))
+            return ok
+
+        bot_inst._send_system_status_notice = _flaky_notice  # type: ignore[method-assign]
+
+        self.assertEqual(
+            await bot_inst._check_ddp_sync_watchdog(now_mono=460.0, now_wall=2000.0),
+            "stalled_notify_failed",
+        )
+        self.assertFalse(bot_inst._ddp_sync_stalled_alerted)
+        self.assertEqual(bot_inst._last_ddp_sync_stalled_notice_ts, 0.0)
+
+        self.assertEqual(
+            await bot_inst._check_ddp_sync_watchdog(now_mono=490.0, now_wall=2030.0),
+            "stalled_alerted",
+        )
+        self.assertTrue(bot_inst._ddp_sync_stalled_alerted)
+        self.assertEqual(len(sent_titles), 1)
+
+        # 3. 同步恢復時若恢復通知發送失敗，應保留狀態待下輪重試直到送出
+        bot_inst.realtime.ready_sub_count = 20
+        bot_inst.realtime.resub_state = "synced"
+        bot_inst.realtime.is_subscriptions_synced = True
+        self.assertEqual(
+            await bot_inst._check_ddp_sync_watchdog(now_mono=520.0, now_wall=2060.0),
+            "recovery_notify_failed",
+        )
+        self.assertTrue(bot_inst._ddp_sync_stalled_alerted)
+
+        self.assertEqual(
+            await bot_inst._check_ddp_sync_watchdog(now_mono=550.0, now_wall=2090.0),
+            "recovered",
+        )
+        self.assertFalse(bot_inst._ddp_sync_stalled_alerted)
+        self.assertEqual(len(sent_titles), 2)
+        self.assertIn("已完成同步", sent_titles[1])
+
+
 if __name__ == "__main__":
     unittest.main()
