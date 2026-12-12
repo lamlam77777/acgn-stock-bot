@@ -30,6 +30,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urljoin, urlparse
 from typing import Any, Awaitable, Callable
 
 import aiohttp
@@ -42,6 +43,25 @@ DDP_WS_USER_AGENT = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 MUSEUM_BASE_URL = "https://museum.acgn-stock.com"
+MUSEUM_ALLOWED_HOST = "museum.acgn-stock.com"
+
+
+def validate_museum_url(raw_url: str, *, base_url: str = MUSEUM_BASE_URL) -> str | None:
+    """驗證博物館目標網址僅限 https://museum.acgn-stock.com（防止 SSRF／重導向至內網或外部主機）。"""
+    candidate = (raw_url or "").strip()
+    if not candidate:
+        return None
+    resolved = urljoin(base_url, candidate)
+    parsed = urlparse(resolved)
+    if parsed.scheme != "https":
+        return None
+    if (parsed.hostname or "").lower() != MUSEUM_ALLOWED_HOST:
+        return None
+    if parsed.port not in (None, 443):
+        return None
+    if parsed.username or parsed.password:
+        return None
+    return resolved
 
 ACGN_LINK_RE = re.compile(
     r"https?://(?:www\.)?acgn-stock\.com/"
@@ -2023,6 +2043,34 @@ class ACGNStockClient:
         except Exception:
             return {}
 
+    async def _fetch_museum_text_safe(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        *,
+        max_redirects: int = 5,
+    ) -> tuple[str | None, str | None]:
+        """僅允許向 https://museum.acgn-stock.com 請求並逐跳驗證 HTTP 重導向目的地。"""
+        current = validate_museum_url(url)
+        if not current:
+            log.warning("拒絕不安全的博物館請求網址: %r", url)
+            return (None, None)
+        for _ in range(max_redirects + 1):
+            async with session.get(current, allow_redirects=False) as resp:
+                if resp.status == 200:
+                    return (await resp.text(), current)
+                if resp.status in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("Location", "")
+                    nxt = validate_museum_url(loc, base_url=current)
+                    if not nxt:
+                        log.warning("拒絕不安全的博物館重導向 Location: %r (from %s)", loc, current)
+                        return (None, None)
+                    current = nxt
+                    continue
+                return (None, None)
+        log.warning("博物館請求重導向次數過多，已中止: %s", url)
+        return (None, None)
+
     async def get_museum_round_wealth_rank(
         self,
         round_key: str,
@@ -2042,10 +2090,9 @@ class ACGNStockClient:
         empty = {"seasonId": "", "url": base_report_url, "rows": []}
         session = await self._get_http()
         try:
-            async with session.get(base_report_url) as resp:
-                if resp.status != 200:
-                    return empty
-                index_html = await resp.text()
+            index_html, final_index_url = await self._fetch_museum_text_safe(session, base_report_url)
+            if not index_html or not final_index_url:
+                return empty
 
             m = re.search(r'url=([^"\']+)', index_html, re.IGNORECASE)
             if not m:
@@ -2056,14 +2103,16 @@ class ACGNStockClient:
                 )
             if not m:
                 return empty
-            target_url = m.group(1).strip()
-            if target_url.startswith("/"):
-                target_url = f"{MUSEUM_BASE_URL}{target_url}"
+            raw_target = m.group(1).strip()
+            target_url = validate_museum_url(raw_target, base_url=final_index_url)
+            if not target_url:
+                log.warning("略過不安全的博物館重導向目標網址: %r", raw_target)
+                return empty
 
-            async with session.get(target_url) as resp2:
-                if resp2.status != 200:
-                    return empty
-                page_html = await resp2.text()
+            page_html, resolved_target_url = await self._fetch_museum_text_safe(session, target_url)
+            if not page_html or not resolved_target_url:
+                return empty
+            target_url = resolved_target_url
 
             rows: list[dict[str, Any]] = []
             season_id = ""

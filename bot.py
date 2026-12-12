@@ -3775,6 +3775,7 @@ class ACGNStockBot(discord.Client):
                 part = part.strip()
                 if part.isdigit():
                     owners.add(int(part))
+            app_info_ok = False
             try:
                 app_info = await self.application_info()
                 team = getattr(app_info, "team", None)
@@ -3797,9 +3798,14 @@ class ACGNStockBot(discord.Client):
                             owners.add(int(member.id))
                 elif getattr(app_info, "owner", None):
                     owners.add(int(app_info.owner.id))
+                app_info_ok = True
             except Exception as exc:
-                log.warning("取得 Bot 擁有者資訊失敗: %s", exc)
-            self._owner_ids = owners
+                log.warning("取得 Bot 擁有者資訊失敗（稍後呼叫將自動重試）: %s", exc)
+            if app_info_ok:
+                self._owner_ids = owners
+            else:
+                # 僅於 application_info() 成功時快取，避免暫時錯誤導致空集合永久鎖死擁有者權限
+                return int(user_id) in owners
         return int(user_id) in self._owner_ids
 
     def is_blacklisted(self, user_id: int) -> bool:
