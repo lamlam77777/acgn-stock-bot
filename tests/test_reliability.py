@@ -737,5 +737,101 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(s_loop.calls), 3)
 
 
+    async def test_live_order_pairing_matches_closest_created_at(self) -> None:
+        """兩筆同條件訂單交錯到達時，即時配對必須依 createdAt 挑選最接近的一筆，不得錯配。"""
+        self.store.upsert_order_alert(
+            channel_id=4001,
+            user_id=30,
+            company_id="comp_3",
+            company_name="時差測試公司",
+            watch_type="buy",
+        )
+        self.store.upsert_user(user_id="user_c", name="玩家C")
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._recent_order_fingerprints = []
+        bot_inst._in_flight_events = set()
+        bot_inst.fsc_member_ids = set()
+        bot_inst.user_roles_map = {}
+        bot_inst.realtime = DDPRealtimeWatcher()
+
+        sent_records: list[tuple[str, int]] = []
+
+        async def _fake_deliver(event_key: str, ch_id: int, **kwargs):
+            sent_records.append((event_key, ch_id))
+            self.store.mark_notification_delivery(event_key, ch_id, "delivered")
+            return (object(), "ok")
+
+        bot_inst._deliver_to_channel = _fake_deliver
+
+        t0 = 1_700_000_200_000
+        # 1) 兩筆條件完全相同的 orders 先後到達（相差 10 秒）
+        ord_1 = {
+            "_id": "ord_t1",
+            "_source": "orders",
+            "companyId": "comp_3",
+            "orderType": "購入",
+            "userId": "user_c",
+            "unitPrice": 100,
+            "amount": 5,
+            "done": 0,
+            "createdAt": {"$date": t0},
+        }
+        ord_2 = {
+            "_id": "ord_t2",
+            "_source": "orders",
+            "companyId": "comp_3",
+            "orderType": "購入",
+            "userId": "user_c",
+            "unitPrice": 100,
+            "amount": 5,
+            "done": 0,
+            "createdAt": {"$date": t0 + 10_000},
+        }
+        self.assertTrue(await bot_inst._on_realtime_order_added(ord_1))
+        self.assertTrue(await bot_inst._on_realtime_order_added(ord_2))
+        self.assertEqual(
+            sent_records,
+            [("order:comp_3:ord_t1", 4001), ("order:comp_3:ord_t2", 4001)],
+        )
+
+        # 2) 刻意讓對應 ord_2 的 log_2 先於 log_1 到達
+        log_2 = {
+            "_id": "log:t2",
+            "_source": "log",
+            "companyId": "comp_3",
+            "orderType": "購入",
+            "userId": "user_c",
+            "unitPrice": 100,
+            "amount": 5,
+            "done": 0,
+            "createdAt": {"$date": t0 + 10_200},
+        }
+        log_1 = {
+            "_id": "log:t1",
+            "_source": "log",
+            "companyId": "comp_3",
+            "orderType": "購入",
+            "userId": "user_c",
+            "unitPrice": 100,
+            "amount": 5,
+            "done": 0,
+            "createdAt": {"$date": t0 + 200},
+        }
+        self.assertTrue(await bot_inst._on_realtime_order_added(log_2))
+        self.assertTrue(await bot_inst._on_realtime_order_added(log_1))
+
+        # 兩筆 log 都不應重發通知，且在 SQLite order_source_links 中必須精準配對（t2<->t2, t1<->t1）
+        self.assertEqual(len(sent_records), 2)
+        with self.store._connect() as conn:
+            rows = {
+                r["event_key"]: r["matched_event_key"]
+                for r in conn.execute("SELECT event_key, matched_event_key FROM order_source_links").fetchall()
+            }
+        self.assertEqual(rows["order:comp_3:ord_t2"], "order:comp_3:log:t2")
+        self.assertEqual(rows["order:comp_3:ord_t1"], "order:comp_3:log:t1")
+
+
 if __name__ == "__main__":
     unittest.main()
