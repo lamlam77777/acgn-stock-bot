@@ -2287,6 +2287,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
 
         sha_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}(?:\s+#.*)?$")
         for wf_name, wf_text in (("ci.yml", ci_text), ("deploy.yml", deploy_text)):
+            self.assertIn("permissions:", wf_text, f"{wf_name} 必須明確宣告最小 GITHUB_TOKEN permissions")
             uses_vals = [
                 line.split("uses:", 1)[1].strip()
                 for line in wf_text.splitlines()
