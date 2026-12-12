@@ -2467,6 +2467,8 @@ class DDPRealtimeWatcher:
         self._ws: Any = None
         self._connected: bool = False
         self._resub_state: str = "idle"
+        self._failed_subs: dict[str, str] = {}
+        self._compensation_task: asyncio.Task[None] | None = None
         self._running: bool = False
         self._task: asyncio.Task | None = None
         self._send_lock = asyncio.Lock()
@@ -2495,12 +2497,87 @@ class DDPRealtimeWatcher:
         return self._resub_state
 
     @property
+    def ready_sub_count(self) -> int:
+        return sum(1 for k in self._desired_subs if k in self._ready_keys)
+
+    @property
+    def failed_sub_count(self) -> int:
+        return sum(1 for k in self._desired_subs if k in self._failed_subs)
+
+    @property
     def is_subscriptions_synced(self) -> bool:
         if not self._connected:
             return False
         if not self._desired_subs:
             return True
-        return self._resub_state == "synced" and all(k in self._active_subs for k in self._desired_subs)
+        return not any(k in self._failed_subs for k in self._desired_subs) and all(
+            k in self._ready_keys for k in self._desired_subs
+        )
+
+    def _refresh_resub_state(self) -> str:
+        """依連線狀態、伺服器 ready 確認與永久失敗紀錄重新計算訂閱同步狀態。"""
+        prev = self._resub_state
+        if not self._connected:
+            self._resub_state = "idle"
+            return self._resub_state
+        desired_keys = set(self._desired_subs.keys())
+        for k in list(self._failed_subs.keys()):
+            if k not in desired_keys:
+                self._failed_subs.pop(k, None)
+        if not desired_keys:
+            self._resub_state = "synced"
+        elif self._failed_subs:
+            self._resub_state = "partial_failure"
+        elif all(k in self._ready_keys for k in desired_keys):
+            self._resub_state = "synced"
+        elif self._resub_state != "degraded":
+            self._resub_state = "syncing"
+        if self._resub_state != prev and self._resub_state in ("synced", "partial_failure"):
+            self._emit_connection_state(self._resub_state, None, 0.0)
+        return self._resub_state
+
+    def _ensure_compensation_task(self) -> None:
+        """正常連線期間增量訂閱失敗時，啟動去重背景補償工作重試缺失訂閱。"""
+        if not self._running or not self._connected or self._ws is None:
+            return
+        if self._compensation_task is not None and not self._compensation_task.done():
+            return
+        ws = self._ws
+
+        async def _compensate_missing() -> None:
+            delay = 5.0
+            while self._running and self._connected and self._ws is ws:
+                await asyncio.sleep(delay)
+                if not (self._running and self._connected and self._ws is ws):
+                    return
+                async with self._sub_sync_lock:
+                    missing = [
+                        k
+                        for k in self._desired_subs.keys()
+                        if k not in self._active_subs and k not in self._failed_subs
+                    ]
+                if not missing:
+                    self._refresh_resub_state()
+                    return
+                had_err = False
+                for idx, key in enumerate(missing):
+                    if not (self._running and self._connected and self._ws is ws):
+                        return
+                    try:
+                        sent = await self._send_sub_if_desired(key, require_running=True)
+                        if sent and idx < len(missing) - 1:
+                            await asyncio.sleep(0.35)
+                    except Exception as comp_exc:
+                        had_err = True
+                        self._resub_state = "degraded"
+                        self._log.warning("DDP 增量訂閱補償送出失敗 (%s): %s", key, comp_exc)
+                        break
+                if not had_err:
+                    self._refresh_resub_state()
+                    return
+                delay = min(30.0, delay * 2.0)
+
+        self._compensation_task = asyncio.create_task(_compensate_missing())
 
     def get_company_snapshot(self, company_id: str) -> dict[str, Any] | None:
         doc = self.docs["companies"].get(company_id)
@@ -2627,14 +2704,20 @@ class DDPRealtimeWatcher:
                         pass
             to_add = [k for k in self._desired_subs.keys() if k not in self._active_subs]
 
+        if to_add:
+            self._resub_state = "syncing"
         # 新增尚未訂閱的項目（先取得限流額度，再二次確認仍於 desired 才註冊與送出）
         for idx, key in enumerate(to_add):
             try:
                 sent = await self._send_sub_if_desired(key)
-            except Exception:
+            except Exception as sync_exc:
+                self._resub_state = "degraded"
+                self._log.warning("增量同步 DDP 訂閱失敗 (%s)，已排程背景補償重試: %s", key, sync_exc)
+                self._ensure_compensation_task()
                 break
             if sent and idx < len(to_add) - 1:
                 await asyncio.sleep(0.35)
+        self._refresh_resub_state()
 
     async def _send_sub_if_desired(self, key: str, *, require_running: bool = False) -> bool:
         """先等待滑動視窗限流，再在同步鎖內確認訂閱仍於 _desired_subs 且尚未啟用後才註冊與送出 sub。"""
@@ -2704,6 +2787,7 @@ class DDPRealtimeWatcher:
                 key = self._id_to_key.get(sid)
                 if key:
                     self._ready_keys.add(key)
+                    self._failed_subs.pop(key, None)
                     self._sub_retry_attempts.pop(key, None)
                     if key == "variables" and self.on_variable_changed:
                         await self._enqueue_callback(
@@ -2718,6 +2802,7 @@ class DDPRealtimeWatcher:
                         ]
                         company_logs.sort(key=lambda d: _ejson_date_ms(d.get("createdAt")))
                         await self._enqueue_callback(self.on_log_ready(cid, company_logs))
+            self._refresh_resub_state()
             return
 
         if mtype == "nosub":
@@ -2729,12 +2814,13 @@ class DDPRealtimeWatcher:
             err = msg.get("error")
             if err:
                 self._log.warning("長連線訂閱被拒 (%s): %s", key, err)
+                reason_txt = (
+                    str(err.get("reason") or err.get("error") or err)
+                    if isinstance(err, dict)
+                    else str(err)
+                )
                 if _is_rate_limit_error(err):
-                    reason_txt = (
-                        str(err.get("reason") or err.get("error") or err)
-                        if isinstance(err, dict)
-                        else str(err)
-                    )
+                    self._resub_state = "degraded"
                     attempt = self._sub_retry_attempts.get(str(key), 0) + 1
                     if key:
                         self._sub_retry_attempts[key] = attempt
@@ -2748,6 +2834,9 @@ class DDPRealtimeWatcher:
                 else:
                     if key:
                         self._sub_retry_attempts.pop(key, None)
+                        if key in self._desired_subs:
+                            self._failed_subs[key] = reason_txt
+                self._refresh_resub_state()
             return
 
         col = msg.get("collection")
@@ -2904,8 +2993,9 @@ class DDPRealtimeWatcher:
                                         sent = await self._send_sub_if_desired(key, require_running=True)
                                         if sent and idx < len(missing_keys) - 1:
                                             await asyncio.sleep(0.35)
-                                if all(k in self._active_subs for k in self._desired_subs):
-                                    self._resub_state = "synced"
+                                # 所有請求均已送出後交由 _refresh_resub_state() 依伺服器 ready 回覆判定是否 synced
+                                if all(k in self._active_subs or k in self._failed_subs for k in self._desired_subs):
+                                    self._refresh_resub_state()
                                     return
                                 self._resub_state = "degraded"
                             except asyncio.CancelledError:
@@ -2963,19 +3053,21 @@ class DDPRealtimeWatcher:
                 if self._running:
                     self._emit_connection_state("disconnected", str(exc), backoff)
             finally:
-                for bg_task in (resub_task, keepalive_task):
+                for bg_task in (resub_task, keepalive_task, self._compensation_task):
                     if bg_task is not None and not bg_task.done():
                         bg_task.cancel()
                         try:
                             await bg_task
                         except asyncio.CancelledError:
                             pass
+                self._compensation_task = None
                 self._connected = False
                 self._resub_state = "idle"
                 self._ws = None
                 self._active_subs.clear()
                 self._id_to_key.clear()
                 self._ready_keys.clear()
+                self._failed_subs.clear()
 
             if self._running:
                 await asyncio.sleep(backoff)

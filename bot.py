@@ -4280,7 +4280,9 @@ class ACGNStockBot(discord.Client):
             "discord_ready": bool(getattr(self, "_discord_ready", False)),
             "ddp_connected": bool(getattr(realtime, "is_connected", False)) if realtime else False,
             "active_subs": int(getattr(realtime, "active_sub_count", 0)) if realtime else 0,
+            "ready_subs": int(getattr(realtime, "ready_sub_count", 0)) if realtime else 0,
             "desired_subs": int(getattr(realtime, "desired_sub_count", 0)) if realtime else 0,
+            "failed_subs": int(getattr(realtime, "failed_sub_count", 0)) if realtime else 0,
             "ddp_subs_synced": bool(getattr(realtime, "is_subscriptions_synced", False)) if realtime else False,
             "ddp_resub_state": str(getattr(realtime, "resub_state", "idle")) if realtime else "idle",
         }
@@ -4309,7 +4311,7 @@ class ACGNStockBot(discord.Client):
         metric_sec: float,
     ) -> None:
         self._write_health_status()
-        if state == "connected":
+        if state in ("connected", "synced", "partial_failure"):
             return
         if not self.get_system_notify_config():
             return
@@ -4334,10 +4336,10 @@ class ACGNStockBot(discord.Client):
             embed = discord.Embed(
                 title="✅ [系統恢復] DDP 即時長連線已恢復",
                 color=discord.Color.green(),
-                description="已重新連線至 ACGN Stock 並恢復所有即時訂閱，同時觸發斷線期間通知補回檢查。",
+                description="已重新連線至 ACGN Stock，正在背景恢復即時訂閱並觸發斷線期間通知補回檢查。",
             )
             embed.add_field(name="斷線持續時間", value=f"`{_fmt_uptime(metric_sec)}`", inline=True)
-            embed.add_field(name="已同步訂閱", value=f"`{len(self.realtime._desired_subs)}` 項", inline=True)
+            embed.add_field(name="目標訂閱數", value=f"`{len(self.realtime._desired_subs)}` 項", inline=True)
             _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
             await self._send_system_status_notice(embed)
 
@@ -5392,16 +5394,18 @@ class ACGNStockBot(discord.Client):
         )
         self.blacklisted_user_ids.add(target_id)
         removed_subs = 0
-        if clear_subs:
-            removed_subs = self.store.remove_all_user_subscriptions(target_id)
-            if removed_subs > 0:
-                await self.sync_realtime_watchers()
-        else:
-            self.store.prune_user_from_pending_deliveries(target_id)
-        # 柵欄等待：取得並釋放該使用者的發送鎖，確保所有在途發送結算後才回報黑名單生效
-        async with contextlib.AsyncExitStack() as stack:
-            for lock in self._get_user_delivery_locks([target_id]):
-                await stack.enter_async_context(lock)
+        try:
+            if clear_subs:
+                removed_subs = self.store.remove_all_user_subscriptions(target_id)
+                if removed_subs > 0:
+                    await self.sync_realtime_watchers()
+            else:
+                self.store.prune_user_from_pending_deliveries(target_id)
+        finally:
+            # 柵欄等待放進 finally：即使訂閱同步發生例外，仍必須等待該使用者的在途發送鎖結算
+            async with contextlib.AsyncExitStack() as stack:
+                for lock in self._get_user_delivery_locks([target_id]):
+                    await stack.enter_async_context(lock)
         return is_new, removed_subs
 
     async def _send_channel_notification(
@@ -8883,11 +8887,17 @@ def build_status_embed() -> discord.Embed:
     )
 
     rt_synced = getattr(bot.realtime, "is_subscriptions_synced", bot.realtime.is_connected)
+    rt_resub_state = getattr(bot.realtime, "resub_state", "idle")
+    rt_ready_cnt = getattr(bot.realtime, "ready_sub_count", bot.realtime.active_sub_count)
+    rt_desired_cnt = getattr(bot.realtime, "desired_sub_count", 0)
+    rt_failed_cnt = getattr(bot.realtime, "failed_sub_count", 0)
     rt_icon = "🟢" if (bot.realtime.is_connected and rt_synced) else "🟡"
     if not bot.realtime.is_connected:
         rt_state = "重連中"
-    elif not rt_synced and getattr(bot.realtime, "desired_sub_count", 0) > 0:
-        rt_state = f"連線中（訂閱同步中 {bot.realtime.active_sub_count}/{bot.realtime.desired_sub_count}）"
+    elif rt_resub_state == "partial_failure":
+        rt_state = f"連線中（部分訂閱失敗：就緒 {rt_ready_cnt}/{rt_desired_cnt}，失敗 {rt_failed_cnt}）"
+    elif not rt_synced and rt_desired_cnt > 0:
+        rt_state = f"連線中（訂閱就緒 {rt_ready_cnt}/{rt_desired_cnt}）"
     else:
         rt_state = "連線中"
     rs_running = bot.is_round_scheduler_running()
