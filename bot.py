@@ -3745,6 +3745,8 @@ class ACGNStockBot(discord.Client):
         # 跨來源新單指紋配對去重（容許下單瞬間部分成交導致 orders 剩餘股數小於 companyLog 原始股數）
         self._recent_order_fingerprints: list[dict[str, Any]] = []
         self._in_flight_events: set[str] = set()
+        # 依公司 ID 串行化股價／指定價位回呼，防止多 worker 並行覆寫舊價格快照
+        self._company_price_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._market_window_tasks: dict[tuple[str, int], asyncio.Task] = {}
         self._last_notified_market_begin: dict[str, int] = {}
         self._mention_link_cooldowns: dict[int, float] = {}
@@ -4722,6 +4724,17 @@ class ACGNStockBot(discord.Client):
         cid = str(company.get("_id") or "")
         if not cid:
             return
+        # 依公司 ID 串行化處理，避免多 worker 並行時較舊事件晚完成而倒退覆寫 SQLite 價格快照
+        async with self._company_price_locks[cid]:
+            await self._on_realtime_company_changed_locked(cid, company, old_last, old_list)
+
+    async def _on_realtime_company_changed_locked(
+        self,
+        cid: str,
+        company: dict,
+        old_last: int | None,
+        old_list: int | None,
+    ) -> None:
         try:
             new_last = company.get("lastPrice")
             new_list = company.get("listPrice")
@@ -5316,7 +5329,13 @@ class ACGNStockBot(discord.Client):
             fp_entry["label"] = label
             fp_entry["uname"] = uname
 
+            # 持久化跨來源掛單語意指紋（僅在重連／重啟補發時比對，避免 companyOrders 與 companyLog
+            # 不同事件 ID 在跨重連補發時重複通知已送達頻道，同時不誤擋同分鐘內兩筆獨立的即時新單）
+            order_created_ms = _ejson_unix_ms(order.get("createdAt")) or int(now_ts * 1000)
+            fp_key = f"order_fp:{cid}:{t_key}:{uid}:{price}:{order_created_ms // 60000}"
             already_done_chs = self.store.get_delivered_channel_ids(event_key)
+            if is_catchup:
+                already_done_chs = already_done_chs | self.store.get_delivered_channel_ids(fp_key)
             sent_msgs: list[discord.Message] = []
             succeeded_chs: list[int] = []
             permanent_chs: list[int] = []
@@ -5338,8 +5357,10 @@ class ACGNStockBot(discord.Client):
                 if send_status == "ok" and msg_obj is not None:
                     sent_msgs.append(msg_obj)
                     succeeded_chs.append(ch_id)
+                    self.store.mark_notification_delivery(fp_key, ch_id, "delivered")
                 elif send_status == "permanent":
                     permanent_chs.append(ch_id)
+                    self.store.mark_notification_delivery(fp_key, ch_id, "permanent")
                     log.warning("即時新單通知頻道 %s 無法存取（已刪除或無權限，略過重試）(%s)", ch_id, cid)
                 else:
                     had_transient_failure = True
