@@ -1603,7 +1603,7 @@ class SubscriptionStore:
                     """,
                     (event_key, ch_id),
                 ).fetchone()
-                if existing and existing["status"] == "pending":
+                if existing and existing["status"] in ("pending", "sending"):
                     new_retry = int(existing["retry_count"] or 0) + 1
                     orig_ts = float(existing["updated_at"] or now)
                     kept_payload = payload_json if payload_json else str(existing["payload_json"] or "")
@@ -1719,6 +1719,150 @@ class SubscriptionStore:
             }
             for r in rows
         ]
+
+    def recover_expired_sending_deliveries(self) -> int:
+        """將租約已過期（next_retry_at <= now）的 sending 紀錄恢復為 pending，防止程序崩潰造成卡死。"""
+        now = time.time()
+        with self._connect() as conn:
+            return conn.execute(
+                """
+                UPDATE notification_deliveries
+                SET status = 'pending', next_retry_at = ?
+                WHERE status = 'sending' AND next_retry_at <= ?
+                """,
+                (now, now),
+            ).rowcount
+
+    def claim_pending_delivery(
+        self,
+        event_key: str,
+        channel_id: int,
+        *,
+        lease_sec: float = 60.0,
+    ) -> dict[str, object] | None:
+        """原子認領單筆 pending 通知並標記為 sending（附帶租約到期時間），避免重複發送。"""
+        now = time.time()
+        ch_id = int(channel_id)
+        lease_until = now + max(5.0, float(lease_sec))
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE notification_deliveries
+                SET status = 'sending', next_retry_at = ?
+                WHERE event_key = ? AND channel_id = ? AND status = 'pending'
+                """,
+                (lease_until, event_key, ch_id),
+            )
+            if cur.rowcount <= 0:
+                return None
+            row = conn.execute(
+                """
+                SELECT event_key, channel_id, payload_json, retry_count, updated_at, next_retry_at
+                FROM notification_deliveries
+                WHERE event_key = ? AND channel_id = ?
+                """,
+                (event_key, ch_id),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "event_key": str(row["event_key"]),
+                "channel_id": int(row["channel_id"]),
+                "payload_json": str(row["payload_json"] or ""),
+                "retry_count": int(row["retry_count"] or 0),
+                "updated_at": float(row["updated_at"] or 0.0),
+                "next_retry_at": float(row["next_retry_at"] or 0.0),
+            }
+
+    def delete_pending_delivery(self, event_key: str, channel_id: int) -> bool:
+        """刪除尚未送達（pending 或 sending）的通知佇列紀錄。"""
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM notification_deliveries
+                WHERE event_key = ? AND channel_id = ? AND status IN ('pending', 'sending')
+                """,
+                (event_key, int(channel_id)),
+            )
+            return cur.rowcount > 0
+
+    def filter_active_recipients_for_event(
+        self,
+        event_key: str,
+        channel_id: int,
+        candidate_user_ids: list[int],
+    ) -> list[int]:
+        """發送前即時依 SQLite 訂閱表複查仍有效的收件人，避免退訂與通知發送之間的競態漏網。"""
+        if not candidate_user_ids:
+            return []
+        uniq = list(dict.fromkeys(int(u) for u in candidate_user_ids if int(u) > 0))
+        if not uniq:
+            return []
+        ch_id = int(channel_id)
+        parts = event_key.split(":")
+        active_set: set[int] | None = None
+        with self._connect() as conn:
+            if event_key.startswith("price:") and len(parts) >= 2:
+                cid = parts[1]
+                rows = conn.execute(
+                    "SELECT user_id FROM price_alerts WHERE channel_id = ? AND company_id = ?",
+                    (ch_id, cid),
+                ).fetchall()
+                active_set = {int(r["user_id"]) for r in rows}
+            elif event_key.startswith("target:") and len(parts) >= 2 and parts[1].isdigit():
+                alert_id = int(parts[1])
+                rows = conn.execute(
+                    "SELECT user_id FROM target_price_alerts WHERE id = ? AND channel_id = ?",
+                    (alert_id, ch_id),
+                ).fetchall()
+                active_set = {int(r["user_id"]) for r in rows}
+            elif event_key.startswith("order:") and len(parts) >= 2:
+                cid = parts[1]
+                rows = conn.execute(
+                    "SELECT user_id FROM order_alerts WHERE channel_id = ? AND company_id = ?",
+                    (ch_id, cid),
+                ).fetchall()
+                active_set = {int(r["user_id"]) for r in rows}
+            elif event_key.startswith("catchup_overflow:order:") and len(parts) >= 3:
+                cid = parts[2]
+                rows = conn.execute(
+                    "SELECT user_id FROM order_alerts WHERE channel_id = ? AND company_id = ?",
+                    (ch_id, cid),
+                ).fetchall()
+                active_set = {int(r["user_id"]) for r in rows}
+            elif event_key.startswith("trade:") and len(parts) >= 2:
+                cid = parts[1]
+                rows = conn.execute(
+                    "SELECT user_id FROM trade_alerts WHERE channel_id = ? AND company_id = ?",
+                    (ch_id, cid),
+                ).fetchall()
+                active_set = {int(r["user_id"]) for r in rows}
+            elif event_key.startswith("catchup_overflow:trade:") and len(parts) >= 3:
+                cid = parts[2]
+                rows = conn.execute(
+                    "SELECT user_id FROM trade_alerts WHERE channel_id = ? AND company_id = ?",
+                    (ch_id, cid),
+                ).fetchall()
+                active_set = {int(r["user_id"]) for r in rows}
+            elif event_key.startswith("foundation:"):
+                rows = conn.execute(
+                    "SELECT user_id FROM foundation_alerts WHERE channel_id = ?",
+                    (ch_id,),
+                ).fetchall()
+                active_set = {int(r["user_id"]) for r in rows}
+            elif event_key.startswith("market:") and len(parts) >= 2:
+                ev_type = parts[1]
+                rows = conn.execute(
+                    "SELECT user_id FROM market_event_alerts WHERE channel_id = ? AND event_type = ?",
+                    (ch_id, ev_type),
+                ).fetchall()
+                active_set = {int(r["user_id"]) for r in rows}
+        if active_set is None:
+            return uniq
+        # 舊資料若含 user_id = 0 表示全頻道訂閱，相容保留
+        if 0 in active_set:
+            return uniq
+        return [u for u in uniq if u in active_set]
 
     def expire_stale_pending_deliveries(self, max_age_sec: int = 6 * 3600) -> int:
         """將超過補發視窗的過期 pending 紀錄轉為 dead_letter 並清空 payload，避免無限期重試。"""

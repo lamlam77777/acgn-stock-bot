@@ -526,6 +526,31 @@ def _is_rate_limit_error(err: Any) -> bool:
     return "too-many-requests" in txt or "too many requests" in txt or "429" in txt
 
 
+class DDPSubRateLimiter:
+    """跨長短連線共用的 DDP 訂閱滑動視窗限流器（預設每 60 秒最多 18 次 sub，低於伺服器 20 次／分上限）。"""
+
+    def __init__(self, max_per_window: int = 18, window_sec: float = 60.0) -> None:
+        self.max_per_window = max(1, int(max_per_window))
+        self.window_sec = max(1.0, float(window_sec))
+        self._timestamps: deque[float] = deque()
+        self._lock: asyncio.Lock = asyncio.Lock()
+
+    async def acquire(self) -> None:
+        while True:
+            async with self._lock:
+                now = time.monotonic()
+                while self._timestamps and (now - self._timestamps[0]) >= self.window_sec:
+                    self._timestamps.popleft()
+                if len(self._timestamps) < self.max_per_window:
+                    self._timestamps.append(now)
+                    return
+                wait_sec = self.window_sec - (now - self._timestamps[0]) + random.uniform(0.1, 0.5)
+            await asyncio.sleep(max(0.1, wait_sec))
+
+
+_SHARED_DDP_SUB_LIMITER = DDPSubRateLimiter(max_per_window=18, window_sec=60.0)
+
+
 class ACGNStockClient:
     """
     封裝 Meteor DDP 訂閱查詢與簡易 HTTP 端點，內建 TTL 快取與並發限流，
@@ -545,6 +570,7 @@ class ACGNStockClient:
         self._cache: dict[str, tuple[float, Any]] = {}
         self._picture_small_map: dict[str, str] = {}
         self._ddp_sem = asyncio.Semaphore(2)
+        self._sub_rate_limiter: DDPSubRateLimiter = _SHARED_DDP_SUB_LIMITER
         self._http_session: aiohttp.ClientSession | None = None
         self.museum_cache_dir: Path | None = (
             Path(museum_cache_dir).expanduser() if museum_cache_dir else None
@@ -881,6 +907,7 @@ class ACGNStockClient:
                     if mtype == "ping":
                         await ws.send(json.dumps({"msg": "pong", "id": msg.get("id")}))
 
+                await self._sub_rate_limiter.acquire()
                 await ws.send(
                     json.dumps(
                         {
@@ -2061,16 +2088,33 @@ class ACGNStockClient:
         *,
         max_redirects: int = 5,
         allowed_hosts: tuple[str, ...] = (MUSEUM_ALLOWED_HOST,),
+        max_bytes: int = 10 * 1024 * 1024,
     ) -> tuple[str | None, str | None]:
-        """僅允許向白名單 HTTPS 主機請求並逐跳驗證 HTTP 重導向目的地。"""
+        """僅允許向白名單 HTTPS 主機請求、逐跳驗證 HTTP 重導向目的地並限制最大回應大小。"""
         current = validate_museum_url(url, allowed_hosts=allowed_hosts)
         if not current:
             self._log.warning("拒絕不安全的博物館請求網址: %r", url)
             return (None, None)
+        limit_bytes = max(1024, int(max_bytes))
         for _ in range(max_redirects + 1):
             async with session.get(current, allow_redirects=False) as resp:
                 if resp.status == 200:
-                    return (await resp.text(), current)
+                    cl_header = resp.headers.get("Content-Length") if hasattr(resp, "headers") else None
+                    if cl_header and str(cl_header).strip().isdigit() and int(str(cl_header).strip()) > limit_bytes:
+                        self._log.warning("博物館回應標頭大小超過上限 (%s > %d bytes): %s", cl_header, limit_bytes, current)
+                        return (None, None)
+                    content_stream = getattr(resp, "content", None)
+                    if content_stream is not None and hasattr(content_stream, "read"):
+                        raw = await content_stream.read(limit_bytes + 1)
+                        if len(raw) > limit_bytes:
+                            self._log.warning("博物館回應實際內容超過上限 (> %d bytes): %s", limit_bytes, current)
+                            return (None, None)
+                        return (raw.decode("utf-8", errors="replace"), current)
+                    text = await resp.text()
+                    if len(text.encode("utf-8", errors="ignore")) > limit_bytes:
+                        self._log.warning("博物館回應文字大小超過上限 (> %d bytes): %s", limit_bytes, current)
+                        return (None, None)
+                    return (text, current)
                 if resp.status in (301, 302, 303, 307, 308):
                     loc = resp.headers.get("Location", "")
                     nxt = validate_museum_url(loc, base_url=current, allowed_hosts=allowed_hosts)
@@ -2428,11 +2472,8 @@ class DDPRealtimeWatcher:
         self._callback_worker_count: int = 10
         self._callback_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=256)
         self._callback_workers: list[asyncio.Task[Any]] = []
-        # 長連線訂閱滑動視窗節流（每 60 秒最多 18 次，低於伺服器 20 次／分上限）與退避計數
-        self._sub_rate_window_sec: float = 60.0
-        self._sub_rate_max_per_window: int = 18
-        self._sub_timestamps: deque[float] = deque()
-        self._sub_rate_lock: asyncio.Lock = asyncio.Lock()
+        # 與短連線查詢共用滑動視窗節流（每 60 秒最多 18 次，低於伺服器 20 次／分上限）與退避計數
+        self._sub_rate_limiter: DDPSubRateLimiter = _SHARED_DDP_SUB_LIMITER
         self._sub_sync_lock: asyncio.Lock = asyncio.Lock()
         self._sub_retry_attempts: dict[str, int] = {}
 
@@ -2605,17 +2646,8 @@ class DDPRealtimeWatcher:
             return True
 
     async def _acquire_sub_slot(self) -> None:
-        """滑動時間視窗限流：確保每分鐘長連線 sub 請求不超過伺服器頻率上限。"""
-        while True:
-            async with self._sub_rate_lock:
-                now = time.monotonic()
-                while self._sub_timestamps and (now - self._sub_timestamps[0]) >= self._sub_rate_window_sec:
-                    self._sub_timestamps.popleft()
-                if len(self._sub_timestamps) < self._sub_rate_max_per_window:
-                    self._sub_timestamps.append(now)
-                    return
-                wait_sec = self._sub_rate_window_sec - (now - self._sub_timestamps[0]) + random.uniform(0.1, 0.5)
-            await asyncio.sleep(max(0.1, wait_sec))
+        """滑動時間視窗限流：透過共用限流器確保長短連線合計每分鐘 sub 請求不超過伺服器上限。"""
+        await self._sub_rate_limiter.acquire()
 
     async def _retry_single_sub(self, key: str, delay: float = 20.0) -> None:
         """若長連線訂閱因伺服器限流暫時遭拒（nosub），經指數退避與隨機抖動後自動補訂。"""
@@ -2839,6 +2871,8 @@ class DDPRealtimeWatcher:
                             asyncio.create_task(self.on_connection_state("reconnected", None, downtime))
                     else:
                         self._has_connected_once = True
+                        if self.on_connection_state:
+                            asyncio.create_task(self.on_connection_state("connected", None, 0.0))
 
                     async for raw in ws:
                         if not self._running:

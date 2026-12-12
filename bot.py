@@ -584,6 +584,14 @@ async def build_company_election_embed(
     return embed
 
 
+def _format_safe_error(action: str, exc: Exception, context: str = "") -> str:
+    """記錄完整例外堆疊並回傳不含內部細節的錯誤代碼訊息給使用者。"""
+    err_id = f"ERR-{secrets.token_hex(3).upper()}"
+    ctx = f", {context}" if context else ""
+    log.exception("%s 失敗 (%s%s): %s", action, err_id, ctx, exc)
+    return f"{action}失敗，請稍後再試（錯誤代碼：`{err_id}`）。"
+
+
 def build_company_embed(
     company: dict,
     title_prefix: str = "",
@@ -1121,7 +1129,7 @@ class CompanyDashboardView(discord.ui.View):
             )
             await interaction.edit_original_response(embed=embed, view=view)
         except Exception as exc:
-            await interaction.followup.send(f"查詢買賣單失敗：{exc}", ephemeral=True)
+            await interaction.followup.send(_format_safe_error("查詢買賣單", exc), ephemeral=True)
 
     async def _on_profile(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
@@ -1140,7 +1148,7 @@ class CompanyDashboardView(discord.ui.View):
             )
             await interaction.edit_original_response(embed=embed, view=view)
         except Exception as exc:
-            await interaction.followup.send(f"查詢角色簡介失敗：{exc}", ephemeral=True)
+            await interaction.followup.send(_format_safe_error("查詢角色簡介", exc), ephemeral=True)
 
     async def _on_election(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
@@ -1159,7 +1167,7 @@ class CompanyDashboardView(discord.ui.View):
             )
             await interaction.edit_original_response(embed=embed, view=view)
         except Exception as exc:
-            await interaction.followup.send(f"查詢經理人競選狀況失敗：{exc}", ephemeral=True)
+            await interaction.followup.send(_format_safe_error("查詢經理人競選狀況", exc), ephemeral=True)
 
     async def _render_directors_page(self, interaction: discord.Interaction, target_page: int) -> None:
         await interaction.response.defer()
@@ -1184,7 +1192,7 @@ class CompanyDashboardView(discord.ui.View):
             )
             await interaction.edit_original_response(embed=embed, view=view)
         except Exception as exc:
-            await interaction.followup.send(f"查詢股東名單失敗：{exc}", ephemeral=True)
+            await interaction.followup.send(_format_safe_error("查詢股東名單", exc), ephemeral=True)
 
     async def _on_directors(self, interaction: discord.Interaction) -> None:
         await self._render_directors_page(interaction, target_page=0)
@@ -1201,7 +1209,7 @@ class CompanyDashboardView(discord.ui.View):
         try:
             embed, err = await build_holdings_embed(bot.api, bot.store, selected_uid, limit=10)
         except Exception as exc:
-            await interaction.followup.send(f"查詢玩家資料失敗：{exc}", ephemeral=True)
+            await interaction.followup.send(_format_safe_error("查詢玩家資料", exc), ephemeral=True)
             return
 
         if not embed:
@@ -3100,7 +3108,7 @@ class HoldingsActionView(discord.ui.View):
                 include_vip_dilution=True,
             )
         except Exception as exc:
-            await interaction.followup.send(f"統計總分紅失敗：{exc}", ephemeral=True)
+            await interaction.followup.send(_format_safe_error("統計總分紅", exc), ephemeral=True)
             return
 
         if not embed:
@@ -3193,7 +3201,7 @@ class HoldingsActionView(discord.ui.View):
             )
             await interaction.followup.send(content=content, embed=embed, view=view)
         except Exception as exc:
-            await interaction.followup.send(f"查詢歷史博物館玩家失敗：{exc}", ephemeral=True)
+            await interaction.followup.send(_format_safe_error("查詢歷史博物館玩家", exc), ephemeral=True)
 
     async def _on_select_fuzzy_player(self, interaction: discord.Interaction) -> None:
         picked_uid = interaction.data["values"][0]  # type: ignore[index]
@@ -3201,7 +3209,7 @@ class HoldingsActionView(discord.ui.View):
         try:
             embed, err = await build_holdings_embed(bot.api, bot.store, picked_uid, limit=self.limit)
         except Exception as exc:
-            await interaction.followup.send(f"查詢玩家資料失敗：{exc}", ephemeral=True)
+            await interaction.followup.send(_format_safe_error("查詢玩家資料", exc), ephemeral=True)
             return
         if not embed:
             await interaction.followup.send(err, ephemeral=True)
@@ -3837,6 +3845,8 @@ class ACGNStockBot(discord.Client):
         self._company_price_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         # 統一即時推播與背景補發的 (event_key, channel_id) 鎖定，避免兩邊同時發送同一通知
         self._delivery_lock_stripes: tuple[asyncio.Lock, ...] = tuple(asyncio.Lock() for _ in range(256))
+        self._health_file: str = os.getenv("HEALTH_FILE", "bot_health.json")
+        self._discord_ready: bool = False
         self._market_window_tasks: dict[tuple[str, int], asyncio.Task] = {}
         self._last_notified_market_begin: dict[str, int] = {}
         self._mention_link_cooldowns: dict[int, float] = {}
@@ -4255,12 +4265,41 @@ class ACGNStockBot(discord.Client):
         _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
         await self._send_system_status_notice(embed)
 
+    def _write_health_status(self, *, discord_ready: bool | None = None) -> None:
+        """原子寫入應用層健康狀態檔（供部署腳本確認 Discord Ready 與 DDP Connected）。"""
+        if discord_ready is not None:
+            self._discord_ready = bool(discord_ready)
+        health_path = getattr(self, "_health_file", "") or "bot_health.json"
+        realtime = getattr(self, "realtime", None)
+        payload = {
+            "pid": os.getpid(),
+            "started_at": round(float(getattr(self, "_started_at", time.time())), 3),
+            "updated_at": round(time.time(), 3),
+            "discord_ready": bool(getattr(self, "_discord_ready", False)),
+            "ddp_connected": bool(getattr(realtime, "is_connected", False)) if realtime else False,
+            "active_subs": int(getattr(realtime, "active_sub_count", 0)) if realtime else 0,
+        }
+        tmp_path = f"{health_path}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp_path, health_path)
+        except Exception as exc:
+            log.debug("寫入健康狀態檔 %s 失敗: %s", health_path, exc)
+
+    async def on_ready(self) -> None:
+        self._write_health_status(discord_ready=True)
+        log.info("Discord Gateway 已就緒：%s (PID=%d)", self.user, os.getpid())
+
     async def _on_realtime_connection_state(
         self,
         state: str,
         reason: str | None,
         metric_sec: float,
     ) -> None:
+        self._write_health_status()
+        if state == "connected":
+            return
         if not self.get_system_notify_config():
             return
         if state == "disconnected":
@@ -4703,6 +4742,7 @@ class ACGNStockBot(discord.Client):
                         log.info("定期清理完成：已清除 %d 筆超過 7 天之舊通知送達／掛單配對紀錄", pruned)
                 except Exception as prune_exc:
                     log.warning("定期清理舊通知與掛單配對紀錄失敗: %s", prune_exc)
+            self.store.recover_expired_sending_deliveries()
             self.store.expire_stale_pending_deliveries(max_age_sec=CATCHUP_MAX_AGE_SEC)
             due_rows = self.store.list_due_pending_deliveries(
                 max_age_sec=CATCHUP_MAX_AGE_SEC,
@@ -4717,15 +4757,11 @@ class ACGNStockBot(discord.Client):
                 if ev_key in self._in_flight_events or lock_key in self._in_flight_events:
                     continue
                 async with self._get_delivery_lock(lock_key):
-                    # 進鎖後重新確認 SQLite 最新狀態與 payload（避免即時回呼已送達，或退訂剛取消／更新收件人）
-                    with self.store._connect() as conn:
-                        fresh = conn.execute(
-                            "SELECT status, payload_json FROM notification_deliveries WHERE event_key = ? AND channel_id = ?",
-                            (ev_key, ch_id),
-                        ).fetchone()
-                    if not fresh or str(fresh["status"]) != "pending":
+                    # 進鎖後原子認領 pending -> sending（附租約），並依最新訂閱表複查有效收件人
+                    claimed = self.store.claim_pending_delivery(ev_key, ch_id, lease_sec=60.0)
+                    if not claimed:
                         continue
-                    raw_payload = str(fresh["payload_json"] or "")
+                    raw_payload = str(claimed.get("payload_json") or "")
                     if not raw_payload:
                         self.store.mark_notification_delivery(ev_key, ch_id, "dead_letter")
                         log.warning("通知 %s（頻道 %s）缺少持久化 payload，已轉為 dead_letter", ev_key, ch_id)
@@ -4737,6 +4773,20 @@ class ACGNStockBot(discord.Client):
                             raise ValueError("missing embed dict")
                         embed = discord.Embed.from_dict(embed_dict)
                         content = data.get("content")
+                        recips = data.get("recipient_user_ids")
+                        if isinstance(recips, list):
+                            norm_recips = [int(x) for x in recips if str(x).isdigit()]
+                            active_recips = self.store.filter_active_recipients_for_event(ev_key, ch_id, norm_recips)
+                            if not active_recips:
+                                self.store.delete_pending_delivery(ev_key, ch_id)
+                                continue
+                            if active_recips != norm_recips:
+                                mention_str = format_mentions(active_recips)
+                                base_content = data.get("content_without_mentions")
+                                if isinstance(base_content, str):
+                                    content = f"{base_content} {mention_str}".strip() if base_content else mention_str
+                                else:
+                                    content = _build_push_content(embed, mention_str)
                     except Exception as parse_exc:
                         self.store.mark_notification_delivery(ev_key, ch_id, "dead_letter")
                         log.warning("通知 %s（頻道 %s）payload 解析失敗，已轉為 dead_letter: %s", ev_key, ch_id, parse_exc)
@@ -5324,6 +5374,15 @@ class ACGNStockBot(discord.Client):
         async with self._get_delivery_lock(lock_key):
             if channel_id in self.store.get_delivered_channel_ids(event_key):
                 return (None, "ok")
+            if recipient_user_ids is not None:
+                uniq_recips = list(dict.fromkeys(int(u) for u in recipient_user_ids if int(u) > 0))
+                if uniq_recips:
+                    active_recips = self.store.filter_active_recipients_for_event(event_key, channel_id, uniq_recips)
+                    if not active_recips:
+                        return (None, "ok")
+                    if active_recips != uniq_recips:
+                        recipient_user_ids = active_recips
+                        content = _build_push_content(embed, format_mentions(active_recips))
             self._in_flight_events.add(lock_key)
             try:
                 msg_obj, send_status = await self._send_channel_notification(
@@ -7509,7 +7568,7 @@ async def cmd_sync_rank_users(
             count = bot.store.bulk_upsert_rank_users(rank_users)
             bot._last_manual_rank_sync_ts = time.time()
         except Exception as exc:
-            await interaction.followup.send(f"匯入財富排行榜失敗：{exc}", ephemeral=True)
+            await interaction.followup.send(_format_safe_error("匯入財富排行榜", exc), ephemeral=True)
             return
 
     if count == 0:
@@ -8103,7 +8162,7 @@ async def cmd_foundations(
     try:
         items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=False)
     except Exception as exc:
-        await interaction.followup.send(f"查詢新創計畫失敗：{exc}")
+        await interaction.followup.send(_format_safe_error("查詢新創計畫", exc), ephemeral=True)
         return
 
     if foundation and foundation.strip():
@@ -8274,7 +8333,7 @@ async def cmd_market_events(interaction: discord.Interaction) -> None:
         try:
             snap = await bot.api.get_system_variables(use_cache=True)
         except Exception as exc:
-            await interaction.followup.send(f"查詢系統市場排程失敗：{exc}")
+            await interaction.followup.send(_format_safe_error("查詢系統市場排程", exc), ephemeral=True)
             return
 
     now = time.time()
@@ -9088,7 +9147,7 @@ async def cmd_db_optimize(
         if not dry_run and int(stats["deleted_dead_channel_subs"]) > 0:
             await bot.sync_realtime_watchers()
     except Exception as exc:
-        await interaction.followup.send(f"資料庫優化失敗：{exc}", ephemeral=True)
+        await interaction.followup.send(_format_safe_error("資料庫優化", exc), ephemeral=True)
         return
 
     before_kb = float(stats["size_before_kb"])
@@ -9809,7 +9868,7 @@ async def cmd_season_report(
             if uname:
                 bot.store.upsert_user(user_id=uid, name=uname)
     except Exception as exc:
-        await interaction.followup.send(f"查詢商業季度報告失敗：{exc}")
+        await interaction.followup.send(_format_safe_error("查詢商業季度報告", exc), ephemeral=True)
         return
 
     initial_tab = board.value if board else "profit"
@@ -10076,7 +10135,7 @@ async def cmd_museum_top3(
             bot.api.get_museum_round_wealth_rank(round_info["round"], use_cache=True),
         )
     except Exception as exc:
-        await interaction.followup.send(f"查詢歷史博物館失敗：{exc}")
+        await interaction.followup.send(_format_safe_error("查詢歷史博物館", exc), ephemeral=True)
         return
 
     embeds = build_museum_top3_embeds(
@@ -10942,7 +11001,7 @@ async def cmd_museum_stock(
         )
         await interaction.followup.send(content=content, embed=embed, view=view)
     except Exception as exc:
-        await interaction.followup.send(f"查詢歷史博物館公司失敗：{exc}")
+        await interaction.followup.send(_format_safe_error("查詢歷史博物館公司", exc), ephemeral=True)
         return
 
 
@@ -11488,7 +11547,7 @@ class MuseumPlayerView(discord.ui.View):
         try:
             embed, err = await build_holdings_embed(bot.api, bot.store, self.selected_uid, limit=10)
         except Exception as exc:
-            await interaction.followup.send(f"查詢本賽季玩家資料失敗：{exc}", ephemeral=True)
+            await interaction.followup.send(_format_safe_error("查詢本賽季玩家資料", exc), ephemeral=True)
             return
         if not embed:
             await interaction.followup.send(
@@ -11862,7 +11921,7 @@ async def cmd_museum_player(
         )
         await interaction.followup.send(content=content, embed=embed, view=view)
     except Exception as exc:
-        await interaction.followup.send(f"查詢歷史博物館玩家失敗：{exc}")
+        await interaction.followup.send(_format_safe_error("查詢歷史博物館玩家", exc), ephemeral=True)
         return
 
 @bot.tree.context_menu(name="解析 ACGN 連結")
