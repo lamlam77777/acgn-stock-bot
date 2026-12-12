@@ -54,6 +54,7 @@ import os
 import signal
 import re
 import secrets
+import threading
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
@@ -2793,7 +2794,7 @@ async def build_mod_non_admin_member_options(
     """為伺服器管理人員建立本頻道內『其他非管理人員（含已離開成員）』的下拉選項。"""
     if guild is None:
         return []
-    other_uids = [u for u in _list_channel_subscriber_ids(store, channel_id) if u != actor_id]
+    other_uids = [u for u in await asyncio.to_thread(_list_channel_subscriber_ids, store, channel_id) if u != actor_id]
     if not other_uids:
         return []
     results = await asyncio.gather(*(_fetch_guild_member_checked(guild, uid) for uid in other_uids[:25]))
@@ -2803,7 +2804,7 @@ async def build_mod_non_admin_member_options(
             continue
         if member is not None and _is_discord_moderator(member):
             continue
-        cnt = len(build_unsubscribe_options(store, channel_id, uid, category="all"))
+        cnt = len(await asyncio.to_thread(build_unsubscribe_options, store, channel_id, uid, category="all"))
         if cnt <= 0:
             continue
         if member is not None:
@@ -2906,7 +2907,7 @@ class UnsubscribeView(discord.ui.View):
             )
             return
 
-        target_opts = build_unsubscribe_options(bot.store, self.channel_id, target_uid, category="all")
+        target_opts = await asyncio.to_thread(build_unsubscribe_options, bot.store, self.channel_id, target_uid, category="all")
         if not target_opts:
             await interaction.response.send_message(
                 f"<@{target_uid}> 在本頻道目前沒有任何訂閱項目。",
@@ -2990,7 +2991,7 @@ class UnsubscribeView(discord.ui.View):
         if removed_count > 0:
             await bot.sync_realtime_watchers()
 
-        remaining_options = build_unsubscribe_options(
+        remaining_options = await asyncio.to_thread(build_unsubscribe_options, 
             bot.store,
             self.channel_id,
             self.target_user_id,
@@ -3019,7 +3020,7 @@ class UnsubscribeView(discord.ui.View):
         )
 
         if self.refresh_channel_embed:
-            embed = build_subscriptions_embed(bot.store, self.channel_id)
+            embed = await asyncio.to_thread(build_subscriptions_embed, bot.store, self.channel_id)
             await interaction.response.edit_message(
                 content=f"已為 {interaction.user.mention} 取消 **{removed_count}** 筆訂閱。",
                 embed=embed,
@@ -3842,6 +3843,7 @@ class ACGNStockBot(discord.Client):
         self._ddp_sync_stalled_alerted: bool = False
         self._last_ddp_sync_stalled_notice_ts: float = 0.0
         self._last_ddp_sync_stalled_log_ts: float = 0.0
+        self._meta_json_lock = threading.Lock()
         self._last_delivery_prune_ts: float = 0.0
         self._last_rate_limit_notice_ts: dict[str, float] = {}
         self._shutdown_notified: bool = False
@@ -4086,7 +4088,7 @@ class ACGNStockBot(discord.Client):
     async def _preload_museum_rounds(self) -> None:
         try:
             self.museum_rounds = await self.api.get_museum_rounds(use_cache=True)
-            self._save_json_meta("cache_museum_rounds", self.museum_rounds)
+            await self._run_db(self._save_json_meta, "cache_museum_rounds", self.museum_rounds)
             log.info("已載入歷史博物館賽季清單，共 %d 期。", len(self.museum_rounds))
         except Exception as exc:
             log.warning("預載歷史博物館賽季清單失敗: %s", exc)
@@ -4670,7 +4672,7 @@ class ACGNStockBot(discord.Client):
                 key=lambda c: c.get("totalValue") or 0,
                 reverse=True,
             )
-            self._save_json_meta("cache_company_catalog", self.company_catalog)
+            await self._run_db(self._save_json_meta, "cache_company_catalog", self.company_catalog)
             log.info("公司選單快取已更新並持久化，共 %d 家公司。", len(self.company_catalog))
         return len(self.company_catalog)
 
@@ -4771,7 +4773,7 @@ class ACGNStockBot(discord.Client):
         # 到期：強制重新抓取博物館賽季清單與最新一期前 3 名（全部成功完成後才清除排程旗標）
         rounds = await self.api.get_museum_rounds(use_cache=False)
         self.museum_rounds = rounds
-        self._save_json_meta("cache_museum_rounds", rounds)
+        await self._run_db(self._save_json_meta, "cache_museum_rounds", rounds)
 
         if not rounds:
             log.warning("博物館排程自動更新暫無有效賽季清單，保留排程待下次重試。")
@@ -4884,7 +4886,7 @@ class ACGNStockBot(discord.Client):
         due_ts = int((begin_sec or time.time()) + 30 * 86400)
         await self._run_db(self.store.set_meta, "museum_refresh_due_ts", str(due_ts))
         self.company_catalog = []
-        self._save_json_meta("cache_company_catalog", [])
+        await self._run_db(self._save_json_meta, "cache_company_catalog", [])
         self.api._cache.clear()
         await self.sync_realtime_watchers()
         log.info(
@@ -4967,6 +4969,13 @@ class ACGNStockBot(discord.Client):
                 raise
 
     # ---------- 背景任務 1：定時推播（同頻道合併卡片並 @所有到期訂閱者） ----------
+    def _get_meta_json_lock(self) -> threading.Lock:
+        lock = getattr(self, "_meta_json_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._meta_json_lock = lock
+        return lock
+
     async def _run_db(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """將同步 SQLite 操作移至背景執行緒執行，避免資料庫鎖等待阻塞 asyncio 事件迴圈。"""
         return await asyncio.to_thread(fn, *args, **kwargs)
@@ -5390,22 +5399,23 @@ class ACGNStockBot(discord.Client):
     ) -> None:
         if not cid:
             return
-        wm = self._load_log_watermarks()
-        entry = wm.get(cid)
-        if not isinstance(entry, dict):
-            entry = {"last_order_ms": 0, "last_trade_ms": 0, "seen_ids": []}
-        if advance_ms:
-            ts_ms = int(created_ms or 0) or int(time.time() * 1000)
-            key_ms = "last_order_ms" if kind == "order" else "last_trade_ms"
-            if ts_ms > int(entry.get(key_ms) or 0):
-                entry[key_ms] = ts_ms
-        if doc_id:
-            seen = [str(x) for x in (entry.get("seen_ids") or []) if x]
-            if doc_id not in seen:
-                seen.append(doc_id)
-            entry["seen_ids"] = seen[-40:]
-        wm[cid] = entry
-        self._save_log_watermarks(wm)
+        with self._get_meta_json_lock():
+            wm = self._load_log_watermarks()
+            entry = wm.get(cid)
+            if not isinstance(entry, dict):
+                entry = {"last_order_ms": 0, "last_trade_ms": 0, "seen_ids": []}
+            if advance_ms:
+                ts_ms = int(created_ms or 0) or int(time.time() * 1000)
+                key_ms = "last_order_ms" if kind == "order" else "last_trade_ms"
+                if ts_ms > int(entry.get(key_ms) or 0):
+                    entry[key_ms] = ts_ms
+            if doc_id:
+                seen = [str(x) for x in (entry.get("seen_ids") or []) if x]
+                if doc_id not in seen:
+                    seen.append(doc_id)
+                entry["seen_ids"] = seen[-40:]
+            wm[cid] = entry
+            self._save_log_watermarks(wm)
 
     def _load_market_begins(self) -> dict[str, int]:
         raw = self.store.get_meta("catchup_market_begins")
@@ -6187,9 +6197,10 @@ class ACGNStockBot(discord.Client):
             "created_ts": int(created_sec) if created_sec else (end_ts - FOUNDATION_EXPIRE_SECONDS),
             "end_ts": end_ts,
         }
-        tracked = self._load_tracked_foundations()
-        tracked[fid] = record
-        self._save_tracked_foundations(tracked)
+        with self._get_meta_json_lock():
+            tracked = self._load_tracked_foundations()
+            tracked[fid] = record
+            self._save_tracked_foundations(tracked)
         return fid, end_ts, record
 
     def _ensure_foundation_end_task(self, fid: str, end_ts: int, record: dict) -> int:
@@ -6297,7 +6308,7 @@ class ACGNStockBot(discord.Client):
 
             # 若新創成功上市：立即寫入新股並觸發一次完整公司選單快取補查
             if succeeded and company:
-                self._upsert_company_in_catalog(company)
+                await self._run_db(self._upsert_company_in_catalog, company)
                 try:
                     await self._refresh_company_catalog_once()
                 except Exception as c_exc:
@@ -8054,7 +8065,7 @@ async def cmd_sub_schedule(
 @app_commands.autocomplete(company=channel_schedule_autocomplete)
 async def cmd_unsub_schedule(interaction: discord.Interaction, company: str | None = None) -> None:
     if not company:
-        options = build_unsubscribe_options(
+        options = await asyncio.to_thread(build_unsubscribe_options, 
             bot.store, interaction.channel_id, interaction.user.id, category="sched"
         )
         if not options:
@@ -8109,7 +8120,7 @@ async def cmd_sub_price(interaction: discord.Interaction, company: str) -> None:
 @app_commands.autocomplete(company=channel_price_alert_autocomplete)
 async def cmd_unsub_price(interaction: discord.Interaction, company: str | None = None) -> None:
     if not company:
-        options = build_unsubscribe_options(
+        options = await asyncio.to_thread(build_unsubscribe_options, 
             bot.store, interaction.channel_id, interaction.user.id, category="price"
         )
         if not options:
@@ -8191,7 +8202,7 @@ async def cmd_sub_target(
 @app_commands.autocomplete(alert_id=channel_target_alert_autocomplete)
 async def cmd_unsub_target(interaction: discord.Interaction, alert_id: int | None = None) -> None:
     if alert_id is None:
-        options = build_unsubscribe_options(
+        options = await asyncio.to_thread(build_unsubscribe_options, 
             bot.store, interaction.channel_id, interaction.user.id, category="target"
         )
         if not options:
@@ -8271,7 +8282,7 @@ async def cmd_sub_orders(
 @app_commands.autocomplete(company=channel_order_alert_autocomplete)
 async def cmd_unsub_orders(interaction: discord.Interaction, company: str | None = None) -> None:
     if not company:
-        options = build_unsubscribe_options(
+        options = await asyncio.to_thread(build_unsubscribe_options, 
             bot.store, interaction.channel_id, interaction.user.id, category="order"
         )
         if not options:
@@ -8443,7 +8454,7 @@ async def build_foundation_detail_embed(foundation: dict) -> discord.Embed:
     return embed
 
 
-def _build_foundations_list_embed(items: list[dict], founder_map: dict[str, str]) -> discord.Embed:
+async def _build_foundations_list_embed(items: list[dict], founder_map: dict[str, str]) -> discord.Embed:
     lines = []
     for idx, f in enumerate(items[:15], start=1):
         fid = str(f.get("_id") or "")
@@ -8451,7 +8462,7 @@ def _build_foundations_list_embed(items: list[dict], founder_map: dict[str, str]
         founder = founder_map.get(str(f.get("founder") or ""), "未知")
         invest_list = f.get("invest") or []
         total_invest = sum(int(i.get("amount") or 0) for i in invest_list)
-        end_ts = bot.schedule_foundation_end_check(f)
+        end_ts = await bot.schedule_foundation_end_check_async(f)
         end_txt = f"｜截止 <t:{end_ts}:R>" if end_ts else ""
         lines.append(
             f"{idx}. [{cname}]({BASE_URL}/foundation/view/{fid})｜"
@@ -8531,7 +8542,7 @@ class FoundationBrowserView(discord.ui.View):
         await interaction.edit_original_response(embed=embed, view=view)
 
     async def _on_back(self, interaction: discord.Interaction) -> None:
-        embed = _build_foundations_list_embed(self.items, self.founder_map)
+        embed = await _build_foundations_list_embed(self.items, self.founder_map)
         view = FoundationBrowserView(self.items, self.founder_map, selected_fid=None)
         await interaction.response.edit_message(embed=embed, view=view)
 
@@ -8645,7 +8656,7 @@ async def cmd_foundations(
 
     uids = {str(f["founder"]) for f in items[:15] if f.get("founder")}
     founder_map = await _resolve_foundation_user_names(uids)
-    embed = _build_foundations_list_embed(items, founder_map)
+    embed = await _build_foundations_list_embed(items, founder_map)
     view = FoundationBrowserView(items, founder_map, selected_fid=None)
     await interaction.followup.send(embed=embed, view=view)
 
@@ -8731,7 +8742,7 @@ async def cmd_sub_trades(
 @app_commands.autocomplete(company=channel_trade_alert_autocomplete)
 async def cmd_unsub_trades(interaction: discord.Interaction, company: str | None = None) -> None:
     if not company:
-        options = build_unsubscribe_options(
+        options = await asyncio.to_thread(build_unsubscribe_options, 
             bot.store, interaction.channel_id, interaction.user.id, category="trade"
         )
         if not options:
@@ -8869,7 +8880,7 @@ async def cmd_unsub_market_events(
     event: app_commands.Choice[str] | None = None,
 ) -> None:
     if event is None:
-        options = build_unsubscribe_options(
+        options = await asyncio.to_thread(build_unsubscribe_options, 
             bot.store, interaction.channel_id, interaction.user.id, category="market"
         )
         if not options:
@@ -8929,7 +8940,7 @@ async def cmd_unsubscribe(
     # 管理人員未指定 member 時，額外於僅當事人可見的私密選單附上「非管理成員」管理下拉選單
     if is_mod and not is_mod_action:
         await interaction.response.defer(ephemeral=True)
-        options = build_unsubscribe_options(
+        options = await asyncio.to_thread(build_unsubscribe_options, 
             bot.store, interaction.channel_id, target_uid, category="all"
         )
         mod_member_options = await build_mod_non_admin_member_options(
@@ -8959,7 +8970,7 @@ async def cmd_unsubscribe(
         await interaction.followup.send(prompt, view=view, ephemeral=True)
         return
 
-    options = build_unsubscribe_options(
+    options = await asyncio.to_thread(build_unsubscribe_options, 
         bot.store, interaction.channel_id, target_uid, category="all"
     )
     if not options:
@@ -8995,8 +9006,8 @@ async def cmd_unsubscribe(
 @app_commands.allowed_installs(guilds=True, users=False)
 @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 async def cmd_subscriptions(interaction: discord.Interaction) -> None:
-    embed = build_subscriptions_embed(bot.store, interaction.channel_id)
-    options = build_unsubscribe_options(
+    embed = await asyncio.to_thread(build_subscriptions_embed, bot.store, interaction.channel_id)
+    options = await asyncio.to_thread(build_unsubscribe_options, 
         bot.store, interaction.channel_id, interaction.user.id, category="all"
     )
     if options:
@@ -9127,7 +9138,7 @@ def _build_round_countdown_text(now: float) -> str:
     return "\n".join(lines)
 
 
-def build_status_embed() -> discord.Embed:
+async def build_status_embed() -> discord.Embed:
     now = time.time()
     uptime_txt = _fmt_uptime(now - bot.started_at)
     start_unix = int(bot.started_at)
@@ -9135,7 +9146,7 @@ def build_status_embed() -> discord.Embed:
     mem_mb = _get_memory_mb()
     mem_txt = f"`{mem_mb:.1f} MB`" if mem_mb is not None else "`N/A`"
 
-    cfg = bot.get_current_intervals()
+    cfg = await bot._run_db(bot.get_current_intervals)
     m_stats = bot.api.get_museum_cache_stats()
     _cr = m_stats["company_rounds"]
     m_rounds_suffix = (
@@ -9144,22 +9155,8 @@ def build_status_embed() -> discord.Embed:
         else ""
     )
 
-    # 讀取資料庫各表筆數與檔案大小
-    db_counts = {}
-    with bot.store._connect() as conn:
-        for tbl in (
-            "user_bindings",
-            "saved_users",
-            "scheduled_subs",
-            "price_alerts",
-            "target_price_alerts",
-            "order_alerts",
-            "foundation_alerts",
-            "trade_alerts",
-            "market_event_alerts",
-            "blacklisted_users",
-        ):
-            db_counts[tbl] = int(conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()["c"])
+    # 讀取資料庫各表筆數與檔案大小（移至背景執行緒，避免阻塞事件迴圈）
+    db_counts = await bot._run_db(bot.store.get_status_db_counts)
 
     total_subs = sum(
         db_counts[t]
@@ -9250,7 +9247,7 @@ def build_status_embed() -> discord.Embed:
     )
     embed.add_field(
         name="⏳ 當前賽季實時倒數",
-        value=_build_round_countdown_text(now),
+        value=await asyncio.to_thread(_build_round_countdown_text, now),
         inline=False,
     )
     embed.add_field(name="⚙️ 背景排程狀態", value=tasks_text, inline=False)
@@ -9287,14 +9284,16 @@ def build_status_embed() -> discord.Embed:
     embed.add_field(name="📦 快取統計", value=cache_text, inline=False)
 
     # 維運與監控
+    museum_due = await bot._run_db(bot.store.get_meta, "museum_refresh_due_ts")
+    sys_cfg = await bot._run_db(bot.get_system_notify_config)
     museum_due_line = (
         f"• **博物館自動更新**：<t:{int(float(museum_due))}:d> <t:{int(float(museum_due))}:T>（<t:{int(float(museum_due))}:R>）"
-        if (museum_due := bot.store.get_meta("museum_refresh_due_ts"))
+        if museum_due
         else "• **博物館自動更新**：待新賽季開始後自動排定"
     )
     sys_notify_line = (
         f"• **系統監控通知**：🟢 已開啟（<#{sys_cfg['channel_id']}>）"
-        if (sys_cfg := bot.get_system_notify_config())
+        if sys_cfg
         else "• **系統監控通知**：⚪ 未開啟（點下方按鈕於此頻道開啟）"
     )
     catchup_cap_line = (
@@ -9311,13 +9310,12 @@ def build_status_embed() -> discord.Embed:
 
 
 class StatusRefreshView(discord.ui.View):
-    def __init__(self) -> None:
+    def __init__(self, *, sys_notify_enabled: bool = False) -> None:
         super().__init__(timeout=600)
-        self._sync_sys_notify_btn()
+        self._sync_sys_notify_btn(sys_notify_enabled)
 
-    def _sync_sys_notify_btn(self) -> None:
-        cfg = bot.get_system_notify_config()
-        if cfg:
+    def _sync_sys_notify_btn(self, enabled: bool) -> None:
+        if enabled:
             self.toggle_sys_notify_btn.label = "🔕 關閉系統監控通知"
             self.toggle_sys_notify_btn.style = discord.ButtonStyle.secondary
         else:
@@ -9331,7 +9329,7 @@ class StatusRefreshView(discord.ui.View):
                 "⛔ 僅限 Bot 擁有者可重新整理狀態。", ephemeral=True
             )
             return
-        await interaction.response.edit_message(embed=build_status_embed(), view=self)
+        await interaction.response.edit_message(embed=await build_status_embed(), view=self)
 
     @discord.ui.button(label="🧹 清除記憶體快取", style=discord.ButtonStyle.secondary)
     async def clear_museum_cache_btn(
@@ -9344,7 +9342,7 @@ class StatusRefreshView(discord.ui.View):
             return
         removed = bot.api.clear_museum_cache(include_disk=False)
         gc.collect()
-        await interaction.response.edit_message(embed=build_status_embed(), view=self)
+        await interaction.response.edit_message(embed=await build_status_embed(), view=self)
         await interaction.followup.send(
             f"已清除 `{removed}` 筆博物館記憶體快取並執行記憶體回收（本地磁碟快取保留）。",
             ephemeral=True,
@@ -9365,7 +9363,7 @@ class StatusRefreshView(discord.ui.View):
         disk_removed = await asyncio.to_thread(bot.api.clear_museum_disk_cache)
         bot._museum_prefetch_state = "已清空（可點「立即背景預熱」重建）"
         gc.collect()
-        await interaction.response.edit_message(embed=build_status_embed(), view=self)
+        await interaction.response.edit_message(embed=await build_status_embed(), view=self)
         await interaction.followup.send(
             f"已清除 `{mem_removed}` 筆記憶體快取與 `{disk_removed}` 個本地博物館快取檔案，並執行記憶體回收。",
             ephemeral=True,
@@ -9381,7 +9379,7 @@ class StatusRefreshView(discord.ui.View):
             )
             return
         started = bot.start_museum_prefetch(initial_delay=1.0)
-        await interaction.response.edit_message(embed=build_status_embed(), view=self)
+        await interaction.response.edit_message(embed=await build_status_embed(), view=self)
         if started:
             await interaction.followup.send(
                 "已啟動博物館本地快取背景預熱（自動跳過已存在的賽季檔案，低速限流不影響正常指令）。",
@@ -9415,8 +9413,9 @@ class StatusRefreshView(discord.ui.View):
                 f"已開啟系統監控通知，後續 Bot 啟動／重啟／關閉、DDP 斷線／恢復、伺服器限流、"
                 f"換賽季清理公告與歷史博物館更新將通知於 <#{interaction.channel_id}>。"
             )
-        self._sync_sys_notify_btn()
-        await interaction.response.edit_message(embed=build_status_embed(), view=self)
+        new_cfg = await bot._run_db(bot.get_system_notify_config)
+        self._sync_sys_notify_btn(bool(new_cfg))
+        await interaction.response.edit_message(embed=await build_status_embed(), view=self)
         await interaction.followup.send(msg, ephemeral=True)
 
     @discord.ui.button(label="📜 查看最近日誌", style=discord.ButtonStyle.secondary, row=1)
@@ -9543,7 +9542,9 @@ async def cmd_status(interaction: discord.Interaction) -> None:
             "⛔ 此指令僅限 Bot 擁有者使用。", ephemeral=True
         )
         return
-    await interaction.response.send_message(embed=build_status_embed(), view=StatusRefreshView(), ephemeral=True)
+    sys_cfg = await bot._run_db(bot.get_system_notify_config)
+    embed = await build_status_embed()
+    await interaction.response.send_message(embed=embed, view=StatusRefreshView(sys_notify_enabled=bool(sys_cfg)), ephemeral=True)
 
 
 @bot.tree.command(
