@@ -4291,6 +4291,12 @@ class ACGNStockBot(discord.Client):
         self._write_health_status(discord_ready=True)
         log.info("Discord Gateway 已就緒：%s (PID=%d)", self.user, os.getpid())
 
+    async def on_disconnect(self) -> None:
+        self._write_health_status(discord_ready=False)
+
+    async def on_resumed(self) -> None:
+        self._write_health_status(discord_ready=True)
+
     async def _on_realtime_connection_state(
         self,
         state: str,
@@ -4776,7 +4782,11 @@ class ACGNStockBot(discord.Client):
                         recips = data.get("recipient_user_ids")
                         if isinstance(recips, list):
                             norm_recips = [int(x) for x in recips if str(x).isdigit()]
-                            active_recips = self.store.filter_active_recipients_for_event(ev_key, ch_id, norm_recips)
+                            if bool(data.get("skip_subscription_recheck")):
+                                bl_ids = getattr(self, "_blacklisted_user_ids", set())
+                                active_recips = [u for u in norm_recips if u not in bl_ids]
+                            else:
+                                active_recips = self.store.filter_active_recipients_for_event(ev_key, ch_id, norm_recips)
                             if not active_recips:
                                 self.store.delete_pending_delivery(ev_key, ch_id)
                                 continue
@@ -5040,6 +5050,7 @@ class ACGNStockBot(discord.Client):
                         embed=embed,
                         allowed_mentions=discord.AllowedMentions(users=True),
                         recipient_user_ids=[alert.user_id],
+                        skip_subscription_recheck=bool(alert.one_shot),
                     )
                     if send_status == "permanent":
                         log.warning("指定價位通知頻道 %s 無法存取（已刪除或無權限）(%s)", alert.channel_id, cid)
@@ -5360,6 +5371,7 @@ class ACGNStockBot(discord.Client):
         embed: discord.Embed,
         allowed_mentions: discord.AllowedMentions | None = None,
         recipient_user_ids: list[int] | None = None,
+        skip_subscription_recheck: bool = False,
     ) -> tuple[discord.Message | None, str]:
         """統一單頻道發送、共用 (event_key, channel_id) 鎖定與 SQLite 持久化送達狀態寫入。"""
         if not event_key:
@@ -5404,6 +5416,8 @@ class ACGNStockBot(discord.Client):
                         uniq_recips = list(dict.fromkeys(int(u) for u in recipient_user_ids if int(u) > 0))
                         payload_obj["recipient_user_ids"] = uniq_recips
                         payload_obj["content_without_mentions"] = _build_push_content(embed, "")
+                    if skip_subscription_recheck:
+                        payload_obj["skip_subscription_recheck"] = True
                     payload_json = json.dumps(
                         payload_obj,
                         ensure_ascii=False,
@@ -6993,7 +7007,7 @@ class BindVerifyView(discord.ui.View):
             acct = await bot.api.get_account_info(self.acgn_user_id, use_cache=False)
         except Exception as exc:
             await interaction.followup.send(
-                f"⚠️ 讀取 ACGN 個人資訊失敗，請稍後再點一次驗證：{exc}",
+                f"⚠️ {_format_safe_error('讀取 ACGN 個人資訊', exc, f'uid={self.acgn_user_id}')}",
                 ephemeral=True,
             )
             return
