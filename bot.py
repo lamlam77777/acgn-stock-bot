@@ -4284,7 +4284,7 @@ class ACGNStockBot(discord.Client):
 
     async def _send_system_status_notice(self, embed: discord.Embed, timeout: float = 8.0) -> bool:
         """發送系統監控狀態通知，成功送出時回傳 True，未設定、頻道無效或發送失敗時回傳 False。"""
-        cfg = self.get_system_notify_config()
+        cfg = await self._run_db(self.get_system_notify_config)
         if not cfg:
             return False
         ch_id = cfg["channel_id"]
@@ -4316,7 +4316,7 @@ class ACGNStockBot(discord.Client):
         now = time.time()
         last_alive_raw = self._prev_alive_ts_raw
         await self._run_db(self.store.set_meta, "last_alive_ts", str(int(now)))
-        if not self.get_system_notify_config():
+        if not (await self._run_db(self.get_system_notify_config)):
             return
 
         downtime_txt = "首次啟動（尚無上次運行紀錄）"
@@ -4391,7 +4391,7 @@ class ACGNStockBot(discord.Client):
             return
         if state in ("connected", "sync_progress"):
             return
-        if not self.get_system_notify_config():
+        if not (await self._run_db(self.get_system_notify_config)):
             return
         if state == "disconnected":
             now = time.time()
@@ -4487,7 +4487,7 @@ class ACGNStockBot(discord.Client):
             if getattr(self, "_ddp_sync_stalled_alerted", False):
                 started_mono = float(getattr(self, "_ddp_sync_pending_since_mono", 0.0))
                 elapsed = max(0.0, mono - started_mono) if started_mono > 0.0 else 0.0
-                if self.get_system_notify_config():
+                if await self._run_db(self.get_system_notify_config):
                     embed = discord.Embed(
                         title="✅ [系統恢復] DDP 批次即時訂閱已完成同步",
                         color=discord.Color.green(),
@@ -4529,7 +4529,7 @@ class ACGNStockBot(discord.Client):
             return "pending"
 
         # Discord 通知節流與無通知時的日誌節流各自獨立，避免關閉通知期間的日誌阻擋重新開啟後的首次告警
-        if self.get_system_notify_config():
+        if await self._run_db(self.get_system_notify_config):
             last_notice = float(getattr(self, "_last_ddp_sync_stalled_notice_ts", 0.0))
             if last_notice > 0.0 and (wall - last_notice) < 600.0:
                 return "stalled_throttled"
@@ -4591,7 +4591,7 @@ class ACGNStockBot(discord.Client):
         reason: str,
         retry_sec: float,
     ) -> None:
-        if not self.get_system_notify_config():
+        if not (await self._run_db(self.get_system_notify_config)):
             return
         now = time.time()
         rl_key = f"{source}:{target}"
@@ -4624,7 +4624,7 @@ class ACGNStockBot(discord.Client):
     async def close(self) -> None:
         try:
             await self._run_db(self.store.set_meta, "last_alive_ts", str(int(time.time())))
-            if not self._shutdown_notified and not self.is_closed() and self.get_system_notify_config():
+            if not self._shutdown_notified and not self.is_closed() and (await self._run_db(self.get_system_notify_config)):
                 self._shutdown_notified = True
                 embed = discord.Embed(
                     title="🛑 [系統通知] Bot 正在關閉／重啟",
@@ -4815,7 +4815,7 @@ class ACGNStockBot(discord.Client):
         )
         view = MuseumTop3View(latest, companies, active_tab="totalValue", user_map=user_map)
 
-        sys_cfg = self.get_system_notify_config()
+        sys_cfg = await self._run_db(self.get_system_notify_config)
         if not sys_cfg:
             log.info("未開啟系統監控通知頻道，略過發送歷史博物館自動更新公告")
             await self._run_db(self.store.set_meta, "museum_refresh_due_ts", "")
@@ -4952,7 +4952,7 @@ class ACGNStockBot(discord.Client):
         )
         _set_timed_footer(embed, "請於新賽季公司上市後重新訂閱所需通知。")
 
-        if not self.get_system_notify_config():
+        if not (await self._run_db(self.get_system_notify_config)):
             log.info("未開啟系統監控通知頻道，略過發送換賽季公告")
             return begin_sec, end_sec
         await self._send_system_status_notice(embed)
@@ -4964,7 +4964,7 @@ class ACGNStockBot(discord.Client):
         while not self.is_closed():
             try:
                 _begin_sec, end_sec = await self._sync_round_state_once()
-                wake_ts, label = self._compute_next_round_wake(end_sec)
+                wake_ts, label = await self._run_db(self._compute_next_round_wake, end_sec)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -5456,7 +5456,7 @@ class ACGNStockBot(discord.Client):
         try:
             now_ms = int(time.time() * 1000)
             min_allowed_ms = now_ms - CATCHUP_MAX_AGE_SEC * 1000
-            wm = self._load_log_watermarks()
+            wm = await self._run_db(self._load_log_watermarks)
             entry = wm.get(cid) if isinstance(wm.get(cid), dict) else {}
             seen_ids = set(str(x) for x in (entry.get("seen_ids") or []))
             last_order_ms = int(entry.get("last_order_ms") or 0)
@@ -5545,7 +5545,7 @@ class ACGNStockBot(discord.Client):
                             first_overflow_id=str(overflow_orders[0].get("_id") or ""),
                         )
                 if order_catchup_ok and not extra_page_failed:
-                    self._record_log_watermark(cid, "order", created_ms=now_ms)
+                    await self._run_db(self._record_log_watermark, cid, "order", created_ms=now_ms)
 
             # 2) 補回即時成交
             if has_trade_sub:
@@ -5581,7 +5581,7 @@ class ACGNStockBot(discord.Client):
                             first_overflow_id=str(overflow_trades[0].get("_id") or ""),
                         )
                 if trade_catchup_ok and not extra_page_failed:
-                    self._record_log_watermark(cid, "trade", created_ms=now_ms)
+                    await self._run_db(self._record_log_watermark, cid, "trade", created_ms=now_ms)
         except Exception as exc:
             log.warning("補回公司 %s 斷線期間掛單／成交紀錄失敗: %s", cid, exc)
 
@@ -5934,7 +5934,7 @@ class ACGNStockBot(discord.Client):
                 # pending 由第一來源 event_key 持久化 payload 負責背景補發，不另建重複 pending
                 if not matched_entry.get("had_transient_failure"):
                     try:
-                        self._record_log_watermark(
+                        await self._run_db(self._record_log_watermark, 
                             cid,
                             "order",
                             doc_id=oid,
@@ -5991,13 +5991,7 @@ class ACGNStockBot(discord.Client):
             raw_uname: str | None = None
             if uid and not is_special_account_id(uid):
                 try:
-                    with await self._run_db(self.store._connect) as conn:
-                        row = conn.execute(
-                            "SELECT name FROM saved_users WHERE user_id = ?",
-                            (uid,),
-                        ).fetchone()
-                    if row and row["name"]:
-                        raw_uname = str(row["name"])
+                    raw_uname = await self._run_db(self.store.get_saved_user_name, uid)
                 except Exception:
                     raw_uname = None
                 if not raw_uname:
@@ -6157,7 +6151,7 @@ class ACGNStockBot(discord.Client):
                 for done_oid in [oid] + list(fp_entry.get("partner_ids") or []):
                     if done_oid not in current_ids:
                         current_ids.append(done_oid)
-                    self._record_log_watermark(
+                    await self._run_db(self._record_log_watermark, 
                         cid,
                         "order",
                         doc_id=done_oid,
@@ -6191,8 +6185,8 @@ class ACGNStockBot(discord.Client):
         except Exception as exc:
             log.debug("儲存 tracked_foundations 失敗: %s", exc)
 
-    def schedule_foundation_end_check(self, foundation: dict) -> int | None:
-        """依據新創發起時間（createdAt + 12 小時）排定到期結果檢查任務。"""
+    def _persist_tracked_foundation(self, foundation: dict) -> tuple[str, int, dict] | None:
+        """解析並持久化追蹤中的新創到期紀錄（純同步，供 _run_db 呼叫）。"""
         fid = str(foundation.get("_id") or "").strip()
         if not fid:
             return None
@@ -6205,8 +6199,7 @@ class ACGNStockBot(discord.Client):
         if not end_ts:
             return None
 
-        tracked = self._load_tracked_foundations()
-        tracked[fid] = {
+        record = {
             "_id": fid,
             "companyName": foundation.get("companyName") or fid,
             "founder": str(foundation.get("founder") or ""),
@@ -6214,16 +6207,35 @@ class ACGNStockBot(discord.Client):
             "created_ts": int(created_sec) if created_sec else (end_ts - FOUNDATION_EXPIRE_SECONDS),
             "end_ts": end_ts,
         }
+        tracked = self._load_tracked_foundations()
+        tracked[fid] = record
         self._save_tracked_foundations(tracked)
+        return fid, end_ts, record
 
+    def _ensure_foundation_end_task(self, fid: str, end_ts: int, record: dict) -> int:
         existing = self._foundation_end_tasks.get(fid)
         if existing and not existing.done():
             return end_ts
-
         self._foundation_end_tasks[fid] = asyncio.create_task(
-            self._wait_and_check_foundation_result(fid, tracked[fid])
+            self._wait_and_check_foundation_result(fid, record)
         )
         return end_ts
+
+    def schedule_foundation_end_check(self, foundation: dict) -> int | None:
+        """依據新創發起時間（createdAt + 12 小時）排定到期結果檢查任務。"""
+        persisted = self._persist_tracked_foundation(foundation)
+        if not persisted:
+            return None
+        fid, end_ts, record = persisted
+        return self._ensure_foundation_end_task(fid, end_ts, record)
+
+    async def schedule_foundation_end_check_async(self, foundation: dict) -> int | None:
+        """非同步版本：先於背景執行緒持久化追蹤紀錄，再於事件迴圈建立到期檢查任務。"""
+        persisted = await self._run_db(self._persist_tracked_foundation, foundation)
+        if not persisted:
+            return None
+        fid, end_ts, record = persisted
+        return self._ensure_foundation_end_task(fid, end_ts, record)
 
     async def _bootstrap_foundation_schedules(self) -> None:
         """啟動時恢復未結算的新創到期排程，並掃描盤面現有進行中的新創計畫。"""
@@ -6231,7 +6243,7 @@ class ACGNStockBot(discord.Client):
         try:
             now = time.time()
             # 1) 恢復 SQLite 裡先前已追蹤但尚未結算的新創（超過 24 小時的過期舊紀錄直接清掉）
-            tracked = self._load_tracked_foundations()
+            tracked = await self._run_db(self._load_tracked_foundations)
             pruned = False
             for fid, info in list(tracked.items()):
                 end_ts = int(info.get("end_ts") or 0)
@@ -6239,15 +6251,15 @@ class ACGNStockBot(discord.Client):
                     tracked.pop(fid, None)
                     pruned = True
                 else:
-                    self.schedule_foundation_end_check(info)
+                    await self.schedule_foundation_end_check_async(info)
             if pruned:
-                self._save_tracked_foundations(tracked)
+                await self._run_db(self._save_tracked_foundations, tracked)
 
             # 2) 主動抓取一次盤面目前進行中的新創並排入到期檢查，同時補發斷線期間剛發起且未通知的新創
             items = await self.api.get_foundation_list(keyword="", offset=0, use_cache=False)
             foundation_subs = await self._run_db(self.store.list_all_foundation_alerts)
             for f in items:
-                self.schedule_foundation_end_check(f)
+                await self.schedule_foundation_end_check_async(f)
                 fid = str(f.get("_id") or "")
                 if fid and foundation_subs:
                     if any(fid not in set(s.seen_foundation_ids) for s in foundation_subs):
@@ -6384,10 +6396,10 @@ class ACGNStockBot(discord.Client):
             log.warning("新創到期結果檢查任務異常 (%s): %s", fid, exc)
         finally:
             self._foundation_end_tasks.pop(fid, None)
-            tracked = self._load_tracked_foundations()
+            tracked = await self._run_db(self._load_tracked_foundations)
             if fid in tracked:
                 tracked.pop(fid, None)
-                self._save_tracked_foundations(tracked)
+                await self._run_db(self._save_tracked_foundations, tracked)
 
     async def _on_realtime_foundation_added(self, foundation: dict) -> None:
         fid = str(foundation.get("_id") or "")
@@ -6395,7 +6407,7 @@ class ACGNStockBot(discord.Client):
             return
 
         # 無論目前是否有訂閱者，皆排定 12 小時到期結果檢查（成功時自動補查新股快取）
-        end_ts = self.schedule_foundation_end_check(foundation)
+        end_ts = await self.schedule_foundation_end_check_async(foundation)
 
         try:
             subs = [
@@ -6493,7 +6505,7 @@ class ACGNStockBot(discord.Client):
         trade_id = str(trade_log.get("_id") or "")
         event_key = f"trade:{cid}:{trade_id}" if trade_id else ""
         if trade_id:
-            wm_entry = self._load_log_watermarks().get(cid) or {}
+            wm_entry = (await self._run_db(self._load_log_watermarks)).get(cid) or {}
             if (
                 trade_id in set(str(x) for x in (wm_entry.get("seen_ids") or []))
                 and not (await self._run_db(self.store.has_pending_delivery, event_key))
@@ -6590,7 +6602,7 @@ class ACGNStockBot(discord.Client):
                     had_transient_failure = True
 
             if not had_transient_failure:
-                self._record_log_watermark(
+                await self._run_db(self._record_log_watermark, 
                     cid,
                     "trade",
                     doc_id=trade_id or None,
@@ -6708,25 +6720,28 @@ class ACGNStockBot(discord.Client):
             if send_status == "permanent":
                 log.warning("系統市場事件通知頻道 %s 無法存取（已刪除或無權限）(%s)", ch_id, event_type)
 
-    def _schedule_market_window_reminder(
+    def _get_market_window_leads(self, event_type: str) -> set[int]:
+        """查詢指定市場事件需要排程提早提醒的分鐘數集合（純同步，供 _run_db 呼叫）。"""
+        return {
+            s.lead_minutes
+            for s in self.store.list_all_market_event_alerts(event_type=event_type)
+            if s.notify_mode in ("both", "window_start")
+        }
+
+    def _install_market_window_reminder_tasks(
         self,
         event_type: str,
         begin_sec: int | None,
         end_sec: int | None,
+        lead_set: set[int],
     ) -> None:
-        # 取消此事件舊的所有提早分鐘排程，依目前實際訂閱的 lead_minutes 重新建立
+        """純事件迴圈排程安裝（不含任何 SQLite I/O）。"""
         for key in [k for k in list(self._market_window_tasks.keys()) if k[0] == event_type]:
             t = self._market_window_tasks.pop(key, None)
             if t and not t.done():
                 t.cancel()
         if not begin_sec:
             return
-
-        lead_set = {
-            s.lead_minutes
-            for s in self.store.list_all_market_event_alerts(event_type=event_type)
-            if s.notify_mode in ("both", "window_start")
-        }
         now = time.time()
         for lead_min in sorted(lead_set):
             wake_ts = float(begin_sec) - float(lead_min) * 60.0
@@ -6765,6 +6780,25 @@ class ACGNStockBot(discord.Client):
 
             self._market_window_tasks[(event_type, lead_min)] = asyncio.create_task(_runner())
 
+    def _schedule_market_window_reminder(
+        self,
+        event_type: str,
+        begin_sec: int | None,
+        end_sec: int | None,
+    ) -> None:
+        lead_set = self._get_market_window_leads(event_type) if begin_sec else set()
+        self._install_market_window_reminder_tasks(event_type, begin_sec, end_sec, lead_set)
+
+    async def _schedule_market_window_reminder_async(
+        self,
+        event_type: str,
+        begin_sec: int | None,
+        end_sec: int | None,
+    ) -> None:
+        """非同步版本：先於背景執行緒查詢提早提醒設定，再於事件迴圈建立排程任務。"""
+        lead_set = await self._run_db(self._get_market_window_leads, event_type) if begin_sec else set()
+        self._install_market_window_reminder_tasks(event_type, begin_sec, end_sec, lead_set)
+
     def reschedule_market_window_reminders(self, event_types: list[str] | None = None) -> None:
         """訂閱或取消系統市場事件後，立即依目前快取的官方變數重整提早提醒排程。"""
         snap = self.realtime.get_variables_snapshot()
@@ -6787,7 +6821,7 @@ class ACGNStockBot(discord.Client):
     ) -> None:
         try:
             if var_id == "__ready__":
-                saved_begins = self._load_market_begins()
+                saved_begins = await self._run_db(self._load_market_begins)
                 updated_begins = dict(saved_begins)
                 now_sec = int(time.time())
                 for ev_key, meta in MARKET_EVENT_META.items():
@@ -6812,9 +6846,9 @@ class ACGNStockBot(discord.Client):
                         self._last_notified_market_begin[ev_key] = b_sec
                     if b_sec:
                         updated_begins[ev_key] = b_sec
-                    self._schedule_market_window_reminder(ev_key, b_sec, e_sec)
+                    await self._schedule_market_window_reminder_async(ev_key, b_sec, e_sec)
                 if updated_begins != saved_begins:
-                    self._save_market_begins(updated_begins)
+                    await self._run_db(self._save_market_begins, updated_begins)
                 return
 
             ev_key = MARKET_BEGIN_KEY_TO_EVENT.get(var_id)
@@ -6830,7 +6864,7 @@ class ACGNStockBot(discord.Client):
             await asyncio.sleep(1.0)
             latest_snap = self.realtime.get_variables_snapshot() or snapshot
             new_end = _var_unix_sec(latest_snap.get(meta["end_key"]))
-            self._schedule_market_window_reminder(ev_key, new_begin, new_end)
+            await self._schedule_market_window_reminder_async(ev_key, new_begin, new_end)
 
             if self._last_notified_market_begin.get(ev_key) == new_begin:
                 return
@@ -6843,9 +6877,9 @@ class ACGNStockBot(discord.Client):
                 snapshot=latest_snap,
             )
             self._last_notified_market_begin[ev_key] = new_begin
-            saved_begins = self._load_market_begins()
+            saved_begins = await self._run_db(self._load_market_begins)
             saved_begins[ev_key] = new_begin
-            self._save_market_begins(saved_begins)
+            await self._run_db(self._save_market_begins, saved_begins)
         except Exception as exc:
             log.warning("處理系統市場事件變動失敗 (%s): %s", var_id, exc)
 

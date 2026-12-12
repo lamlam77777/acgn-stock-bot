@@ -684,6 +684,20 @@ class SubscriptionStore:
         return [BoundAccount(**dict(r)) for r in rows]
 
     # ---------- 玩家選單名冊 ----------
+    def get_saved_user_name(self, user_id: str) -> str | None:
+        """從本地玩家名冊查詢指定 user_id 的名稱（於單一短生命週期連線內完成，方便以 to_thread 呼叫）。"""
+        uid = str(user_id or "").strip()
+        if not uid:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT name FROM saved_users WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+        if row and row["name"]:
+            return str(row["name"])
+        return None
+
     def upsert_user(
         self,
         user_id: str,
