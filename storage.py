@@ -685,7 +685,7 @@ class SubscriptionStore:
 
     # ---------- 玩家選單名冊 ----------
     def get_status_db_counts(self) -> dict[str, int]:
-        """於單一短生命週期連線內查詢 /status 面板所需的各資料表筆數與資料庫檔案大小（bytes）。"""
+        """於單一短生命週期連線內查詢 /status 面板所需的各資料表筆數與 SQLite 磁碟大小（含主庫、WAL、SHM）。"""
         tables = (
             "user_bindings",
             "saved_users",
@@ -702,10 +702,20 @@ class SubscriptionStore:
         with self._connect() as conn:
             for tbl in tables:
                 counts[tbl] = int(conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()["c"])
-        try:
-            counts["db_size_bytes"] = int(Path(self.db_path).stat().st_size)
-        except OSError:
-            counts["db_size_bytes"] = 0
+        def _safe_file_size(p: Path) -> int:
+            try:
+                return int(p.stat().st_size)
+            except OSError:
+                return 0
+
+        db_file = Path(self.db_path)
+        main_bytes = _safe_file_size(db_file)
+        wal_bytes = _safe_file_size(Path(f"{self.db_path}-wal"))
+        shm_bytes = _safe_file_size(Path(f"{self.db_path}-shm"))
+        counts["db_size_bytes"] = main_bytes
+        counts["db_wal_size_bytes"] = wal_bytes
+        counts["db_shm_size_bytes"] = shm_bytes
+        counts["db_total_size_bytes"] = main_bytes + wal_bytes + shm_bytes
         return counts
 
     def get_saved_user_name(self, user_id: str) -> str | None:

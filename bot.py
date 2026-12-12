@@ -9203,7 +9203,18 @@ async def build_status_embed() -> discord.Embed:
         )
     )
 
-    db_size_kb = float(db_counts.get("db_size_bytes", 0)) / 1024.0
+    db_main_kb = float(db_counts.get("db_size_bytes", 0)) / 1024.0
+    db_wal_shm_kb = float(
+        db_counts.get("db_wal_size_bytes", 0) + db_counts.get("db_shm_size_bytes", 0)
+    ) / 1024.0
+    db_total_kb = float(
+        db_counts.get("db_total_size_bytes", db_counts.get("db_size_bytes", 0))
+    ) / 1024.0
+    db_size_display = (
+        f"`{db_total_kb:.1f} KB`（主庫 `{db_main_kb:.1f}` + WAL/SHM `{db_wal_shm_kb:.1f}` KB）"
+        if db_wal_shm_kb > 0
+        else f"`{db_main_kb:.1f} KB`"
+    )
 
     rt_synced = getattr(bot.realtime, "is_subscriptions_synced", bot.realtime.is_connected)
     rt_resub_state = getattr(bot.realtime, "resub_state", "idle")
@@ -9282,7 +9293,7 @@ async def build_status_embed() -> discord.Embed:
 
     # 資料庫與訂閱統計
     db_text = (
-        f"• **基本資料**：綁定 `{db_counts['user_bindings']}`｜名冊 `{db_counts['saved_users']}`｜黑名單 `{db_counts['blacklisted_users']}`｜大小 `{db_size_kb:.1f} KB`\n"
+        f"• **基本資料**：綁定 `{db_counts['user_bindings']}`｜名冊 `{db_counts['saved_users']}`｜黑名單 `{db_counts['blacklisted_users']}`｜磁碟 {db_size_display}\n"
         f"• **推播訂閱（共 `{total_subs}` 筆）**：\n"
         f"　└ 定時 `{db_counts['scheduled_subs']}`｜股價 `{db_counts['price_alerts']}`｜指定價 `{db_counts['target_price_alerts']}`｜買賣單 `{db_counts['order_alerts']}`｜成交 `{db_counts['trade_alerts']}`｜事件 `{db_counts['market_event_alerts']}`｜新創 `{db_counts['foundation_alerts']}`"
     )
