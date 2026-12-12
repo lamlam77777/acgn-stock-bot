@@ -2227,5 +2227,47 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(watcher.is_subscriptions_synced)
 
 
+
+    async def test_ddp_unsubscribe_clears_retry_attempts_for_readded_sub(self) -> None:
+        """取消訂閱時必須同步清除 _sub_retry_attempts，同一連線重新訂閱後應重新起算重試次數。"""
+        watcher = DDPRealtimeWatcher()
+        watcher._connected = True
+        watcher._running = True
+        watcher._ws = object()
+
+        async def _noop_send(payload: dict) -> None:
+            return None
+
+        watcher._send_json = _noop_send  # type: ignore[method-assign]
+        watcher._desired_subs["company:c_readd"] = ("companyDetail", ["c_readd"])
+        watcher._active_subs["company:c_readd"] = "sid_old"
+        watcher._id_to_key["sid_old"] = "company:c_readd"
+        watcher._sub_retry_attempts["company:c_readd"] = 3
+
+        # 取消 c_readd 訂閱
+        await watcher.sync_subscriptions(
+            company_ids=set(),
+            order_watches={},
+            watch_foundations=False,
+        )
+        self.assertNotIn("company:c_readd", watcher._sub_retry_attempts)
+        self.assertNotIn("company:c_readd", watcher._active_subs)
+
+        # 重新加入 c_readd 後再遇到一次 503，應從第 1 次重試起算而非直接判定 partial_failure
+        await watcher.sync_subscriptions(
+            company_ids={"c_readd"},
+            order_watches={},
+            watch_foundations=False,
+        )
+        new_sid = watcher._active_subs["company:c_readd"]
+        watcher._retry_single_sub = lambda key, delay=20.0: asyncio.sleep(0)  # type: ignore[method-assign]
+        await watcher._handle_message(
+            {"msg": "nosub", "id": new_sid, "error": {"error": 503, "reason": "Service unavailable"}}
+        )
+        self.assertEqual(watcher._sub_retry_attempts.get("company:c_readd"), 1)
+        self.assertEqual(watcher.resub_state, "degraded")
+        self.assertEqual(watcher.failed_sub_count, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
