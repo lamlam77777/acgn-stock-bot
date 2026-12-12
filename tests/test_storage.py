@@ -187,6 +187,7 @@ class TestSubscriptionStore(unittest.TestCase):
         self.store.mark_notification_delivery(ev, 1003, "permanent")
 
         self.assertTrue(self.store.has_pending_delivery(ev))
+        self.assertEqual(self.store.list_pending_delivery_event_keys(), [ev])
         done_chs = self.store.get_delivered_channel_ids(ev)
         self.assertEqual(done_chs, {1001, 1003})
         self.assertNotIn(1002, done_chs)
@@ -194,6 +195,18 @@ class TestSubscriptionStore(unittest.TestCase):
         # 頻道 B 補發成功後不再有 pending，且 A/C 皆已標記完成不重發
         self.store.mark_notification_delivery(ev, 1002, "delivered")
         self.assertFalse(self.store.has_pending_delivery(ev))
+        self.assertEqual(self.store.list_pending_delivery_event_keys(), [])
+
+        # 超過 6 小時的過期 pending 會自動過期清除
+        stale_ts = time.time() - 7 * 3600
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO notification_deliveries (event_key, channel_id, status, updated_at) "
+                "VALUES ('order:c1:o_stale', 1002, 'pending', ?)",
+                (stale_ts,),
+            )
+        self.assertEqual(self.store.expire_stale_pending_deliveries(max_age_sec=6 * 3600), 1)
+        self.assertFalse(self.store.has_pending_delivery("order:c1:o_stale"))
         self.assertEqual(self.store.get_delivered_channel_ids(ev), {1001, 1002, 1003})
 
         # 過期送達紀錄可透過 optimize_database 清理
