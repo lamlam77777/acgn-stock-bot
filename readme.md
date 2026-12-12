@@ -85,6 +85,7 @@
 ├── ddp_client.py               # Meteor DDP 客戶端、WebSocket 即時監聽與博物館資料抓取
 ├── storage.py                  # SQLite 持久化儲存層（訂閱、綁定、玩家名冊、全域黑名單與系統狀態）
 ├── requirements.txt            # Python 相依套件清單
+├── LICENSE                     # MIT 開源授權條款
 ├── terms.md                    # 服務條款
 ├── privacy.md                  # 隱私權政策
 ├── tests/test_storage.py       # 核心資料庫單元測試（綁定、個人名冊、黑名單、換季與優化）
