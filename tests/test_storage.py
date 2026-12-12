@@ -172,7 +172,7 @@ class TestSubscriptionStore(unittest.TestCase):
         real = self.store.optimize_database(dead_channel_ids={999}, dry_run=False)
         self.assertEqual(real["integrity"], "ok")
         self.assertEqual(real["deleted_orphan_roster_prefs"], 2)
-        self.assertEqual(real["indexes_ensured"], 8)
+        self.assertEqual(real["indexes_ensured"], 9)
 
         second = self.store.optimize_database(dead_channel_ids={999}, dry_run=False)
         self.assertEqual(second["deleted_triggered_targets"], 0)

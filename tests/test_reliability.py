@@ -1,0 +1,524 @@
+"""核心通知可靠性測試：DDP 佇列背壓、公司價格鎖、1 對 1 跨來源掛單配對。
+
+可在無第三方套件的標準 Python（例如 GitHub Actions CI）環境下直接執行，
+透過輕量 stub 載入真實的 ddp_client.py、bot.py 與 storage.py 進行驗證。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import tempfile
+import types
+import unittest
+from collections import defaultdict
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+
+def _install_minimal_stubs() -> None:
+    """在未安裝 discord.py / aiohttp / python-dotenv 的 CI 環境注入最小相容 stub。"""
+    if "aiohttp" not in sys.modules:
+        aiohttp_mod = types.ModuleType("aiohttp")
+        aiohttp_mod.ClientSession = object
+        aiohttp_mod.ClientTimeout = lambda *a, **kw: None
+        aiohttp_mod.ClientError = Exception
+        sys.modules["aiohttp"] = aiohttp_mod
+
+    if "websockets" not in sys.modules:
+        ws_mod = types.ModuleType("websockets")
+        ws_mod.connect = None
+        sys.modules["websockets"] = ws_mod
+
+    if "dotenv" not in sys.modules:
+        dotenv_mod = types.ModuleType("dotenv")
+        dotenv_mod.load_dotenv = lambda *a, **kw: False
+        sys.modules["dotenv"] = dotenv_mod
+
+    if "discord" not in sys.modules:
+        def _passthrough_decorator(*args, **kwargs):
+            def _wrap(fn):
+                return fn
+            return _wrap
+
+        class _DummyColor:
+            def __init__(self, value: int = 0) -> None:
+                self.value = value
+
+            @classmethod
+            def green(cls):
+                return cls(0x2ECC71)
+
+            @classmethod
+            def red(cls):
+                return cls(0xE74C3C)
+
+            @classmethod
+            def blue(cls):
+                return cls(0x3498DB)
+
+            @classmethod
+            def gold(cls):
+                return cls(0xF1C40F)
+
+            @classmethod
+            def orange(cls):
+                return cls(0xE67E22)
+
+            @classmethod
+            def purple(cls):
+                return cls(0x9B59B6)
+
+            @classmethod
+            def teal(cls):
+                return cls(0x1ABC9C)
+
+            @classmethod
+            def dark_grey(cls):
+                return cls(0x607D8B)
+
+            @classmethod
+            def light_grey(cls):
+                return cls(0x979C9F)
+
+            @classmethod
+            def blurple(cls):
+                return cls(0x5865F2)
+
+        class _DummyEmbed:
+            def __init__(self, title=None, description=None, url=None, color=None, colour=None, timestamp=None):
+                self.title = title
+                self.description = description
+                self.url = url
+                self.color = color or colour
+                self.timestamp = timestamp
+                self.fields = []
+                self.footer = None
+
+            def add_field(self, *, name="", value="", inline=True):
+                self.fields.append({"name": name, "value": value, "inline": inline})
+                return self
+
+            def set_field_at(self, index, *, name="", value="", inline=True):
+                self.fields[index] = {"name": name, "value": value, "inline": inline}
+                return self
+
+            def set_footer(self, *, text="", icon_url=None):
+                self.footer = {"text": text, "icon_url": icon_url}
+                return self
+
+            def set_thumbnail(self, *, url=""):
+                return self
+
+            def set_author(self, *, name="", url=None, icon_url=None):
+                return self
+
+            def copy(self):
+                e = _DummyEmbed(
+                    title=self.title,
+                    description=self.description,
+                    url=self.url,
+                    color=self.color,
+                    timestamp=self.timestamp,
+                )
+                e.fields = [dict(f) for f in self.fields]
+                e.footer = dict(self.footer) if self.footer else None
+                return e
+
+            def to_dict(self):
+                d = {
+                    "title": self.title,
+                    "description": self.description,
+                    "url": self.url,
+                    "fields": list(self.fields),
+                }
+                if self.footer:
+                    d["footer"] = dict(self.footer)
+                return d
+
+        class _DummyClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        class _DummyView:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def add_item(self, item):
+                pass
+
+            async def interaction_check(self, interaction):
+                return True
+
+        class _DummyModal:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __init_subclass__(cls, **kwargs):
+                pass
+
+        class _DummySelect:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        class _DummyButton:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        class _DummyTextInput:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        class _DummyButtonStyle:
+            primary = 1
+            secondary = 2
+            success = 3
+            danger = 4
+            link = 5
+
+        class _DummyTextStyle:
+            short = 1
+            paragraph = 2
+
+        class _DummyAllowedMentions:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        class _DummyIntents:
+            @classmethod
+            def default(cls):
+                return cls()
+
+        class _DummyChoice:
+            def __init__(self, name="", value=None):
+                self.name = name
+                self.value = value
+
+            def __class_getitem__(cls, item):
+                return cls
+
+        class _DummyCommand:
+            def __init__(self, fn):
+                self.fn = fn
+
+            def __call__(self, *args, **kwargs):
+                return self.fn(*args, **kwargs)
+
+            def autocomplete(self, *args, **kwargs):
+                return _passthrough_decorator()
+
+            def error(self, *args, **kwargs):
+                return _passthrough_decorator()
+
+        class _DummyCommandTree:
+            def __init__(self, client=None):
+                self.client = client
+
+            def command(self, *args, **kwargs):
+                def _wrap(fn):
+                    return _DummyCommand(fn)
+                return _wrap
+
+            def context_menu(self, *args, **kwargs):
+                def _wrap(fn):
+                    return _DummyCommand(fn)
+                return _wrap
+
+            def error(self, *args, **kwargs):
+                return _passthrough_decorator()
+
+        class _DummyTask:
+            def __init__(self, fn):
+                self.fn = fn
+
+            def __call__(self, *args, **kwargs):
+                return self.fn(*args, **kwargs)
+
+            def before_loop(self, fn):
+                return fn
+
+            def after_loop(self, fn):
+                return fn
+
+            def error(self, fn):
+                return fn
+
+            def is_running(self):
+                return False
+
+            def start(self, *args, **kwargs):
+                pass
+
+            def cancel(self):
+                pass
+
+        discord_mod = types.ModuleType("discord")
+        discord_mod.Client = _DummyClient
+        discord_mod.Embed = _DummyEmbed
+        discord_mod.Color = _DummyColor
+        discord_mod.Colour = _DummyColor
+        discord_mod.AllowedMentions = _DummyAllowedMentions
+        discord_mod.Intents = _DummyIntents
+        discord_mod.ButtonStyle = _DummyButtonStyle
+        discord_mod.TextStyle = _DummyTextStyle
+        discord_mod.Interaction = object
+        discord_mod.Message = object
+        discord_mod.File = object
+        discord_mod.Object = lambda id=0: types.SimpleNamespace(id=id)
+        discord_mod.SelectOption = lambda **kw: types.SimpleNamespace(**kw)
+        discord_mod.Activity = lambda **kw: types.SimpleNamespace(**kw)
+        discord_mod.ActivityType = types.SimpleNamespace(watching=3, playing=0)
+        discord_mod.Forbidden = type("Forbidden", (Exception,), {})
+        discord_mod.NotFound = type("NotFound", (Exception,), {})
+        discord_mod.HTTPException = type("HTTPException", (Exception,), {})
+        discord_mod.abc = types.SimpleNamespace(User=object, Messageable=object)
+        discord_mod.ui = types.SimpleNamespace(
+            View=_DummyView,
+            Modal=_DummyModal,
+            Select=_DummySelect,
+            Button=_DummyButton,
+            TextInput=_DummyTextInput,
+            button=_passthrough_decorator,
+            select=_passthrough_decorator,
+        )
+
+        app_commands_mod = types.ModuleType("discord.app_commands")
+        app_commands_mod.CommandTree = _DummyCommandTree
+        app_commands_mod.Choice = _DummyChoice
+        app_commands_mod.Range = type("Range", (), {"__class_getitem__": classmethod(lambda cls, item: int)})
+        app_commands_mod.describe = _passthrough_decorator
+        app_commands_mod.choices = _passthrough_decorator
+        app_commands_mod.autocomplete = _passthrough_decorator
+        app_commands_mod.rename = _passthrough_decorator
+        app_commands_mod.default_permissions = _passthrough_decorator
+        app_commands_mod.guild_only = _passthrough_decorator
+        app_commands_mod.command = lambda *a, **kw: (lambda fn: _DummyCommand(fn))
+        app_commands_mod.AppCommandError = type("AppCommandError", (Exception,), {})
+        app_commands_mod.allowed_installs = _passthrough_decorator
+        app_commands_mod.allowed_contexts = _passthrough_decorator
+        app_commands_mod.checks = types.SimpleNamespace(
+            cooldown=_passthrough_decorator,
+            has_permissions=_passthrough_decorator,
+            dynamic_cooldown=_passthrough_decorator,
+        )
+        app_commands_mod.__getattr__ = lambda _name: _passthrough_decorator
+        discord_mod.app_commands = app_commands_mod
+
+        ext_mod = types.ModuleType("discord.ext")
+        tasks_mod = types.ModuleType("discord.ext.tasks")
+        tasks_mod.loop = lambda *a, **kw: (lambda fn: _DummyTask(fn))
+        ext_mod.tasks = tasks_mod
+        discord_mod.ext = ext_mod
+
+        sys.modules["discord"] = discord_mod
+        sys.modules["discord.app_commands"] = app_commands_mod
+        sys.modules["discord.ext"] = ext_mod
+        sys.modules["discord.ext.tasks"] = tasks_mod
+
+
+_install_minimal_stubs()
+
+import bot as bot_mod  # noqa: E402
+from ddp_client import DDPRealtimeWatcher  # noqa: E402
+from storage import SubscriptionStore  # noqa: E402
+
+
+class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self._tmpdir.name, "reliability_test.db")
+        self.store = SubscriptionStore(self.db_path)
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    async def test_ddp_callback_queue_backpressure_no_drops(self) -> None:
+        """DDP 回呼佇列滿載時必須等待空位而非丟棄，最終全部事件均應執行。"""
+        watcher = DDPRealtimeWatcher()
+        watcher._callback_queue = asyncio.Queue(maxsize=2)
+        watcher._callback_worker_count = 2
+
+        completed: list[int] = []
+
+        async def _slow_job(idx: int) -> None:
+            await asyncio.sleep(0.015)
+            completed.append(idx)
+
+        try:
+            for i in range(10):
+                await watcher._enqueue_callback(_slow_job(i))
+            await asyncio.wait_for(watcher._callback_queue.join(), timeout=3.0)
+        finally:
+            for w in watcher._callback_workers:
+                w.cancel()
+            await asyncio.gather(*watcher._callback_workers, return_exceptions=True)
+
+        self.assertEqual(sorted(completed), list(range(10)))
+
+    async def test_company_price_lock_prevents_snapshot_regression(self) -> None:
+        """同一公司並行觸發股價回呼時應依序串行執行，較舊回呼不得倒退覆寫新快照。"""
+        self.store.upsert_price_alert(
+            channel_id=1001,
+            user_id=42,
+            company_id="comp_1",
+            company_name="測試公司",
+            last_price=100,
+            list_price=100,
+        )
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.company_catalog = [{"_id": "comp_1", "lastPrice": 100, "listPrice": 100}]
+        bot_inst._company_price_locks = defaultdict(asyncio.Lock)
+        bot_inst._in_flight_events = set()
+
+        timeline: list[str] = []
+
+        async def _fake_deliver(event_key: str, ch_id: int, **kwargs):
+            timeline.append(f"start:{event_key}")
+            if "120" in event_key:
+                # 刻意讓較舊事件耗時較久，驗證第二個事件必須等第一個完成才進入
+                await asyncio.sleep(0.05)
+            timeline.append(f"end:{event_key}")
+            return (object(), "ok")
+
+        bot_inst._deliver_to_channel = _fake_deliver
+
+        c_old = {"_id": "comp_1", "companyName": "測試公司", "lastPrice": 120, "listPrice": 120}
+        c_new = {"_id": "comp_1", "companyName": "測試公司", "lastPrice": 150, "listPrice": 150}
+
+        t1 = asyncio.create_task(bot_inst._on_realtime_company_changed(c_old, 100, 100))
+        await asyncio.sleep(0.005)
+        t2 = asyncio.create_task(bot_inst._on_realtime_company_changed(c_new, 120, 120))
+        await asyncio.gather(t1, t2)
+
+        # 驗證嚴格串行：第一個事件完整結束後，第二個事件才開始
+        self.assertEqual(len(timeline), 4)
+        self.assertTrue(timeline[0].startswith("start:") and "120" in timeline[0])
+        self.assertTrue(timeline[1].startswith("end:") and "120" in timeline[1])
+        self.assertTrue(timeline[2].startswith("start:") and "150" in timeline[2])
+        self.assertTrue(timeline[3].startswith("end:") and "150" in timeline[3])
+
+        # 驗證 SQLite 最終快照為較新的 150，未被較舊回呼倒退成 120
+        alerts = self.store.list_all_price_alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0].last_price, 150)
+        self.assertEqual(alerts[0].list_price, 150)
+
+    async def test_cross_source_order_pairing_one_to_one_same_minute(self) -> None:
+        """同用戶同分鐘同價兩筆掛單在重連補發時：第一筆應 1 對 1 去重，第二筆不得誤跳過。"""
+        self.store.upsert_order_alert(
+            channel_id=2001,
+            user_id=10,
+            company_id="comp_1",
+            company_name="測試公司",
+            watch_type="buy",
+        )
+        self.store.upsert_order_alert(
+            channel_id=2002,
+            user_id=11,
+            company_id="comp_1",
+            company_name="測試公司",
+            watch_type="buy",
+        )
+        self.store.upsert_user(user_id="user_a", name="玩家A")
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._recent_order_fingerprints = []
+        bot_inst._in_flight_events = set()
+        bot_inst.fsc_member_ids = set()
+        bot_inst.user_roles_map = {}
+        bot_inst.realtime = DDPRealtimeWatcher()
+
+        sent_records: list[tuple[str, int]] = []
+        fail_ch2002_once = {"remaining": 1}
+
+        async def _fake_deliver(event_key: str, ch_id: int, **kwargs):
+            if ch_id == 2002 and fail_ch2002_once["remaining"] > 0:
+                fail_ch2002_once["remaining"] -= 1
+                self.store.mark_notification_delivery(event_key, ch_id, "pending")
+                return (None, "transient")
+            sent_records.append((event_key, ch_id))
+            self.store.mark_notification_delivery(event_key, ch_id, "delivered")
+            return (object(), "ok")
+
+        bot_inst._deliver_to_channel = _fake_deliver
+
+        # 1) 斷線前：第一筆掛單（來自 companyOrders）在 ch 2001 送達成功、ch 2002 暫時失敗
+        base_ms = 1_700_000_005_000  # 同一分鐘內的第 5 秒
+        live_order_1 = {
+            "_id": "ord_1",
+            "_source": "orders",
+            "companyId": "comp_1",
+            "orderType": "購入",
+            "userId": "user_a",
+            "unitPrice": 50,
+            "amount": 10,
+            "done": 0,
+            "createdAt": {"$date": base_ms},
+        }
+        ok1 = await bot_inst._on_realtime_order_added(live_order_1)
+        self.assertFalse(ok1)  # ch 2002 暫時失敗
+        self.assertEqual(sent_records, [("order:comp_1:ord_1", 2001)])
+
+        # 2) 模擬重啟／重連：清空記憶體跨來源指紋
+        bot_inst._recent_order_fingerprints.clear()
+
+        # 3) 重連補發第一筆（來自 companyLog，新 ID log:doc_1）：
+        #    應 1 對 1 認領 order:comp_1:ord_1，繼承 ch 2001 已送達狀態，只補送 ch 2002
+        catchup_log_1 = {
+            "_id": "log:doc_1",
+            "_source": "log",
+            "_catchup": True,
+            "companyId": "comp_1",
+            "orderType": "購入",
+            "userId": "user_a",
+            "unitPrice": 50,
+            "amount": 10,
+            "done": 0,
+            "createdAt": {"$date": base_ms + 500},
+        }
+        ok_c1 = await bot_inst._on_realtime_order_added(catchup_log_1)
+        self.assertTrue(ok_c1)
+        self.assertEqual(
+            sent_records,
+            [
+                ("order:comp_1:ord_1", 2001),
+                ("order:comp_1:log:doc_1", 2002),
+            ],
+        )
+
+        # 4) 同一分鐘內第二筆同用戶同價掛單（log:doc_2，第 18 秒）：
+        #    因 ord_1 已被 log:doc_1 一次性消耗，第二筆補發必須正常送達 ch 2001 與 ch 2002
+        catchup_log_2 = {
+            "_id": "log:doc_2",
+            "_source": "log",
+            "_catchup": True,
+            "companyId": "comp_1",
+            "orderType": "購入",
+            "userId": "user_a",
+            "unitPrice": 50,
+            "amount": 10,
+            "done": 0,
+            "createdAt": {"$date": base_ms + 13_000},
+        }
+        ok_c2 = await bot_inst._on_realtime_order_added(catchup_log_2)
+        self.assertTrue(ok_c2)
+        self.assertEqual(
+            sent_records,
+            [
+                ("order:comp_1:ord_1", 2001),
+                ("order:comp_1:log:doc_1", 2002),
+                ("order:comp_1:log:doc_2", 2001),
+                ("order:comp_1:log:doc_2", 2002),
+            ],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
