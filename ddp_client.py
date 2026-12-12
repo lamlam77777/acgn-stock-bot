@@ -2053,7 +2053,7 @@ class ACGNStockClient:
         """僅允許向 https://museum.acgn-stock.com 請求並逐跳驗證 HTTP 重導向目的地。"""
         current = validate_museum_url(url)
         if not current:
-            log.warning("拒絕不安全的博物館請求網址: %r", url)
+            self._log.warning("拒絕不安全的博物館請求網址: %r", url)
             return (None, None)
         for _ in range(max_redirects + 1):
             async with session.get(current, allow_redirects=False) as resp:
@@ -2063,12 +2063,12 @@ class ACGNStockClient:
                     loc = resp.headers.get("Location", "")
                     nxt = validate_museum_url(loc, base_url=current)
                     if not nxt:
-                        log.warning("拒絕不安全的博物館重導向 Location: %r (from %s)", loc, current)
+                        self._log.warning("拒絕不安全的博物館重導向 Location: %r (from %s)", loc, current)
                         return (None, None)
                     current = nxt
                     continue
                 return (None, None)
-        log.warning("博物館請求重導向次數過多，已中止: %s", url)
+        self._log.warning("博物館請求重導向次數過多，已中止: %s", url)
         return (None, None)
 
     async def get_museum_round_wealth_rank(
@@ -2106,7 +2106,7 @@ class ACGNStockClient:
             raw_target = m.group(1).strip()
             target_url = validate_museum_url(raw_target, base_url=final_index_url)
             if not target_url:
-                log.warning("略過不安全的博物館重導向目標網址: %r", raw_target)
+                self._log.warning("略過不安全的博物館重導向目標網址: %r", raw_target)
                 return empty
 
             page_html, resolved_target_url = await self._fetch_museum_text_safe(session, target_url)
