@@ -20,26 +20,34 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 
+def _try_import(mod_name: str) -> bool:
+    try:
+        __import__(mod_name)
+        return True
+    except ImportError:
+        return False
+
+
 def _install_minimal_stubs() -> None:
-    """在未安裝 discord.py / aiohttp / python-dotenv 的 CI 環境注入最小相容 stub。"""
-    if "aiohttp" not in sys.modules:
+    """優先使用真實安裝的套件；僅在無第三方套件的離線環境注入最小相容 stub。"""
+    if not _try_import("aiohttp"):
         aiohttp_mod = types.ModuleType("aiohttp")
         aiohttp_mod.ClientSession = object
         aiohttp_mod.ClientTimeout = lambda *a, **kw: None
         aiohttp_mod.ClientError = Exception
         sys.modules["aiohttp"] = aiohttp_mod
 
-    if "websockets" not in sys.modules:
+    if not _try_import("websockets"):
         ws_mod = types.ModuleType("websockets")
         ws_mod.connect = None
         sys.modules["websockets"] = ws_mod
 
-    if "dotenv" not in sys.modules:
+    if not _try_import("dotenv"):
         dotenv_mod = types.ModuleType("dotenv")
         dotenv_mod.load_dotenv = lambda *a, **kw: False
         sys.modules["dotenv"] = dotenv_mod
 
-    if "discord" not in sys.modules:
+    if not _try_import("discord"):
         def _passthrough_decorator(*args, **kwargs):
             def _wrap(fn):
                 return fn
@@ -323,7 +331,7 @@ def _install_minimal_stubs() -> None:
 _install_minimal_stubs()
 
 import bot as bot_mod  # noqa: E402
-from ddp_client import DDPRealtimeWatcher  # noqa: E402
+from ddp_client import DDPRealtimeWatcher, validate_museum_url  # noqa: E402
 from storage import SubscriptionStore  # noqa: E402
 
 
@@ -600,6 +608,66 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
                 ("order:comp_2:log:live_doc_2", 3001),
             ],
         )
+
+
+    def test_validate_museum_url_blocks_ssrf(self) -> None:
+        """博物館網址驗證器必須僅接受 https://museum.acgn-stock.com，阻擋內網與外部主機。"""
+        self.assertEqual(
+            validate_museum_url("/round1/seasonalReport/s1/", base_url="https://museum.acgn-stock.com/round1/seasonalReport/"),
+            "https://museum.acgn-stock.com/round1/seasonalReport/s1/",
+        )
+        self.assertEqual(
+            validate_museum_url("https://museum.acgn-stock.com/round1/seasonalReport/s1/"),
+            "https://museum.acgn-stock.com/round1/seasonalReport/s1/",
+        )
+        for bad_url in [
+            "",
+            "http://museum.acgn-stock.com/round1/",
+            "http://127.0.0.1:8080/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://evil.example/steal",
+            "//evil.example/protocol-relative",
+            "https://museum.acgn-stock.com@evil.example/path",
+            "https://museum.acgn-stock.com:8443/custom-port",
+            "file:///etc/passwd",
+        ]:
+            self.assertIsNone(validate_museum_url(bad_url), f"Expected blocked URL: {bad_url}")
+
+    async def test_is_bot_owner_retries_after_transient_error(self) -> None:
+        """application_info() 首次暫時失敗時不得快取空集合，下次呼叫應自動重試並成功授權。"""
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst._owner_ids = None
+
+        calls = {"n": 0}
+
+        async def _flaky_app_info():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("temporary discord outage")
+            return types.SimpleNamespace(team=None, owner=types.SimpleNamespace(id=999001))
+
+        bot_inst.application_info = _flaky_app_info
+
+        prev_id = os.environ.pop("BOT_OWNER_ID", None)
+        prev_ids = os.environ.pop("BOT_OWNER_IDS", None)
+        try:
+            # 第一次呼叫失敗：應回傳 False，但 _owner_ids 必須維持 None 以便下次重試
+            self.assertFalse(await bot_inst.is_bot_owner(999001))
+            self.assertIsNone(bot_inst._owner_ids)
+
+            # 第二次呼叫成功：應正確識別擁有者並快取結果
+            self.assertTrue(await bot_inst.is_bot_owner(999001))
+            self.assertEqual(bot_inst._owner_ids, {999001})
+            self.assertEqual(calls["n"], 2)
+
+            # 第三次呼叫應命中快取，不再重複呼叫 application_info()
+            self.assertTrue(await bot_inst.is_bot_owner(999001))
+            self.assertEqual(calls["n"], 2)
+        finally:
+            if prev_id is not None:
+                os.environ["BOT_OWNER_ID"] = prev_id
+            if prev_ids is not None:
+                os.environ["BOT_OWNER_IDS"] = prev_ids
 
 
 if __name__ == "__main__":
