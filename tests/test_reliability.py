@@ -1680,5 +1680,70 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIn("成交通知", row["payload_json"])
 
 
+
+    async def test_ddp_reconnect_emits_reconnected_without_blocking_on_resubscribe(self) -> None:
+        """首次連線若曾斷線（包含限流重訂期間），重連後必須立即發送 reconnected 且不被 _resubscribe_all 阻塞。"""
+        import ddp_client as ddp_mod
+
+        events: list[tuple[str, str | None]] = []
+        reconnected_ev = asyncio.Event()
+
+        async def _on_state(state: str, reason: str | None, metric: float) -> None:
+            events.append((state, reason))
+            if state == "reconnected":
+                reconnected_ev.set()
+
+        watcher = DDPRealtimeWatcher(on_connection_state=_on_state)
+        watcher._desired_subs["company:c1"] = ("companyDetail", ["c1"])
+        # 模擬啟動首次連線尚未跑完即斷線（_has_connected_once 仍為 False，但已有 _disconnected_at）
+        watcher._disconnected_at = 1_700_000_000.0
+        watcher._running = True
+
+        resub_gate = asyncio.Event()
+
+        async def _slow_resub() -> None:
+            await resub_gate.wait()
+
+        watcher._resubscribe_all = _slow_resub  # type: ignore[method-assign]
+
+        class _FakeWS:
+            def __init__(self) -> None:
+                self.sent: list[dict] = []
+                self._recv_count = 0
+
+            async def send(self, raw: str) -> None:
+                self.sent.append(json.loads(raw))
+
+            async def recv(self) -> str:
+                self._recv_count += 1
+                return json.dumps({"msg": "connected", "session": "s1"})
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self) -> str:
+                await reconnected_ev.wait()
+                watcher._running = False
+                raise StopAsyncIteration
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        orig_connect = ddp_mod.websockets.connect
+        ddp_mod.websockets.connect = lambda *a, **kw: _FakeWS()  # type: ignore[assignment]
+        try:
+            await asyncio.wait_for(watcher._run_loop(), timeout=2.0)
+        finally:
+            resub_gate.set()
+            ddp_mod.websockets.connect = orig_connect  # type: ignore[assignment]
+
+        state_names = [s for s, _ in events]
+        self.assertIn("reconnected", state_names)
+        self.assertNotIn("connected", state_names)
+
+
 if __name__ == "__main__":
     unittest.main()
