@@ -39,16 +39,20 @@ jobs:
 
       - name: Deploy to GCP VM via SSH
         uses: appleboy/ssh-action@v1.2.5
+        env:
+          TARGET_SHA: ${{ github.sha }}
         with:
           host: ${{ secrets.GCP_HOST }}
           username: ${{ secrets.GCP_USER }}
           key: ${{ secrets.GCP_SSH_KEY }}
           port: 22
+          envs: TARGET_SHA
           script: |
             set -e
             cd ~
             PREV_SHA="$(git rev-parse HEAD)"
             echo "Previous commit: $PREV_SHA"
+            echo "Target tested commit: $TARGET_SHA"
 
             rollback() {
               echo "Deploy failed! Rolling back to $PREV_SHA ..."
@@ -59,18 +63,24 @@ jobs:
             }
             trap rollback ERR
 
-            git fetch origin main
-            git reset --hard origin/main
+            git fetch origin "$TARGET_SHA"
+            git reset --hard "$TARGET_SHA"
+            DEPLOYED_SHA="$(git rev-parse HEAD)"
+            if [ "$DEPLOYED_SHA" != "$TARGET_SHA" ]; then
+              echo "SHA mismatch! Expected $TARGET_SHA but got $DEPLOYED_SHA"
+              false
+            fi
+
             ./venv/bin/pip install -q -r requirements.txt
             sudo systemctl restart acgn-bot
 
-            # 應用層健康檢查：輪詢最多 30 秒，確認 systemd 存活、PID 一致、Discord Ready、DDP Connected 與訂閱就緒
+            # 應用層健康檢查：強制 failed_subs == 0，確認 systemd 存活、PID 一致、Discord Ready、DDP Connected 與訂閱就緒
             READY=0
             for i in $(seq 1 15); do
               sleep 2
               sudo systemctl is-active --quiet acgn-bot
               MAIN_PID="$(systemctl show -p MainPID --value acgn-bot)"
-              if ./venv/bin/python -c 'import json, os, sys; pid = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 0; d = json.load(open("bot_health.json", encoding="utf-8")) if pid > 0 and os.path.exists("bot_health.json") else {}; desired = int(d.get("desired_subs") or 0); ready = int(d.get("ready_subs") or 0); subs_ok = bool(d.get("ddp_subs_synced")) or (desired > 18 and ready >= 15); sys.exit(0 if int(d.get("pid") or 0) == pid and bool(d.get("discord_ready")) and bool(d.get("ddp_connected")) and subs_ok else 1)' "$MAIN_PID"; then
+              if ./venv/bin/python -c 'import json, os, sys; pid = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 0; d = json.load(open("bot_health.json", encoding="utf-8")) if pid > 0 and os.path.exists("bot_health.json") else {}; desired = int(d.get("desired_subs") or 0); ready = int(d.get("ready_subs") or 0); failed = int(d.get("failed_subs") or 0); state = str(d.get("ddp_resub_state") or ""); subs_ok = failed == 0 and (bool(d.get("ddp_subs_synced")) or (desired > 18 and ready >= 15 and state == "syncing")); sys.exit(0 if int(d.get("pid") or 0) == pid and bool(d.get("discord_ready")) and bool(d.get("ddp_connected")) and subs_ok else 1)' "$MAIN_PID"; then
                 READY=1
                 echo "App readiness check passed (PID=$MAIN_PID, attempt $i/15):"
                 cat bot_health.json 2>/dev/null || true
@@ -79,10 +89,10 @@ jobs:
               fi
             done
             if [ "$READY" -ne 1 ]; then
-              echo "App readiness check timed out! Dumping bot_health.json:"
+              echo "App readiness check timed out or failed! Dumping bot_health.json:"
               cat bot_health.json 2>/dev/null || echo "(missing)"
               false
             fi
 
             trap - ERR
-            echo "Deploy succeeded: acgn-bot is active on $(git rev-parse --short HEAD)."
+            echo "Deploy succeeded: acgn-bot is active on $(git rev-parse --short HEAD) (verified == $TARGET_SHA)."
