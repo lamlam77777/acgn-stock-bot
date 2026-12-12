@@ -2664,5 +2664,60 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await bot_inst.is_bot_owner(4004))
         self.assertEqual(calls["n"], 3)
 
+    async def test_ddp_concurrent_sync_subscriptions_serializes_desired_update_and_unsub(self) -> None:
+        """兩次並發 sync_subscriptions 交錯執行時，_desired_subs 更新與舊訂閱 unsub 必須在鎖內序列化。"""
+        watcher = DDPRealtimeWatcher()
+        watcher._connected = True
+        watcher._running = True
+        watcher._ws = object()
+
+        unsub_entered = asyncio.Event()
+        allow_unsub_finish = asyncio.Event()
+        events: list[tuple[str, object]] = []
+
+        async def _fake_send(payload: dict) -> None:
+            msg_type = str(payload.get("msg") or "")
+            if msg_type == "unsub":
+                events.append(("unsub_start", payload.get("id")))
+                unsub_entered.set()
+                await allow_unsub_finish.wait()
+                events.append(("unsub_end", payload.get("id")))
+            elif msg_type == "sub":
+                events.append(("sub", payload.get("params")))
+
+        watcher._send_json = _fake_send  # type: ignore[method-assign]
+
+        # 初始狀態：已訂閱 comp_old
+        watcher._desired_subs["company:comp_old"] = ("companyDetail", ["comp_old"])
+        watcher._active_subs["company:comp_old"] = "sid_old"
+        watcher._id_to_key["sid_old"] = "company:comp_old"
+
+        # 同步 A：移除 comp_old（會在 unsub 時暫停於 _sub_sync_lock 內）
+        task_a = asyncio.create_task(
+            watcher.sync_subscriptions(company_ids=set(), order_watches={}, watch_foundations=False)
+        )
+        await asyncio.wait_for(unsub_entered.wait(), timeout=2.0)
+
+        # 同步 B：重新要求 comp_old + 新增 comp_new；在 A 釋放鎖前不得提早改寫 _desired_subs
+        task_b = asyncio.create_task(
+            watcher.sync_subscriptions(
+                company_ids={"comp_old", "comp_new"}, order_watches={}, watch_foundations=False
+            )
+        )
+        await asyncio.sleep(0.02)
+        self.assertNotIn("company:comp_new", watcher._desired_subs)
+
+        allow_unsub_finish.set()
+        await asyncio.wait_for(asyncio.gather(task_a, task_b), timeout=2.0)
+
+        # 最終狀態必須完整保留 comp_old 與 comp_new，且舊 unsub 先完成才送出新 sub
+        self.assertIn("company:comp_old", watcher._desired_subs)
+        self.assertIn("company:comp_new", watcher._desired_subs)
+        self.assertIn("company:comp_old", watcher._active_subs)
+        self.assertIn("company:comp_new", watcher._active_subs)
+        unsub_end_idx = events.index(("unsub_end", "sid_old"))
+        sub_old_idx = events.index(("sub", ["comp_old"]))
+        self.assertLess(unsub_end_idx, sub_old_idx)
+
 if __name__ == "__main__":
     unittest.main()
