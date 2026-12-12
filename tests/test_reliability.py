@@ -1525,5 +1525,160 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(rem)
 
 
+    async def test_scheduled_push_filters_blacklisted_users_and_only_marks_sent_on_success(self) -> None:
+        """定時推播必須過濾黑名單使用者，且發送失敗時不得提前更新 last_sent_ts。"""
+        self.store.upsert_scheduled_sub(
+            channel_id=9501,
+            user_id=501,
+            company_id="comp_sch",
+            company_name="定時公司",
+            interval_minutes=60,
+        )
+        self.store.upsert_scheduled_sub(
+            channel_id=9501,
+            user_id=502,
+            company_id="comp_sch",
+            company_name="定時公司",
+            interval_minutes=60,
+        )
+        # 讓兩筆定時訂閱立即到期（upsert_scheduled_sub 預設以現在時間為基準）
+        with self.store._connect() as conn:
+            conn.execute("UPDATE scheduled_subs SET last_sent_ts = 0 WHERE channel_id = 9501")
+        # 501 加入黑名單但保留訂閱（模擬 clear_subs=False）
+        self.store.add_blacklisted_user(501, reason="abuse", added_by=1)
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = {501}
+        bot_inst._in_flight_events = set()
+        bot_inst._delivery_lock_stripes = tuple(asyncio.Lock() for _ in range(256))
+        bot_inst._last_delivery_prune_ts = 10**12
+        bot_inst._health_file = ""
+        bot_inst._discord_ready = True
+        bot_inst._write_health_status = lambda **kw: None
+        bot_inst.realtime = types.SimpleNamespace(
+            get_company_snapshot=lambda cid: {
+                "_id": cid,
+                "companyName": "定時公司",
+                "listPrice": 100,
+                "lastPrice": 100,
+                "profit": 1000,
+                "totalRelease": 100,
+                "totalValue": 10000,
+                "capital": 10000,
+            }
+        )
+
+        async def _fake_vip(cid: str, use_cache: bool = True) -> float:
+            return 0.0
+
+        bot_inst.api = types.SimpleNamespace(get_company_vip_extra_shares=_fake_vip)
+
+        # 第一次模擬發送失敗：不應更新 mark_scheduled_sent
+        sent_contents: list[str] = []
+        fail_first = {"fail": True}
+
+        async def _send(ch_id: int, *, content=None, **kwargs):
+            if fail_first["fail"]:
+                return (None, "transient")
+            sent_contents.append(str(content or ""))
+            return (object(), "ok")
+
+        bot_inst._send_channel_notification = _send
+        loop_fn = getattr(bot_inst.scheduled_push_loop, 'coro', None) or getattr(bot_inst.scheduled_push_loop, 'fn', None) or bot_inst.scheduled_push_loop
+        await loop_fn(bot_inst)
+        # 失敗後 502 仍應在 due 清單中
+        due_after_fail = [s.user_id for s in self.store.list_due_scheduled_subs()]
+        self.assertIn(502, due_after_fail)
+
+        # 第二次發送成功：只提及 502（不含黑名單 501），且 502 已被標記送達
+        fail_first["fail"] = False
+        loop_fn = getattr(bot_inst.scheduled_push_loop, 'coro', None) or getattr(bot_inst.scheduled_push_loop, 'fn', None) or bot_inst.scheduled_push_loop
+        await loop_fn(bot_inst)
+        self.assertEqual(len(sent_contents), 1)
+        self.assertIn("<@502>", sent_contents[0])
+        self.assertNotIn("<@501>", sent_contents[0])
+        due_after_ok = [s.user_id for s in self.store.list_due_scheduled_subs()]
+        self.assertNotIn(502, due_after_ok)
+
+    async def test_foundation_result_uses_deliver_to_channel_for_persistence_and_blacklist(self) -> None:
+        """新創 12 小時到期結果通知必須經 _deliver_to_channel 發送，支援黑名單過濾與失敗持久化補發。"""
+        self.store.upsert_foundation_alert(channel_id=9601, user_id=601)
+        self.store.upsert_foundation_alert(channel_id=9601, user_id=602)
+        self.store.add_blacklisted_user(601, reason="abuse", added_by=1)
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = {601}
+        bot_inst._in_flight_events = set()
+        bot_inst._delivery_lock_stripes = tuple(asyncio.Lock() for _ in range(256))
+        bot_inst._foundation_end_tasks = {}
+        bot_inst.is_closed = lambda: False
+
+        async def _no_company(fid: str, use_cache: bool = False):
+            return None
+
+        bot_inst.api = types.SimpleNamespace(get_company_detail=_no_company)
+
+        captured: list[str] = []
+
+        async def _transient_fail(ch_id: int, *, content=None, **kwargs):
+            captured.append(str(content or ""))
+            return (None, "transient")
+
+        bot_inst._send_channel_notification = _transient_fail
+        await bot_inst._wait_and_check_foundation_result(
+            "fid_123",
+            {"companyName": "新創測試", "founderName": "創立人A", "endTs": 1, "picture": ""},
+        )
+        # 首次暫時失敗時應僅針對非黑名單 602 嘗試發送並持久化 pending
+        self.assertEqual(len(captured), 1)
+        self.assertIn("<@602>", captured[0])
+        self.assertNotIn("<@601>", captured[0])
+        self.assertTrue(self.store.has_pending_delivery("foundation:result:fid_123:failed"))
+
+    async def test_retry_db_error_preserves_pending_instead_of_dead_letter(self) -> None:
+        """背景補發期間若查詢黑名單／訂閱表發生 SQLite 暫時性錯誤，不得將有效通知誤轉為 dead_letter。"""
+        ev_key = "trade:comp_db:tr_db_1"
+        ch_id = 9701
+        payload = json.dumps(
+            {
+                "content": "成交 <@701>",
+                "content_without_mentions": "成交",
+                "recipient_user_ids": [701],
+                "embed": {"title": "成交通知"},
+            },
+            ensure_ascii=False,
+        )
+        self.store.mark_notification_delivery(ev_key, ch_id, "pending", payload_json=payload, retry_delay_sec=0)
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._in_flight_events = set()
+        bot_inst._delivery_lock_stripes = tuple(asyncio.Lock() for _ in range(256))
+        bot_inst._last_delivery_prune_ts = 10**12
+
+        orig_bl = self.store.list_blacklisted_user_ids
+
+        def _raise_db_locked():
+            raise RuntimeError("database is locked")
+
+        self.store.list_blacklisted_user_ids = _raise_db_locked  # type: ignore[method-assign]
+        try:
+            await bot_inst._retry_pending_deliveries()
+        finally:
+            self.store.list_blacklisted_user_ids = orig_bl  # type: ignore[method-assign]
+
+        with self.store._connect() as conn:
+            row = conn.execute(
+                "SELECT status, payload_json FROM notification_deliveries WHERE event_key = ? AND channel_id = ?",
+                (ev_key, ch_id),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["status"], "pending")
+        self.assertIn("成交通知", row["payload_json"])
+
+
 if __name__ == "__main__":
     unittest.main()
