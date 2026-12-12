@@ -35,7 +35,8 @@
 
 - **解除帳號綁定並刪除綁定紀錄**：在 Discord 中執行 `/unbind`。
 - **取消並刪除所有通知訂閱**：在 Discord 中執行 `/unsubscribe`（或使用 `/subscriptions` 查看目前所有訂閱）。
-- **請求人工刪除全部資料**：若您已離開原伺服器或無法執行指令，請透過下方聯絡管道提供您的 Discord User ID，開發者將於收到請求後盡速從資料庫中完全移除您的紀錄。
+- **移除個人玩家名冊釘選與自訂別稱**：在 Discord 中執行 /user_remove。
+- **請求人工刪除全部資料**：若您已離開原伺服器或無法自行執行上述指令，請僅透過私下管道（Discord 私訊聯繫開發者）提供您的 Discord User ID；請勿在公開 GitHub Issues 留下您的 Discord User ID。開發者於核對身分後，將從本機 SQLite 資料庫中刪除您的帳號綁定、跨伺服器通知訂閱、個人名冊釘選／別稱，以及尚未發送之待重試通知中的 @提及 紀錄，並於完成後以 Discord 私訊回覆確認。
 
 ## 5. 政策更新
 
@@ -45,5 +46,5 @@
 
 如對本隱私權政策或資料刪除有任何疑問，請透過以下管道聯繫開發者：
 
-- **GitHub Issues**：[前往回報問題](https://github.com/lamlam77777/acgn-stock-bot/issues)
-- **開發者聯絡方式**：[Discord 個人檔案](https://discord.com/users/213693948709830666)
+- **一般程式錯誤或功能建議（公開管道，切勿附帶個人識別資訊）**(https://github.com/lamlam77777/acgn-stock-bot/issues)
+- **隱私查詢與人工資料刪除（私下聯絡，請勿公開提交 User ID）**：[Discord 個人檔案（私訊開發者）](https://discord.com/users/213693948709830666)
