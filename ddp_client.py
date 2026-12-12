@@ -2502,6 +2502,7 @@ class DDPRealtimeWatcher:
         self._sub_rate_limiter: DDPSubRateLimiter = _SHARED_DDP_SUB_LIMITER
         self._sub_sync_lock: asyncio.Lock = asyncio.Lock()
         self._sub_retry_attempts: dict[str, int] = {}
+        self._sub_key_generations: dict[str, int] = {}
 
     @property
     def is_connected(self) -> bool:
@@ -2714,13 +2715,19 @@ class DDPRealtimeWatcher:
         desired["variables"] = ("variables", [])
 
         self._desired_subs = desired
-        if not self._connected or self._ws is None:
-            return
 
-        # 取消不再需要的訂閱（在同步鎖內原子移除，避免與待送出的 sub 競爭）
+        # 取消不再需要的訂閱（涵蓋 _active_subs 與已收 nosub／正等待重試／失敗中的殘留狀態）
         async with self._sub_sync_lock:
-            to_remove = [k for k in list(self._active_subs.keys()) if k not in self._desired_subs]
+            tracked_keys = (
+                set(self._active_subs.keys())
+                | set(self._ready_keys)
+                | set(self._sub_sent_at.keys())
+                | set(self._sub_retry_attempts.keys())
+                | set(self._failed_subs.keys())
+            )
+            to_remove = [k for k in tracked_keys if k not in self._desired_subs]
             for key in to_remove:
+                self._bump_sub_generation(key)
                 sub_id = self._active_subs.pop(key, None)
                 self._ready_keys.discard(key)
                 self._sub_sent_at.pop(key, None)
@@ -2728,10 +2735,13 @@ class DDPRealtimeWatcher:
                 self._failed_subs.pop(key, None)
                 if sub_id:
                     self._id_to_key.pop(sub_id, None)
-                    try:
-                        await self._send_json({"msg": "unsub", "id": sub_id})
-                    except Exception:
-                        pass
+                    if self._connected and self._ws is not None:
+                        try:
+                            await self._send_json({"msg": "unsub", "id": sub_id})
+                        except Exception:
+                            pass
+            if not self._connected or self._ws is None:
+                return
             to_add = [k for k in self._desired_subs.keys() if k not in self._active_subs]
 
         if to_add:
@@ -2781,9 +2791,40 @@ class DDPRealtimeWatcher:
         """滑動時間視窗限流：透過共用限流器確保長短連線合計每分鐘 sub 請求不超過伺服器上限。"""
         await self._sub_rate_limiter.acquire()
 
+    def _bump_sub_generation(self, key: str) -> int:
+        """遞增單一訂閱鍵的世代編號，使先前已排程但尚未執行的延遲重試工作自動失效。"""
+        gen = self._sub_key_generations.get(key, 0) + 1
+        self._sub_key_generations[key] = gen
+        return gen
+
+    def _bump_all_sub_generations(self) -> None:
+        """連線重建或中斷時遞增所有已知訂閱鍵的世代編號，避免舊連線重試工作干擾新連線。"""
+        all_keys = (
+            set(self._sub_key_generations.keys())
+            | set(self._desired_subs.keys())
+            | set(self._active_subs.keys())
+            | set(self._sub_retry_attempts.keys())
+        )
+        for key in all_keys:
+            self._sub_key_generations[key] = self._sub_key_generations.get(key, 0) + 1
+
+    def _schedule_sub_retry(self, key: str, delay: float) -> asyncio.Task:
+        """排程單筆延遲重試工作，並綁定排程當下的 generation token 防呆。"""
+        expected_gen = self._sub_key_generations.get(key, 0)
+
+        async def _runner() -> None:
+            if self._sub_key_generations.get(key, 0) != expected_gen:
+                return
+            await self._retry_single_sub(key, delay=delay)
+
+        return asyncio.create_task(_runner())
+
     async def _retry_single_sub(self, key: str, delay: float = 20.0) -> None:
-        """若長連線訂閱因伺服器限流暫時遭拒（nosub），經指數退避與隨機抖動後自動補訂。"""
+        """若長連線訂閱因伺服器限流或暫時錯誤遭拒（nosub／timeout），經指數退避後自動補訂。"""
+        expected_gen = self._sub_key_generations.get(key, 0)
         await asyncio.sleep(delay)
+        if self._sub_key_generations.get(key, 0) != expected_gen:
+            return
         if not self._running or not self._connected or self._ws is None:
             return
         try:
@@ -2799,6 +2840,7 @@ class DDPRealtimeWatcher:
             self._ready_keys.clear()
             self._sub_sent_at.clear()
             self._sub_retry_attempts.clear()
+            self._bump_all_sub_generations()
             self.docs["log"].clear()
             keys = list(self._desired_subs.keys())
         for idx, key in enumerate(keys):
@@ -2843,7 +2885,7 @@ class DDPRealtimeWatcher:
                     attempt,
                     retry_delay,
                 )
-                asyncio.create_task(self._retry_single_sub(key, delay=retry_delay))
+                self._schedule_sub_retry(key, delay=retry_delay)
             else:
                 self._sub_retry_attempts.pop(key, None)
                 self._failed_subs[key] = "READY ACK timeout"
@@ -2916,7 +2958,7 @@ class DDPRealtimeWatcher:
                             self.on_rate_limited("ddp_realtime", str(key or "unknown"), reason_txt, retry_delay)
                         )
                     if key in self._desired_subs and self._running:
-                        asyncio.create_task(self._retry_single_sub(key, delay=retry_delay))
+                        self._schedule_sub_retry(key, delay=retry_delay)
                 elif _is_permanent_nosub_error(err):
                     if key:
                         self._sub_retry_attempts.pop(key, None)
@@ -2937,7 +2979,7 @@ class DDPRealtimeWatcher:
                                 retry_delay,
                                 reason_txt,
                             )
-                            asyncio.create_task(self._retry_single_sub(key, delay=retry_delay))
+                            self._schedule_sub_retry(key, delay=retry_delay)
                         else:
                             self._sub_retry_attempts.pop(key, None)
                             self._failed_subs[key] = reason_txt
@@ -3181,6 +3223,8 @@ class DDPRealtimeWatcher:
                 self._ready_keys.clear()
                 self._sub_sent_at.clear()
                 self._failed_subs.clear()
+                self._sub_retry_attempts.clear()
+                self._bump_all_sub_generations()
 
             if self._running:
                 await asyncio.sleep(backoff)

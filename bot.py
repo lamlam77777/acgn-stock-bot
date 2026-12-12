@@ -12203,18 +12203,12 @@ class BlacklistReasonModal(discord.ui.Modal):
             if self.clear_subs_input is not None
             else False
         )
-        is_new = bot.store.add_blacklisted_user(
+        is_new, removed_subs = await bot.add_user_to_blacklist_and_sync(
             target_id,
             reason=clean_reason,
             added_by=interaction.user.id,
+            clear_subs=clear_subs,
         )
-        bot.blacklisted_user_ids.add(target_id)
-
-        removed_subs = 0
-        if clear_subs:
-            removed_subs = bot.store.remove_all_user_subscriptions(target_id)
-            if removed_subs > 0:
-                await bot.sync_realtime_watchers()
 
         user_label = f"<@{target_id}>（{self.target.display_name} / `{target_id}`）"
         status_title = "🚫 已加入 Bot 全域黑名單" if is_new else "🚫 已更新黑名單備註"
