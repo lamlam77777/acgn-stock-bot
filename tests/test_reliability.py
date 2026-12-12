@@ -2149,5 +2149,83 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIn("failed == 0", ytext)
 
 
+
+    async def test_ddp_sub_ready_ack_timeout_retries_and_marks_partial_failure(self) -> None:
+        """單項訂閱若超過 READY ACK 超時仍未收到 ready/nosub，應 unsub 並重試 3 次，第 4 次轉 partial_failure。"""
+        import time as _time
+
+        watcher = DDPRealtimeWatcher()
+        watcher._connected = True
+        watcher._running = True
+        watcher._ws = object()
+        watcher._sub_ready_timeout_sec = 10.0
+        watcher._desired_subs["company:c_hang"] = ("companyDetail", ["c_hang"])
+
+        unsub_ids: list[str] = []
+        retry_delays: list[float] = []
+
+        async def _fake_send(payload: dict) -> None:
+            if payload.get("msg") == "unsub":
+                unsub_ids.append(str(payload.get("id") or ""))
+
+        async def _fake_retry(key: str, delay: float = 20.0) -> None:
+            retry_delays.append(delay)
+
+        watcher._send_json = _fake_send  # type: ignore[method-assign]
+        watcher._retry_single_sub = _fake_retry  # type: ignore[method-assign]
+
+        for i in range(1, 4):
+            sid = f"hang_{i}"
+            watcher._active_subs["company:c_hang"] = sid
+            watcher._id_to_key[sid] = "company:c_hang"
+            watcher._sub_sent_at["company:c_hang"] = _time.monotonic() - 20.0
+            cnt = await watcher._check_sub_ready_timeouts()
+            self.assertEqual(cnt, 1)
+            self.assertEqual(watcher.resub_state, "degraded")
+            self.assertEqual(watcher.failed_sub_count, 0)
+
+        await asyncio.sleep(0.02)
+        self.assertEqual(len(unsub_ids), 3)
+        self.assertEqual(len(retry_delays), 3)
+
+        # 第 4 次仍超時：應標記為 partial_failure（READY ACK timeout）
+        watcher._active_subs["company:c_hang"] = "hang_4"
+        watcher._id_to_key["hang_4"] = "company:c_hang"
+        watcher._sub_sent_at["company:c_hang"] = _time.monotonic() - 20.0
+        await watcher._check_sub_ready_timeouts()
+        self.assertEqual(watcher.resub_state, "partial_failure")
+        self.assertEqual(watcher.failed_subs.get("company:c_hang"), "READY ACK timeout")
+
+    async def test_ddp_ready_emits_sync_progress_for_immediate_health_update(self) -> None:
+        """每收到一筆伺服器 ready 回覆即應觸發 sync_progress（全部就緒時轉 synced），讓健康檔即時更新。"""
+        emitted: list[str] = []
+
+        async def _on_state(state: str, reason: str | None, metric: float) -> None:
+            emitted.append(state)
+
+        watcher = DDPRealtimeWatcher(on_connection_state=_on_state)
+        watcher._connected = True
+        watcher._running = True
+        watcher._resub_state = "syncing"
+        watcher._desired_subs["company:c1"] = ("companyDetail", ["c1"])
+        watcher._desired_subs["company:c2"] = ("companyDetail", ["c2"])
+        watcher._active_subs["company:c1"] = "s1"
+        watcher._active_subs["company:c2"] = "s2"
+        watcher._id_to_key["s1"] = "company:c1"
+        watcher._id_to_key["s2"] = "company:c2"
+
+        await watcher._handle_message({"msg": "ready", "subs": ["s1"]})
+        await asyncio.sleep(0.02)
+        self.assertIn("sync_progress", emitted)
+        self.assertEqual(watcher.ready_sub_count, 1)
+        self.assertFalse(watcher.is_subscriptions_synced)
+
+        await watcher._handle_message({"msg": "ready", "subs": ["s2"]})
+        await asyncio.sleep(0.02)
+        self.assertIn("synced", emitted)
+        self.assertEqual(watcher.ready_sub_count, 2)
+        self.assertTrue(watcher.is_subscriptions_synced)
+
+
 if __name__ == "__main__":
     unittest.main()
