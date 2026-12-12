@@ -58,14 +58,18 @@ def validate_museum_url(
     candidate = (raw_url or "").strip()
     if not candidate:
         return None
-    resolved = urljoin(base_url, candidate)
-    parsed = urlparse(resolved)
+    try:
+        resolved = urljoin(base_url, candidate)
+        parsed = urlparse(resolved)
+        port = parsed.port
+    except ValueError:
+        return None
     if parsed.scheme != "https":
         return None
     allowed_set = {h.lower() for h in allowed_hosts}
     if (parsed.hostname or "").lower() not in allowed_set:
         return None
-    if parsed.port not in (None, 443):
+    if port not in (None, 443):
         return None
     if parsed.username or parsed.password:
         return None
@@ -2136,11 +2140,17 @@ class ACGNStockClient:
                         return (None, None)
                     content_stream = getattr(resp, "content", None)
                     if content_stream is not None and hasattr(content_stream, "read"):
-                        raw = await content_stream.read(limit_bytes + 1)
-                        if len(raw) > limit_bytes:
-                            self._log.warning("博物館回應實際內容超過上限 (> %d bytes): %s", limit_bytes, current)
-                            return (None, None)
-                        return (raw.decode("utf-8", errors="replace"), current)
+                        chunks = bytearray()
+                        while True:
+                            remaining = (limit_bytes + 1) - len(chunks)
+                            chunk = await content_stream.read(min(65536, remaining))
+                            if not chunk:
+                                break
+                            chunks.extend(chunk)
+                            if len(chunks) > limit_bytes:
+                                self._log.warning("博物館回應實際內容超過上限 (> %d bytes): %s", limit_bytes, current)
+                                return (None, None)
+                        return (bytes(chunks).decode("utf-8", errors="replace"), current)
                     text = await resp.text()
                     if len(text.encode("utf-8", errors="ignore")) > limit_bytes:
                         self._log.warning("博物館回應文字大小超過上限 (> %d bytes): %s", limit_bytes, current)

@@ -698,20 +698,21 @@ class SubscriptionStore:
             "market_event_alerts",
             "blacklisted_users",
         )
-        counts: dict[str, int] = {}
-        with self._connect() as conn:
-            for tbl in tables:
-                counts[tbl] = int(conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()["c"])
         def _safe_file_size(p: Path) -> int:
             try:
                 return int(p.stat().st_size)
             except OSError:
                 return 0
 
-        db_file = Path(self.db_path)
-        main_bytes = _safe_file_size(db_file)
-        wal_bytes = _safe_file_size(Path(f"{self.db_path}-wal"))
-        shm_bytes = _safe_file_size(Path(f"{self.db_path}-shm"))
+        counts: dict[str, int] = {}
+        with self._connect() as conn:
+            for tbl in tables:
+                counts[tbl] = int(conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()["c"])
+            # 在連線尚未關閉前統計主庫與 WAL/SHM 大小，避免最後連線關閉觸發 checkpoint 先清除檔案
+            db_file = Path(self.db_path)
+            main_bytes = _safe_file_size(db_file)
+            wal_bytes = _safe_file_size(Path(f"{self.db_path}-wal"))
+            shm_bytes = _safe_file_size(Path(f"{self.db_path}-shm"))
         counts["db_size_bytes"] = main_bytes
         counts["db_wal_size_bytes"] = wal_bytes
         counts["db_shm_size_bytes"] = shm_bytes
