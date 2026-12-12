@@ -85,7 +85,7 @@
 ├── ddp_client.py               # Meteor DDP 客戶端、WebSocket 即時監聽與博物館資料抓取
 ├── storage.py                  # SQLite 持久化儲存層（訂閱、綁定、玩家名冊、全域黑名單與系統狀態）
 ├── requirements.txt            # Python 相依套件清單
-├── .env.example                # 環境變數設定範本
+├── .env_example                # 環境變數設定範本
 ├── license.md                  # MIT 開源授權條款
 ├── SECURITY.md                 # 安全回報政策
 ├── terms.md                    # 服務條款
