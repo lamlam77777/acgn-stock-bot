@@ -2725,6 +2725,7 @@ class DDPRealtimeWatcher:
                 | set(self._sub_sent_at.keys())
                 | set(self._sub_retry_attempts.keys())
                 | set(self._failed_subs.keys())
+                | set(self._pending_retry_counts.keys())
             )
             to_remove = [k for k in tracked_keys if k not in self._desired_subs]
             for key in to_remove:

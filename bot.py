@@ -3831,6 +3831,7 @@ class ACGNStockBot(discord.Client):
         self.user_roles_map: dict[str, list[str]] = self.store.get_all_user_roles()
         self.started_at: float = time.time()
         self._owner_ids: set[int] | None = None
+        self._owner_ids_fetched_at: float = 0.0
         self._last_manual_rank_sync_ts: float = 0.0
         self._rank_sync_lock: asyncio.Lock = asyncio.Lock()
         self._round_scheduler_task: asyncio.Task | None = None
@@ -3871,8 +3872,14 @@ class ACGNStockBot(discord.Client):
             on_rate_limited=self._on_rate_limited,
         )
 
-    async def is_bot_owner(self, user_id: int) -> bool:
-        if self._owner_ids is None:
+    OWNER_CACHE_TTL_SEC: float = 600.0
+
+    async def is_bot_owner(self, user_id: int, *, force_refresh: bool = False) -> bool:
+        """檢查使用者是否為 Bot 擁有者／Developer Team 管理員，並依 TTL 定期向 Discord 刷新權限快取。"""
+        now_mono = time.monotonic()
+        ttl = float(getattr(self, "OWNER_CACHE_TTL_SEC", 600.0))
+        fetched_at = float(getattr(self, "_owner_ids_fetched_at", 0.0))
+        if self._owner_ids is None or force_refresh or (now_mono - fetched_at) >= ttl:
             owners: set[int] = set()
             raw_env = os.getenv("BOT_OWNER_ID", "") or os.getenv("BOT_OWNER_IDS", "")
             for part in raw_env.split(","):
@@ -3907,8 +3914,12 @@ class ACGNStockBot(discord.Client):
                 log.warning("取得 Bot 擁有者資訊失敗（稍後呼叫將自動重試）: %s", exc)
             if app_info_ok:
                 self._owner_ids = owners
+                self._owner_ids_fetched_at = now_mono
+            elif self._owner_ids is not None:
+                # 既有快取刷新時遇暫時性 Discord API 錯誤：保留目前名單並縮短重試間隔（最多 60 秒）
+                self._owner_ids_fetched_at = now_mono - ttl + min(60.0, ttl)
             else:
-                # 僅於 application_info() 成功時快取，避免暫時錯誤導致空集合永久鎖死擁有者權限
+                # 首次讀取失敗不得快取空集合，避免暫時錯誤永久鎖死擁有者權限
                 return int(user_id) in owners
         return int(user_id) in self._owner_ids
 
