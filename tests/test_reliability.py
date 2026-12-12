@@ -3227,5 +3227,71 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(saved.keys()), {f"fid_{i}" for i in range(10)})
 
 
+    async def test_tracked_foundations_concurrent_add_remove_and_prune_do_not_overwrite(self) -> None:
+        """新增、單筆刪除與過期清理共用 _meta_json_lock 原子操作，多執行緒交錯時不得遺失有效紀錄。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SubscriptionStore(os.path.join(tmpdir, "test_found_ops.db"))
+            bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+            bot_inst.store = store
+            bot_inst._meta_json_lock = threading.Lock()
+
+            now = 1_800_100_000.0
+            bot_inst._save_tracked_foundations(
+                {
+                    "exp_1": {"_id": "exp_1", "end_ts": int(now - 90000)},
+                    "exp_2": {"_id": "exp_2", "end_ts": int(now - 95000)},
+                    "rm_1": {"_id": "rm_1", "end_ts": int(now + 3600)},
+                    "rm_2": {"_id": "rm_2", "end_ts": int(now + 3600)},
+                }
+            )
+
+            add_tasks = [
+                bot_inst._run_db(
+                    bot_inst._persist_tracked_foundation,
+                    {"_id": f"new_{i}", "companyName": f"新創{i}", "founder": f"u_{i}", "end_ts": int(now + 7200 + i)},
+                )
+                for i in range(6)
+            ]
+            rm_tasks = [
+                bot_inst._run_db(bot_inst._remove_tracked_foundation, "rm_1"),
+                bot_inst._run_db(bot_inst._remove_tracked_foundation, "rm_2"),
+            ]
+            prune_task = bot_inst._run_db(bot_inst._prune_expired_tracked_foundations, now)
+
+            await asyncio.gather(*add_tasks, *rm_tasks, prune_task)
+            final_tracked = bot_inst._load_tracked_foundations()
+            self.assertEqual(set(final_tracked.keys()), {f"new_{i}" for i in range(6)})
+
+    async def test_catchup_market_begins_concurrent_merge_and_status_disk_stats_split(self) -> None:
+        """多事件並發 _merge_market_begins 不得互覆蓋，且博物館磁碟掃描應與記憶體統計分離。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SubscriptionStore(os.path.join(tmpdir, "test_market.db"))
+            bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+            bot_inst.store = store
+            bot_inst._meta_json_lock = threading.Lock()
+
+            updates = [
+                {"stock_price": 1_800_000_100},
+                {"high_price_release": 1_800_000_200},
+                {"low_volume_release": 1_800_000_300},
+                {"stock_price": 1_800_000_400},
+            ]
+            await asyncio.gather(*(bot_inst._run_db(bot_inst._merge_market_begins, u) for u in updates))
+            saved = bot_inst._load_market_begins()
+            self.assertEqual(saved["high_price_release"], 1_800_000_200)
+            self.assertEqual(saved["low_volume_release"], 1_800_000_300)
+            self.assertIn(saved["stock_price"], (1_800_000_100, 1_800_000_400))
+
+            cache_dir = Path(tmpdir) / "museum_cache"
+            (cache_dir / "companies").mkdir(parents=True, exist_ok=True)
+            (cache_dir / "companies" / "round100.json.gz").write_bytes(b"abc123")
+            api = bot_mod.ACGNStockClient.__new__(bot_mod.ACGNStockClient)
+            api.museum_cache_dir = cache_dir
+            disk_stats = await bot_inst._run_db(api.get_museum_disk_cache_stats)
+            self.assertEqual(disk_stats["disk_files"], 1)
+            self.assertEqual(disk_stats["disk_company_rounds"], 1)
+            self.assertEqual(disk_stats["disk_size_bytes"], 6)
+
+
 if __name__ == "__main__":
     unittest.main()
