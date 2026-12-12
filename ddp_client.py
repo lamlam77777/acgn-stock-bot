@@ -37,7 +37,10 @@ from typing import Any, Awaitable, Callable
 
 import aiohttp
 import websockets
-from websockets.exceptions import ConnectionClosed
+try:
+    from websockets.exceptions import ConnectionClosed
+except ImportError:  # pragma: no cover - 離線測試使用精簡 websockets stub 時的相容退路
+    ConnectionClosed = getattr(websockets, "ConnectionClosed", OSError)
 
 DDP_URL = "wss://acgn-stock.com/websocket"
 BASE_URL = "https://acgn-stock.com"
@@ -941,9 +944,9 @@ class ACGNStockClient:
             collected: dict[str, dict[str, dict[str, Any]]] = {c: {} for c in target_collections}
 
             try:
+                # 先於並行鎖外取得限流配額，避免等待限流期間佔用 WebSocket 並發名額或造成連線空等被關
+                await self._sub_rate_limiter.acquire()
                 async with self._ddp_sem:
-                    # 先取得限流配額再建立 WebSocket，避免握手後長時間空等被伺服器關閉
-                    await self._sub_rate_limiter.acquire()
                     async with websockets.connect(DDP_URL, open_timeout=self.timeout) as ws:
                         await ws.send(json.dumps({"msg": "connect", "version": "1", "support": ["1"]}))
 
