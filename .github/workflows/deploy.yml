@@ -63,11 +63,37 @@ jobs:
             ./venv/bin/pip install -q -r requirements.txt
             sudo systemctl restart acgn-bot
 
-            # 分兩階段確認服務啟動後未立即崩潰（共 5 秒）
-            sleep 3
-            sudo systemctl is-active --quiet acgn-bot
-            sleep 2
-            sudo systemctl is-active --quiet acgn-bot
+            # 應用層健康檢查：輪詢最多 30 秒，確認 systemd 存活、PID 一致且 Discord Ready + DDP Connected
+            READY=0
+            for i in $(seq 1 15); do
+              sleep 2
+              sudo systemctl is-active --quiet acgn-bot
+              MAIN_PID="$(systemctl show -p MainPID --value acgn-bot)"
+              if ./venv/bin/python - "$MAIN_PID" << 'PYEOF'
+import json, os, sys
+pid = int(sys.argv[1]) if sys.argv[1].isdigit() else 0
+if pid <= 0 or not os.path.exists("bot_health.json"):
+    sys.exit(1)
+with open("bot_health.json", "r", encoding="utf-8") as f:
+    data = json.load(f)
+ok = (
+    int(data.get("pid") or 0) == pid
+    and bool(data.get("discord_ready"))
+    and bool(data.get("ddp_connected"))
+)
+sys.exit(0 if ok else 1)
+PYEOF
+              then
+                READY=1
+                echo "App readiness check passed (PID=$MAIN_PID, attempt $i/15)."
+                break
+              fi
+            done
+            if [ "$READY" -ne 1 ]; then
+              echo "App readiness check timed out! Dumping bot_health.json:"
+              cat bot_health.json 2>/dev/null || echo "(missing)"
+              false
+            fi
 
             trap - ERR
             echo "Deploy succeeded: acgn-bot is active on $(git rev-parse --short HEAD)."
