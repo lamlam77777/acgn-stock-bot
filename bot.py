@@ -4779,6 +4779,12 @@ class ACGNStockBot(discord.Client):
                             raise ValueError("missing embed dict")
                         embed = discord.Embed.from_dict(embed_dict)
                         content = data.get("content")
+                    except Exception as parse_exc:
+                        self.store.mark_notification_delivery(ev_key, ch_id, "dead_letter")
+                        log.warning("通知 %s（頻道 %s）payload 解析失敗，已轉為 dead_letter: %s", ev_key, ch_id, parse_exc)
+                        continue
+
+                    try:
                         recips = data.get("recipient_user_ids")
                         if isinstance(recips, list):
                             norm_recips = [int(x) for x in recips if str(x).isdigit()]
@@ -4802,9 +4808,13 @@ class ACGNStockBot(discord.Client):
                                     content = f"{base_content} {mention_str}".strip() if base_content else mention_str
                                 else:
                                     content = _build_push_content(embed, mention_str)
-                    except Exception as parse_exc:
-                        self.store.mark_notification_delivery(ev_key, ch_id, "dead_letter")
-                        log.warning("通知 %s（頻道 %s）payload 解析失敗，已轉為 dead_letter: %s", ev_key, ch_id, parse_exc)
+                    except Exception as db_exc:
+                        # SQLite 暫時性錯誤不得誤判為 payload 損壞，保留原始 payload 退回 pending 稍後重試
+                        log.warning("通知 %s（頻道 %s）查詢有效收件人時資料庫暫時失敗，保留待重試: %s", ev_key, ch_id, db_exc)
+                        try:
+                            self.store.mark_notification_delivery(ev_key, ch_id, "pending")
+                        except Exception:
+                            pass
                         continue
 
                     self._in_flight_events.add(lock_key)
@@ -4869,21 +4879,27 @@ class ACGNStockBot(discord.Client):
                     for sub in subs:
                         by_channel[sub.channel_id].append(sub)
 
+                    mem_bl = getattr(self, "blacklisted_user_ids", set())
+                    db_bl = self.store.list_blacklisted_user_ids()
+                    all_bl = mem_bl | db_bl
                     for ch_id, ch_subs in by_channel.items():
+                        active_subs = [s for s in ch_subs if s.user_id not in all_bl]
+                        if not active_subs:
+                            continue
                         try:
-                            channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
-                            mentions = format_mentions([s.user_id for s in ch_subs])
-                            if isinstance(channel, discord.abc.Messageable):
-                                await channel.send(
-                                    content=_build_push_content(embed, mentions),
-                                    embed=embed,
-                                    allowed_mentions=discord.AllowedMentions(users=True),
-                                )
-                                log.info("定時推播已發送：公司=%s 頻道=%s 訂閱數=%d", cid, ch_id, len(ch_subs))
+                            mentions = format_mentions([s.user_id for s in active_subs])
+                            _, send_status = await self._send_channel_notification(
+                                ch_id,
+                                content=_build_push_content(embed, mentions),
+                                embed=embed,
+                                allowed_mentions=discord.AllowedMentions(users=True),
+                            )
+                            if send_status == "ok":
+                                log.info("定時推播已發送：公司=%s 頻道=%s 訂閱數=%d", cid, ch_id, len(active_subs))
+                                for s in active_subs:
+                                    self.store.mark_scheduled_sent(s.channel_id, s.user_id, cid)
                             else:
-                                log.warning("定時推播失敗：頻道 %s 無法發送訊息", ch_id)
-                            for s in ch_subs:
-                                self.store.mark_scheduled_sent(s.channel_id, s.user_id, cid)
+                                log.warning("定時推播未成功送達（%s）：公司=%s 頻道=%s，保留到期狀態待下次重試", send_status, cid, ch_id)
                         except Exception as ch_exc:
                             log.warning("定時推播發送至頻道 %s 失敗 (%s): %s", ch_id, cid, ch_exc)
                 except Exception as exc:
@@ -5048,7 +5064,7 @@ class ACGNStockBot(discord.Client):
                         + ("（單次觸發，已自動移除此提醒）" if alert.one_shot else "（持續監控中）")
                     )
                     mentions = format_mentions([alert.user_id])
-                    target_event_key = f"target:{alert.id}:{current_val}:{int(time.time())}"
+                    target_event_key = f"target:{alert.id}:{current_val}:{int(time.time() * 1000)}"
                     _, send_status = await self._deliver_to_channel(
                         target_event_key,
                         alert.channel_id,
@@ -5984,18 +6000,20 @@ class ACGNStockBot(discord.Client):
                 for s in subs:
                     by_channel[s.channel_id].append(s)
 
+                result_tag = "success" if company else "failed"
+                result_event_key = f"foundation:result:{fid}:{result_tag}"
                 for ch_id, ch_subs in by_channel.items():
-                    try:
-                        channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
-                        mentions = format_mentions([s.user_id for s in ch_subs])
-                        if isinstance(channel, discord.abc.Messageable):
-                            await channel.send(
-                                content=_build_push_content(embed, mentions),
-                                embed=embed,
-                                allowed_mentions=discord.AllowedMentions(users=True),
-                            )
-                    except Exception as ch_exc:
-                        log.warning("新創結果通知發送至頻道 %s 失敗: %s", ch_id, ch_exc)
+                    mentions = format_mentions([s.user_id for s in ch_subs])
+                    _, send_status = await self._deliver_to_channel(
+                        result_event_key,
+                        ch_id,
+                        content=_build_push_content(embed, mentions),
+                        embed=embed,
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                        recipient_user_ids=[s.user_id for s in ch_subs],
+                    )
+                    if send_status == "permanent":
+                        log.warning("新創結果通知頻道 %s 無法存取（已刪除或無權限）(%s)", ch_id, fid)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
