@@ -3084,34 +3084,39 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         import threading
         import time
 
-        # 1. 靜態 AST 檢查：核心背景排程與即時回呼不得殘留直接 self.store.*() 呼叫
+        # 1. 靜態 AST 檢查：ACGNStockBot 所有 async 方法不得直接同步呼叫 self.store.*() 或同步 SQLite helper，且全檔禁止 _run_db(self.store._connect)
         bot_path = Path(__file__).resolve().parent.parent / "bot.py"
         tree = ast.parse(bot_path.read_text(encoding="utf-8"))
-        guarded_methods = {
-            "sync_realtime_watchers",
-            "_sync_roles_for_users",
-            "refresh_rank_users_loop",
-            "_check_and_run_museum_refresh",
-            "_sync_round_state_once",
-            "_retry_pending_deliveries",
-            "scheduled_push_loop",
-            "_on_realtime_company_changed_locked",
-            "_on_realtime_log_ready",
-            "_send_catchup_overflow_summary",
-            "add_user_to_blacklist_and_sync",
-            "_deliver_to_channel",
-            "_on_realtime_order_added",
-            "_bootstrap_foundation_schedules",
-            "_wait_and_check_foundation_result",
-            "_on_realtime_foundation_added",
-            "_on_realtime_trade_added",
-            "_dispatch_market_event_notice",
+        sync_db_helpers = {
+            "get_system_notify_config",
+            "set_system_notify_config",
+            "_compute_next_round_wake",
+            "_load_log_watermarks",
+            "_save_log_watermarks",
+            "_record_log_watermark",
+            "_load_market_begins",
+            "_save_market_begins",
+            "_load_tracked_foundations",
+            "_save_tracked_foundations",
+            "schedule_foundation_end_check",
+            "_schedule_market_window_reminder",
+            "reschedule_market_window_reminders",
         }
         direct_hits: list[tuple[str, int, str]] = []
+        bad_connect_offload: list[int] = []
         for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "_run_db"
+                and node.args
+                and isinstance(node.args[0], ast.Attribute)
+                and node.args[0].attr == "_connect"
+            ):
+                bad_connect_offload.append(node.lineno)
             if isinstance(node, ast.ClassDef) and node.name == "ACGNStockBot":
                 for item in node.body:
-                    if isinstance(item, ast.AsyncFunctionDef) and item.name in guarded_methods:
+                    if isinstance(item, ast.AsyncFunctionDef):
                         for sub in ast.walk(item):
                             if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
                                 if (
@@ -3120,7 +3125,14 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
                                     and sub.func.value.value.id == "self"
                                     and sub.func.value.attr == "store"
                                 ):
+                                    direct_hits.append((item.name, sub.lineno, f"store.{sub.func.attr}"))
+                                elif (
+                                    isinstance(sub.func.value, ast.Name)
+                                    and sub.func.value.id == "self"
+                                    and sub.func.attr in sync_db_helpers
+                                ):
                                     direct_hits.append((item.name, sub.lineno, sub.func.attr))
+        self.assertEqual(bad_connect_offload, [])
         self.assertEqual(direct_hits, [])
 
         # 2. 執行期驗證：即時成交通知 _on_realtime_trade_added 的 SQLite 查詢於背景執行緒執行且不阻塞事件迴圈

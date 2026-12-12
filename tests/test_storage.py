@@ -272,5 +272,12 @@ class TestSubscriptionStore(unittest.TestCase):
             self.assertEqual(row, ("delivered", ""))
 
 
+    def test_get_saved_user_name(self) -> None:
+        self.store.upsert_user("u_alice", "愛麗絲")
+        self.assertEqual(self.store.get_saved_user_name("u_alice"), "愛麗絲")
+        self.assertIsNone(self.store.get_saved_user_name("u_missing"))
+        self.assertIsNone(self.store.get_saved_user_name(""))
+
+
 if __name__ == "__main__":
     unittest.main()
