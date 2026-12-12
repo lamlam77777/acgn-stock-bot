@@ -563,17 +563,27 @@ class DDPSubRateLimiter:
         self._timestamps: deque[float] = deque()
         self._lock: asyncio.Lock = asyncio.Lock()
 
+    async def try_acquire(self) -> float:
+        """嘗試立即取得 1 次訂閱配額。
+
+        成功時記錄時間戳並回傳 0.0；若目前視窗已滿則不記錄時間戳，回傳建議等待秒數（> 0）。
+        """
+        async with self._lock:
+            now = time.monotonic()
+            while self._timestamps and (now - self._timestamps[0]) >= self.window_sec:
+                self._timestamps.popleft()
+            if len(self._timestamps) < self.max_per_window:
+                self._timestamps.append(now)
+                return 0.0
+            wait_sec = self.window_sec - (now - self._timestamps[0]) + random.uniform(0.1, 0.5)
+            return max(0.1, wait_sec)
+
     async def acquire(self) -> None:
         while True:
-            async with self._lock:
-                now = time.monotonic()
-                while self._timestamps and (now - self._timestamps[0]) >= self.window_sec:
-                    self._timestamps.popleft()
-                if len(self._timestamps) < self.max_per_window:
-                    self._timestamps.append(now)
-                    return
-                wait_sec = self.window_sec - (now - self._timestamps[0]) + random.uniform(0.1, 0.5)
-            await asyncio.sleep(max(0.1, wait_sec))
+            wait_sec = await self.try_acquire()
+            if wait_sec <= 0.0:
+                return
+            await asyncio.sleep(wait_sec)
 
 
 _SHARED_DDP_SUB_LIMITER = DDPSubRateLimiter(max_per_window=18, window_sec=60.0)
@@ -924,6 +934,73 @@ class ACGNStockClient:
             removed += self.clear_museum_disk_cache()
         return removed
 
+    async def _run_ddp_subscribe_once(
+        self,
+        pub_name: str,
+        params: list[Any],
+        sub_id: str,
+        collected: dict[str, dict[str, dict[str, Any]]],
+    ) -> dict[str, list[dict[str, Any]]]:
+        """在已取得並發名額與限流配額後，執行單次短連線 DDP 訂閱並回傳集合資料。"""
+        async with websockets.connect(DDP_URL, open_timeout=self.timeout) as ws:
+            await ws.send(json.dumps({"msg": "connect", "version": "1", "support": ["1"]}))
+
+            while True:
+                raw = await asyncio.wait_for(ws.recv(), timeout=self.timeout)
+                msg = json.loads(raw)
+                mtype = msg.get("msg")
+                if mtype == "connected":
+                    break
+                if mtype == "ping":
+                    await ws.send(json.dumps({"msg": "pong", "id": msg.get("id")}))
+
+            await ws.send(
+                json.dumps(
+                    {
+                        "msg": "sub",
+                        "id": sub_id,
+                        "name": pub_name,
+                        "params": params,
+                    }
+                )
+            )
+
+            while True:
+                raw = await asyncio.wait_for(ws.recv(), timeout=self.timeout)
+                msg = json.loads(raw)
+                mtype = msg.get("msg")
+
+                if mtype == "ping":
+                    await ws.send(json.dumps({"msg": "pong", "id": msg.get("id")}))
+                elif mtype == "added":
+                    col = msg.get("collection")
+                    if col in collected:
+                        doc = dict(msg.get("fields", {}))
+                        doc["_id"] = msg.get("id")
+                        collected[col][doc["_id"]] = doc
+                elif mtype == "changed":
+                    col = msg.get("collection")
+                    doc_id = msg.get("id")
+                    if col in collected and doc_id in collected[col]:
+                        collected[col][doc_id].update(msg.get("fields", {}))
+                elif mtype == "ready" and sub_id in msg.get("subs", []):
+                    break
+                elif mtype == "nosub" and msg.get("id") == sub_id:
+                    err = msg.get("error") or {}
+                    reason_txt = str(err.get("reason") or err.get("error") or err)
+                    if _is_rate_limit_error(err) and self.on_rate_limited:
+                        asyncio.create_task(
+                            self.on_rate_limited("ddp_query", pub_name, reason_txt, 0.0)
+                        )
+                    raise RuntimeError(f"DDP 訂閱失敗 ({pub_name}): {reason_txt}")
+
+            try:
+                await ws.send(json.dumps({"msg": "unsub", "id": sub_id}))
+            except ConnectionClosed:
+                pass
+
+        return {col: list(docs.values()) for col, docs in collected.items()}
+
     async def _ddp_subscribe(
         self,
         pub_name: str,
@@ -932,9 +1009,10 @@ class ACGNStockClient:
     ) -> dict[str, list[dict[str, Any]]]:
         """建立短連線 DDP、執行單次訂閱並於 ready 後立即 unsub。
 
-        先取得限流配額再建立 WebSocket 連線，避免連線後空等觸發伺服器閒置關閉；
-        若於連線或訂閱期間遭遇暫時性 WebSocket 中斷（ConnectionClosed），
-        釋放並行鎖後短延遲重試一次。
+        於取得 _ddp_sem 後以 try_acquire() 即時檢查並記錄限流配額：
+        - 若配額已滿，立即釋放 _ddp_sem 並在鎖外等待，不佔用並發名額亦不提前開連線空等；
+        - 若配額可用，時間戳於實際建立連線與送出 sub 前即時記帳，避免排隊期間配額過期造成突發超限；
+        - 若於連線或訂閱期間遭遇暫時性 WebSocket 中斷（ConnectionClosed），釋放鎖後短延遲重試一次。
         """
         max_attempts = 2
         retry_delay = max(0.0, float(getattr(self, "_ddp_retry_delay", 3.0)))
@@ -944,67 +1022,22 @@ class ACGNStockClient:
             collected: dict[str, dict[str, dict[str, Any]]] = {c: {} for c in target_collections}
 
             try:
-                # 先於並行鎖外取得限流配額，避免等待限流期間佔用 WebSocket 並發名額或造成連線空等被關
-                await self._sub_rate_limiter.acquire()
-                async with self._ddp_sem:
-                    async with websockets.connect(DDP_URL, open_timeout=self.timeout) as ws:
-                        await ws.send(json.dumps({"msg": "connect", "version": "1", "support": ["1"]}))
-
-                        while True:
-                            raw = await asyncio.wait_for(ws.recv(), timeout=self.timeout)
-                            msg = json.loads(raw)
-                            mtype = msg.get("msg")
-                            if mtype == "connected":
-                                break
-                            if mtype == "ping":
-                                await ws.send(json.dumps({"msg": "pong", "id": msg.get("id")}))
-
-                        await ws.send(
-                            json.dumps(
-                                {
-                                    "msg": "sub",
-                                    "id": sub_id,
-                                    "name": pub_name,
-                                    "params": params,
-                                }
-                            )
+                try_acquire = getattr(self._sub_rate_limiter, "try_acquire", None)
+                if callable(try_acquire):
+                    while True:
+                        async with self._ddp_sem:
+                            wait_sec = await try_acquire()
+                            if wait_sec <= 0.0:
+                                return await self._run_ddp_subscribe_once(
+                                    pub_name, params, sub_id, collected
+                                )
+                        await asyncio.sleep(wait_sec)
+                else:
+                    await self._sub_rate_limiter.acquire()
+                    async with self._ddp_sem:
+                        return await self._run_ddp_subscribe_once(
+                            pub_name, params, sub_id, collected
                         )
-
-                        while True:
-                            raw = await asyncio.wait_for(ws.recv(), timeout=self.timeout)
-                            msg = json.loads(raw)
-                            mtype = msg.get("msg")
-
-                            if mtype == "ping":
-                                await ws.send(json.dumps({"msg": "pong", "id": msg.get("id")}))
-                            elif mtype == "added":
-                                col = msg.get("collection")
-                                if col in collected:
-                                    doc = dict(msg.get("fields", {}))
-                                    doc["_id"] = msg.get("id")
-                                    collected[col][doc["_id"]] = doc
-                            elif mtype == "changed":
-                                col = msg.get("collection")
-                                doc_id = msg.get("id")
-                                if col in collected and doc_id in collected[col]:
-                                    collected[col][doc_id].update(msg.get("fields", {}))
-                            elif mtype == "ready" and sub_id in msg.get("subs", []):
-                                break
-                            elif mtype == "nosub" and msg.get("id") == sub_id:
-                                err = msg.get("error") or {}
-                                reason_txt = str(err.get("reason") or err.get("error") or err)
-                                if _is_rate_limit_error(err) and self.on_rate_limited:
-                                    asyncio.create_task(
-                                        self.on_rate_limited("ddp_query", pub_name, reason_txt, 0.0)
-                                    )
-                                raise RuntimeError(f"DDP 訂閱失敗 ({pub_name}): {reason_txt}")
-
-                        try:
-                            await ws.send(json.dumps({"msg": "unsub", "id": sub_id}))
-                        except ConnectionClosed:
-                            pass
-
-                return {col: list(docs.values()) for col, docs in collected.items()}
             except ConnectionClosed as exc:
                 if attempt + 1 >= max_attempts:
                     raise
