@@ -46,8 +46,13 @@ MUSEUM_BASE_URL = "https://museum.acgn-stock.com"
 MUSEUM_ALLOWED_HOST = "museum.acgn-stock.com"
 
 
-def validate_museum_url(raw_url: str, *, base_url: str = MUSEUM_BASE_URL) -> str | None:
-    """驗證博物館目標網址僅限 https://museum.acgn-stock.com（防止 SSRF／重導向至內網或外部主機）。"""
+def validate_museum_url(
+    raw_url: str,
+    *,
+    base_url: str = MUSEUM_BASE_URL,
+    allowed_hosts: tuple[str, ...] = (MUSEUM_ALLOWED_HOST,),
+) -> str | None:
+    """驗證博物館目標網址僅限白名單 HTTPS 主機（預設 museum.acgn-stock.com，防止 SSRF 與惡意重導向）。"""
     candidate = (raw_url or "").strip()
     if not candidate:
         return None
@@ -55,7 +60,8 @@ def validate_museum_url(raw_url: str, *, base_url: str = MUSEUM_BASE_URL) -> str
     parsed = urlparse(resolved)
     if parsed.scheme != "https":
         return None
-    if (parsed.hostname or "").lower() != MUSEUM_ALLOWED_HOST:
+    allowed_set = {h.lower() for h in allowed_hosts}
+    if (parsed.hostname or "").lower() not in allowed_set:
         return None
     if parsed.port not in (None, 443):
         return None
@@ -1937,10 +1943,13 @@ class ACGNStockClient:
                 return cached
 
         session = await self._get_http()
-        async with session.get(MUSEUM_SITES_TS_URL) as resp:
-            if resp.status != 200:
-                raise RuntimeError(f"無法讀取博物館賽季清單 (HTTP {resp.status})")
-            text = await resp.text()
+        text, _ = await self._fetch_museum_text_safe(
+            session,
+            MUSEUM_SITES_TS_URL,
+            allowed_hosts=("raw.githubusercontent.com",),
+        )
+        if text is None:
+            raise RuntimeError("無法安全讀取博物館賽季清單")
 
         # 解析 siteList 中的每個 roundN 區塊
         pattern = re.compile(
@@ -1987,10 +1996,10 @@ class ACGNStockClient:
 
         session = await self._get_http()
         url = f"{MUSEUM_BASE_URL}/{round_key}/json/company-list-data.js"
-        async with session.get(url) as resp:
-            if resp.status != 200:
-                raise RuntimeError(f"無法讀取博物館賽季資料 {round_key} (HTTP {resp.status})")
-            raw = (await resp.text()).strip()
+        raw_text, _ = await self._fetch_museum_text_safe(session, url)
+        if raw_text is None:
+            raise RuntimeError(f"無法安全讀取博物館賽季資料 {round_key}")
+        raw = raw_text.strip()
 
         # 移除 JS 模組前綴 `export const data = ` 與結尾分號
         eq_idx = raw.find("=")
@@ -2022,10 +2031,10 @@ class ACGNStockClient:
         session = await self._get_http()
         url = f"{MUSEUM_BASE_URL}/{round_key}/json/user-data.js"
         try:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    return {}
-                raw = (await resp.text()).strip()
+            raw_text, _ = await self._fetch_museum_text_safe(session, url)
+            if raw_text is None:
+                return {}
+            raw = raw_text.strip()
             eq_idx = raw.find("=")
             if eq_idx == -1:
                 return {}
@@ -2049,9 +2058,10 @@ class ACGNStockClient:
         url: str,
         *,
         max_redirects: int = 5,
+        allowed_hosts: tuple[str, ...] = (MUSEUM_ALLOWED_HOST,),
     ) -> tuple[str | None, str | None]:
-        """僅允許向 https://museum.acgn-stock.com 請求並逐跳驗證 HTTP 重導向目的地。"""
-        current = validate_museum_url(url)
+        """僅允許向白名單 HTTPS 主機請求並逐跳驗證 HTTP 重導向目的地。"""
+        current = validate_museum_url(url, allowed_hosts=allowed_hosts)
         if not current:
             self._log.warning("拒絕不安全的博物館請求網址: %r", url)
             return (None, None)
@@ -2061,7 +2071,7 @@ class ACGNStockClient:
                     return (await resp.text(), current)
                 if resp.status in (301, 302, 303, 307, 308):
                     loc = resp.headers.get("Location", "")
-                    nxt = validate_museum_url(loc, base_url=current)
+                    nxt = validate_museum_url(loc, base_url=current, allowed_hosts=allowed_hosts)
                     if not nxt:
                         self._log.warning("拒絕不安全的博物館重導向 Location: %r (from %s)", loc, current)
                         return (None, None)
@@ -2167,10 +2177,9 @@ class ACGNStockClient:
         stocks: list[dict[str, Any]] = []
         wealth: dict[str, Any] = {}
         try:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    return empty
-                page_html = await resp.text()
+            page_html, _ = await self._fetch_museum_text_safe(session, url)
+            if page_html is None:
+                return empty
 
             # 1. 解析 BasicInfo.astro 的財富統計欄位
             def _extract_int(label: str) -> int | None:
@@ -2272,10 +2281,9 @@ class ACGNStockClient:
         empty: dict[str, Any] = {"description": "", "pictureBig": "", "directors": []}
         session = await self._get_http()
         try:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    return empty
-                page = await resp.text()
+            page, _ = await self._fetch_museum_text_safe(session, url)
+            if page is None:
+                return empty
 
             pic_big = ""
             intro_pos = page.find("角色簡介")

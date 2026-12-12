@@ -3752,6 +3752,7 @@ class ACGNStockBot(discord.Client):
         self._mention_link_cooldowns: dict[int, float] = {}
         self._pending_binds: dict[int, dict[str, object]] = {}
         self._last_ddp_disconnect_notice_ts: float = 0.0
+        self._last_delivery_prune_ts: float = 0.0
         self._last_rate_limit_notice_ts: dict[str, float] = {}
         self._shutdown_notified: bool = False
         self._sigterm_triggered: bool = False
@@ -4600,8 +4601,17 @@ class ACGNStockBot(discord.Client):
 
     # ---------- 背景任務 1：定時推播（同頻道合併卡片並 @所有到期訂閱者） ----------
     async def _retry_pending_deliveries(self) -> None:
-        """從 SQLite 持久化送達佇列定期補發所有到期（next_retry_at <= now）的失敗通知（跨重啟有效，涵蓋全部 6 類推播）。"""
+        """從 SQLite 持久化送達佇列定期補發所有到期（next_retry_at <= now）的失敗通知，並每 6 小時清理超過 7 天的舊送達與掛單配對紀錄。"""
         try:
+            now_ts = time.time()
+            if (now_ts - self._last_delivery_prune_ts) >= 6 * 3600:
+                self._last_delivery_prune_ts = now_ts
+                try:
+                    pruned = self.store.prune_old_notification_deliveries(max_age_sec=7 * 86400)
+                    if pruned > 0:
+                        log.info("定期清理完成：已清除 %d 筆超過 7 天之舊通知送達／掛單配對紀錄", pruned)
+                except Exception as prune_exc:
+                    log.warning("定期清理舊通知與掛單配對紀錄失敗: %s", prune_exc)
             self.store.expire_stale_pending_deliveries(max_age_sec=CATCHUP_MAX_AGE_SEC)
             due_rows = self.store.list_due_pending_deliveries(
                 max_age_sec=CATCHUP_MAX_AGE_SEC,
