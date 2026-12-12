@@ -2503,6 +2503,7 @@ class DDPRealtimeWatcher:
         self._sub_sync_lock: asyncio.Lock = asyncio.Lock()
         self._sub_retry_attempts: dict[str, int] = {}
         self._sub_key_generations: dict[str, int] = {}
+        self._pending_retry_counts: dict[str, int] = {}
 
     @property
     def is_connected(self) -> bool:
@@ -2727,12 +2728,16 @@ class DDPRealtimeWatcher:
             )
             to_remove = [k for k in tracked_keys if k not in self._desired_subs]
             for key in to_remove:
-                self._bump_sub_generation(key)
                 sub_id = self._active_subs.pop(key, None)
                 self._ready_keys.discard(key)
                 self._sub_sent_at.pop(key, None)
                 self._sub_retry_attempts.pop(key, None)
                 self._failed_subs.pop(key, None)
+                if self._pending_retry_counts.get(key, 0) > 0:
+                    self._bump_sub_generation(key)
+                else:
+                    self._sub_key_generations.pop(key, None)
+                    self._pending_retry_counts.pop(key, None)
                 if sub_id:
                     self._id_to_key.pop(sub_id, None)
                     if self._connected and self._ws is not None:
@@ -2797,41 +2802,72 @@ class DDPRealtimeWatcher:
         self._sub_key_generations[key] = gen
         return gen
 
+    def _prune_generation_if_idle(self, key: str) -> None:
+        """若訂閱鍵已無待執行重試且不在任何活躍／追蹤集合中，清除其世代紀錄以防長期累積。"""
+        if self._pending_retry_counts.get(key, 0) > 0:
+            return
+        self._pending_retry_counts.pop(key, None)
+        if (
+            key not in self._desired_subs
+            and key not in self._active_subs
+            and key not in self._sub_retry_attempts
+            and key not in self._failed_subs
+            and key not in self._ready_keys
+            and key not in self._sub_sent_at
+        ):
+            self._sub_key_generations.pop(key, None)
+
     def _bump_all_sub_generations(self) -> None:
-        """連線重建或中斷時遞增所有已知訂閱鍵的世代編號，避免舊連線重試工作干擾新連線。"""
-        all_keys = (
-            set(self._sub_key_generations.keys())
-            | set(self._desired_subs.keys())
-            | set(self._active_subs.keys())
-            | set(self._sub_retry_attempts.keys())
-        )
-        for key in all_keys:
+        """連線重建或中斷時遞增仍有待執行重試之訂閱鍵世代，並清理閒置鍵避免字典無限增長。"""
+        pending_keys = {k for k, cnt in self._pending_retry_counts.items() if cnt > 0}
+        for key in pending_keys:
             self._sub_key_generations[key] = self._sub_key_generations.get(key, 0) + 1
+        for key in list(self._sub_key_generations.keys()):
+            if key not in pending_keys and key not in self._desired_subs:
+                self._sub_key_generations.pop(key, None)
 
     def _schedule_sub_retry(self, key: str, delay: float) -> asyncio.Task:
-        """排程單筆延遲重試工作，並綁定排程當下的 generation token 防呆。"""
+        """排程單筆延遲重試工作，並綁定排程當下的 generation token 與生命週期計數。"""
         expected_gen = self._sub_key_generations.get(key, 0)
+        self._pending_retry_counts[key] = self._pending_retry_counts.get(key, 0) + 1
 
         async def _runner() -> None:
-            if self._sub_key_generations.get(key, 0) != expected_gen:
-                return
-            await self._retry_single_sub(key, delay=delay)
+            try:
+                if self._sub_key_generations.get(key, 0) != expected_gen:
+                    return
+                await self._retry_single_sub(key, delay=delay)
+            finally:
+                rem = self._pending_retry_counts.get(key, 0) - 1
+                if rem > 0:
+                    self._pending_retry_counts[key] = rem
+                else:
+                    self._pending_retry_counts.pop(key, None)
+                self._prune_generation_if_idle(key)
 
         return asyncio.create_task(_runner())
 
     async def _retry_single_sub(self, key: str, delay: float = 20.0) -> None:
         """若長連線訂閱因伺服器限流或暫時錯誤遭拒（nosub／timeout），經指數退避後自動補訂。"""
         expected_gen = self._sub_key_generations.get(key, 0)
-        await asyncio.sleep(delay)
-        if self._sub_key_generations.get(key, 0) != expected_gen:
-            return
-        if not self._running or not self._connected or self._ws is None:
-            return
+        self._pending_retry_counts[key] = self._pending_retry_counts.get(key, 0) + 1
         try:
-            if await self._send_sub_if_desired(key, require_running=True):
-                self._log.info("已自動重試補訂長連線：%s", key)
-        except Exception:
-            pass
+            await asyncio.sleep(delay)
+            if self._sub_key_generations.get(key, 0) != expected_gen:
+                return
+            if not self._running or not self._connected or self._ws is None:
+                return
+            try:
+                if await self._send_sub_if_desired(key, require_running=True):
+                    self._log.info("已自動重試補訂長連線：%s", key)
+            except Exception:
+                pass
+        finally:
+            rem = self._pending_retry_counts.get(key, 0) - 1
+            if rem > 0:
+                self._pending_retry_counts[key] = rem
+            else:
+                self._pending_retry_counts.pop(key, None)
+            self._prune_generation_if_idle(key)
 
     async def _resubscribe_all(self) -> None:
         async with self._sub_sync_lock:
