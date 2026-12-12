@@ -4987,6 +4987,10 @@ class ACGNStockBot(discord.Client):
                 raise
 
     # ---------- 背景任務 1：定時推播（同頻道合併卡片並 @所有到期訂閱者） ----------
+    async def _run_db(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """將同步 SQLite 操作移至背景執行緒執行，避免資料庫鎖等待阻塞 asyncio 事件迴圈。"""
+        return await asyncio.to_thread(fn, *args, **kwargs)
+
     async def _retry_pending_deliveries(self) -> None:
         """從 SQLite 持久化送達佇列定期補發所有到期（next_retry_at <= now）的失敗通知，並每 6 小時清理超過 7 天的舊送達與掛單配對紀錄。"""
         try:
@@ -4994,14 +4998,15 @@ class ACGNStockBot(discord.Client):
             if (now_ts - self._last_delivery_prune_ts) >= 6 * 3600:
                 self._last_delivery_prune_ts = now_ts
                 try:
-                    pruned = self.store.prune_old_notification_deliveries(max_age_sec=7 * 86400)
+                    pruned = await self._run_db(self.store.prune_old_notification_deliveries, max_age_sec=7 * 86400)
                     if pruned > 0:
                         log.info("定期清理完成：已清除 %d 筆超過 7 天之舊通知送達／掛單配對紀錄", pruned)
                 except Exception as prune_exc:
                     log.warning("定期清理舊通知與掛單配對紀錄失敗: %s", prune_exc)
-            self.store.recover_expired_sending_deliveries()
-            self.store.expire_stale_pending_deliveries(max_age_sec=CATCHUP_MAX_AGE_SEC)
-            due_rows = self.store.list_due_pending_deliveries(
+            await self._run_db(self.store.recover_expired_sending_deliveries)
+            await self._run_db(self.store.expire_stale_pending_deliveries, max_age_sec=CATCHUP_MAX_AGE_SEC)
+            due_rows = await self._run_db(
+                self.store.list_due_pending_deliveries,
                 max_age_sec=CATCHUP_MAX_AGE_SEC,
                 limit=20,
             )
@@ -5015,12 +5020,12 @@ class ACGNStockBot(discord.Client):
                     continue
                 async with self._get_delivery_lock(lock_key):
                     # 進鎖後原子認領 pending -> sending（附租約），並依最新訂閱表複查有效收件人
-                    claimed = self.store.claim_pending_delivery(ev_key, ch_id, lease_sec=60.0)
+                    claimed = await self._run_db(self.store.claim_pending_delivery, ev_key, ch_id, lease_sec=60.0)
                     if not claimed:
                         continue
                     raw_payload = str(claimed.get("payload_json") or "")
                     if not raw_payload:
-                        self.store.mark_notification_delivery(ev_key, ch_id, "dead_letter")
+                        await self._run_db(self.store.mark_notification_delivery, ev_key, ch_id, "dead_letter")
                         log.warning("通知 %s（頻道 %s）缺少持久化 payload，已轉為 dead_letter", ev_key, ch_id)
                         continue
                     try:
@@ -5031,7 +5036,7 @@ class ACGNStockBot(discord.Client):
                         embed = discord.Embed.from_dict(embed_dict)
                         content = data.get("content")
                     except Exception as parse_exc:
-                        self.store.mark_notification_delivery(ev_key, ch_id, "dead_letter")
+                        await self._run_db(self.store.mark_notification_delivery, ev_key, ch_id, "dead_letter")
                         log.warning("通知 %s（頻道 %s）payload 解析失敗，已轉為 dead_letter: %s", ev_key, ch_id, parse_exc)
                         continue
 
@@ -5046,17 +5051,20 @@ class ACGNStockBot(discord.Client):
                         if isinstance(recips, list):
                             norm_recips = [int(x) for x in recips if str(x).isdigit()]
                             mem_bl = getattr(self, "blacklisted_user_ids", set())
-                            db_bl = self.store.list_blacklisted_user_ids()
+                            db_bl = await self._run_db(self.store.list_blacklisted_user_ids)
                             all_bl = mem_bl | db_bl
                             if bool(data.get("skip_subscription_recheck")):
                                 active_recips = [u for u in norm_recips if u not in all_bl]
                             else:
-                                active_recips = [
-                                    u for u in self.store.filter_active_recipients_for_event(ev_key, ch_id, norm_recips)
-                                    if u not in all_bl
-                                ]
+                                active_list = await self._run_db(
+                                    self.store.filter_active_recipients_for_event,
+                                    ev_key,
+                                    ch_id,
+                                    norm_recips,
+                                )
+                                active_recips = [u for u in active_list if u not in all_bl]
                             if not active_recips:
-                                self.store.delete_pending_delivery(ev_key, ch_id)
+                                await self._run_db(self.store.delete_pending_delivery, ev_key, ch_id)
                                 continue
                             active_recips_for_send = active_recips
                             if active_recips != norm_recips:
@@ -5069,7 +5077,12 @@ class ACGNStockBot(discord.Client):
                         # SQLite 暫時性錯誤不得誤判為 payload 損壞，也不得消耗 Discord 發送重試額度
                         log.warning("通知 %s（頻道 %s）查詢有效收件人時資料庫暫時失敗，保留待重試: %s", ev_key, ch_id, db_exc)
                         try:
-                            self.store.release_sending_delivery_without_penalty(ev_key, ch_id, retry_delay_sec=30.0)
+                            await self._run_db(
+                                self.store.release_sending_delivery_without_penalty,
+                                ev_key,
+                                ch_id,
+                                retry_delay_sec=30.0,
+                            )
                         except Exception:
                             pass
                         continue
@@ -5085,15 +5098,15 @@ class ACGNStockBot(discord.Client):
                             content_without_mentions=base_content_for_send,
                         )
                         if send_status == "ok":
-                            self.store.mark_notification_delivery(ev_key, ch_id, "delivered")
+                            await self._run_db(self.store.mark_notification_delivery, ev_key, ch_id, "delivered")
                             log.info("背景補發成功：%s → 頻道 %s", ev_key, ch_id)
                         elif send_status == "cancelled":
-                            self.store.delete_pending_delivery(ev_key, ch_id)
+                            await self._run_db(self.store.delete_pending_delivery, ev_key, ch_id)
                         elif send_status == "permanent":
-                            self.store.mark_notification_delivery(ev_key, ch_id, "permanent")
+                            await self._run_db(self.store.mark_notification_delivery, ev_key, ch_id, "permanent")
                             log.warning("背景補發頻道 %s 永久失效（403/404），停止重試 (%s)", ch_id, ev_key)
                         else:
-                            final_st = self.store.mark_notification_delivery(ev_key, ch_id, "pending")
+                            final_st = await self._run_db(self.store.mark_notification_delivery, ev_key, ch_id, "pending")
                             if final_st == "dead_letter":
                                 log.warning("通知 %s（頻道 %s）已達重試上限，轉為 dead_letter", ev_key, ch_id)
                     finally:
@@ -5104,10 +5117,10 @@ class ACGNStockBot(discord.Client):
     @tasks.loop(seconds=SCHEDULE_CHECK_SECONDS)
     async def scheduled_push_loop(self) -> None:
         try:
-            self.store.set_meta("last_alive_ts", str(int(time.time())))
+            await self._run_db(self.store.set_meta, "last_alive_ts", str(int(time.time())))
             self._write_health_status()
             await self._retry_pending_deliveries()
-            due_subs = self.store.list_due_scheduled_subs()
+            due_subs = await self._run_db(self.store.list_due_scheduled_subs)
             if not due_subs:
                 return
 
@@ -5141,7 +5154,7 @@ class ACGNStockBot(discord.Client):
                         by_channel[sub.channel_id].append(sub)
 
                     mem_bl = getattr(self, "blacklisted_user_ids", set())
-                    db_bl = self.store.list_blacklisted_user_ids()
+                    db_bl = await self._run_db(self.store.list_blacklisted_user_ids)
                     all_bl = mem_bl | db_bl
                     for ch_id, ch_subs in by_channel.items():
                         active_subs = [s for s in ch_subs if s.user_id not in all_bl]
@@ -5161,7 +5174,7 @@ class ACGNStockBot(discord.Client):
                             if send_status == "ok":
                                 log.info("定時推播已發送：公司=%s 頻道=%s 訂閱數=%d", cid, ch_id, len(active_subs))
                                 for s in active_subs:
-                                    self.store.mark_scheduled_sent(s.channel_id, s.user_id, cid)
+                                    await self._run_db(self.store.mark_scheduled_sent, s.channel_id, s.user_id, cid)
                             else:
                                 log.warning("定時推播未成功送達（%s）：公司=%s 頻道=%s，保留到期狀態待下次重試", send_status, cid, ch_id)
                         except Exception as ch_exc:
