@@ -3078,5 +3078,94 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(ticks, 3)
 
 
+    async def test_realtime_callbacks_and_schedulers_offload_sqlite_calls(self) -> None:
+        """背景排程與即時 DDP 回呼均不得直接同步呼叫 self.store.*，且即時回呼 SQLite 查詢不得阻塞事件迴圈。"""
+        import ast
+        import threading
+        import time
+
+        # 1. 靜態 AST 檢查：核心背景排程與即時回呼不得殘留直接 self.store.*() 呼叫
+        bot_path = Path(__file__).resolve().parent.parent / "bot.py"
+        tree = ast.parse(bot_path.read_text(encoding="utf-8"))
+        guarded_methods = {
+            "sync_realtime_watchers",
+            "_sync_roles_for_users",
+            "refresh_rank_users_loop",
+            "_check_and_run_museum_refresh",
+            "_sync_round_state_once",
+            "_retry_pending_deliveries",
+            "scheduled_push_loop",
+            "_on_realtime_company_changed_locked",
+            "_on_realtime_log_ready",
+            "_send_catchup_overflow_summary",
+            "add_user_to_blacklist_and_sync",
+            "_deliver_to_channel",
+            "_on_realtime_order_added",
+            "_bootstrap_foundation_schedules",
+            "_wait_and_check_foundation_result",
+            "_on_realtime_foundation_added",
+            "_on_realtime_trade_added",
+            "_dispatch_market_event_notice",
+        }
+        direct_hits: list[tuple[str, int, str]] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == "ACGNStockBot":
+                for item in node.body:
+                    if isinstance(item, ast.AsyncFunctionDef) and item.name in guarded_methods:
+                        for sub in ast.walk(item):
+                            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+                                if (
+                                    isinstance(sub.func.value, ast.Attribute)
+                                    and isinstance(sub.func.value.value, ast.Name)
+                                    and sub.func.value.value.id == "self"
+                                    and sub.func.value.attr == "store"
+                                ):
+                                    direct_hits.append((item.name, sub.lineno, sub.func.attr))
+        self.assertEqual(direct_hits, [])
+
+        # 2. 執行期驗證：即時成交通知 _on_realtime_trade_added 的 SQLite 查詢於背景執行緒執行且不阻塞事件迴圈
+        main_tid = threading.get_ident()
+        db_tids: list[int] = []
+
+        class _SlowTradeStore:
+            def get_meta(self, key: str):
+                return None
+
+            def set_meta(self, key: str, value: str):
+                return None
+
+            def list_all_trade_alerts(self):
+                db_tids.append(threading.get_ident())
+                time.sleep(0.12)
+                return []
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = _SlowTradeStore()
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._in_flight_events = set()
+
+        ticks = 0
+        stop_ticker = False
+
+        async def _ticker() -> None:
+            nonlocal ticks
+            while not stop_ticker:
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        ticker_task = asyncio.create_task(_ticker())
+        try:
+            await bot_inst._on_realtime_trade_added(
+                {"_id": "log_trade_1", "companyId": "comp_1", "data": {"price": 100, "amount": 5}}
+            )
+        finally:
+            stop_ticker = True
+            await ticker_task
+
+        self.assertEqual(len(db_tids), 1)
+        self.assertNotEqual(db_tids[0], main_tid)
+        self.assertGreaterEqual(ticks, 3)
+
+
 if __name__ == "__main__":
     unittest.main()
