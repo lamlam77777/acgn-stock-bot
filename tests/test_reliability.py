@@ -3446,5 +3446,134 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cnt5, 1)
             self.assertEqual(save_calls["n"], 3)
 
+    async def test_ddp_subscribe_acquires_before_connect_and_retries_once_on_close(self) -> None:
+        """_ddp_subscribe 應先取得限流配額再建連線，並於遭遇 ConnectionClosed 時重試一次（不重試 nosub）。"""
+        from unittest.mock import patch
+        from websockets.exceptions import ConnectionClosedOK
+        import ddp_client as ddp_mod
+
+        client = ddp_mod.ACGNStockClient(timeout=5.0)
+        client._ddp_retry_delay = 0.0
+
+        events: list[str] = []
+
+        class _FakeLimiter:
+            async def acquire(self) -> None:
+                events.append("acquire")
+
+        client._sub_rate_limiter = _FakeLimiter()  # type: ignore[assignment]
+
+        # 情境 1：第 1 次連線收到部分資料後斷線，第 2 次重試成功且不得殘留舊資料
+        attempt_idx = {"n": 0}
+
+        class _FlakyWS:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.sub_id: str | None = None
+                self.step = 0
+
+            async def __aenter__(self):
+                events.append(f"connect:{self.idx}")
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def send(self, payload: str) -> None:
+                data = json.loads(payload)
+                if data.get("msg") == "sub":
+                    self.sub_id = data["id"]
+
+            async def recv(self) -> str:
+                self.step += 1
+                if self.step == 1:
+                    return json.dumps({"msg": "connected", "session": f"s{self.idx}"})
+                if self.idx == 1:
+                    if self.step == 2:
+                        return json.dumps(
+                            {"msg": "added", "collection": "rankUserWealth", "id": "stale_1", "fields": {"money": 1}}
+                        )
+                    raise ConnectionClosedOK(None, None)
+                if self.step == 2:
+                    return json.dumps(
+                        {"msg": "added", "collection": "rankUserWealth", "id": "fresh_1", "fields": {"money": 999}}
+                    )
+                return json.dumps({"msg": "ready", "subs": [self.sub_id]})
+
+        def _fake_connect(*args, **kwargs):
+            attempt_idx["n"] += 1
+            return _FlakyWS(attempt_idx["n"])
+
+        with patch.object(ddp_mod.websockets, "connect", side_effect=_fake_connect):
+            res = await client._ddp_subscribe("rankUserWealth", ["season1"], {"rankUserWealth"})
+
+        self.assertEqual(events, ["acquire", "connect:1", "acquire", "connect:2"])
+        self.assertEqual(res["rankUserWealth"], [{"_id": "fresh_1", "money": 999}])
+
+        # 情境 2：連續兩次 ConnectionClosed 應拋出例外且最多嘗試 2 次
+        events.clear()
+        fail_attempts = {"n": 0}
+
+        class _AlwaysCloseWS:
+            async def __aenter__(self):
+                events.append("connect")
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def send(self, payload: str) -> None:
+                return None
+
+            async def recv(self) -> str:
+                raise ConnectionClosedOK(None, None)
+
+        def _always_close(*args, **kwargs):
+            fail_attempts["n"] += 1
+            return _AlwaysCloseWS()
+
+        with patch.object(ddp_mod.websockets, "connect", side_effect=_always_close):
+            with self.assertRaises(ConnectionClosedOK):
+                await client._ddp_subscribe("rankUserWealth", ["season1"], {"rankUserWealth"})
+
+        self.assertEqual(fail_attempts["n"], 2)
+        self.assertEqual(events, ["acquire", "connect", "acquire", "connect"])
+
+        # 情境 3：伺服器回傳 nosub 屬明確拒絕，不應重試
+        nosub_attempts = {"n": 0}
+
+        class _NoSubWS:
+            def __init__(self) -> None:
+                self.sub_id: str | None = None
+                self.step = 0
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def send(self, payload: str) -> None:
+                data = json.loads(payload)
+                if data.get("msg") == "sub":
+                    self.sub_id = data["id"]
+
+            async def recv(self) -> str:
+                self.step += 1
+                if self.step == 1:
+                    return json.dumps({"msg": "connected", "session": "s_nosub"})
+                return json.dumps({"msg": "nosub", "id": self.sub_id, "error": {"reason": "Too many requests"}})
+
+        def _nosub_connect(*args, **kwargs):
+            nosub_attempts["n"] += 1
+            return _NoSubWS()
+
+        with patch.object(ddp_mod.websockets, "connect", side_effect=_nosub_connect):
+            with self.assertRaises(RuntimeError):
+                await client._ddp_subscribe("rankUserWealth", ["season1"], {"rankUserWealth"})
+
+        self.assertEqual(nosub_attempts["n"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
