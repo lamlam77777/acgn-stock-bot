@@ -2269,5 +2269,167 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(watcher.failed_sub_count, 0)
 
 
+    def test_ci_yml_aggregate_job_is_fail_closed_and_actions_pinned(self) -> None:
+        """PR CI 聚合檢查 test 必須設 if: always() 並檢查矩陣結果，且所有 Actions 必須固定為 40 碼 commit SHA。"""
+        import re
+
+        base = Path(__file__).resolve().parent.parent
+        ci_candidates = [base / ".github" / "workflows" / "ci.yml", base / "ci.yml"]
+        deploy_candidates = [base / ".github" / "workflows" / "deploy.yml", base / "deploy.yml"]
+        ci_text = next((p.read_text(encoding="utf-8") for p in ci_candidates if p.exists()), "")
+        deploy_text = next((p.read_text(encoding="utf-8") for p in deploy_candidates if p.exists()), "")
+        self.assertTrue(ci_text, "找不到 ci.yml")
+        self.assertTrue(deploy_text, "找不到 deploy.yml")
+
+        self.assertIn("if: ${{ always() }}", ci_text)
+        self.assertIn("needs.test-matrix.result", ci_text)
+        self.assertIn("exit 1", ci_text)
+
+        sha_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}(?:\s+#.*)?$")
+        for wf_name, wf_text in (("ci.yml", ci_text), ("deploy.yml", deploy_text)):
+            uses_vals = [
+                line.split("uses:", 1)[1].strip()
+                for line in wf_text.splitlines()
+                if line.strip().startswith("uses:")
+            ]
+            self.assertTrue(uses_vals, f"{wf_name} 應包含至少一個 uses:")
+            for val in uses_vals:
+                self.assertRegex(val, sha_re, f"{wf_name} Action 未固定至完整 40 碼 SHA: {val}")
+
+    async def test_blacklist_modal_waits_for_inflight_delivery_fence(self) -> None:
+        """右鍵黑名單 BlacklistReasonModal 必須透過 add_user_to_blacklist_and_sync 等待在途發送鎖釋放。"""
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._user_delivery_lock_stripes = tuple(asyncio.Lock() for _ in range(64))
+        bot_inst._in_flight_events = set()
+        bot_inst._delivery_lock_stripes = tuple(asyncio.Lock() for _ in range(256))
+        bot_inst._owner_ids = {999}
+
+        async def _fake_is_owner(uid: int) -> bool:
+            return int(uid) == 999
+
+        async def _noop_sync() -> None:
+            return None
+
+        bot_inst.is_bot_owner = _fake_is_owner  # type: ignore[method-assign]
+        bot_inst.sync_realtime_watchers = _noop_sync  # type: ignore[method-assign]
+
+        target_uid = 88088
+        self.store.upsert_trade_alert(channel_id=7701, user_id=target_uid, company_id="comp_m", company_name="Modal測試")
+
+        send_started = asyncio.Event()
+        allow_send_finish = asyncio.Event()
+        events_order: list[str] = []
+
+        class _SlowChannel:
+            id = 7701
+
+            async def send(self, **kwargs):
+                send_started.set()
+                await allow_send_finish.wait()
+                events_order.append("send_finished")
+                return object()
+
+        slow_ch = _SlowChannel()
+        bot_inst.get_channel = lambda ch_id: slow_ch  # type: ignore[method-assign]
+        bot_inst.user = None
+
+        orig_bot = bot_mod.bot
+        bot_mod.bot = bot_inst
+        try:
+            send_task = asyncio.create_task(
+                bot_inst._send_channel_notification(
+                    7701,
+                    content=f"通知 <@{target_uid}>",
+                    embed=bot_mod.discord.Embed(title="測試"),
+                    recipient_user_ids=[target_uid],
+                )
+            )
+            await send_started.wait()
+
+            target_user = types.SimpleNamespace(id=target_uid, display_name="TargetUser")
+            modal = bot_mod.BlacklistReasonModal.__new__(bot_mod.BlacklistReasonModal)
+            modal.target = target_user
+            modal.is_update = False
+            modal.reason_input = types.SimpleNamespace(value="違規濫用")
+            modal.clear_subs_input = types.SimpleNamespace(value="是")
+
+            followup_sent = asyncio.Event()
+
+            class _FakeResponse:
+                async def defer(self, ephemeral: bool = True):
+                    return None
+
+                async def send_message(self, *args, **kwargs):
+                    return None
+
+            class _FakeFollowup:
+                async def send(self, *args, **kwargs):
+                    events_order.append("modal_completed")
+                    followup_sent.set()
+
+            interaction = types.SimpleNamespace(
+                user=types.SimpleNamespace(id=999),
+                response=_FakeResponse(),
+                followup=_FakeFollowup(),
+            )
+
+            modal_task = asyncio.create_task(modal.on_submit(interaction))
+            await asyncio.sleep(0.03)
+            # 在途 channel.send 尚未結束前，Modal 不得提前回報完成
+            self.assertFalse(followup_sent.is_set())
+            self.assertIn(target_uid, bot_inst.blacklisted_user_ids)
+
+            allow_send_finish.set()
+            await asyncio.gather(send_task, modal_task)
+            self.assertEqual(events_order, ["send_finished", "modal_completed"])
+        finally:
+            bot_mod.bot = orig_bot
+
+    async def test_ddp_unsubscribe_during_pending_retry_clears_state_and_cancels_stale_retry(self) -> None:
+        """訂閱收到暫時性 nosub 正等待延遲重試期間若取消訂閱，應清除殘留狀態並令舊重試工作失效。"""
+        watcher = DDPRealtimeWatcher()
+        watcher._connected = True
+        watcher._running = True
+        watcher._ws = object()
+
+        sent_subs: list[tuple[object, object]] = []
+
+        async def _fake_send(payload: dict) -> None:
+            if payload.get("msg") == "sub":
+                sent_subs.append((payload.get("name"), payload.get("params")))
+
+        watcher._send_json = _fake_send  # type: ignore[method-assign]
+
+        # 1) 初始訂閱並模擬暫時性 503 nosub（已移出 _active_subs，進入延遲重試）
+        watcher._desired_subs["company:c_race"] = ("companyDetail", ["c_race"])
+        watcher._active_subs["company:c_race"] = "sid_1"
+        watcher._id_to_key["sid_1"] = "company:c_race"
+
+        scheduled_retry = asyncio.create_task(watcher._retry_single_sub("company:c_race", delay=0.05))
+        watcher._active_subs.pop("company:c_race", None)
+        watcher._id_to_key.pop("sid_1", None)
+        watcher._sub_retry_attempts["company:c_race"] = 2
+        watcher._failed_subs["company:c_race"] = "stale_err"
+        await asyncio.sleep(0.01)  # 讓舊重試進入 sleep
+
+        # 2) 在舊重試 sleep 期間取消訂閱（此時 key 已不在 _active_subs）
+        await watcher.sync_subscriptions(
+            company_ids=set(),
+            order_watches={},
+            watch_foundations=False,
+        )
+        self.assertNotIn("company:c_race", watcher._sub_retry_attempts)
+        self.assertNotIn("company:c_race", watcher._failed_subs)
+        self.assertNotIn("company:c_race", watcher._sub_sent_at)
+        self.assertNotIn("company:c_race", watcher._ready_keys)
+
+        # 3) 重新把 key 放回 _desired_subs（模擬重新訂閱前夕），舊重試醒來後必須因 generation 不符而中止
+        watcher._desired_subs["company:c_race"] = ("companyDetail", ["c_race"])
+        await scheduled_retry
+        self.assertNotIn(("companyDetail", ["c_race"]), sent_subs)
+        self.assertNotIn("company:c_race", watcher._active_subs)
+
 if __name__ == "__main__":
     unittest.main()
