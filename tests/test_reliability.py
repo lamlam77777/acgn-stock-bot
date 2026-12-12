@@ -310,7 +310,12 @@ def _install_minimal_stubs() -> None:
         discord_mod.TextStyle = _DummyTextStyle
         discord_mod.Interaction = object
         discord_mod.Message = object
-        discord_mod.File = object
+        class _DummyFile:
+            def __init__(self, fp, filename=None):
+                self.fp = fp
+                self.filename = filename
+
+        discord_mod.File = _DummyFile
         discord_mod.Object = lambda id=0: types.SimpleNamespace(id=id)
         discord_mod.SelectOption = lambda **kw: types.SimpleNamespace(**kw)
         discord_mod.Activity = lambda **kw: types.SimpleNamespace(**kw)
@@ -3676,6 +3681,77 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
                 sem_free_during_rate_wait = True
             self.assertTrue(sem_free_during_rate_wait)
             self.assertEqual(await asyncio.wait_for(throttled_task, timeout=2.0), {"ct": []})
+
+
+    async def test_status_log_view_download_btn_exports_txt_without_name_error(self) -> None:
+        """StatusLogView 下載完整日誌按鈕應先 defer 並以 TZ_HKT 命名匯出 .txt，不得觸發 NameError。"""
+        from unittest.mock import AsyncMock, patch
+
+        view = bot_mod.StatusLogView.__new__(bot_mod.StatusLogView)
+        view.warnings_only = False
+
+        deferred: list[dict] = []
+        sent: list[dict] = []
+
+        class _FakeResponse:
+            async def defer(self, **kwargs) -> None:
+                deferred.append(kwargs)
+
+        class _FakeFollowup:
+            async def send(self, *args, **kwargs) -> None:
+                sent.append({"args": args, "kwargs": kwargs})
+
+        class _FakeInteraction:
+            user = types.SimpleNamespace(id=123456)
+            response = _FakeResponse()
+            followup = _FakeFollowup()
+
+        handler = bot_mod.StatusLogView.download_log_btn
+        cb = getattr(handler, "callback", handler)
+
+        with (
+            patch.object(bot_mod.bot, "is_bot_owner", new=AsyncMock(return_value=True)),
+            patch.object(bot_mod.MEMORY_LOG_HANDLER, "get_lines", return_value=["12/13 01:05:44 [INFO] ok"]),
+        ):
+            await cb(view, _FakeInteraction(), None)
+
+        self.assertEqual(deferred, [{"ephemeral": True, "thinking": True}])
+        self.assertEqual(len(sent), 1)
+        kw = sent[0]["kwargs"]
+        self.assertTrue(kw["ephemeral"])
+        file_obj = kw["file"]
+        self.assertRegex(file_obj.filename, r"^acgn-bot-logs-all-\d{8}-\d{6}\.txt$")
+        self.assertEqual(file_obj.fp.read().decode("utf-8"), "12/13 01:05:44 [INFO] ok\n")
+
+        # 分支 2：非 Bot Owner 點擊下載應於 defer 後拒絕且不得夾帶檔案
+        deferred.clear()
+        sent.clear()
+        with (
+            patch.object(bot_mod.bot, "is_bot_owner", new=AsyncMock(return_value=False)),
+            patch.object(bot_mod.MEMORY_LOG_HANDLER, "get_lines", return_value=["secret log"]),
+        ):
+            await cb(view, _FakeInteraction(), None)
+
+        self.assertEqual(deferred, [{"ephemeral": True, "thinking": True}])
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0]["kwargs"].get("ephemeral"))
+        self.assertNotIn("file", sent[0]["kwargs"])
+        self.assertIn("僅限 Bot 擁有者", sent[0]["args"][0])
+
+        # 分支 3：日誌緩衝區為空時應於 defer 後回覆空日誌提示且不傳送檔案
+        deferred.clear()
+        sent.clear()
+        with (
+            patch.object(bot_mod.bot, "is_bot_owner", new=AsyncMock(return_value=True)),
+            patch.object(bot_mod.MEMORY_LOG_HANDLER, "get_lines", return_value=[]),
+        ):
+            await cb(view, _FakeInteraction(), None)
+
+        self.assertEqual(deferred, [{"ephemeral": True, "thinking": True}])
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0]["kwargs"].get("ephemeral"))
+        self.assertNotIn("file", sent[0]["kwargs"])
+        self.assertIn("目前沒有可下載的日誌紀錄", sent[0]["args"][0])
 
 
 if __name__ == "__main__":
