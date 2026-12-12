@@ -676,6 +676,78 @@ def build_company_embed(
     return embed
 
 
+def build_company_personal_holding_embed(
+    company: dict,
+    *,
+    user_name: str,
+    stocks: int,
+    actual_vip_level: int,
+    vip_extra_shares: float = 0.0,
+    manual_vip_level: int | None = None,
+) -> discord.Embed:
+    """建立僅供點擊者本人可見（ephemeral）的單一公司個人持股、VIP 與預估分紅卡片。"""
+    name = company.get("companyName", "未知公司")
+    cid = company.get("_id", "")
+    url = f"{BASE_URL}/company/detail/{cid}"
+    list_price = company.get("listPrice")
+    last_price = company.get("lastPrice")
+    total_release = company.get("totalRelease", 0)
+    grade = company.get("grade", "-")
+
+    effective_vip = manual_vip_level if manual_vip_level is not None else actual_vip_level
+    overridden = manual_vip_level is not None and manual_vip_level != actual_vip_level
+
+    pe = calculate_pe_ratios(
+        company,
+        vip_level=effective_vip,
+        vip_extra_weighted_shares=vip_extra_shares,
+    )
+
+    my_stocks = int(stocks)
+    est_dividend = (my_stocks * pe.vip_net_dps) if (my_stocks > 0 and pe.vip_net_dps is not None) else 0.0
+    est_stock_value = (my_stocks * (list_price or 0)) if my_stocks > 0 else 0
+    hold_ratio = (my_stocks / total_release * 100.0) if (total_release and my_stocks > 0) else 0.0
+
+    vip_note = (
+        f"實際 `Lv.{actual_vip_level}`（本次手動模擬 `Lv.{pe.vip_level}`）"
+        if overridden
+        else f"`Lv.{actual_vip_level}`（×{pe.vip_factor:.2f}）"
+    )
+
+    embed = discord.Embed(
+        title=f"🔒 我的持股 — {name}（評等 {grade}）",
+        url=url,
+        description=f"已綁定帳號：**{user_name}**（僅您本人可見）",
+        color=discord.Color.teal(),
+    )
+    thumb_url = _resolve_company_thumbnail(company)
+    if thumb_url:
+        embed.set_thumbnail(url=thumb_url)
+
+    embed.add_field(name="持有股數", value=f"`{fmt_num(my_stocks)}` 股", inline=True)
+    embed.add_field(name="持股比例", value=f"`{hold_ratio:.2f}%`", inline=True)
+    embed.add_field(name="參考市值", value=f"`${fmt_num(est_stock_value)}`", inline=True)
+
+    embed.add_field(name="本公司 VIP 等級", value=vip_note, inline=True)
+    embed.add_field(
+        name="VIP 預估每股分紅",
+        value=f"`${fmt_num(pe.vip_net_dps, 2)}`",
+        inline=True,
+    )
+    embed.add_field(
+        name="本季預估個人分紅",
+        value=f"**`${fmt_num(est_dividend)}`**",
+        inline=True,
+    )
+    embed.add_field(
+        name="市場參考基準",
+        value=f"參考價 `${fmt_num(list_price)}`｜最後價 `${fmt_num(last_price)}`｜VIP 分紅本益比 `{fmt_num(pe.pe_list_vip, 2)}` / `{fmt_num(pe.pe_last_vip, 2)}`",
+        inline=False,
+    )
+    _set_timed_footer(embed, f"Company ID: {cid}｜私密個人試算")
+    return embed
+
+
 async def build_orders_embed(
     api: ACGNStockClient,
     store: SubscriptionStore,
@@ -810,12 +882,13 @@ async def build_directors_embed_and_options(
 
 class CompanyDashboardView(discord.ui.View):
     """
-    整合 /stock 的五頁互動分頁面板：
-    - 總覽與本益比（含董事長／經理與綁定帳號個人分紅試算）
+    整合 /stock 的五頁公開互動分頁面板與獨立私密個人持股按鈕：
+    - 總覽與本益比（公開市場資料與董事長／經理）
     - 即時買賣單
     - 股東持股排行（支援前後翻頁與本頁股東下拉選單，點擊即可查看該股東資產與持股）
     - 角色簡介（大圖、完整角色介紹、標籤、創立時間與經營團隊）
     - 經理人競選（現任經理、投票率與各候選人支持股數／人數排行）
+    - 🔒 我的持股（點擊後以 ephemeral 私密彈出點擊者本人的個人持股、VIP 與預估分紅）
     """
 
     def __init__(
@@ -945,6 +1018,49 @@ class CompanyDashboardView(discord.ui.View):
                 fuzzy_select.callback = self._on_select_fuzzy_company
                 self.add_item(fuzzy_select)
 
+        btn_my_holding = discord.ui.Button(
+            label="🔒 我的持股",
+            style=discord.ButtonStyle.success,
+            row=4,
+        )
+        btn_my_holding.callback = self._on_my_holding
+        self.add_item(btn_my_holding)
+
+    async def _on_my_holding(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        try:
+            bound = bot.store.get_bound_account(interaction.user.id)
+            if not bound:
+                await interaction.followup.send(
+                    "您尚未綁定 ACGN 遊戲帳號，請先使用 `/bind` 綁定後再查看本公司個人持股與預估分紅。",
+                    ephemeral=True,
+                )
+                return
+            comp = await bot.api.get_company_detail(self.company_id)
+            if not comp:
+                await interaction.followup.send("查無該公司資料。", ephemeral=True)
+                return
+            vip_extra, pos = await asyncio.gather(
+                bot.api.get_company_vip_extra_shares(self.company_id),
+                bot.api.get_user_company_position(bound.acgn_user_id, self.company_id),
+            )
+            embed = build_company_personal_holding_embed(
+                comp,
+                user_name=bound.acgn_user_name,
+                stocks=pos["stocks"],
+                actual_vip_level=pos["vip_level"],
+                vip_extra_shares=vip_extra,
+                manual_vip_level=self.manual_vip_level,
+            )
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        except Exception as exc:
+            err_id = f"ERR-{secrets.token_hex(3).upper()}"
+            log.exception("查詢個人持股卡片失敗 (%s, cid=%s): %s", err_id, self.company_id, exc)
+            await interaction.followup.send(
+                f"查詢個人持股失敗，請稍後再試（錯誤代碼：`{err_id}`）。",
+                ephemeral=True,
+            )
+
     async def _on_select_fuzzy_company(self, interaction: discord.Interaction) -> None:
         picked_cid = interaction.data["values"][0]  # type: ignore[index]
         self.company_id = picked_cid
@@ -958,33 +1074,17 @@ class CompanyDashboardView(discord.ui.View):
                 await interaction.followup.send("查無該公司資料。", ephemeral=True)
                 return
 
-            bound = bot.store.get_bound_account(interaction.user.id)
-            if bound:
-                vip_extra, pos, (chair_disp, mgr_disp) = await asyncio.gather(
-                    bot.api.get_company_vip_extra_shares(self.company_id),
-                    bot.api.get_user_company_position(bound.acgn_user_id, self.company_id),
-                    resolve_company_officers(bot.api, bot.store, comp),
-                )
-                effective_vip = self.manual_vip_level if self.manual_vip_level is not None else pos["vip_level"]
-                bound_position = {
-                    "name": bound.acgn_user_name,
-                    "stocks": pos["stocks"],
-                    "vip_level": pos["vip_level"],
-                    "vip_overridden": self.manual_vip_level is not None and self.manual_vip_level != pos["vip_level"],
-                }
-            else:
-                vip_extra, (chair_disp, mgr_disp) = await asyncio.gather(
-                    bot.api.get_company_vip_extra_shares(self.company_id),
-                    resolve_company_officers(bot.api, bot.store, comp),
-                )
-                effective_vip = self.manual_vip_level if self.manual_vip_level is not None else 0
-                bound_position = None
+            vip_extra, (chair_disp, mgr_disp) = await asyncio.gather(
+                bot.api.get_company_vip_extra_shares(self.company_id),
+                resolve_company_officers(bot.api, bot.store, comp),
+            )
+            effective_vip = self.manual_vip_level if self.manual_vip_level is not None else 0
 
             embed = build_company_embed(
                 comp,
                 vip_level=effective_vip,
                 vip_extra_shares=vip_extra,
-                bound_position=bound_position,
+                bound_position=None,
                 chairman_display=chair_disp,
                 manager_display=mgr_disp,
             )
@@ -997,7 +1097,12 @@ class CompanyDashboardView(discord.ui.View):
             )
             await interaction.edit_original_response(embed=embed, view=view)
         except Exception as exc:
-            await interaction.followup.send(f"切換至總覽失敗：{exc}", ephemeral=True)
+            err_id = f"ERR-{secrets.token_hex(3).upper()}"
+            log.exception("切換至公司總覽失敗 (%s, cid=%s): %s", err_id, self.company_id, exc)
+            await interaction.followup.send(
+                f"切換至總覽失敗，請稍後再試（錯誤代碼：`{err_id}`）。",
+                ephemeral=True,
+            )
 
     async def _on_orders(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
@@ -2861,7 +2966,6 @@ class UnsubscribeView(discord.ui.View):
         selected_values: list[str] = interaction.data["values"]  # type: ignore[index]
         removed_count = 0
 
-        prune_prefixes: list[str] = []
         for val in selected_values:
             kind, key = val.split(":", 1)
             if kind == "sched":
@@ -2870,34 +2974,21 @@ class UnsubscribeView(discord.ui.View):
             elif kind == "price":
                 if bot.store.remove_price_alert(self.channel_id, self.target_user_id, key):
                     removed_count += 1
-                    prune_prefixes.append(f"price:{key}:")
             elif kind == "target":
                 if bot.store.remove_target_price_alert(self.channel_id, self.target_user_id, int(key)):
                     removed_count += 1
-                    prune_prefixes.append(f"target:{int(key)}:")
             elif kind == "order":
                 if bot.store.remove_order_alert(self.channel_id, self.target_user_id, key):
                     removed_count += 1
-                    prune_prefixes.append(f"order:{key}:")
             elif kind == "trade":
                 if bot.store.remove_trade_alert(self.channel_id, self.target_user_id, key):
                     removed_count += 1
-                    prune_prefixes.append(f"trade:{key}:")
             elif kind == "mkt":
                 if bot.store.remove_market_event_alert(self.channel_id, self.target_user_id, key):
                     removed_count += 1
-                    prune_prefixes.append(f"market:{key}:")
             elif kind == "foundation":
                 if bot.store.remove_foundation_alert(self.channel_id, self.target_user_id):
                     removed_count += 1
-                    prune_prefixes.append("foundation:")
-
-        if prune_prefixes:
-            bot.store.prune_user_from_pending_deliveries(
-                self.target_user_id,
-                channel_id=self.channel_id,
-                event_prefixes=tuple(prune_prefixes),
-            )
 
         if removed_count > 0:
             await bot.sync_realtime_watchers()
@@ -3407,34 +3498,17 @@ async def build_acgn_link_previews(
                     notes.append(f"找不到公司 `{item_id}`。")
                     continue
                 cid = data["_id"]
-                bound = bot.store.get_bound_account(requester_id) if (single_mode and requester_id) else None
-                if bound:
-                    vip_extra, pos, (chair_disp, mgr_disp) = await asyncio.gather(
-                        bot.api.get_company_vip_extra_shares(cid),
-                        bot.api.get_user_company_position(bound.acgn_user_id, cid),
-                        resolve_company_officers(bot.api, bot.store, data),
-                    )
-                    effective_vip = pos["vip_level"]
-                    bound_position = {
-                        "name": bound.acgn_user_name,
-                        "stocks": pos["stocks"],
-                        "vip_level": pos["vip_level"],
-                        "vip_overridden": False,
-                    }
-                else:
-                    vip_extra, (chair_disp, mgr_disp) = await asyncio.gather(
-                        bot.api.get_company_vip_extra_shares(cid),
-                        resolve_company_officers(bot.api, bot.store, data),
-                    )
-                    effective_vip = 0
-                    bound_position = None
+                vip_extra, (chair_disp, mgr_disp) = await asyncio.gather(
+                    bot.api.get_company_vip_extra_shares(cid),
+                    resolve_company_officers(bot.api, bot.store, data),
+                )
 
                 embeds.append(
                     build_company_embed(
                         data,
-                        vip_level=effective_vip,
+                        vip_level=0,
                         vip_extra_shares=vip_extra,
-                        bound_position=bound_position,
+                        bound_position=None,
                         chairman_display=chair_disp,
                         manager_display=mgr_disp,
                     )
@@ -3762,7 +3836,7 @@ class ACGNStockBot(discord.Client):
         # 依公司 ID 串行化股價／指定價位回呼，防止多 worker 並行覆寫舊價格快照
         self._company_price_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         # 統一即時推播與背景補發的 (event_key, channel_id) 鎖定，避免兩邊同時發送同一通知
-        self._channel_delivery_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._delivery_lock_stripes: tuple[asyncio.Lock, ...] = tuple(asyncio.Lock() for _ in range(256))
         self._market_window_tasks: dict[tuple[str, int], asyncio.Task] = {}
         self._last_notified_market_begin: dict[str, int] = {}
         self._mention_link_cooldowns: dict[int, float] = {}
@@ -4642,7 +4716,7 @@ class ACGNStockBot(discord.Client):
                 lock_key = f"{ev_key}#{ch_id}"
                 if ev_key in self._in_flight_events or lock_key in self._in_flight_events:
                     continue
-                async with self._channel_delivery_locks[lock_key]:
+                async with self._get_delivery_lock(lock_key):
                     # 進鎖後重新確認 SQLite 最新狀態與 payload（避免即時回呼已送達，或退訂剛取消／更新收件人）
                     with self.store._connect() as conn:
                         fresh = conn.execute(
@@ -4855,7 +4929,7 @@ class ACGNStockBot(discord.Client):
                 for sub in changed_subs:
                     by_channel[sub.channel_id].append(sub)
 
-                price_event_key = f"price:{cid}:{new_last}:{new_list}"
+                price_event_key = f"price:{cid}:{ref.last_price}->{new_last}:{ref.list_price}->{new_list}:{int(time.time() * 1000)}"
                 for ch_id, ch_subs in by_channel.items():
                     mentions = format_mentions([s.user_id for s in ch_subs])
                     _, send_status = await self._deliver_to_channel(
@@ -4959,6 +5033,7 @@ class ACGNStockBot(discord.Client):
         kind: str,  # "order" | "trade"
         doc_id: str | None = None,
         created_ms: int | None = None,
+        advance_ms: bool = True,
     ) -> None:
         if not cid:
             return
@@ -4966,10 +5041,11 @@ class ACGNStockBot(discord.Client):
         entry = wm.get(cid)
         if not isinstance(entry, dict):
             entry = {"last_order_ms": 0, "last_trade_ms": 0, "seen_ids": []}
-        ts_ms = int(created_ms or 0) or int(time.time() * 1000)
-        key_ms = "last_order_ms" if kind == "order" else "last_trade_ms"
-        if ts_ms > int(entry.get(key_ms) or 0):
-            entry[key_ms] = ts_ms
+        if advance_ms:
+            ts_ms = int(created_ms or 0) or int(time.time() * 1000)
+            key_ms = "last_order_ms" if kind == "order" else "last_trade_ms"
+            if ts_ms > int(entry.get(key_ms) or 0):
+                entry[key_ms] = ts_ms
         if doc_id:
             seen = [str(x) for x in (entry.get("seen_ids") or []) if x]
             if doc_id not in seen:
@@ -5017,6 +5093,7 @@ class ACGNStockBot(discord.Client):
             has_trade_sub = any(s.company_id == cid for s in self.store.list_all_trade_alerts())
 
             # 若離線期間熱門股超過預設 30 筆 companyLog 視窗，最多向後補查 1 頁（offset=30，共約 60 筆）
+            extra_page_failed = False
             active_cutoffs = []
             if has_order_sub and last_order_ms > 0:
                 active_cutoffs.append(max(last_order_ms, min_allowed_ms))
@@ -5039,7 +5116,8 @@ class ACGNStockBot(discord.Client):
                                 key=lambda d: _ejson_unix_ms(d.get("createdAt")),
                             )
                     except Exception as page_exc:
-                        log.debug("補查公司 %s 較早一頁 companyLog 失敗，沿用預設 30 筆視窗: %s", cid, page_exc)
+                        extra_page_failed = True
+                        log.debug("補查公司 %s 較早一頁 companyLog 失敗，沿用預設 30 筆視窗並保留水位: %s", cid, page_exc)
 
             # 1) 補回新買賣單（含公司釋股）
             if has_order_sub:
@@ -5075,6 +5153,7 @@ class ACGNStockBot(discord.Client):
                                 "createdAt": doc.get("createdAt"),
                                 "_source": "log",
                                 "_catchup": True,
+                                "_preserve_watermark": extra_page_failed,
                             }
                         )
                     for item in missed_orders[-CATCHUP_MAX_ITEMS_PER_COMPANY:]:
@@ -5083,7 +5162,7 @@ class ACGNStockBot(discord.Client):
                     if len(missed_orders) > CATCHUP_MAX_ITEMS_PER_COMPANY:
                         overflow_orders = missed_orders[:-CATCHUP_MAX_ITEMS_PER_COMPANY]
                         oldest_log_ms = min((_ejson_unix_ms(d.get("createdAt")) for d in logs), default=0)
-                        may_have_more = len(logs) >= 58 and oldest_log_ms > cutoff_o
+                        may_have_more = extra_page_failed or (len(logs) >= 58 and oldest_log_ms > cutoff_o)
                         await self._send_catchup_overflow_summary(
                             cid=cid,
                             kind="order",
@@ -5092,7 +5171,7 @@ class ACGNStockBot(discord.Client):
                             cutoff_ms=cutoff_o,
                             first_overflow_id=str(overflow_orders[0].get("_id") or ""),
                         )
-                if order_catchup_ok:
+                if order_catchup_ok and not extra_page_failed:
                     self._record_log_watermark(cid, "order", created_ms=now_ms)
 
             # 2) 補回即時成交
@@ -5111,6 +5190,7 @@ class ACGNStockBot(discord.Client):
                             continue
                         item = dict(doc)
                         item["_catchup"] = True
+                        item["_preserve_watermark"] = extra_page_failed
                         missed_trades.append(item)
                     for item in missed_trades[-CATCHUP_MAX_ITEMS_PER_COMPANY:]:
                         if not await self._on_realtime_trade_added(item):
@@ -5118,7 +5198,7 @@ class ACGNStockBot(discord.Client):
                     if len(missed_trades) > CATCHUP_MAX_ITEMS_PER_COMPANY:
                         overflow_trades = missed_trades[:-CATCHUP_MAX_ITEMS_PER_COMPANY]
                         oldest_log_ms = min((_ejson_unix_ms(d.get("createdAt")) for d in logs), default=0)
-                        may_have_more = len(logs) >= 58 and oldest_log_ms > cutoff_t
+                        may_have_more = extra_page_failed or (len(logs) >= 58 and oldest_log_ms > cutoff_t)
                         await self._send_catchup_overflow_summary(
                             cid=cid,
                             kind="trade",
@@ -5127,7 +5207,7 @@ class ACGNStockBot(discord.Client):
                             cutoff_ms=cutoff_t,
                             first_overflow_id=str(overflow_trades[0].get("_id") or ""),
                         )
-                if trade_catchup_ok:
+                if trade_catchup_ok and not extra_page_failed:
                     self._record_log_watermark(cid, "trade", created_ms=now_ms)
         except Exception as exc:
             log.warning("補回公司 %s 斷線期間掛單／成交紀錄失敗: %s", cid, exc)
@@ -5217,6 +5297,10 @@ class ACGNStockBot(discord.Client):
         log.warning("頻道 %s 通知重試 %d 次後仍暫時失敗: %s", channel_id, max_attempts, last_exc)
         return (None, "transient")
 
+    def _get_delivery_lock(self, lock_key: str) -> asyncio.Lock:
+        """以固定 256 條條紋鎖池提供單頻道送達序列化，避免鎖字典隨事件鍵無界增長。"""
+        return self._delivery_lock_stripes[hash(lock_key) % len(self._delivery_lock_stripes)]
+
     async def _deliver_to_channel(
         self,
         event_key: str,
@@ -5237,7 +5321,7 @@ class ACGNStockBot(discord.Client):
             )
 
         lock_key = f"{event_key}#{channel_id}"
-        async with self._channel_delivery_locks[lock_key]:
+        async with self._get_delivery_lock(lock_key):
             if channel_id in self.store.get_delivered_channel_ids(event_key):
                 return (None, "ok")
             self._in_flight_events.add(lock_key)
@@ -5392,6 +5476,7 @@ class ACGNStockBot(discord.Client):
                             "order",
                             doc_id=oid,
                             created_ms=order_created_ms,
+                            advance_ms=not bool(order.get("_preserve_watermark")),
                         )
                     except Exception:
                         pass
@@ -5614,6 +5699,7 @@ class ACGNStockBot(discord.Client):
                         "order",
                         doc_id=done_oid,
                         created_ms=_ejson_unix_ms(order.get("createdAt")) or int(time.time() * 1000),
+                        advance_ms=not bool(order.get("_preserve_watermark")),
                     )
                 self.store.update_order_alert_seen(cid, current_ids)
                 return True
@@ -6044,6 +6130,7 @@ class ACGNStockBot(discord.Client):
                     "trade",
                     doc_id=trade_id or None,
                     created_ms=_ejson_unix_ms(trade_log.get("createdAt")) or int(time.time() * 1000),
+                    advance_ms=not bool(trade_log.get("_preserve_watermark")),
                 )
                 return True
             log.warning("即時成交 %s (%s) 仍有頻道暫時發送失敗，已持久化 pending 佇列待背景補發", trade_id or "-", cid)
@@ -6249,7 +6336,6 @@ class ACGNStockBot(discord.Client):
                         and (now_sec - prev_begin) <= (CATCHUP_MAX_AGE_SEC * 2)
                         and self._last_notified_market_begin.get(ev_key) != b_sec
                     ):
-                        self._last_notified_market_begin[ev_key] = b_sec
                         await self._dispatch_market_event_notice(
                             event_type=ev_key,
                             trigger_kind="triggered",
@@ -6258,6 +6344,7 @@ class ACGNStockBot(discord.Client):
                             snapshot=snapshot,
                             is_catchup=True,
                         )
+                        self._last_notified_market_begin[ev_key] = b_sec
                     if b_sec:
                         updated_begins[ev_key] = b_sec
                     self._schedule_market_window_reminder(ev_key, b_sec, e_sec)
@@ -6282,10 +6369,6 @@ class ACGNStockBot(discord.Client):
 
             if self._last_notified_market_begin.get(ev_key) == new_begin:
                 return
-            self._last_notified_market_begin[ev_key] = new_begin
-            saved_begins = self._load_market_begins()
-            saved_begins[ev_key] = new_begin
-            self._save_market_begins(saved_begins)
 
             await self._dispatch_market_event_notice(
                 event_type=ev_key,
@@ -6294,6 +6377,10 @@ class ACGNStockBot(discord.Client):
                 end_sec=new_end,
                 snapshot=latest_snap,
             )
+            self._last_notified_market_begin[ev_key] = new_begin
+            saved_begins = self._load_market_begins()
+            saved_begins[ev_key] = new_begin
+            self._save_market_begins(saved_begins)
         except Exception as exc:
             log.warning("處理系統市場事件變動失敗 (%s): %s", var_id, exc)
 
@@ -6688,7 +6775,7 @@ async def channel_trade_alert_autocomplete(
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
     company="從下拉選單選取公司（支援模糊搜尋名稱／標籤／跳字／錯字容錯、ID 或貼上網址）",
-    vip_level="選填：手動指定模擬 VIP 等級（0~5）；留空時自動讀取已綁定帳號的實際 VIP 等級",
+    vip_level="選填：手動指定模擬 VIP 等級（0~5，預設 0）；個人持股請點卡片下方「🔒 我的持股」私密查看",
 )
 @app_commands.autocomplete(company=company_autocomplete)
 @app_commands.checks.cooldown(1, 5.0)
@@ -6721,37 +6808,22 @@ async def cmd_stock(
             return
 
         cid = data["_id"]
-        bound = bot.store.get_bound_account(interaction.user.id)
-
-        if bound:
-            vip_extra, pos, (chair_disp, mgr_disp) = await asyncio.gather(
-                bot.api.get_company_vip_extra_shares(cid),
-                bot.api.get_user_company_position(bound.acgn_user_id, cid),
-                resolve_company_officers(bot.api, bot.store, data),
-            )
-            effective_vip = vip_level if vip_level is not None else pos["vip_level"]
-            bound_position = {
-                "name": bound.acgn_user_name,
-                "stocks": pos["stocks"],
-                "vip_level": pos["vip_level"],
-                "vip_overridden": vip_level is not None and vip_level != pos["vip_level"],
-            }
-        else:
-            vip_extra, (chair_disp, mgr_disp) = await asyncio.gather(
-                bot.api.get_company_vip_extra_shares(cid),
-                resolve_company_officers(bot.api, bot.store, data),
-            )
-            effective_vip = vip_level if vip_level is not None else 0
-            bound_position = None
+        vip_extra, (chair_disp, mgr_disp) = await asyncio.gather(
+            bot.api.get_company_vip_extra_shares(cid),
+            resolve_company_officers(bot.api, bot.store, data),
+        )
+        effective_vip = vip_level if vip_level is not None else 0
     except Exception as exc:
-        await interaction.followup.send(f"查詢失敗：{exc}")
+        err_id = f"ERR-{secrets.token_hex(3).upper()}"
+        log.exception("/stock 查詢失敗 (%s, company=%s): %s", err_id, company, exc)
+        await interaction.followup.send(f"查詢失敗，請稍後再試（錯誤代碼：`{err_id}`）。", ephemeral=True)
         return
 
     embed = build_company_embed(
         data,
         vip_level=effective_vip,
         vip_extra_shares=vip_extra,
-        bound_position=bound_position,
+        bound_position=None,
         chairman_display=chair_disp,
         manager_display=mgr_disp,
     )

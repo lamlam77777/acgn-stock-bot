@@ -965,7 +965,15 @@ class SubscriptionStore:
                 """,
                 (int(channel_id), company_id, int(user_id)),
             )
-            return cur.rowcount > 0
+            removed = cur.rowcount > 0
+            if removed:
+                self._prune_user_from_pending_deliveries_conn(
+                    conn,
+                    int(user_id),
+                    channel_id=int(channel_id),
+                    event_prefixes=(f"price:{company_id}:",),
+                )
+            return removed
 
     def list_all_price_alerts(self) -> list[PriceAlertSub]:
         with self._connect() as conn:
@@ -1064,7 +1072,15 @@ class SubscriptionStore:
                 """,
                 (int(alert_id), int(channel_id), int(user_id)),
             )
-            return cur.rowcount > 0
+            removed = cur.rowcount > 0
+            if removed:
+                self._prune_user_from_pending_deliveries_conn(
+                    conn,
+                    int(user_id),
+                    channel_id=int(channel_id),
+                    event_prefixes=(f"target:{int(alert_id)}:",),
+                )
+            return removed
 
     def delete_target_price_alert_by_id(self, alert_id: int) -> None:
         with self._connect() as conn:
@@ -1179,7 +1195,18 @@ class SubscriptionStore:
                 """,
                 (int(channel_id), company_id, int(user_id)),
             )
-            return cur.rowcount > 0
+            removed = cur.rowcount > 0
+            if removed:
+                self._prune_user_from_pending_deliveries_conn(
+                    conn,
+                    int(user_id),
+                    channel_id=int(channel_id),
+                    event_prefixes=(
+                        f"order:{company_id}:",
+                        f"catchup_overflow:order:{company_id}:",
+                    ),
+                )
+            return removed
 
     def _row_to_order_alert(self, r: sqlite3.Row) -> OrderAlertSub:
         try:
@@ -1275,7 +1302,15 @@ class SubscriptionStore:
                 """,
                 (int(channel_id), int(user_id)),
             )
-            return cur.rowcount > 0
+            removed = cur.rowcount > 0
+            if removed:
+                self._prune_user_from_pending_deliveries_conn(
+                    conn,
+                    int(user_id),
+                    channel_id=int(channel_id),
+                    event_prefixes=("foundation:",),
+                )
+            return removed
 
     def _row_to_foundation_alert(self, r: sqlite3.Row) -> FoundationAlertSub:
         try:
@@ -1359,7 +1394,18 @@ class SubscriptionStore:
                 """,
                 (int(channel_id), company_id, int(user_id)),
             )
-            return cur.rowcount > 0
+            removed = cur.rowcount > 0
+            if removed:
+                self._prune_user_from_pending_deliveries_conn(
+                    conn,
+                    int(user_id),
+                    channel_id=int(channel_id),
+                    event_prefixes=(
+                        f"trade:{company_id}:",
+                        f"catchup_overflow:trade:{company_id}:",
+                    ),
+                )
+            return removed
 
     def list_all_trade_alerts(self) -> list[TradeAlertSub]:
         with self._connect() as conn:
@@ -1429,9 +1475,17 @@ class SubscriptionStore:
                 DELETE FROM market_event_alerts
                 WHERE channel_id = ? AND user_id = ? AND event_type = ?
                 """,
-                (channel_id, user_id, event_type),
+                (int(channel_id), int(user_id), event_type),
             )
-            return cur.rowcount > 0
+            removed = cur.rowcount > 0
+            if removed:
+                self._prune_user_from_pending_deliveries_conn(
+                    conn,
+                    int(user_id),
+                    channel_id=int(channel_id),
+                    event_prefixes=(f"market:{event_type}:",),
+                )
+            return removed
 
     def list_channel_market_event_alerts(
         self,
@@ -1845,6 +1899,71 @@ class SubscriptionStore:
             )
             return chosen_key
 
+    def _prune_user_from_pending_deliveries_conn(
+        self,
+        conn: sqlite3.Connection,
+        user_id: int,
+        channel_id: int | None = None,
+        *,
+        event_prefixes: tuple[str, ...] | None = None,
+    ) -> int:
+        """在既有 SQLite 交易中，同步從尚未送達的 pending 通知移除該使用者的 @mention；若已無有效收件人則取消該筆 pending。"""
+        uid = int(user_id)
+        updated_or_deleted = 0
+        now = time.time()
+        if channel_id is not None:
+            rows = conn.execute(
+                "SELECT event_key, channel_id, payload_json FROM notification_deliveries WHERE status = 'pending' AND channel_id = ?",
+                (int(channel_id),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT event_key, channel_id, payload_json FROM notification_deliveries WHERE status = 'pending'"
+            ).fetchall()
+
+        for row in rows:
+            ev_key = str(row["event_key"])
+            ch_id = int(row["channel_id"])
+            if event_prefixes and not ev_key.startswith(event_prefixes):
+                continue
+            raw_payload = str(row["payload_json"] or "")
+            if not raw_payload:
+                continue
+            try:
+                data = json.loads(raw_payload)
+            except Exception:
+                continue
+            recips = data.get("recipient_user_ids")
+            if not isinstance(recips, list):
+                continue
+            norm_recips = [int(x) for x in recips if str(x).isdigit()]
+            if uid not in norm_recips:
+                continue
+            remaining = [x for x in norm_recips if x != uid]
+            if not remaining:
+                conn.execute(
+                    "DELETE FROM notification_deliveries WHERE event_key = ? AND channel_id = ? AND status = 'pending'",
+                    (ev_key, ch_id),
+                )
+                updated_or_deleted += 1
+            else:
+                data["recipient_user_ids"] = remaining
+                mention_str = " ".join(f"<@{x}>" for x in remaining)
+                base_content = data.get("content_without_mentions")
+                if isinstance(base_content, str):
+                    data["content"] = f"{base_content} {mention_str}".strip() if base_content else mention_str
+                else:
+                    old_content = str(data.get("content") or "")
+                    cleaned = old_content.replace(f"<@{uid}>", "").strip()
+                    data["content"] = " ".join(cleaned.split()) or mention_str
+                new_payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                conn.execute(
+                    "UPDATE notification_deliveries SET payload_json = ?, updated_at = ? WHERE event_key = ? AND channel_id = ? AND status = 'pending'",
+                    (new_payload, now, ev_key, ch_id),
+                )
+                updated_or_deleted += 1
+        return updated_or_deleted
+
     def prune_user_from_pending_deliveries(
         self,
         user_id: int,
@@ -1853,62 +1972,13 @@ class SubscriptionStore:
         event_prefixes: tuple[str, ...] | None = None,
     ) -> int:
         """退訂或加入黑名單時，同步從尚未送達的 pending 通知移除該使用者的 @mention；若已無有效收件人則取消該筆 pending。"""
-        uid = int(user_id)
-        updated_or_deleted = 0
-        now = time.time()
         with self._connect() as conn:
-            if channel_id is not None:
-                rows = conn.execute(
-                    "SELECT event_key, channel_id, payload_json FROM notification_deliveries WHERE status = 'pending' AND channel_id = ?",
-                    (int(channel_id),),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT event_key, channel_id, payload_json FROM notification_deliveries WHERE status = 'pending'"
-                ).fetchall()
-
-            for row in rows:
-                ev_key = str(row["event_key"])
-                ch_id = int(row["channel_id"])
-                if event_prefixes and not ev_key.startswith(event_prefixes):
-                    continue
-                raw_payload = str(row["payload_json"] or "")
-                if not raw_payload:
-                    continue
-                try:
-                    data = json.loads(raw_payload)
-                except Exception:
-                    continue
-                recips = data.get("recipient_user_ids")
-                if not isinstance(recips, list):
-                    continue
-                norm_recips = [int(x) for x in recips if str(x).isdigit()]
-                if uid not in norm_recips:
-                    continue
-                remaining = [x for x in norm_recips if x != uid]
-                if not remaining:
-                    conn.execute(
-                        "DELETE FROM notification_deliveries WHERE event_key = ? AND channel_id = ? AND status = 'pending'",
-                        (ev_key, ch_id),
-                    )
-                    updated_or_deleted += 1
-                else:
-                    data["recipient_user_ids"] = remaining
-                    mention_str = " ".join(f"<@{x}>" for x in remaining)
-                    base_content = data.get("content_without_mentions")
-                    if isinstance(base_content, str):
-                        data["content"] = f"{base_content} {mention_str}".strip() if base_content else mention_str
-                    else:
-                        old_content = str(data.get("content") or "")
-                        cleaned = old_content.replace(f"<@{uid}>", "").strip()
-                        data["content"] = " ".join(cleaned.split()) or mention_str
-                    new_payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-                    conn.execute(
-                        "UPDATE notification_deliveries SET payload_json = ?, updated_at = ? WHERE event_key = ? AND channel_id = ? AND status = 'pending'",
-                        (new_payload, now, ev_key, ch_id),
-                    )
-                    updated_or_deleted += 1
-        return updated_or_deleted
+            return self._prune_user_from_pending_deliveries_conn(
+                conn,
+                user_id,
+                channel_id=channel_id,
+                event_prefixes=event_prefixes,
+            )
 
     def prune_old_notification_deliveries(self, max_age_sec: int = 7 * 86400) -> int:
         """清理超過指定天數的舊通知送達紀錄與跨來源掛單配對紀錄。"""
@@ -2264,5 +2334,5 @@ class SubscriptionStore:
             for tbl in sub_tables:
                 cur = conn.execute(f"DELETE FROM {tbl} WHERE user_id = ?", (uid,))
                 total += int(cur.rowcount or 0)
-        self.prune_user_from_pending_deliveries(uid)
+            self._prune_user_from_pending_deliveries_conn(conn, uid)
         return total

@@ -2433,6 +2433,7 @@ class DDPRealtimeWatcher:
         self._sub_rate_max_per_window: int = 18
         self._sub_timestamps: deque[float] = deque()
         self._sub_rate_lock: asyncio.Lock = asyncio.Lock()
+        self._sub_sync_lock: asyncio.Lock = asyncio.Lock()
         self._sub_retry_attempts: dict[str, int] = {}
 
     @property
@@ -2554,34 +2555,54 @@ class DDPRealtimeWatcher:
         if not self._connected or self._ws is None:
             return
 
-        # 取消不再需要的訂閱
-        to_remove = [k for k in list(self._active_subs.keys()) if k not in desired]
-        for key in to_remove:
-            sub_id = self._active_subs.pop(key, None)
-            self._ready_keys.discard(key)
-            if sub_id:
-                self._id_to_key.pop(sub_id, None)
-                try:
-                    await self._send_json({"msg": "unsub", "id": sub_id})
-                except Exception:
-                    pass
+        # 取消不再需要的訂閱（在同步鎖內原子移除，避免與待送出的 sub 競爭）
+        async with self._sub_sync_lock:
+            to_remove = [k for k in list(self._active_subs.keys()) if k not in self._desired_subs]
+            for key in to_remove:
+                sub_id = self._active_subs.pop(key, None)
+                self._ready_keys.discard(key)
+                if sub_id:
+                    self._id_to_key.pop(sub_id, None)
+                    try:
+                        await self._send_json({"msg": "unsub", "id": sub_id})
+                    except Exception:
+                        pass
+            to_add = [k for k in self._desired_subs.keys() if k not in self._active_subs]
 
-        # 新增尚未訂閱的項目（短暫間隔避免啟動瞬間集中爆發）
-        to_add = [k for k in desired.keys() if k not in self._active_subs]
+        # 新增尚未訂閱的項目（先取得限流額度，再二次確認仍於 desired 才註冊與送出）
         for idx, key in enumerate(to_add):
-            pub_name, params = desired[key]
+            try:
+                sent = await self._send_sub_if_desired(key)
+            except Exception:
+                break
+            if sent and idx < len(to_add) - 1:
+                await asyncio.sleep(0.35)
+
+    async def _send_sub_if_desired(self, key: str, *, require_running: bool = False) -> bool:
+        """先等待滑動視窗限流，再在同步鎖內確認訂閱仍於 _desired_subs 且尚未啟用後才註冊與送出 sub。"""
+        if key not in self._desired_subs or key in self._active_subs:
+            return False
+        await self._acquire_sub_slot()
+        async with self._sub_sync_lock:
+            if require_running and not self._running:
+                return False
+            if not self._connected or self._ws is None:
+                return False
+            if key not in self._desired_subs or key in self._active_subs:
+                return False
+            pub_name, params = self._desired_subs[key]
             sub_id = str(uuid.uuid4())
             self._active_subs[key] = sub_id
             self._id_to_key[sub_id] = key
             try:
-                await self._acquire_sub_slot()
                 await self._send_json(
                     {"msg": "sub", "id": sub_id, "name": pub_name, "params": params}
                 )
             except Exception:
-                break
-            if idx < len(to_add) - 1:
-                await asyncio.sleep(0.35)
+                self._active_subs.pop(key, None)
+                self._id_to_key.pop(sub_id, None)
+                raise
+            return True
 
     async def _acquire_sub_slot(self) -> None:
         """滑動時間視窗限流：確保每分鐘長連線 sub 請求不超過伺服器頻率上限。"""
@@ -2601,35 +2622,23 @@ class DDPRealtimeWatcher:
         await asyncio.sleep(delay)
         if not self._running or not self._connected or self._ws is None:
             return
-        if key not in self._desired_subs or key in self._active_subs:
-            return
-        pub_name, params = self._desired_subs[key]
-        sub_id = str(uuid.uuid4())
-        self._active_subs[key] = sub_id
-        self._id_to_key[sub_id] = key
         try:
-            await self._acquire_sub_slot()
-            await self._send_json({"msg": "sub", "id": sub_id, "name": pub_name, "params": params})
-            self._log.info("已自動重試補訂長連線：%s", key)
+            if await self._send_sub_if_desired(key, require_running=True):
+                self._log.info("已自動重試補訂長連線：%s", key)
         except Exception:
-            self._active_subs.pop(key, None)
-            self._id_to_key.pop(sub_id, None)
+            pass
 
     async def _resubscribe_all(self) -> None:
-        self._active_subs.clear()
-        self._id_to_key.clear()
-        self._ready_keys.clear()
-        self._sub_retry_attempts.clear()
-        self.docs["log"].clear()
-        for idx, (key, (pub_name, params)) in enumerate(list(self._desired_subs.items())):
-            sub_id = str(uuid.uuid4())
-            self._active_subs[key] = sub_id
-            self._id_to_key[sub_id] = key
-            await self._acquire_sub_slot()
-            await self._send_json(
-                {"msg": "sub", "id": sub_id, "name": pub_name, "params": params}
-            )
-            if idx < len(self._desired_subs) - 1:
+        async with self._sub_sync_lock:
+            self._active_subs.clear()
+            self._id_to_key.clear()
+            self._ready_keys.clear()
+            self._sub_retry_attempts.clear()
+            self.docs["log"].clear()
+            keys = list(self._desired_subs.keys())
+        for idx, key in enumerate(keys):
+            sent = await self._send_sub_if_desired(key)
+            if sent and idx < len(keys) - 1:
                 await asyncio.sleep(0.35)
 
     async def _handle_message(self, msg: dict[str, Any]) -> None:
@@ -2671,21 +2680,25 @@ class DDPRealtimeWatcher:
             err = msg.get("error")
             if err:
                 self._log.warning("長連線訂閱被拒 (%s): %s", key, err)
-                reason_txt = (
-                    str(err.get("reason") or err.get("error") or err)
-                    if isinstance(err, dict)
-                    else str(err)
-                )
-                attempt = self._sub_retry_attempts.get(str(key), 0) + 1
-                if key:
-                    self._sub_retry_attempts[key] = attempt
-                retry_delay = min(120.0, 20.0 * (2 ** min(attempt - 1, 3))) + random.uniform(0.5, 5.0)
-                if self.on_rate_limited and (_is_rate_limit_error(err) or key in self._desired_subs):
-                    await self._enqueue_callback(
-                        self.on_rate_limited("ddp_realtime", str(key or "unknown"), reason_txt, retry_delay)
+                if _is_rate_limit_error(err):
+                    reason_txt = (
+                        str(err.get("reason") or err.get("error") or err)
+                        if isinstance(err, dict)
+                        else str(err)
                     )
-                if key in self._desired_subs and self._running:
-                    asyncio.create_task(self._retry_single_sub(key, delay=retry_delay))
+                    attempt = self._sub_retry_attempts.get(str(key), 0) + 1
+                    if key:
+                        self._sub_retry_attempts[key] = attempt
+                    retry_delay = min(120.0, 20.0 * (2 ** min(attempt - 1, 3))) + random.uniform(0.5, 5.0)
+                    if self.on_rate_limited:
+                        await self._enqueue_callback(
+                            self.on_rate_limited("ddp_realtime", str(key or "unknown"), reason_txt, retry_delay)
+                        )
+                    if key in self._desired_subs and self._running:
+                        asyncio.create_task(self._retry_single_sub(key, delay=retry_delay))
+                else:
+                    if key:
+                        self._sub_retry_attempts.pop(key, None)
             return
 
         col = msg.get("collection")
