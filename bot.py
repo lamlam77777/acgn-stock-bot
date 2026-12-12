@@ -3818,6 +3818,7 @@ class ACGNStockBot(discord.Client):
         self.store = SubscriptionStore(db_path)
         self.blacklisted_user_ids: set[int] = self.store.list_blacklisted_user_ids()
         self.company_catalog: list[dict] = self._load_json_meta("cache_company_catalog")
+        self._persisted_company_catalog: list[dict] | None = [dict(c) for c in self.company_catalog]
         self.api.register_company_thumbnails(self.company_catalog)
         self.museum_rounds: list[dict] = self._load_json_meta("cache_museum_rounds")
         for _r in self.museum_rounds:
@@ -3990,11 +3991,13 @@ class ACGNStockBot(discord.Client):
         except Exception:
             return []
 
-    def _save_json_meta(self, key: str, items: list[dict]) -> None:
+    def _save_json_meta(self, key: str, items: list[dict]) -> bool:
         try:
             self.store.set_meta(key, json.dumps(items, ensure_ascii=False))
+            return True
         except Exception as exc:
-            log.debug("寫入快取 %s 失敗: %s", key, exc)
+            log.warning("寫入快取 %s 失敗: %s", key, exc)
+            return False
 
     def is_round_scheduler_running(self) -> bool:
         return bool(self._round_scheduler_task and not self._round_scheduler_task.done())
@@ -4687,10 +4690,15 @@ class ACGNStockBot(discord.Client):
                 key=lambda c: c.get("totalValue") or 0,
                 reverse=True,
             )
-            if new_catalog != self.company_catalog:
+            persisted = getattr(self, "_persisted_company_catalog", None)
+            if new_catalog != self.company_catalog or new_catalog != persisted:
                 self.company_catalog = new_catalog
-                await self._run_db(self._save_json_meta, "cache_company_catalog", self.company_catalog)
-                log.info("公司選單快取已更新並持久化，共 %d 家公司。", len(self.company_catalog))
+                saved_ok = await self._run_db(self._save_json_meta, "cache_company_catalog", self.company_catalog)
+                if saved_ok:
+                    self._persisted_company_catalog = [dict(c) for c in new_catalog]
+                    log.info("公司選單快取已更新並持久化，共 %d 家公司。", len(self.company_catalog))
+                else:
+                    log.warning("公司選單快取已更新記憶體（共 %d 家），但持久化寫入失敗，將於下輪重試。", len(self.company_catalog))
             else:
                 log.debug("公司選單快取無變動（維持 %d 家公司），略過重複寫入。", len(self.company_catalog))
         return len(self.company_catalog)
@@ -4715,7 +4723,8 @@ class ACGNStockBot(discord.Client):
             key=lambda c: c.get("totalValue") or 0,
             reverse=True,
         )
-        self._save_json_meta("cache_company_catalog", self.company_catalog)
+        if self._save_json_meta("cache_company_catalog", self.company_catalog):
+            self._persisted_company_catalog = [dict(c) for c in self.company_catalog]
 
     @tasks.loop(minutes=15)
     async def refresh_company_catalog_loop(self) -> None:
@@ -4905,7 +4914,10 @@ class ACGNStockBot(discord.Client):
         due_ts = int((begin_sec or time.time()) + 30 * 86400)
         await self._run_db(self.store.set_meta, "museum_refresh_due_ts", str(due_ts))
         self.company_catalog = []
-        await self._run_db(self._save_json_meta, "cache_company_catalog", [])
+        if await self._run_db(self._save_json_meta, "cache_company_catalog", []):
+            self._persisted_company_catalog = []
+        else:
+            self._persisted_company_catalog = None
         self.api._cache.clear()
         await self.sync_realtime_watchers()
         log.info(
