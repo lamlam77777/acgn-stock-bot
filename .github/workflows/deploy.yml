@@ -18,8 +18,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify-branch:
+    name: Verify deploy branch
+    runs-on: ubuntu-latest
+    permissions: {}
+
+    steps:
+      - name: Enforce main branch for production deploy
+        if: ${{ github.ref != 'refs/heads/main' }}
+        run: |
+          echo "::error::Refusing to deploy non-main ref: ${GITHUB_REF}. Production deployment is restricted to refs/heads/main."
+          exit 1
+
   test:
     name: Test (Python ${{ matrix.python-version }})
+    needs: verify-branch
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -47,7 +60,8 @@ jobs:
 
   deploy:
     name: Deploy to GCP VM
-    needs: test
+    needs: [verify-branch, test]
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions: {}
 
