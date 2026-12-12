@@ -2820,10 +2820,24 @@ class DDPRealtimeWatcher:
         elif mtype == "removed":
             self.docs[col].pop(doc_id, None)
 
+    def _emit_connection_state(self, state: str, reason: str | None, metric_sec: float) -> None:
+        if not self.on_connection_state:
+            return
+        cb = self.on_connection_state
+
+        async def _runner() -> None:
+            try:
+                await cb(state, reason, metric_sec)
+            except Exception as cb_exc:
+                self._log.warning("執行 DDP 連線狀態回呼 (%s) 失敗: %s", state, cb_exc)
+
+        asyncio.create_task(_runner())
+
     async def _run_loop(self) -> None:
         backoff = 1.0
         while self._running:
             keepalive_task: asyncio.Task[None] | None = None
+            resub_task: asyncio.Task[None] | None = None
             try:
                 async with websockets.connect(
                     DDP_URL,
@@ -2846,8 +2860,21 @@ class DDPRealtimeWatcher:
 
                     self._connected = True
                     backoff = 1.0
-                    self._log.info("Meteor DDP 常駐長連線已建立，開始同步 %d 項訂閱。", len(self._desired_subs))
-                    await self._resubscribe_all()
+                    # 只要曾經建立過連線，或先前已觸發過斷線紀錄，本次恢復都應視為 reconnected
+                    was_disconnected = self._has_connected_once or (self._disconnected_at is not None)
+                    self._has_connected_once = True
+                    self._log.info("Meteor DDP 常駐長連線已建立，開始背景同步 %d 項訂閱。", len(self._desired_subs))
+
+                    # 先在背景啟動重訂與心跳，避免限流等待阻塞 WebSocket 讀取迴圈與伺服器 ping/pong 回應
+                    async def _run_resubscribe() -> None:
+                        try:
+                            await self._resubscribe_all()
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as resub_exc:
+                            self._log.warning("背景重訂 DDP 訂閱失敗: %s", resub_exc)
+
+                    resub_task = asyncio.create_task(_run_resubscribe())
 
                     # 每 25 秒發送 Meteor DDP 應用層文字心跳，避免清晨無交易時被上游代理因無文字封包回收連線
                     async def _ddp_keepalive_loop() -> None:
@@ -2864,15 +2891,12 @@ class DDPRealtimeWatcher:
 
                     keepalive_task = asyncio.create_task(_ddp_keepalive_loop())
 
-                    if self._has_connected_once:
+                    if was_disconnected:
                         downtime = max(0.0, time.time() - (self._disconnected_at or time.time()))
                         self._disconnected_at = None
-                        if self.on_connection_state:
-                            asyncio.create_task(self.on_connection_state("reconnected", None, downtime))
+                        self._emit_connection_state("reconnected", None, downtime)
                     else:
-                        self._has_connected_once = True
-                        if self.on_connection_state:
-                            asyncio.create_task(self.on_connection_state("connected", None, 0.0))
+                        self._emit_connection_state("connected", None, 0.0)
 
                     async for raw in ws:
                         if not self._running:
@@ -2888,15 +2912,16 @@ class DDPRealtimeWatcher:
                 self._log.warning("DDP 常駐長連線中斷，%.0f 秒後自動重連: %s", backoff, exc)
                 if self._disconnected_at is None:
                     self._disconnected_at = time.time()
-                if self.on_connection_state and self._running:
-                    asyncio.create_task(self.on_connection_state("disconnected", str(exc), backoff))
+                if self._running:
+                    self._emit_connection_state("disconnected", str(exc), backoff)
             finally:
-                if keepalive_task is not None and not keepalive_task.done():
-                    keepalive_task.cancel()
-                    try:
-                        await keepalive_task
-                    except asyncio.CancelledError:
-                        pass
+                for bg_task in (resub_task, keepalive_task):
+                    if bg_task is not None and not bg_task.done():
+                        bg_task.cancel()
+                        try:
+                            await bg_task
+                        except asyncio.CancelledError:
+                            pass
                 self._connected = False
                 self._ws = None
                 self._active_subs.clear()
