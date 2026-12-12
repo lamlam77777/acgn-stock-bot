@@ -2314,8 +2314,10 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         async def _fake_is_owner(uid: int) -> bool:
             return int(uid) == 999
 
+        sync_reached = asyncio.Event()
+
         async def _noop_sync() -> None:
-            return None
+            sync_reached.set()
 
         bot_inst.is_bot_owner = _fake_is_owner  # type: ignore[method-assign]
         bot_inst.sync_realtime_watchers = _noop_sync  # type: ignore[method-assign]
@@ -2386,7 +2388,8 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             )
 
             modal_task = asyncio.create_task(modal.on_submit(interaction))
-            await asyncio.sleep(0.03)
+            await asyncio.wait_for(sync_reached.wait(), timeout=2.0)
+            await asyncio.sleep(0)
             # 在途 channel.send 尚未結束前，Modal 不得提前回報完成
             self.assertFalse(followup_sent.is_set())
             self.assertIn(target_uid, bot_inst.blacklisted_user_ids)
@@ -3280,7 +3283,15 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             saved = bot_inst._load_market_begins()
             self.assertEqual(saved["high_price_release"], 1_800_000_200)
             self.assertEqual(saved["low_volume_release"], 1_800_000_300)
-            self.assertIn(saved["stock_price"], (1_800_000_100, 1_800_000_400))
+            self.assertEqual(saved["stock_price"], 1_800_000_400)
+
+            # 亂序延遲到達的較舊時間戳不得倒退覆蓋已推進的水位
+            await bot_inst._run_db(bot_inst._merge_market_begins, {"stock_price": 1_800_000_100})
+            self.assertEqual(bot_inst._load_market_begins()["stock_price"], 1_800_000_400)
+
+            # /status 的資料庫大小應於背景執行緒的 get_status_db_counts 內一併回傳
+            status_counts = await bot_inst._run_db(store.get_status_db_counts)
+            self.assertGreater(status_counts["db_size_bytes"], 0)
 
             cache_dir = Path(tmpdir) / "museum_cache"
             (cache_dir / "companies").mkdir(parents=True, exist_ok=True)
