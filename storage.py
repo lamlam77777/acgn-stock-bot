@@ -1513,6 +1513,36 @@ class SubscriptionStore:
                 (event_key, int(channel_id), status, now),
             )
 
+    def list_pending_delivery_event_keys(
+        self,
+        max_age_sec: int = 6 * 3600,
+        limit: int = 20,
+    ) -> list[str]:
+        """列出視窗內仍有暫時失敗待補發（pending）的事件鍵（由舊到新）。"""
+        cutoff = time.time() - max(60, int(max_age_sec))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT event_key, MIN(updated_at) AS first_ts
+                FROM notification_deliveries
+                WHERE status = 'pending' AND updated_at >= ?
+                GROUP BY event_key
+                ORDER BY first_ts ASC
+                LIMIT ?
+                """,
+                (cutoff, int(limit)),
+            ).fetchall()
+        return [str(r["event_key"]) for r in rows]
+
+    def expire_stale_pending_deliveries(self, max_age_sec: int = 6 * 3600) -> int:
+        """清除超過補發視窗的過期 pending 紀錄，避免無限期重試。"""
+        cutoff = time.time() - max(60, int(max_age_sec))
+        with self._connect() as conn:
+            return conn.execute(
+                "DELETE FROM notification_deliveries WHERE status = 'pending' AND updated_at < ?",
+                (cutoff,),
+            ).rowcount
+
     def prune_old_notification_deliveries(self, max_age_sec: int = 7 * 86400) -> int:
         """清理超過指定天數的舊通知送達紀錄。"""
         cutoff = time.time() - max(60, int(max_age_sec))

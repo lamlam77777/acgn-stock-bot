@@ -4590,10 +4590,70 @@ class ACGNStockBot(discord.Client):
                 raise
 
     # ---------- 背景任務 1：定時推播（同頻道合併卡片並 @所有到期訂閱者） ----------
+    async def _retry_pending_deliveries(self) -> None:
+        """定期主動補發先前暫時性發送失敗（pending）的掛單／成交通知，無須等待 DDP 斷線重連。"""
+        try:
+            self.store.expire_stale_pending_deliveries(max_age_sec=CATCHUP_MAX_AGE_SEC)
+            pending_keys = self.store.list_pending_delivery_event_keys(
+                max_age_sec=CATCHUP_MAX_AGE_SEC,
+                limit=20,
+            )
+            if not pending_keys:
+                return
+            for ev_key in pending_keys:
+                parts = ev_key.split(":", 2)
+                if len(parts) != 3:
+                    continue
+                kind, cid, raw_id = parts
+                if kind == "trade":
+                    doc = self.realtime.docs["log"].get(raw_id)
+                    if not doc:
+                        continue
+                    item = dict(doc)
+                    item["_catchup"] = True
+                    await self._on_realtime_trade_added(item)
+                elif kind == "order":
+                    if raw_id.startswith("log:"):
+                        doc = self.realtime.docs["log"].get(raw_id[4:])
+                        if not doc:
+                            continue
+                        ltype = doc.get("logType")
+                        if ltype not in ("購買下單", "販賣下單", "公司釋股"):
+                            continue
+                        if ltype == "公司釋股":
+                            uid = "!system"
+                        else:
+                            raw_uids = doc.get("userId")
+                            uid = raw_uids[0] if isinstance(raw_uids, list) and raw_uids else str(raw_uids or "")
+                        data = doc.get("data") or {}
+                        synth_order = {
+                            "_id": raw_id,
+                            "companyId": cid,
+                            "orderType": "購入" if ltype == "購買下單" else "賣出",
+                            "userId": str(uid),
+                            "unitPrice": data.get("price"),
+                            "amount": data.get("amount", 0),
+                            "done": 0,
+                            "createdAt": doc.get("createdAt"),
+                            "_source": "log",
+                            "_catchup": True,
+                        }
+                        await self._on_realtime_order_added(synth_order)
+                    else:
+                        doc = self.realtime.docs["orders"].get(raw_id)
+                        if not doc:
+                            continue
+                        item = dict(doc)
+                        item["_catchup"] = True
+                        await self._on_realtime_order_added(item)
+        except Exception as exc:
+            log.warning("背景補發 pending 通知時發生錯誤: %s", exc)
+
     @tasks.loop(seconds=SCHEDULE_CHECK_SECONDS)
     async def scheduled_push_loop(self) -> None:
         try:
             self.store.set_meta("last_alive_ts", str(int(time.time())))
+            await self._retry_pending_deliveries()
             due_subs = self.store.list_due_scheduled_subs()
             if not due_subs:
                 return
