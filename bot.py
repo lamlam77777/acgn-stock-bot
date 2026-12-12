@@ -3832,6 +3832,8 @@ class ACGNStockBot(discord.Client):
         self.started_at: float = time.time()
         self._owner_ids: set[int] | None = None
         self._owner_ids_fetched_at: float = 0.0
+        self._owner_ids_next_retry_at: float = 0.0
+        self._owner_refresh_lock: asyncio.Lock | None = None
         self._last_manual_rank_sync_ts: float = 0.0
         self._rank_sync_lock: asyncio.Lock = asyncio.Lock()
         self._round_scheduler_task: asyncio.Task | None = None
@@ -3873,61 +3875,111 @@ class ACGNStockBot(discord.Client):
         )
 
     OWNER_CACHE_TTL_SEC: float = 600.0
+    OWNER_CACHE_MAX_STALE_SEC: float = 1800.0
+
+    @staticmethod
+    def _get_env_owner_ids() -> set[int]:
+        """讀取環境變數 BOT_OWNER_ID／BOT_OWNER_IDS 指定的獨立可信任擁有者 ID（不受 Discord API 故障影響）。"""
+        owners: set[int] = set()
+        raw_env = os.getenv("BOT_OWNER_ID", "") or os.getenv("BOT_OWNER_IDS", "")
+        for part in raw_env.split(","):
+            part = part.strip()
+            if part.isdigit():
+                owners.add(int(part))
+        return owners
+
+    def _get_owner_refresh_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_owner_refresh_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._owner_refresh_lock = lock
+        return lock
 
     async def is_bot_owner(self, user_id: int, *, force_refresh: bool = False) -> bool:
-        """檢查使用者是否為 Bot 擁有者／Developer Team 管理員，並依 TTL 定期向 Discord 刷新權限快取。"""
-        now_mono = time.monotonic()
+        """檢查使用者是否為 Bot 擁有者／Developer Team 管理員。
+        環境變數指定的擁有者獨立常駐有效；Discord Team 名單依 TTL 刷新並設最長寬限期（超時未刷新則 fail-closed）。
+        """
+        uid = int(user_id)
+        if uid in self._get_env_owner_ids():
+            return True
+
         ttl = float(getattr(self, "OWNER_CACHE_TTL_SEC", 600.0))
+        max_stale = max(ttl, float(getattr(self, "OWNER_CACHE_MAX_STALE_SEC", 1800.0)))
+        now_mono = time.monotonic()
         fetched_at = float(getattr(self, "_owner_ids_fetched_at", 0.0))
-        if self._owner_ids is None or force_refresh or (now_mono - fetched_at) >= ttl:
-            owners: set[int] = set()
-            raw_env = os.getenv("BOT_OWNER_ID", "") or os.getenv("BOT_OWNER_IDS", "")
-            for part in raw_env.split(","):
-                part = part.strip()
-                if part.isdigit():
-                    owners.add(int(part))
-            app_info_ok = False
-            try:
-                app_info = await self.application_info()
-                team = getattr(app_info, "team", None)
-                if team:
-                    team_owner_id = getattr(team, "owner_id", None)
-                    if team_owner_id:
-                        owners.add(int(team_owner_id))
-                    for member in getattr(team, "members", None) or []:
-                        state = getattr(member, "membership_state", None)
-                        state_name = getattr(state, "name", str(state or "")).lower()
-                        if state is not None and state_name not in ("accepted", "2"):
-                            continue
-                        role = getattr(member, "role", None)
-                        role_val = str(
-                            getattr(role, "value", getattr(role, "name", role or ""))
-                        ).lower()
-                        if role_val in ("owner", "admin") or (
-                            team_owner_id and int(member.id) == int(team_owner_id)
-                        ):
-                            owners.add(int(member.id))
-                elif getattr(app_info, "owner", None):
-                    owners.add(int(app_info.owner.id))
-                app_info_ok = True
-            except Exception as exc:
-                log.warning("取得 Bot 擁有者資訊失敗（稍後呼叫將自動重試）: %s", exc)
-            if app_info_ok:
-                self._owner_ids = owners
-                self._owner_ids_fetched_at = now_mono
-            elif self._owner_ids is not None:
-                # 既有快取刷新時遇暫時性 Discord API 錯誤：保留目前名單並縮短重試間隔（最多 60 秒）
-                self._owner_ids_fetched_at = now_mono - ttl + min(60.0, ttl)
-            else:
-                # 首次讀取失敗不得快取空集合，避免暫時錯誤永久鎖死擁有者權限
-                return int(user_id) in owners
-        return int(user_id) in self._owner_ids
+        next_retry_at = float(getattr(self, "_owner_ids_next_retry_at", 0.0))
+        cache_fresh = self._owner_ids is not None and not force_refresh and (now_mono - fetched_at) < ttl
+
+        if not cache_fresh and (force_refresh or self._owner_ids is None or now_mono >= next_retry_at):
+            async with self._get_owner_refresh_lock():
+                now_mono = time.monotonic()
+                fetched_at = float(getattr(self, "_owner_ids_fetched_at", 0.0))
+                next_retry_at = float(getattr(self, "_owner_ids_next_retry_at", 0.0))
+                need_fetch = (
+                    force_refresh
+                    or self._owner_ids is None
+                    or ((now_mono - fetched_at) >= ttl and now_mono >= next_retry_at)
+                )
+                if need_fetch:
+                    team_owners: set[int] = set()
+                    app_info_ok = False
+                    try:
+                        app_info = await self.application_info()
+                        team = getattr(app_info, "team", None)
+                        if team:
+                            team_owner_id = getattr(team, "owner_id", None)
+                            if team_owner_id:
+                                team_owners.add(int(team_owner_id))
+                            for member in getattr(team, "members", None) or []:
+                                state = getattr(member, "membership_state", None)
+                                state_name = getattr(state, "name", str(state or "")).lower()
+                                if state is not None and state_name not in ("accepted", "2"):
+                                    continue
+                                role = getattr(member, "role", None)
+                                role_val = str(
+                                    getattr(role, "value", getattr(role, "name", role or ""))
+                                ).lower()
+                                if role_val in ("owner", "admin") or (
+                                    team_owner_id and int(member.id) == int(team_owner_id)
+                                ):
+                                    team_owners.add(int(member.id))
+                        elif getattr(app_info, "owner", None):
+                            team_owners.add(int(app_info.owner.id))
+                        app_info_ok = True
+                    except Exception as exc:
+                        log.warning("取得 Bot 擁有者資訊失敗（稍後呼叫將自動重試）: %s", exc)
+
+                    if app_info_ok:
+                        self._owner_ids = team_owners
+                        self._owner_ids_fetched_at = now_mono
+                        self._owner_ids_next_retry_at = 0.0
+                    elif self._owner_ids is not None:
+                        if (now_mono - fetched_at) >= max_stale:
+                            # 超過最長寬限期仍無法向 Discord 驗證：fail-closed 失效過期 Team 管理員快取
+                            self._owner_ids = None
+                            self._owner_ids_next_retry_at = 0.0
+                        else:
+                            # 寬限期內保留既有快取並於 60 秒後再試（不延長 _owner_ids_fetched_at）
+                            self._owner_ids_next_retry_at = now_mono + min(60.0, ttl)
+
+        if self._owner_ids is None:
+            return False
+        fetched_at = float(getattr(self, "_owner_ids_fetched_at", 0.0))
+        if fetched_at > 0.0 and (time.monotonic() - fetched_at) >= max_stale:
+            return False
+        return uid in self._owner_ids
 
     def is_blacklisted(self, user_id: int) -> bool:
-        """O(1) 檢查使用者是否在全域黑名單內（已快取的 Bot 擁有者／管理員永遠豁免）。"""
+        """O(1) 檢查使用者是否在全域黑名單內（環境變數擁有者與有效期限內之 Team 管理員豁免）。"""
         uid = int(user_id)
-        if self._owner_ids is not None and uid in self._owner_ids:
+        if uid in self._get_env_owner_ids():
             return False
+        if self._owner_ids is not None:
+            ttl = float(getattr(self, "OWNER_CACHE_TTL_SEC", 600.0))
+            max_stale = max(ttl, float(getattr(self, "OWNER_CACHE_MAX_STALE_SEC", 1800.0)))
+            fetched_at = float(getattr(self, "_owner_ids_fetched_at", 0.0))
+            if (fetched_at <= 0.0 or (time.monotonic() - fetched_at) < max_stale) and uid in self._owner_ids:
+                return False
         return uid in self.blacklisted_user_ids
 
     def _load_json_meta(self, key: str) -> list[dict]:
