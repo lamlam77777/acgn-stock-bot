@@ -172,11 +172,43 @@ class TestSubscriptionStore(unittest.TestCase):
         real = self.store.optimize_database(dead_channel_ids={999}, dry_run=False)
         self.assertEqual(real["integrity"], "ok")
         self.assertEqual(real["deleted_orphan_roster_prefs"], 2)
-        self.assertEqual(real["indexes_ensured"], 6)
+        self.assertEqual(real["indexes_ensured"], 7)
 
         second = self.store.optimize_database(dead_channel_ids={999}, dry_run=False)
         self.assertEqual(second["deleted_triggered_targets"], 0)
         self.assertEqual(second["deleted_orphan_roster_prefs"], 0)
+
+
+    def test_per_channel_notification_deliveries_and_prune(self) -> None:
+        ev = "trade:c1:t_100"
+        # 頻道 A 送達、頻道 B 暫時失敗（pending）、頻道 C 永久失效（permanent）
+        self.store.mark_notification_delivery(ev, 1001, "delivered")
+        self.store.mark_notification_delivery(ev, 1002, "pending")
+        self.store.mark_notification_delivery(ev, 1003, "permanent")
+
+        self.assertTrue(self.store.has_pending_delivery(ev))
+        done_chs = self.store.get_delivered_channel_ids(ev)
+        self.assertEqual(done_chs, {1001, 1003})
+        self.assertNotIn(1002, done_chs)
+
+        # 頻道 B 補發成功後不再有 pending，且 A/C 皆已標記完成不重發
+        self.store.mark_notification_delivery(ev, 1002, "delivered")
+        self.assertFalse(self.store.has_pending_delivery(ev))
+        self.assertEqual(self.store.get_delivered_channel_ids(ev), {1001, 1002, 1003})
+
+        # 過期送達紀錄可透過 optimize_database 清理
+        old_ts = time.time() - 10 * 86400
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO notification_deliveries (event_key, channel_id, status, updated_at) "
+                "VALUES ('trade:c1:t_old', 1001, 'delivered', ?)",
+                (old_ts,),
+            )
+        dry = self.store.optimize_database(dry_run=True)
+        self.assertEqual(dry["deleted_old_deliveries"], 1)
+        real = self.store.optimize_database(dry_run=False)
+        self.assertEqual(real["deleted_old_deliveries"], 1)
+        self.assertEqual(self.store.get_delivered_channel_ids(ev), {1001, 1002, 1003})
 
 
 if __name__ == "__main__":
