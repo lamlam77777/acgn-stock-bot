@@ -3744,6 +3744,8 @@ class ACGNStockBot(discord.Client):
         self._foundation_end_tasks: dict[str, asyncio.Task] = {}
         # 跨來源新單指紋配對去重（容許下單瞬間部分成交導致 orders 剩餘股數小於 companyLog 原始股數）
         self._recent_order_fingerprints: list[dict[str, Any]] = []
+        self._in_flight_events: set[str] = set()
+        self._pending_event_payloads: dict[str, dict[str, Any]] = {}
         self._market_window_tasks: dict[tuple[str, int], asyncio.Task] = {}
         self._last_notified_market_begin: dict[str, int] = {}
         self._mention_link_cooldowns: dict[int, float] = {}
@@ -4598,22 +4600,42 @@ class ACGNStockBot(discord.Client):
                 max_age_sec=CATCHUP_MAX_AGE_SEC,
                 limit=20,
             )
+            pending_set = set(pending_keys)
+            for cached_k in list(self._pending_event_payloads.keys()):
+                if cached_k not in pending_set and not self.store.has_pending_delivery(cached_k):
+                    self._pending_event_payloads.pop(cached_k, None)
             if not pending_keys:
                 return
             for ev_key in pending_keys:
+                if ev_key in self._in_flight_events:
+                    continue
+                cached_payload = self._pending_event_payloads.get(ev_key)
+                if ev_key.startswith("foundation:"):
+                    fid = ev_key.split(":", 1)[1]
+                    doc = cached_payload or self.realtime.docs["foundations"].get(fid)
+                    if not doc:
+                        continue
+                    item = dict(doc)
+                    item["_catchup"] = True
+                    await self._on_realtime_foundation_added(item)
+                    continue
                 parts = ev_key.split(":", 2)
                 if len(parts) != 3:
                     continue
                 kind, cid, raw_id = parts
                 if kind == "trade":
-                    doc = self.realtime.docs["log"].get(raw_id)
+                    doc = cached_payload or self.realtime.docs["log"].get(raw_id)
                     if not doc:
                         continue
                     item = dict(doc)
                     item["_catchup"] = True
                     await self._on_realtime_trade_added(item)
                 elif kind == "order":
-                    if raw_id.startswith("log:"):
+                    if cached_payload:
+                        item = dict(cached_payload)
+                        item["_catchup"] = True
+                        await self._on_realtime_order_added(item)
+                    elif raw_id.startswith("log:"):
                         doc = self.realtime.docs["log"].get(raw_id[4:])
                         if not doc:
                             continue
@@ -4802,20 +4824,22 @@ class ACGNStockBot(discord.Client):
                 for sub in changed_subs:
                     by_channel[sub.channel_id].append(sub)
 
+                price_had_transient = False
                 for ch_id, ch_subs in by_channel.items():
-                    try:
-                        channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
-                        mentions = format_mentions([s.user_id for s in ch_subs])
-                        if isinstance(channel, discord.abc.Messageable):
-                            await channel.send(
-                                content=_build_push_content(embed, mentions),
-                                embed=embed,
-                                allowed_mentions=discord.AllowedMentions(users=True),
-                            )
-                    except Exception as ch_exc:
-                        log.warning("即時股價通知發送至頻道 %s 失敗 (%s): %s", ch_id, cid, ch_exc)
+                    mentions = format_mentions([s.user_id for s in ch_subs])
+                    _, send_status = await self._send_channel_notification(
+                        ch_id,
+                        content=_build_push_content(embed, mentions),
+                        embed=embed,
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    )
+                    if send_status == "permanent":
+                        log.warning("即時股價通知頻道 %s 無法存取（已刪除或無權限）(%s)", ch_id, cid)
+                    elif send_status == "transient":
+                        price_had_transient = True
 
-                self.store.update_price_alert_snapshot(cid, new_last, new_list)
+                if not price_had_transient:
+                    self.store.update_price_alert_snapshot(cid, new_last, new_list)
 
             # 2) 指定價位達標通知
             need_resync = False
@@ -4853,23 +4877,21 @@ class ACGNStockBot(discord.Client):
                         f"目前 {field_name}：**`${fmt_num(current_val)}`**"
                         + ("（單次觸發，已自動移除此提醒）" if alert.one_shot else "（持續監控中）")
                     )
-                    try:
-                        channel = self.get_channel(alert.channel_id) or await self.fetch_channel(alert.channel_id)
-                        mentions = format_mentions([alert.user_id])
-                        if isinstance(channel, discord.abc.Messageable):
-                            await channel.send(
-                                content=_build_push_content(embed, mentions),
-                                embed=embed,
-                                allowed_mentions=discord.AllowedMentions(users=True),
-                            )
-                    except Exception as ch_exc:
-                        log.warning("指定價位通知發送至頻道 %s 失敗 (%s): %s", alert.channel_id, cid, ch_exc)
-
-                    if alert.one_shot:
-                        self.store.delete_target_price_alert_by_id(alert.id)
-                        need_resync = True
-                    else:
-                        self.store.set_target_price_triggered(alert.id, True)
+                    mentions = format_mentions([alert.user_id])
+                    _, send_status = await self._send_channel_notification(
+                        alert.channel_id,
+                        content=_build_push_content(embed, mentions),
+                        embed=embed,
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    )
+                    if send_status == "permanent":
+                        log.warning("指定價位通知頻道 %s 無法存取（已刪除或無權限）(%s)", alert.channel_id, cid)
+                    if send_status != "transient":
+                        if alert.one_shot:
+                            self.store.delete_target_price_alert_by_id(alert.id)
+                            need_resync = True
+                        else:
+                            self.store.set_target_price_triggered(alert.id, True)
                 elif not hit and alert.triggered:
                     self.store.set_target_price_triggered(alert.id, False)
 
@@ -4961,6 +4983,31 @@ class ACGNStockBot(discord.Client):
 
             has_order_sub = any(s.company_id == cid for s in self.store.list_all_order_alerts())
             has_trade_sub = any(s.company_id == cid for s in self.store.list_all_trade_alerts())
+
+            # 若離線期間熱門股超過預設 30 筆 companyLog 視窗，最多向後補查 1 頁（offset=30，共約 60 筆）
+            active_cutoffs = []
+            if has_order_sub and last_order_ms > 0:
+                active_cutoffs.append(max(last_order_ms, min_allowed_ms))
+            if has_trade_sub and last_trade_ms > 0:
+                active_cutoffs.append(max(last_trade_ms, min_allowed_ms))
+            if active_cutoffs and len(logs) >= 28:
+                earliest_cutoff = min(active_cutoffs)
+                oldest_ms = min((_ejson_unix_ms(d.get("createdAt")) for d in logs), default=0)
+                if oldest_ms > earliest_cutoff:
+                    try:
+                        extra_logs = await self.api.get_company_logs_page(cid, offset=30)
+                        if extra_logs:
+                            merged_by_id = {str(d.get("_id") or ""): d for d in logs if d.get("_id")}
+                            for ed in extra_logs:
+                                eid = str(ed.get("_id") or "")
+                                if eid and eid not in merged_by_id:
+                                    merged_by_id[eid] = ed
+                            logs = sorted(
+                                merged_by_id.values(),
+                                key=lambda d: _ejson_unix_ms(d.get("createdAt")),
+                            )
+                    except Exception as page_exc:
+                        log.debug("補查公司 %s 較早一頁 companyLog 失敗，沿用預設 30 筆視窗: %s", cid, page_exc)
 
             # 1) 補回新買賣單（含公司釋股）
             if has_order_sub:
@@ -5182,6 +5229,9 @@ class ACGNStockBot(discord.Client):
             "permanent_channels": [],
             "pending_channels": [],
         }
+        if event_key in self._in_flight_events:
+            return True
+        self._in_flight_events.add(event_key)
         self._recent_order_fingerprints.append(fp_entry)
 
         try:
@@ -5340,12 +5390,18 @@ class ACGNStockBot(discord.Client):
                         created_ms=_ejson_unix_ms(order.get("createdAt")) or int(time.time() * 1000),
                     )
                 self.store.update_order_alert_seen(cid, current_ids)
+                self._pending_event_payloads.pop(event_key, None)
+                for p_oid in list(fp_entry.get("partner_ids") or []):
+                    self._pending_event_payloads.pop(f"order:{cid}:{p_oid}", None)
                 return True
-            log.warning("即時新單 %s (%s) 仍有頻道暫時發送失敗，保留 pending 狀態待下次補發", oid, cid)
+            self._pending_event_payloads[event_key] = dict(order)
+            log.warning("即時新單 %s (%s) 仍有頻道暫時發送失敗，保留 pending 狀態與快取待下次補發", oid, cid)
             return False
         except Exception as exc:
             log.warning("處理即時新買賣單事件失敗 (%s): %s", cid, exc)
             return False
+        finally:
+            self._in_flight_events.discard(event_key)
 
     # ---------- 即時長連線回呼 3：新創計畫推播與到期結果排程 ----------
     def _load_tracked_foundations(self) -> dict[str, dict]:
@@ -5619,23 +5675,43 @@ class ACGNStockBot(discord.Client):
             for s in subs:
                 by_channel[s.channel_id].append(s)
 
-            for ch_id, ch_subs in by_channel.items():
-                try:
-                    channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
+            f_event_key = f"foundation:{fid}"
+            if f_event_key in self._in_flight_events:
+                return
+            self._in_flight_events.add(f_event_key)
+            try:
+                already_done_chs = self.store.get_delivered_channel_ids(f_event_key)
+                had_transient_failure = False
+                for ch_id, ch_subs in by_channel.items():
+                    if ch_id in already_done_chs:
+                        continue
                     mentions = format_mentions([s.user_id for s in ch_subs])
-                    if isinstance(channel, discord.abc.Messageable):
-                        await channel.send(
-                            content=_build_push_content(embed, mentions),
-                            embed=embed,
-                            allowed_mentions=discord.AllowedMentions(users=True),
-                        )
-                except Exception as ch_exc:
-                    log.warning("即時新創通知發送至頻道 %s 失敗: %s", ch_id, ch_exc)
+                    _, send_status = await self._send_channel_notification(
+                        ch_id,
+                        content=_build_push_content(embed, mentions),
+                        embed=embed,
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    )
+                    if send_status == "ok":
+                        self.store.mark_notification_delivery(f_event_key, ch_id, "delivered")
+                    elif send_status == "permanent":
+                        self.store.mark_notification_delivery(f_event_key, ch_id, "permanent")
+                        log.warning("即時新創通知頻道 %s 無法存取（已刪除或無權限）(%s)", ch_id, fid)
+                    else:
+                        had_transient_failure = True
+                        self.store.mark_notification_delivery(f_event_key, ch_id, "pending")
 
-            current_ids = [str(k) for k in self.realtime.docs["foundations"].keys()]
-            if fid not in current_ids:
-                current_ids.append(fid)
-            self.store.update_all_foundation_seen(current_ids)
+                if not had_transient_failure:
+                    current_ids = [str(k) for k in self.realtime.docs["foundations"].keys()]
+                    if fid not in current_ids:
+                        current_ids.append(fid)
+                    self.store.update_all_foundation_seen(current_ids)
+                    self._pending_event_payloads.pop(f_event_key, None)
+                else:
+                    self._pending_event_payloads[f_event_key] = dict(foundation)
+                    log.warning("即時新創 %s 仍有頻道暫時發送失敗，保留 pending 狀態待下次補發", fid)
+            finally:
+                self._in_flight_events.discard(f_event_key)
         except Exception as exc:
             log.warning("處理即時新創事件失敗 (%s): %s", fid, exc)
 
@@ -5654,6 +5730,10 @@ class ACGNStockBot(discord.Client):
                 and not self.store.has_pending_delivery(event_key)
             ):
                 return True
+        if event_key and event_key in self._in_flight_events:
+            return True
+        if event_key:
+            self._in_flight_events.add(event_key)
         try:
             data = trade_log.get("data") or {}
             price = int(data.get("price") or 0)
@@ -5752,12 +5832,19 @@ class ACGNStockBot(discord.Client):
                     doc_id=trade_id or None,
                     created_ms=_ejson_unix_ms(trade_log.get("createdAt")) or int(time.time() * 1000),
                 )
+                if event_key:
+                    self._pending_event_payloads.pop(event_key, None)
                 return True
-            log.warning("即時成交 %s (%s) 仍有頻道暫時發送失敗，保留 pending 狀態待下次補發", trade_id or "-", cid)
+            if event_key:
+                self._pending_event_payloads[event_key] = dict(trade_log)
+            log.warning("即時成交 %s (%s) 仍有頻道暫時發送失敗，保留 pending 狀態與快取待下次補發", trade_id or "-", cid)
             return False
         except Exception as exc:
             log.warning("處理即時成交事件失敗 (%s): %s", cid, exc)
             return False
+        finally:
+            if event_key:
+                self._in_flight_events.discard(event_key)
 
 
     # ---------- 即時長連線回呼 5：系統市場事件（股價更新／高價釋股／低量釋股） ----------
@@ -5844,17 +5931,15 @@ class ACGNStockBot(discord.Client):
             by_channel[s.channel_id].append(s)
 
         for ch_id, ch_subs in by_channel.items():
-            try:
-                channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
-                mentions = format_mentions([s.user_id for s in ch_subs])
-                if isinstance(channel, discord.abc.Messageable):
-                    await channel.send(
-                        content=_build_push_content(embed, mentions),
-                        embed=embed,
-                        allowed_mentions=discord.AllowedMentions(users=True),
-                    )
-            except Exception as ch_exc:
-                log.warning("系統市場事件通知發送至頻道 %s 失敗 (%s): %s", ch_id, event_type, ch_exc)
+            mentions = format_mentions([s.user_id for s in ch_subs])
+            _, send_status = await self._send_channel_notification(
+                ch_id,
+                content=_build_push_content(embed, mentions),
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions(users=True),
+            )
+            if send_status == "permanent":
+                log.warning("系統市場事件通知頻道 %s 無法存取（已刪除或無權限）(%s)", ch_id, event_type)
 
     def _schedule_market_window_reminder(
         self,

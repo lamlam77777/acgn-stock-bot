@@ -1038,6 +1038,26 @@ class ACGNStockClient:
         self._set_cached(cache_key, orders, ttl=25.0)
         return orders
 
+    async def get_company_logs_page(
+        self,
+        company_id: str,
+        offset: int = 30,
+    ) -> list[dict[str, Any]]:
+        """補查指定公司較早一頁的 companyLog（每頁約 30 筆），用於長時離線後超出預設 30 筆視窗時的補發。"""
+        data = await self._ddp_subscribe(
+            "companyLog",
+            [company_id, False, max(0, int(offset))],
+            {"log"},
+            timeout=10.0,
+        )
+        logs = [
+            dict(doc)
+            for doc in (data.get("log") or [])
+            if str(doc.get("companyId") or "") == company_id
+        ]
+        logs.sort(key=lambda doc: _ejson_date_ms(doc.get("createdAt")))
+        return logs
+
     async def get_company_directors(
         self,
         company_id: str,

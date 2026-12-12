@@ -1508,7 +1508,11 @@ class SubscriptionStore:
                 VALUES (?, ?, ?, ?)
                 ON CONFLICT(event_key, channel_id) DO UPDATE SET
                     status = excluded.status,
-                    updated_at = excluded.updated_at
+                    updated_at = CASE
+                        WHEN notification_deliveries.status = 'pending' AND excluded.status = 'pending'
+                        THEN notification_deliveries.updated_at
+                        ELSE excluded.updated_at
+                    END
                 """,
                 (event_key, int(channel_id), status, now),
             )
