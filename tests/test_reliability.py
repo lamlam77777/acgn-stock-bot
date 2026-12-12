@@ -148,6 +148,14 @@ def _install_minimal_stubs() -> None:
                     d["footer"] = dict(self.footer)
                 return d
 
+            @classmethod
+            def from_dict(cls, d: dict):
+                e = cls(title=d.get("title"), description=d.get("description"), url=d.get("url"))
+                e.fields = [dict(f) for f in (d.get("fields") or [])]
+                if d.get("footer"):
+                    e.footer = dict(d["footer"])
+                return e
+
         class _DummyClient:
             def __init__(self, *args, **kwargs):
                 pass
@@ -831,6 +839,104 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             }
         self.assertEqual(rows["order:comp_3:ord_t2"], "order:comp_3:log:t2")
         self.assertEqual(rows["order:comp_3:ord_t1"], "order:comp_3:log:t1")
+
+
+    def test_unsubscribe_prunes_pending_mentions(self) -> None:
+        """退訂或黑名單清除時，必須從 pending 通知移除該使用者的 @mention；若無剩餘收件人則取消 pending。"""
+        import json
+
+        ev_key = "order:comp_x:ord_99"
+        ch_id = 5001
+        payload = json.dumps(
+            {
+                "content": "新單通知 <@101> <@202>",
+                "content_without_mentions": "新單通知",
+                "recipient_user_ids": [101, 202],
+                "embed": {"title": "新單"},
+            },
+            ensure_ascii=False,
+        )
+        self.store.mark_notification_delivery(ev_key, ch_id, "pending", payload_json=payload)
+
+        # 1) 101 退訂：應保留 202 並移除 <@101>
+        changed1 = self.store.prune_user_from_pending_deliveries(101, channel_id=ch_id, event_prefixes=("order:comp_x:",))
+        self.assertEqual(changed1, 1)
+        with self.store._connect() as conn:
+            row = conn.execute(
+                "SELECT status, payload_json FROM notification_deliveries WHERE event_key = ? AND channel_id = ?",
+                (ev_key, ch_id),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["status"], "pending")
+        parsed = json.loads(row["payload_json"])
+        self.assertEqual(parsed["recipient_user_ids"], [202])
+        self.assertNotIn("<@101>", parsed["content"])
+        self.assertIn("<@202>", parsed["content"])
+
+        # 2) 202 也退訂（或被加入黑名單）：已無有效收件人，應直接刪除該筆 pending
+        changed2 = self.store.prune_user_from_pending_deliveries(202)
+        self.assertEqual(changed2, 1)
+        with self.store._connect() as conn:
+            row2 = conn.execute(
+                "SELECT status FROM notification_deliveries WHERE event_key = ? AND channel_id = ?",
+                (ev_key, ch_id),
+            ).fetchone()
+        self.assertIsNone(row2)
+
+    async def test_realtime_and_background_retry_share_delivery_lock(self) -> None:
+        """即時推播與背景補發對同一 (event_key, channel_id) 同時觸發時，共用鎖必須確保只實際發送一次。"""
+        import json
+
+        ev_key = "trade:comp_z:tr_1"
+        ch_id = 6001
+        payload = json.dumps(
+            {
+                "content": "成交 <@303>",
+                "content_without_mentions": "成交",
+                "recipient_user_ids": [303],
+                "embed": {"title": "成交通知"},
+            },
+            ensure_ascii=False,
+        )
+        self.store.mark_notification_delivery(ev_key, ch_id, "pending", payload_json=payload)
+        # 讓 next_retry_at 立即到期
+        with self.store._connect() as conn:
+            conn.execute(
+                "UPDATE notification_deliveries SET next_retry_at = 0 WHERE event_key = ? AND channel_id = ?",
+                (ev_key, ch_id),
+            )
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._in_flight_events = set()
+        bot_inst._channel_delivery_locks = defaultdict(asyncio.Lock)
+        bot_inst._last_delivery_prune_ts = 10**12  # 避免測試中額外跑定期清理
+
+        send_count = {"n": 0}
+
+        async def _slow_send(target_ch: int, **kwargs):
+            send_count["n"] += 1
+            await asyncio.sleep(0.04)
+            return (object(), "ok")
+
+        bot_inst._send_channel_notification = _slow_send
+
+        embed = bot_mod.discord.Embed(title="成交通知")
+        t_bg = asyncio.create_task(bot_inst._retry_pending_deliveries())
+        t_rt = asyncio.create_task(
+            bot_inst._deliver_to_channel(
+                ev_key,
+                ch_id,
+                content="成交 <@303>",
+                embed=embed,
+                recipient_user_ids=[303],
+            )
+        )
+        await asyncio.gather(t_bg, t_rt)
+
+        # 無論哪一邊先搶到鎖，另一邊進鎖後看到已 delivered 都必須跳過，實際發送次數必為 1
+        self.assertEqual(send_count["n"], 1)
+        self.assertIn(ch_id, self.store.get_delivered_channel_ids(ev_key))
 
 
 if __name__ == "__main__":
