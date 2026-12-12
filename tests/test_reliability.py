@@ -1878,7 +1878,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIn("連續DB錯誤測試", row["payload_json"])
 
     async def test_ddp_resubscribe_state_and_compensation_retry(self) -> None:
-        """背景重訂遇非取消例外時應標記 degraded 並自動補償補訂，完成後轉為 synced。"""
+        """背景重訂失敗應補償補訂；僅送出 sub 尚未收到 ready 時不得視為 synced，收到伺服器 ready 後才轉為 synced。"""
         import ddp_client as ddp_mod
 
         watcher = DDPRealtimeWatcher()
@@ -1886,7 +1886,9 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         watcher._running = True
 
         fail_once = {"failed": False}
-        synced_ev = asyncio.Event()
+        sub_sent_ev = asyncio.Event()
+        sent_sub_ids: list[str] = []
+        snapshots: dict[str, object] = {}
         orig_resub = watcher._resubscribe_all
 
         async def _flaky_resub() -> None:
@@ -1895,20 +1897,17 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("transient send hiccup")
             await orig_resub()
 
-        orig_send_if_desired = watcher._send_sub_if_desired
-
-        async def _spy_send_sub(key: str, *, require_running: bool = False) -> bool:
-            ok = await orig_send_if_desired(key, require_running=require_running)
-            if ok and all(k in watcher._active_subs for k in watcher._desired_subs):
-                synced_ev.set()
-            return ok
-
         watcher._resubscribe_all = _flaky_resub  # type: ignore[method-assign]
-        watcher._send_sub_if_desired = _spy_send_sub  # type: ignore[method-assign]
 
         class _FakeWS:
+            def __init__(self) -> None:
+                self._step = 0
+
             async def send(self, raw: str) -> None:
-                return None
+                msg = json.loads(raw)
+                if msg.get("msg") == "sub":
+                    sent_sub_ids.append(str(msg.get("id") or ""))
+                    sub_sent_ev.set()
 
             async def recv(self) -> str:
                 return json.dumps({"msg": "connected", "session": "s_comp"})
@@ -1917,11 +1916,18 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
                 return self
 
             async def __anext__(self) -> str:
-                await synced_ev.wait()
-                # 等待 _run_resubscribe 更新 _resub_state = "synced"
-                await asyncio.sleep(0.02)
-                self_synced_snapshot["synced"] = watcher.is_subscriptions_synced
-                self_synced_snapshot["state"] = watcher.resub_state
+                self._step += 1
+                if self._step == 1:
+                    await sub_sent_ev.wait()
+                    await asyncio.sleep(0.02)
+                    # 此時僅送出 sub、尚未收到伺服器 ready，必須仍為 False
+                    snapshots["synced_before_ready"] = watcher.is_subscriptions_synced
+                    snapshots["ready_before"] = watcher.ready_sub_count
+                    return json.dumps({"msg": "ready", "subs": list(sent_sub_ids)})
+                # 收到 ready 後確認狀態已轉為 synced
+                snapshots["synced_after_ready"] = watcher.is_subscriptions_synced
+                snapshots["ready_after"] = watcher.ready_sub_count
+                snapshots["state_after"] = watcher.resub_state
                 watcher._running = False
                 raise StopAsyncIteration
 
@@ -1931,7 +1937,6 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             async def __aexit__(self, *args):
                 return False
 
-        self_synced_snapshot: dict[str, object] = {}
         orig_connect = ddp_mod.websockets.connect
         orig_sleep = asyncio.sleep
 
@@ -1947,8 +1952,114 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             ddp_mod.asyncio.sleep = orig_sleep  # type: ignore[assignment]
 
         self.assertTrue(fail_once["failed"])
-        self.assertTrue(self_synced_snapshot.get("synced"))
-        self.assertEqual(self_synced_snapshot.get("state"), "synced")
+        self.assertFalse(snapshots.get("synced_before_ready"))
+        self.assertEqual(snapshots.get("ready_before"), 0)
+        self.assertTrue(snapshots.get("synced_after_ready"))
+        self.assertEqual(snapshots.get("ready_after"), 1)
+        self.assertEqual(snapshots.get("state_after"), "synced")
+
+    async def test_ddp_permanent_nosub_marks_partial_failure(self) -> None:
+        """非限流性的永久 nosub 必須將同步狀態標記為 partial_failure，不得視為 synced。"""
+        watcher = DDPRealtimeWatcher()
+        watcher._connected = True
+        watcher._running = True
+        watcher._desired_subs["company:c_perm"] = ("companyDetail", ["c_perm"])
+        watcher._active_subs["company:c_perm"] = "sid_perm"
+        watcher._id_to_key["sid_perm"] = "company:c_perm"
+
+        await watcher._handle_message(
+            {"msg": "nosub", "id": "sid_perm", "error": {"error": 403, "reason": "Forbidden"}}
+        )
+        self.assertEqual(watcher.resub_state, "partial_failure")
+        self.assertEqual(watcher.failed_sub_count, 1)
+        self.assertFalse(watcher.is_subscriptions_synced)
+
+    async def test_ddp_incremental_sync_failure_triggers_compensation(self) -> None:
+        """正常運作期間 sync_subscriptions() 新增訂閱失敗時，必須標記 degraded 並啟動背景補償補訂。"""
+        import ddp_client as ddp_mod
+
+        watcher = DDPRealtimeWatcher()
+        watcher._connected = True
+        watcher._running = True
+        watcher._ws = object()
+
+        sent_keys: list[str] = []
+        fail_first = {"failed": False}
+
+        async def _flaky_send(payload: dict) -> None:
+            if payload.get("msg") == "sub":
+                if not fail_first["failed"]:
+                    fail_first["failed"] = True
+                    raise RuntimeError("temporary write error")
+                sent_keys.append(str(payload.get("name")))
+
+        watcher._send_json = _flaky_send  # type: ignore[method-assign]
+        orig_sleep = asyncio.sleep
+
+        async def _fast_sleep(delay: float) -> None:
+            await orig_sleep(0.01 if delay >= 1.0 else delay)
+
+        ddp_mod.asyncio.sleep = _fast_sleep  # type: ignore[assignment]
+        try:
+            await watcher.sync_subscriptions(
+                company_ids={"c_inc"},
+                order_watches={},
+                watch_foundations=False,
+            )
+            self.assertEqual(watcher.resub_state, "degraded")
+            self.assertIsNotNone(watcher._compensation_task)
+            await asyncio.wait_for(watcher._compensation_task, timeout=2.0)
+        finally:
+            ddp_mod.asyncio.sleep = orig_sleep  # type: ignore[assignment]
+
+        self.assertIn("company:c_inc", watcher._active_subs)
+        self.assertIn("variables", watcher._active_subs)
+
+    async def test_blacklist_fence_runs_in_finally_even_when_sync_raises(self) -> None:
+        """即使 sync_realtime_watchers() 發生例外，add_user_to_blacklist_and_sync 仍必須等待在途發送鎖釋放。"""
+        self.store.upsert_trade_alert(channel_id=9901, user_id=901, company_id="c_fin", company_name="柵欄公司")
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._user_delivery_lock_stripes = tuple(asyncio.Lock() for _ in range(64))
+
+        async def _broken_sync() -> None:
+            raise RuntimeError("sync watcher failed")
+
+        bot_inst.sync_realtime_watchers = _broken_sync
+
+        entered_send = asyncio.Event()
+        release_send = asyncio.Event()
+
+        class _SlowCh(bot_mod.discord.abc.Messageable):
+            async def send(self, *, content=None, embed=None, allowed_mentions=None):
+                entered_send.set()
+                await release_send.wait()
+                return object()
+
+        bot_inst.get_channel = lambda ch_id: _SlowCh()
+        send_task = asyncio.create_task(
+            bot_inst._send_channel_notification(
+                9901,
+                content="通知 <@901>",
+                embed=bot_mod.discord.Embed(title="finally測試"),
+                recipient_user_ids=[901],
+            )
+        )
+        await entered_send.wait()
+
+        bl_task = asyncio.create_task(
+            bot_inst.add_user_to_blacklist_and_sync(901, reason="abuse", added_by=1, clear_subs=True)
+        )
+        await asyncio.sleep(0.03)
+        # 即使 sync_realtime_watchers 拋錯，finally 仍必須卡在發送鎖等待在途 send 結束
+        self.assertFalse(bl_task.done())
+        release_send.set()
+        await send_task
+        with self.assertRaises(RuntimeError):
+            await bl_task
+        self.assertIn(901, bot_inst.blacklisted_user_ids)
 
 
 if __name__ == "__main__":
