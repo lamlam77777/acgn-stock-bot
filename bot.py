@@ -5164,14 +5164,15 @@ class ACGNStockBot(discord.Client):
         price = order.get("unitPrice")
 
         # 跨來源配對去重（companyOrders 與 companyLog 若在短時間內命中同一筆下單，僅通知一次）
-        # 當下單／公司釋股瞬間部分成交時，companyLog 會記錄原始股數（如 5 股），
-        # 而 companyOrders 僅會推送剩餘股數（如 4 股）；因此放寬為同公司、同方向、同用戶、同單價，
-        # 且 orders 剩餘股數 <= log 原始股數（20 秒內）或股數完全相等（60 秒內），配對成功即消耗該筆指紋。
+        # 以訂單 createdAt 時差（±15 秒內，與 SQLite 持久化配對窗口一致）挑選最接近的異來源候選，
+        # 並於配對成功後一次性消耗，避免多筆同條件訂單交錯到達時錯配。
         now_ts = time.time()
+        order_created_ms = _ejson_unix_ms(order.get("createdAt")) or int(now_ts * 1000)
         self._recent_order_fingerprints = [
             e for e in self._recent_order_fingerprints if (now_ts - e["ts"]) < 60.0
         ]
         matched_idx: int | None = None
+        best_sort_key: tuple[int, float] | None = None
         for idx, e in enumerate(self._recent_order_fingerprints):
             if e.get("consumed"):
                 continue
@@ -5184,15 +5185,19 @@ class ACGNStockBot(discord.Client):
                 or e["price"] != price
             ):
                 continue
-            age = now_ts - e["ts"]
+            created_diff_ms = abs(order_created_ms - int(e.get("created_ms") or 0))
+            if created_diff_ms > 15_000:
+                continue
             exact_match = (remain == e["remain"]) or (total_amount > 0 and total_amount == e["amount"])
-            partial_fill_match = age <= 20.0 and (
+            partial_fill_match = (
                 (source == "orders" and e["source"] == "log" and remain <= e["amount"])
                 or (source == "log" and e["source"] == "orders" and e["remain"] <= total_amount)
             )
             if exact_match or partial_fill_match:
-                matched_idx = idx
-                break
+                sort_key = (created_diff_ms, float(e.get("ts") or 0.0))
+                if best_sort_key is None or sort_key < best_sort_key:
+                    best_sort_key = sort_key
+                    matched_idx = idx
 
         def _format_order_value(orig_qty: int, rem_qty: int, display_name: str) -> str:
             if orig_qty > rem_qty:
@@ -5243,7 +5248,7 @@ class ACGNStockBot(discord.Client):
                         unit_price=price,
                         amount=total_amount,
                         remain=remain,
-                        created_ms=_ejson_unix_ms(order.get("createdAt")) or int(now_ts * 1000),
+                        created_ms=order_created_ms,
                         matched_event_key=primary_ek,
                     )
                     self.store.bind_order_source_pair(primary_ek, event_key)
@@ -5258,7 +5263,7 @@ class ACGNStockBot(discord.Client):
                             cid,
                             "order",
                             doc_id=oid,
-                            created_ms=_ejson_unix_ms(order.get("createdAt")) or int(now_ts * 1000),
+                            created_ms=order_created_ms,
                         )
                     except Exception:
                         pass
@@ -5275,6 +5280,7 @@ class ACGNStockBot(discord.Client):
             "remain": remain,
             "source": source,
             "ts": now_ts,
+            "created_ms": order_created_ms,
             "sent_messages": [],
             "merged_qty": None,
             "embed": None,
@@ -5368,7 +5374,6 @@ class ACGNStockBot(discord.Client):
 
             # 持久化一次性 1 對 1 跨來源掛單配對：重連補發時原子認領尚未配對的異來源紀錄並繼承其送達狀態，
             # 確保同一用戶在同分鐘內以相同價格掛出多筆同方向單時，第二筆補發不會被第一筆的紀錄誤跳過。
-            order_created_ms = _ejson_unix_ms(order.get("createdAt")) or int(now_ts * 1000)
             already_done_chs = self.store.get_delivered_channel_ids(event_key)
             claimed_partner_key: str | None = None
             if is_catchup:
