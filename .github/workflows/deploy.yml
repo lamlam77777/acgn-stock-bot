@@ -69,21 +69,7 @@ jobs:
               sleep 2
               sudo systemctl is-active --quiet acgn-bot
               MAIN_PID="$(systemctl show -p MainPID --value acgn-bot)"
-              if ./venv/bin/python - "$MAIN_PID" << 'PYEOF'
-import json, os, sys
-pid = int(sys.argv[1]) if sys.argv[1].isdigit() else 0
-if pid <= 0 or not os.path.exists("bot_health.json"):
-    sys.exit(1)
-with open("bot_health.json", "r", encoding="utf-8") as f:
-    data = json.load(f)
-ok = (
-    int(data.get("pid") or 0) == pid
-    and bool(data.get("discord_ready"))
-    and bool(data.get("ddp_connected"))
-)
-sys.exit(0 if ok else 1)
-PYEOF
-              then
+              if ./venv/bin/python -c 'import json, os, sys; pid = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 0; d = json.load(open("bot_health.json", encoding="utf-8")) if pid > 0 and os.path.exists("bot_health.json") else {}; sys.exit(0 if int(d.get("pid") or 0) == pid and bool(d.get("discord_ready")) and bool(d.get("ddp_connected")) else 1)' "$MAIN_PID"; then
                 READY=1
                 echo "App readiness check passed (PID=$MAIN_PID, attempt $i/15)."
                 break
