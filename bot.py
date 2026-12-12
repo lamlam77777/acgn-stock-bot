@@ -5437,13 +5437,14 @@ class ACGNStockBot(discord.Client):
             log.warning("儲存系統事件水位失敗: %s", exc)
 
     def _merge_market_begins(self, updates: dict[str, int]) -> dict[str, int]:
-        """在鎖內原子合併 catchup_market_begins，避免多 worker 交錯寫回舊快照覆蓋其他事件。"""
+        """在鎖內原子合併 catchup_market_begins，並強制同一事件鍵水位僅單調遞增，防止亂序回呼倒退覆蓋。"""
         with self._get_meta_json_lock():
             current = self._load_market_begins()
             changed = False
             for ev_key, ts in updates.items():
                 val = int(ts)
-                if val > 0 and current.get(ev_key) != val:
+                prev = int(current.get(ev_key, 0) or 0)
+                if val > prev:
                     current[ev_key] = val
                     changed = True
             if changed:
@@ -9202,11 +9203,7 @@ async def build_status_embed() -> discord.Embed:
         )
     )
 
-    db_size_kb = (
-        os.path.getsize(bot.store.db_path) / 1024.0
-        if os.path.exists(bot.store.db_path)
-        else 0.0
-    )
+    db_size_kb = float(db_counts.get("db_size_bytes", 0)) / 1024.0
 
     rt_synced = getattr(bot.realtime, "is_subscriptions_synced", bot.realtime.is_connected)
     rt_resub_state = getattr(bot.realtime, "resub_state", "idle")
