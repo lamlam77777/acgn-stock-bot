@@ -1405,7 +1405,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         bot_inst._in_flight_events = set()
         bot_inst._delivery_lock_stripes = tuple(asyncio.Lock() for _ in range(256))
         bot_inst._company_price_locks = defaultdict(asyncio.Lock)
-        bot_inst._blacklisted_user_ids = set()
+        bot_inst.blacklisted_user_ids = set()
         bot_inst._last_delivery_prune_ts = 10**12
         bot_inst.company_catalog = []
 
@@ -1470,6 +1470,59 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             await bot_inst.on_resumed()
             with open(health_path, "r", encoding="utf-8") as fh:
                 self.assertTrue(json.load(fh)["discord_ready"])
+
+
+    async def test_one_shot_sending_race_blocks_newly_blacklisted_user(self) -> None:
+        """單次目標價通知進入 sending 認領階段時若使用者剛被加入黑名單，補發必須阻斷該使用者的 @mention。"""
+        ev_key = "target:555:120:1700000000"
+        ch_id = 9401
+        payload = json.dumps(
+            {
+                "content": "達標 <@401>",
+                "content_without_mentions": "達標",
+                "recipient_user_ids": [401],
+                "skip_subscription_recheck": True,
+                "embed": {"title": "[指定價位達標] 測試公司"},
+            },
+            ensure_ascii=False,
+        )
+        self.store.mark_notification_delivery(ev_key, ch_id, "pending", payload_json=payload, retry_delay_sec=0)
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._in_flight_events = set()
+        bot_inst._delivery_lock_stripes = tuple(asyncio.Lock() for _ in range(256))
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._last_delivery_prune_ts = 10**12
+
+        # 模擬 claim_pending_delivery 完成（已轉為 sending）當下，管理員將 401 加入黑名單
+        orig_claim = self.store.claim_pending_delivery
+
+        def _claim_then_blacklist(ek: str, cid: int, *, lease_sec: float = 60.0):
+            claimed = orig_claim(ek, cid, lease_sec=lease_sec)
+            self.store.add_blacklisted_user(401, reason="abuse", added_by=1)
+            bot_inst.blacklisted_user_ids.add(401)
+            self.store.remove_all_user_subscriptions(401)
+            return claimed
+
+        self.store.claim_pending_delivery = _claim_then_blacklist  # type: ignore[method-assign]
+
+        sent_calls: list[str] = []
+
+        async def _spy_send(cid: int, *, content=None, **kwargs):
+            sent_calls.append(str(content or ""))
+            return (object(), "ok")
+
+        bot_inst._send_channel_notification = _spy_send
+        await bot_inst._retry_pending_deliveries()
+
+        self.assertEqual(sent_calls, [])
+        with self.store._connect() as conn:
+            rem = conn.execute(
+                "SELECT status FROM notification_deliveries WHERE event_key = ? AND channel_id = ?",
+                (ev_key, ch_id),
+            ).fetchone()
+        self.assertIsNone(rem)
 
 
 if __name__ == "__main__":
