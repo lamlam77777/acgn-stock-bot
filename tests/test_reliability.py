@@ -3754,5 +3754,46 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIn("目前沒有可下載的日誌紀錄", sent[0]["args"][0])
 
 
+    async def test_status_user_install_count_cache_and_fallback(self) -> None:
+        """get_approximate_user_install_count 應快取安裝數、與 is_bot_owner 共用結果，並在 API 失敗時安全降級。"""
+        from unittest.mock import AsyncMock
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst._owner_ids = None
+        bot_inst._owner_ids_fetched_at = 0.0
+        bot_inst._owner_ids_next_retry_at = 0.0
+        bot_inst._owner_refresh_lock = asyncio.Lock()
+
+        # 1. 無快取且 API 失敗時應回傳 None 而非拋錯
+        bot_inst.application_info = AsyncMock(side_effect=RuntimeError("discord timeout"))  # type: ignore[method-assign]
+        self.assertIsNone(await bot_inst.get_approximate_user_install_count())
+
+        # 2. 正常取得後應快取於 TTL 內，不重複呼叫 Discord API
+        app_info_obj = types.SimpleNamespace(
+            approximate_user_install_count=42,
+            owner=types.SimpleNamespace(id=999),
+            team=None,
+        )
+        bot_inst.application_info = AsyncMock(return_value=app_info_obj)  # type: ignore[method-assign]
+        self.assertEqual(await bot_inst.get_approximate_user_install_count(), 42)
+        self.assertEqual(await bot_inst.get_approximate_user_install_count(), 42)
+        self.assertEqual(bot_inst.application_info.await_count, 1)
+
+        # 3. 強制刷新遇 API 失敗時，應保留先前有效快取值
+        bot_inst.application_info = AsyncMock(side_effect=RuntimeError("temporary error"))  # type: ignore[method-assign]
+        self.assertEqual(await bot_inst.get_approximate_user_install_count(force_refresh=True), 42)
+
+        # 4. is_bot_owner() 刷新 AppInfo 時應同步更新個人安裝數快取
+        app_info_updated = types.SimpleNamespace(
+            approximate_user_install_count=58,
+            owner=types.SimpleNamespace(id=999),
+            team=None,
+        )
+        bot_inst.application_info = AsyncMock(return_value=app_info_updated)  # type: ignore[method-assign]
+        self.assertTrue(await bot_inst.is_bot_owner(999, force_refresh=True))
+        self.assertEqual(await bot_inst.get_approximate_user_install_count(), 58)
+        self.assertEqual(bot_inst.application_info.await_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
