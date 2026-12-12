@@ -299,6 +299,24 @@ class SubscriptionStore:
             if "next_retry_at" not in deliv_cols:
                 conn.execute("ALTER TABLE notification_deliveries ADD COLUMN next_retry_at REAL NOT NULL DEFAULT 0")
 
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS order_source_links (
+                    event_key TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    company_id TEXT NOT NULL,
+                    order_type TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    unit_price TEXT NOT NULL,
+                    amount INTEGER NOT NULL DEFAULT 0,
+                    remain INTEGER NOT NULL DEFAULT 0,
+                    created_ms INTEGER NOT NULL DEFAULT 0,
+                    matched_event_key TEXT,
+                    updated_at REAL NOT NULL DEFAULT 0
+                )
+                """
+            )
+
             if "lead_minutes" not in self._table_columns(conn, "market_event_alerts"):
                 conn.execute(
                     "ALTER TABLE market_event_alerts ADD COLUMN lead_minutes INTEGER NOT NULL DEFAULT 0"
@@ -456,6 +474,7 @@ class SubscriptionStore:
             conn.execute("UPDATE saved_users SET rank_pos = NULL, rank_wealth = 0")
             conn.execute("UPDATE foundation_alerts SET seen_foundation_ids = '[]'")
             conn.execute("DELETE FROM notification_deliveries")
+            conn.execute("DELETE FROM order_source_links")
 
             kept_bindings = conn.execute("SELECT COUNT(*) AS c FROM user_bindings").fetchone()["c"]
             kept_users = conn.execute("SELECT COUNT(*) AS c FROM saved_users").fetchone()["c"]
@@ -1661,14 +1680,184 @@ class SubscriptionStore:
                 (now, cutoff),
             ).rowcount
 
+    def record_order_source_link(
+        self,
+        *,
+        event_key: str,
+        source: str,
+        company_id: str,
+        order_type: str,
+        user_id: str,
+        unit_price: Any,
+        amount: int,
+        remain: int,
+        created_ms: int,
+        matched_event_key: str | None = None,
+    ) -> None:
+        """持久化單筆掛單來源紀錄，供重連補發時進行一次性 1 對 1 跨來源配對。"""
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO order_source_links (
+                    event_key, source, company_id, order_type, user_id,
+                    unit_price, amount, remain, created_ms, matched_event_key, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(event_key) DO UPDATE SET
+                    matched_event_key = COALESCE(order_source_links.matched_event_key, excluded.matched_event_key),
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    str(event_key),
+                    str(source),
+                    str(company_id),
+                    str(order_type),
+                    str(user_id),
+                    str(unit_price),
+                    max(0, int(amount)),
+                    max(0, int(remain)),
+                    int(created_ms),
+                    matched_event_key,
+                    now,
+                ),
+            )
+
+    def bind_order_source_pair(self, primary_event_key: str, partner_event_key: str) -> None:
+        """將即時配對完成的兩個跨來源掛單事件標記為已消耗，避免後續補發重複配對。"""
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE order_source_links
+                SET matched_event_key = COALESCE(matched_event_key, ?), updated_at = ?
+                WHERE event_key = ?
+                """,
+                (str(partner_event_key), now, str(primary_event_key)),
+            )
+            conn.execute(
+                """
+                UPDATE order_source_links
+                SET matched_event_key = COALESCE(matched_event_key, ?), updated_at = ?
+                WHERE event_key = ?
+                """,
+                (str(primary_event_key), now, str(partner_event_key)),
+            )
+
+    def claim_cross_source_order_link(
+        self,
+        *,
+        event_key: str,
+        source: str,
+        company_id: str,
+        order_type: str,
+        user_id: str,
+        unit_price: Any,
+        amount: int,
+        remain: int,
+        created_ms: int,
+        window_ms: int = 15_000,
+    ) -> str | None:
+        """一次性 1 對 1 認領尚未配對的異來源掛單紀錄，回傳配對到的對方 event_key。"""
+        now = time.time()
+        ek = str(event_key)
+        src = str(source)
+        cid = str(company_id)
+        otype = str(order_type)
+        uid = str(user_id)
+        price_str = str(unit_price)
+        amt = max(0, int(amount))
+        rem = max(0, int(remain))
+        c_ms = int(created_ms)
+        win = max(1000, int(window_ms))
+
+        with self._connect() as conn:
+            # 若此事件先前已綁定過配對對象，直接回傳該對象（保持冪等）
+            existing = conn.execute(
+                "SELECT matched_event_key FROM order_source_links WHERE event_key = ? AND matched_event_key IS NOT NULL",
+                (ek,),
+            ).fetchone()
+            if existing and existing["matched_event_key"]:
+                return str(existing["matched_event_key"])
+            reverse = conn.execute(
+                "SELECT event_key FROM order_source_links WHERE matched_event_key = ?",
+                (ek,),
+            ).fetchone()
+            if reverse and reverse["event_key"]:
+                return str(reverse["event_key"])
+
+            rows = conn.execute(
+                """
+                SELECT event_key, source, amount, remain, created_ms
+                FROM order_source_links
+                WHERE company_id = ?
+                  AND order_type = ?
+                  AND user_id = ?
+                  AND unit_price = ?
+                  AND source != ?
+                  AND matched_event_key IS NULL
+                  AND ABS(created_ms - ?) <= ?
+                ORDER BY ABS(created_ms - ?) ASC, updated_at ASC
+                """,
+                (cid, otype, uid, price_str, src, c_ms, win, c_ms),
+            ).fetchall()
+
+            chosen_key: str | None = None
+            for row in rows:
+                r_amt = int(row["amount"])
+                r_rem = int(row["remain"])
+                r_src = str(row["source"])
+                exact_match = (rem == r_rem) or (amt > 0 and amt == r_amt)
+                partial_fill_match = (
+                    (src == "orders" and r_src == "log" and rem <= r_amt)
+                    or (src == "log" and r_src == "orders" and r_rem <= amt)
+                )
+                if exact_match or partial_fill_match:
+                    chosen_key = str(row["event_key"])
+                    break
+
+            if not chosen_key:
+                return None
+
+            cur = conn.execute(
+                """
+                UPDATE order_source_links
+                SET matched_event_key = ?, updated_at = ?
+                WHERE event_key = ? AND matched_event_key IS NULL
+                """,
+                (ek, now, chosen_key),
+            )
+            if cur.rowcount != 1:
+                return None
+
+            conn.execute(
+                """
+                INSERT INTO order_source_links (
+                    event_key, source, company_id, order_type, user_id,
+                    unit_price, amount, remain, created_ms, matched_event_key, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(event_key) DO UPDATE SET
+                    matched_event_key = COALESCE(order_source_links.matched_event_key, excluded.matched_event_key),
+                    updated_at = excluded.updated_at
+                """,
+                (ek, src, cid, otype, uid, price_str, amt, rem, c_ms, chosen_key, now),
+            )
+            return chosen_key
+
     def prune_old_notification_deliveries(self, max_age_sec: int = 7 * 86400) -> int:
-        """清理超過指定天數的舊通知送達紀錄。"""
+        """清理超過指定天數的舊通知送達紀錄與跨來源掛單配對紀錄。"""
         cutoff = time.time() - max(60, int(max_age_sec))
         with self._connect() as conn:
-            return conn.execute(
+            deliv = conn.execute(
                 "DELETE FROM notification_deliveries WHERE updated_at < ?",
                 (cutoff,),
             ).rowcount
+            conn.execute(
+                "DELETE FROM order_source_links WHERE updated_at < ?",
+                (cutoff,),
+            )
+            return deliv
 
     # ---------- 資料庫索引與維護優化（限 Bot 擁有者 /db_optimize） ----------
     def _ensure_indexes(self, conn: sqlite3.Connection) -> int:
@@ -1681,6 +1870,7 @@ class SubscriptionStore:
             "CREATE INDEX IF NOT EXISTS idx_user_roster_prefs_owner_pin ON user_roster_prefs(discord_user_id, pinned DESC)",
             "CREATE INDEX IF NOT EXISTS idx_notification_deliveries_updated ON notification_deliveries(updated_at)",
             "CREATE INDEX IF NOT EXISTS idx_notification_deliveries_pending_due ON notification_deliveries(status, next_retry_at)",
+            "CREATE INDEX IF NOT EXISTS idx_order_source_links_lookup ON order_source_links(company_id, order_type, user_id, unit_price, matched_event_key, created_ms)",
         ]
         for ddl in index_ddls:
             conn.execute(ddl)
@@ -1857,6 +2047,11 @@ class SubscriptionStore:
             if not dry_run and deleted_old_deliveries > 0:
                 conn.execute(
                     "DELETE FROM notification_deliveries WHERE updated_at < ?",
+                    (delivery_cutoff,),
+                )
+            if not dry_run:
+                conn.execute(
+                    "DELETE FROM order_source_links WHERE updated_at < ?",
                     (delivery_cutoff,),
                 )
 

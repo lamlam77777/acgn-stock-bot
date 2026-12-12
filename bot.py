@@ -5212,6 +5212,21 @@ class ACGNStockBot(discord.Client):
                             pass
             # 僅在第一來源已完整送達時才補記第二來源送達狀態與水位；若第一來源仍在發送中，交由其完成後統一寫入
             if matched_entry.get("done"):
+                primary_ek = str(matched_entry.get("event_key") or "")
+                if primary_ek:
+                    self.store.record_order_source_link(
+                        event_key=event_key,
+                        source=source,
+                        company_id=cid,
+                        order_type=t_key,
+                        user_id=uid,
+                        unit_price=price,
+                        amount=total_amount,
+                        remain=remain,
+                        created_ms=_ejson_unix_ms(order.get("createdAt")) or int(now_ts * 1000),
+                        matched_event_key=primary_ek,
+                    )
+                    self.store.bind_order_source_pair(primary_ek, event_key)
                 for ch_id in matched_entry.get("succeeded_channels") or []:
                     self.store.mark_notification_delivery(event_key, ch_id, "delivered")
                 for ch_id in matched_entry.get("permanent_channels") or []:
@@ -5231,6 +5246,7 @@ class ACGNStockBot(discord.Client):
             return True
 
         fp_entry: dict[str, Any] = {
+            "event_key": event_key,
             "cid": cid,
             "t_key": t_key,
             "uid": uid,
@@ -5329,13 +5345,28 @@ class ACGNStockBot(discord.Client):
             fp_entry["label"] = label
             fp_entry["uname"] = uname
 
-            # 持久化跨來源掛單語意指紋（僅在重連／重啟補發時比對，避免 companyOrders 與 companyLog
-            # 不同事件 ID 在跨重連補發時重複通知已送達頻道，同時不誤擋同分鐘內兩筆獨立的即時新單）
+            # 持久化一次性 1 對 1 跨來源掛單配對：重連補發時原子認領尚未配對的異來源紀錄並繼承其送達狀態，
+            # 確保同一用戶在同分鐘內以相同價格掛出多筆同方向單時，第二筆補發不會被第一筆的紀錄誤跳過。
             order_created_ms = _ejson_unix_ms(order.get("createdAt")) or int(now_ts * 1000)
-            fp_key = f"order_fp:{cid}:{t_key}:{uid}:{price}:{order_created_ms // 60000}"
             already_done_chs = self.store.get_delivered_channel_ids(event_key)
+            claimed_partner_key: str | None = None
             if is_catchup:
-                already_done_chs = already_done_chs | self.store.get_delivered_channel_ids(fp_key)
+                claimed_partner_key = self.store.claim_cross_source_order_link(
+                    event_key=event_key,
+                    source=source,
+                    company_id=cid,
+                    order_type=t_key,
+                    user_id=uid,
+                    unit_price=price,
+                    amount=total_amount,
+                    remain=remain,
+                    created_ms=order_created_ms,
+                )
+                if claimed_partner_key:
+                    partner_done_chs = self.store.get_delivered_channel_ids(claimed_partner_key)
+                    for ch_id in partner_done_chs:
+                        self.store.mark_notification_delivery(event_key, ch_id, "delivered")
+                    already_done_chs = already_done_chs | partner_done_chs
             sent_msgs: list[discord.Message] = []
             succeeded_chs: list[int] = []
             permanent_chs: list[int] = []
@@ -5357,10 +5388,8 @@ class ACGNStockBot(discord.Client):
                 if send_status == "ok" and msg_obj is not None:
                     sent_msgs.append(msg_obj)
                     succeeded_chs.append(ch_id)
-                    self.store.mark_notification_delivery(fp_key, ch_id, "delivered")
                 elif send_status == "permanent":
                     permanent_chs.append(ch_id)
-                    self.store.mark_notification_delivery(fp_key, ch_id, "permanent")
                     log.warning("即時新單通知頻道 %s 無法存取（已刪除或無權限，略過重試）(%s)", ch_id, cid)
                 else:
                     had_transient_failure = True
@@ -5373,9 +5402,24 @@ class ACGNStockBot(discord.Client):
             fp_entry["had_transient_failure"] = had_transient_failure
             fp_entry["done"] = True
 
-            # 同步送達狀態至發送期間配對進來的跨來源 ID
+            # 持久化此筆掛單來源紀錄（若重連補發時已認領對方則記錄綁定關係）
+            self.store.record_order_source_link(
+                event_key=event_key,
+                source=source,
+                company_id=cid,
+                order_type=t_key,
+                user_id=uid,
+                unit_price=price,
+                amount=total_amount,
+                remain=remain,
+                created_ms=order_created_ms,
+                matched_event_key=claimed_partner_key,
+            )
+
+            # 同步送達狀態與配對綁定至發送期間配對進來的跨來源 ID
             for p_oid in list(fp_entry.get("partner_ids") or []):
                 p_key = f"order:{cid}:{p_oid}"
+                self.store.bind_order_source_pair(event_key, p_key)
                 for ch_id in succeeded_chs:
                     self.store.mark_notification_delivery(p_key, ch_id, "delivered")
                 for ch_id in permanent_chs:
