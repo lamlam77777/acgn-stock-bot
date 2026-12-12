@@ -25,9 +25,11 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
@@ -2426,6 +2428,12 @@ class DDPRealtimeWatcher:
         self._callback_worker_count: int = 10
         self._callback_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=256)
         self._callback_workers: list[asyncio.Task[Any]] = []
+        # 長連線訂閱滑動視窗節流（每 60 秒最多 18 次，低於伺服器 20 次／分上限）與退避計數
+        self._sub_rate_window_sec: float = 60.0
+        self._sub_rate_max_per_window: int = 18
+        self._sub_timestamps: deque[float] = deque()
+        self._sub_rate_lock: asyncio.Lock = asyncio.Lock()
+        self._sub_retry_attempts: dict[str, int] = {}
 
     @property
     def is_connected(self) -> bool:
@@ -2566,6 +2574,7 @@ class DDPRealtimeWatcher:
             self._active_subs[key] = sub_id
             self._id_to_key[sub_id] = key
             try:
+                await self._acquire_sub_slot()
                 await self._send_json(
                     {"msg": "sub", "id": sub_id, "name": pub_name, "params": params}
                 )
@@ -2574,8 +2583,21 @@ class DDPRealtimeWatcher:
             if idx < len(to_add) - 1:
                 await asyncio.sleep(0.35)
 
+    async def _acquire_sub_slot(self) -> None:
+        """滑動時間視窗限流：確保每分鐘長連線 sub 請求不超過伺服器頻率上限。"""
+        while True:
+            async with self._sub_rate_lock:
+                now = time.monotonic()
+                while self._sub_timestamps and (now - self._sub_timestamps[0]) >= self._sub_rate_window_sec:
+                    self._sub_timestamps.popleft()
+                if len(self._sub_timestamps) < self._sub_rate_max_per_window:
+                    self._sub_timestamps.append(now)
+                    return
+                wait_sec = self._sub_rate_window_sec - (now - self._sub_timestamps[0]) + random.uniform(0.1, 0.5)
+            await asyncio.sleep(max(0.1, wait_sec))
+
     async def _retry_single_sub(self, key: str, delay: float = 20.0) -> None:
-        """若長連線訂閱因伺服器限流暫時遭拒（nosub），延遲後自動補訂，避免遺漏 companyLog／companyOrders 推送。"""
+        """若長連線訂閱因伺服器限流暫時遭拒（nosub），經指數退避與隨機抖動後自動補訂。"""
         await asyncio.sleep(delay)
         if not self._running or not self._connected or self._ws is None:
             return
@@ -2586,6 +2608,7 @@ class DDPRealtimeWatcher:
         self._active_subs[key] = sub_id
         self._id_to_key[sub_id] = key
         try:
+            await self._acquire_sub_slot()
             await self._send_json({"msg": "sub", "id": sub_id, "name": pub_name, "params": params})
             self._log.info("已自動重試補訂長連線：%s", key)
         except Exception:
@@ -2596,11 +2619,13 @@ class DDPRealtimeWatcher:
         self._active_subs.clear()
         self._id_to_key.clear()
         self._ready_keys.clear()
+        self._sub_retry_attempts.clear()
         self.docs["log"].clear()
         for idx, (key, (pub_name, params)) in enumerate(list(self._desired_subs.items())):
             sub_id = str(uuid.uuid4())
             self._active_subs[key] = sub_id
             self._id_to_key[sub_id] = key
+            await self._acquire_sub_slot()
             await self._send_json(
                 {"msg": "sub", "id": sub_id, "name": pub_name, "params": params}
             )
@@ -2621,6 +2646,7 @@ class DDPRealtimeWatcher:
                 key = self._id_to_key.get(sid)
                 if key:
                     self._ready_keys.add(key)
+                    self._sub_retry_attempts.pop(key, None)
                     if key == "variables" and self.on_variable_changed:
                         await self._enqueue_callback(
                             self.on_variable_changed("__ready__", None, None, self.get_variables_snapshot())
@@ -2650,12 +2676,16 @@ class DDPRealtimeWatcher:
                     if isinstance(err, dict)
                     else str(err)
                 )
+                attempt = self._sub_retry_attempts.get(str(key), 0) + 1
+                if key:
+                    self._sub_retry_attempts[key] = attempt
+                retry_delay = min(120.0, 20.0 * (2 ** min(attempt - 1, 3))) + random.uniform(0.5, 5.0)
                 if self.on_rate_limited and (_is_rate_limit_error(err) or key in self._desired_subs):
                     await self._enqueue_callback(
-                        self.on_rate_limited("ddp_realtime", str(key or "unknown"), reason_txt, 20.0)
+                        self.on_rate_limited("ddp_realtime", str(key or "unknown"), reason_txt, retry_delay)
                     )
                 if key in self._desired_subs and self._running:
-                    asyncio.create_task(self._retry_single_sub(key, delay=20.0))
+                    asyncio.create_task(self._retry_single_sub(key, delay=retry_delay))
             return
 
         col = msg.get("collection")

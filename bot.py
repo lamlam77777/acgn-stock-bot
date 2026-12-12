@@ -2861,6 +2861,7 @@ class UnsubscribeView(discord.ui.View):
         selected_values: list[str] = interaction.data["values"]  # type: ignore[index]
         removed_count = 0
 
+        prune_prefixes: list[str] = []
         for val in selected_values:
             kind, key = val.split(":", 1)
             if kind == "sched":
@@ -2869,21 +2870,34 @@ class UnsubscribeView(discord.ui.View):
             elif kind == "price":
                 if bot.store.remove_price_alert(self.channel_id, self.target_user_id, key):
                     removed_count += 1
+                    prune_prefixes.append(f"price:{key}:")
             elif kind == "target":
                 if bot.store.remove_target_price_alert(self.channel_id, self.target_user_id, int(key)):
                     removed_count += 1
+                    prune_prefixes.append(f"target:{int(key)}:")
             elif kind == "order":
                 if bot.store.remove_order_alert(self.channel_id, self.target_user_id, key):
                     removed_count += 1
+                    prune_prefixes.append(f"order:{key}:")
             elif kind == "trade":
                 if bot.store.remove_trade_alert(self.channel_id, self.target_user_id, key):
                     removed_count += 1
+                    prune_prefixes.append(f"trade:{key}:")
             elif kind == "mkt":
                 if bot.store.remove_market_event_alert(self.channel_id, self.target_user_id, key):
                     removed_count += 1
+                    prune_prefixes.append(f"market:{key}:")
             elif kind == "foundation":
                 if bot.store.remove_foundation_alert(self.channel_id, self.target_user_id):
                     removed_count += 1
+                    prune_prefixes.append("foundation:")
+
+        if prune_prefixes:
+            bot.store.prune_user_from_pending_deliveries(
+                self.target_user_id,
+                channel_id=self.channel_id,
+                event_prefixes=tuple(prune_prefixes),
+            )
 
         if removed_count > 0:
             await bot.sync_realtime_watchers()
@@ -3747,6 +3761,8 @@ class ACGNStockBot(discord.Client):
         self._in_flight_events: set[str] = set()
         # 依公司 ID 串行化股價／指定價位回呼，防止多 worker 並行覆寫舊價格快照
         self._company_price_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        # 統一即時推播與背景補發的 (event_key, channel_id) 鎖定，避免兩邊同時發送同一通知
+        self._channel_delivery_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._market_window_tasks: dict[tuple[str, int], asyncio.Task] = {}
         self._last_notified_market_begin: dict[str, int] = {}
         self._mention_link_cooldowns: dict[int, float] = {}
@@ -4402,14 +4418,13 @@ class ACGNStockBot(discord.Client):
         if time.time() < due_ts:
             return
 
-        # 到期：強制重新抓取博物館賽季清單與最新一期前 3 名
+        # 到期：強制重新抓取博物館賽季清單與最新一期前 3 名（全部成功完成後才清除排程旗標）
         rounds = await self.api.get_museum_rounds(use_cache=False)
         self.museum_rounds = rounds
         self._save_json_meta("cache_museum_rounds", rounds)
-        self.store.set_meta("museum_refresh_due_ts", "")
 
         if not rounds:
-            log.warning("博物館排程自動更新完成，但查無有效賽季清單。")
+            log.warning("博物館排程自動更新暫無有效賽季清單，保留排程待下次重試。")
             return
 
         latest = rounds[0]
@@ -4433,6 +4448,7 @@ class ACGNStockBot(discord.Client):
         sys_cfg = self.get_system_notify_config()
         if not sys_cfg:
             log.info("未開啟系統監控通知頻道，略過發送歷史博物館自動更新公告")
+            self.store.set_meta("museum_refresh_due_ts", "")
             return
         ch_id = sys_cfg["channel_id"]
         uid = sys_cfg.get("user_id") or 0
@@ -4445,6 +4461,7 @@ class ACGNStockBot(discord.Client):
                 view=view,
                 allowed_mentions=discord.AllowedMentions(users=True),
             )
+        self.store.set_meta("museum_refresh_due_ts", "")
 
     def _compute_next_round_wake(self, end_sec: int | None, now_ts: float | None = None) -> tuple[float, str]:
         """依據伺服器記錄的賽季結束時間與博物館 30 天更新時間，計算下一次精準喚醒時間點。"""
@@ -4625,43 +4642,52 @@ class ACGNStockBot(discord.Client):
                 lock_key = f"{ev_key}#{ch_id}"
                 if ev_key in self._in_flight_events or lock_key in self._in_flight_events:
                     continue
-                raw_payload = str(row.get("payload_json") or "")
-                if not raw_payload:
-                    self.store.mark_notification_delivery(ev_key, ch_id, "dead_letter")
-                    log.warning("通知 %s（頻道 %s）缺少持久化 payload，已轉為 dead_letter", ev_key, ch_id)
-                    continue
-                try:
-                    data = json.loads(raw_payload)
-                    embed_dict = data.get("embed")
-                    if not isinstance(embed_dict, dict):
-                        raise ValueError("missing embed dict")
-                    embed = discord.Embed.from_dict(embed_dict)
-                    content = data.get("content")
-                except Exception as parse_exc:
-                    self.store.mark_notification_delivery(ev_key, ch_id, "dead_letter")
-                    log.warning("通知 %s（頻道 %s）payload 解析失敗，已轉為 dead_letter: %s", ev_key, ch_id, parse_exc)
-                    continue
+                async with self._channel_delivery_locks[lock_key]:
+                    # 進鎖後重新確認 SQLite 最新狀態與 payload（避免即時回呼已送達，或退訂剛取消／更新收件人）
+                    with self.store._connect() as conn:
+                        fresh = conn.execute(
+                            "SELECT status, payload_json FROM notification_deliveries WHERE event_key = ? AND channel_id = ?",
+                            (ev_key, ch_id),
+                        ).fetchone()
+                    if not fresh or str(fresh["status"]) != "pending":
+                        continue
+                    raw_payload = str(fresh["payload_json"] or "")
+                    if not raw_payload:
+                        self.store.mark_notification_delivery(ev_key, ch_id, "dead_letter")
+                        log.warning("通知 %s（頻道 %s）缺少持久化 payload，已轉為 dead_letter", ev_key, ch_id)
+                        continue
+                    try:
+                        data = json.loads(raw_payload)
+                        embed_dict = data.get("embed")
+                        if not isinstance(embed_dict, dict):
+                            raise ValueError("missing embed dict")
+                        embed = discord.Embed.from_dict(embed_dict)
+                        content = data.get("content")
+                    except Exception as parse_exc:
+                        self.store.mark_notification_delivery(ev_key, ch_id, "dead_letter")
+                        log.warning("通知 %s（頻道 %s）payload 解析失敗，已轉為 dead_letter: %s", ev_key, ch_id, parse_exc)
+                        continue
 
-                self._in_flight_events.add(lock_key)
-                try:
-                    _, send_status = await self._send_channel_notification(
-                        ch_id,
-                        content=content,
-                        embed=embed,
-                        allowed_mentions=discord.AllowedMentions(users=True),
-                    )
-                    if send_status == "ok":
-                        self.store.mark_notification_delivery(ev_key, ch_id, "delivered")
-                        log.info("背景補發成功：%s → 頻道 %s", ev_key, ch_id)
-                    elif send_status == "permanent":
-                        self.store.mark_notification_delivery(ev_key, ch_id, "permanent")
-                        log.warning("背景補發頻道 %s 永久失效（403/404），停止重試 (%s)", ch_id, ev_key)
-                    else:
-                        final_st = self.store.mark_notification_delivery(ev_key, ch_id, "pending")
-                        if final_st == "dead_letter":
-                            log.warning("通知 %s（頻道 %s）已達重試上限，轉為 dead_letter", ev_key, ch_id)
-                finally:
-                    self._in_flight_events.discard(lock_key)
+                    self._in_flight_events.add(lock_key)
+                    try:
+                        _, send_status = await self._send_channel_notification(
+                            ch_id,
+                            content=content,
+                            embed=embed,
+                            allowed_mentions=discord.AllowedMentions(users=True),
+                        )
+                        if send_status == "ok":
+                            self.store.mark_notification_delivery(ev_key, ch_id, "delivered")
+                            log.info("背景補發成功：%s → 頻道 %s", ev_key, ch_id)
+                        elif send_status == "permanent":
+                            self.store.mark_notification_delivery(ev_key, ch_id, "permanent")
+                            log.warning("背景補發頻道 %s 永久失效（403/404），停止重試 (%s)", ch_id, ev_key)
+                        else:
+                            final_st = self.store.mark_notification_delivery(ev_key, ch_id, "pending")
+                            if final_st == "dead_letter":
+                                log.warning("通知 %s（頻道 %s）已達重試上限，轉為 dead_letter", ev_key, ch_id)
+                    finally:
+                        self._in_flight_events.discard(lock_key)
         except Exception as exc:
             log.warning("背景補發 pending 通知時發生錯誤: %s", exc)
 
@@ -4838,6 +4864,7 @@ class ACGNStockBot(discord.Client):
                         content=_build_push_content(embed, mentions),
                         embed=embed,
                         allowed_mentions=discord.AllowedMentions(users=True),
+                        recipient_user_ids=[s.user_id for s in ch_subs],
                     )
                     if send_status == "permanent":
                         log.warning("即時股價通知頻道 %s 無法存取（已刪除或無權限）(%s)", ch_id, cid)
@@ -4888,6 +4915,7 @@ class ACGNStockBot(discord.Client):
                         content=_build_push_content(embed, mentions),
                         embed=embed,
                         allowed_mentions=discord.AllowedMentions(users=True),
+                        recipient_user_ids=[alert.user_id],
                     )
                     if send_status == "permanent":
                         log.warning("指定價位通知頻道 %s 無法存取（已刪除或無權限）(%s)", alert.channel_id, cid)
@@ -5121,32 +5149,56 @@ class ACGNStockBot(discord.Client):
         content: str | None = None,
         embed: discord.Embed,
         allowed_mentions: discord.AllowedMentions | None = None,
+        recipient_user_ids: list[int] | None = None,
     ) -> tuple[discord.Message | None, str]:
-        """統一單頻道發送與 SQLite 持久化送達狀態寫入（失敗時自動持久化 content+embed 供跨重啟補發）。"""
-        msg_obj, send_status = await self._send_channel_notification(
-            channel_id,
-            content=content,
-            embed=embed,
-            allowed_mentions=allowed_mentions,
-        )
-        if event_key:
-            if send_status == "ok":
-                self.store.mark_notification_delivery(event_key, channel_id, "delivered")
-            elif send_status == "permanent":
-                self.store.mark_notification_delivery(event_key, channel_id, "permanent")
-            else:
-                payload_json = json.dumps(
-                    {"content": content, "embed": embed.to_dict()},
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
-                self.store.mark_notification_delivery(
-                    event_key,
+        """統一單頻道發送、共用 (event_key, channel_id) 鎖定與 SQLite 持久化送達狀態寫入。"""
+        if not event_key:
+            return await self._send_channel_notification(
+                channel_id,
+                content=content,
+                embed=embed,
+                allowed_mentions=allowed_mentions,
+            )
+
+        lock_key = f"{event_key}#{channel_id}"
+        async with self._channel_delivery_locks[lock_key]:
+            if channel_id in self.store.get_delivered_channel_ids(event_key):
+                return (None, "ok")
+            self._in_flight_events.add(lock_key)
+            try:
+                msg_obj, send_status = await self._send_channel_notification(
                     channel_id,
-                    "pending",
-                    payload_json=payload_json,
+                    content=content,
+                    embed=embed,
+                    allowed_mentions=allowed_mentions,
                 )
-        return (msg_obj, send_status)
+                if send_status == "ok":
+                    self.store.mark_notification_delivery(event_key, channel_id, "delivered")
+                elif send_status == "permanent":
+                    self.store.mark_notification_delivery(event_key, channel_id, "permanent")
+                else:
+                    payload_obj: dict[str, Any] = {
+                        "content": content,
+                        "embed": embed.to_dict(),
+                    }
+                    if recipient_user_ids is not None:
+                        uniq_recips = list(dict.fromkeys(int(u) for u in recipient_user_ids if int(u) > 0))
+                        payload_obj["recipient_user_ids"] = uniq_recips
+                        payload_obj["content_without_mentions"] = _build_push_content(embed, "")
+                    payload_json = json.dumps(
+                        payload_obj,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    self.store.mark_notification_delivery(
+                        event_key,
+                        channel_id,
+                        "pending",
+                        payload_json=payload_json,
+                    )
+                return (msg_obj, send_status)
+            finally:
+                self._in_flight_events.discard(lock_key)
 
     async def _on_realtime_order_added(self, order: dict) -> bool:
         oid = str(order.get("_id") or "")
@@ -5410,6 +5462,7 @@ class ACGNStockBot(discord.Client):
                     content=_build_push_content(embed, mentions),
                     embed=embed,
                     allowed_mentions=discord.AllowedMentions(users=True),
+                    recipient_user_ids=[s.user_id for s in ch_subs],
                 )
                 if send_status == "ok" and msg_obj is not None:
                     sent_msgs.append(msg_obj)
@@ -5785,6 +5838,7 @@ class ACGNStockBot(discord.Client):
                         content=_build_push_content(embed, mentions),
                         embed=embed,
                         allowed_mentions=discord.AllowedMentions(users=True),
+                        recipient_user_ids=[s.user_id for s in ch_subs],
                     )
                     if send_status == "permanent":
                         log.warning("即時新創通知頻道 %s 無法存取（已刪除或無權限）(%s)", ch_id, fid)
@@ -5901,6 +5955,7 @@ class ACGNStockBot(discord.Client):
                     content=_build_push_content(embed, mentions),
                     embed=embed,
                     allowed_mentions=discord.AllowedMentions(users=True),
+                    recipient_user_ids=[s.user_id for s in ch_subs],
                 )
                 if send_status == "permanent":
                     log.warning("即時成交通知頻道 %s 無法存取（已刪除或無權限，略過重試）(%s)", ch_id, cid)
@@ -6020,6 +6075,7 @@ class ACGNStockBot(discord.Client):
                 content=_build_push_content(embed, mentions),
                 embed=embed,
                 allowed_mentions=discord.AllowedMentions(users=True),
+                recipient_user_ids=[s.user_id for s in ch_subs],
             )
             if send_status == "permanent":
                 log.warning("系統市場事件通知頻道 %s 無法存取（已刪除或無權限）(%s)", ch_id, event_type)
@@ -6953,14 +7009,18 @@ async def cmd_unbind(interaction: discord.Interaction) -> None:
         await interaction.response.send_message("你目前尚未綁定任何 ACGN 帳號。", ephemeral=True)
 
 
-@bot.tree.command(name="me", description="快速查看自己已綁定 ACGN 帳號的財富、餘額、消費券與持股")
+@bot.tree.command(name="me", description="快速查看自己已綁定 ACGN 帳號的財富、餘額、消費券與持股（預設僅自己可見）")
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-@app_commands.describe(limit="持股顯示筆數（1~20，預設 10）")
+@app_commands.describe(
+    limit="持股顯示筆數（1~20，預設 10）",
+    public="是否公開顯示於頻道（預設為否，僅自己可見）",
+)
 @app_commands.checks.cooldown(1, 5.0)
 async def cmd_me(
     interaction: discord.Interaction,
     limit: app_commands.Range[int, 1, 20] = 10,
+    public: bool = False,
 ) -> None:
     bound = bot.store.get_bound_account(interaction.user.id)
     if not bound:
@@ -6970,17 +7030,20 @@ async def cmd_me(
         )
         return
 
-    await interaction.response.defer()
+    ephemeral = not public
+    await interaction.response.defer(ephemeral=ephemeral)
     try:
         embed, err = await build_holdings_embed(bot.api, bot.store, bound.acgn_user_id, limit=limit)
-    except Exception as exc:
-        await interaction.followup.send(f"查詢個人資料失敗：{exc}")
+    except Exception:
+        err_id = f"ERR-{secrets.token_hex(3).upper()}"
+        log.exception("[%s] /me 查詢個人資料失敗", err_id)
+        await interaction.followup.send(f"查詢個人資料時發生錯誤，請稍後再試（錯誤代碼：`{err_id}`）。", ephemeral=ephemeral)
         return
 
     if not embed:
-        await interaction.followup.send(err)
+        await interaction.followup.send(err, ephemeral=ephemeral)
         return
-    await interaction.followup.send(embed=embed, view=HoldingsActionView(bound.acgn_user_id))
+    await interaction.followup.send(embed=embed, view=HoldingsActionView(bound.acgn_user_id), ephemeral=ephemeral)
 
 
 @bot.tree.command(
@@ -6990,9 +7053,10 @@ async def cmd_me(
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
-    user="選填：從下拉選單選取玩家、貼上玩家網址／User ID（留空則統計已綁定帳號）",
+    user="選填：從下拉選單選取玩家、貼上玩家網址／User ID（留空則統計已綁定帳號，預設僅自己可見）",
     max_companies="最多統計前幾大持股公司（1~30，預設 15，避免觸發限速）",
     include_vip_dilution="是否一併估算各公司全體 VIP 稀釋股數（預設為是；關閉可加快速度）",
+    public="查詢自己已綁定帳號時是否公開顯示於頻道（預設為否，僅自己可見）",
 )
 @app_commands.autocomplete(user=user_autocomplete)
 @app_commands.checks.cooldown(1, 15.0)
@@ -7001,9 +7065,11 @@ async def cmd_dividends(
     user: str | None = None,
     max_companies: app_commands.Range[int, 1, 30] = 15,
     include_vip_dilution: bool = True,
+    public: bool = False,
 ) -> None:
     target_uid = _normalize_user_id_input(user) if user else None
-    if not target_uid:
+    is_self = not target_uid
+    if is_self:
         bound = bot.store.get_bound_account(interaction.user.id)
         if not bound:
             await interaction.response.send_message(
@@ -7013,7 +7079,8 @@ async def cmd_dividends(
             return
         target_uid = bound.acgn_user_id
 
-    await interaction.response.defer()
+    ephemeral = (not public) if is_self else False
+    await interaction.response.defer(ephemeral=ephemeral)
     try:
         embed, err = await build_portfolio_dividends_embed(
             bot.api,
@@ -7022,14 +7089,16 @@ async def cmd_dividends(
             max_companies=max_companies,
             include_vip_dilution=include_vip_dilution,
         )
-    except Exception as exc:
-        await interaction.followup.send(f"統計本季預估總分紅失敗：{exc}")
+    except Exception:
+        err_id = f"ERR-{secrets.token_hex(3).upper()}"
+        log.exception("[%s] /dividends 統計失敗", err_id)
+        await interaction.followup.send(f"統計本季預估總分紅時發生錯誤，請稍後再試（錯誤代碼：`{err_id}`）。", ephemeral=ephemeral)
         return
 
     if not embed:
-        await interaction.followup.send(err)
+        await interaction.followup.send(err, ephemeral=ephemeral)
         return
-    await interaction.followup.send(embed=embed)
+    await interaction.followup.send(embed=embed, ephemeral=ephemeral)
 
 @bot.tree.command(
     name="vip_plan",
@@ -7038,10 +7107,11 @@ async def cmd_dividends(
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
-    user="選填：選取玩家、貼上玩家網址／User ID（留空則試算已綁定帳號）",
+    user="選填：選取玩家、貼上玩家網址／User ID（留空則試算已綁定帳號，預設僅自己可見）",
     company="選填：指定單一公司（關鍵字／ID／網址），直接試算該公司 Lv.1～5 完整門檻與超額／缺額",
     mode="試算目標模式：保級（預設）、升下一級或本季購買明細（未指定 company 時適用）",
     max_companies="最多統計前幾家 VIP／持股公司（1~30，預設 15，避免觸發限速）",
+    public="查詢自己已綁定帳號時是否公開顯示於頻道（預設為否，僅自己可見）",
 )
 @app_commands.choices(
     mode=[
@@ -7059,14 +7129,20 @@ async def cmd_vip_plan(
     company: str | None = None,
     mode: app_commands.Choice[str] | None = None,
     max_companies: app_commands.Range[int, 1, 30] = 15,
+    public: bool = False,
 ) -> None:
     target_uid = _normalize_user_id_input(user) if user else None
+    used_self_binding = False
     if not target_uid:
         bound = bot.store.get_bound_account(interaction.user.id)
-        target_uid = bound.acgn_user_id if bound else None
+        if bound:
+            target_uid = bound.acgn_user_id
+            used_self_binding = True
+
+    ephemeral = (not public) if used_self_binding else False
 
     if company:
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=ephemeral)
         try:
             embed, err = await build_single_company_vip_embed(
                 bot.api,
@@ -7074,13 +7150,15 @@ async def cmd_vip_plan(
                 company,
                 user_id=target_uid,
             )
-        except Exception as exc:
-            await interaction.followup.send(f"試算單一公司 VIP 門檻失敗：{exc}")
+        except Exception:
+            err_id = f"ERR-{secrets.token_hex(3).upper()}"
+            log.exception("[%s] /vip_plan 單一公司試算失敗", err_id)
+            await interaction.followup.send(f"試算單一公司 VIP 門檻時發生錯誤，請稍後再試（錯誤代碼：`{err_id}`）。", ephemeral=ephemeral)
             return
         if not embed:
-            await interaction.followup.send(err)
+            await interaction.followup.send(err, ephemeral=ephemeral)
             return
-        await interaction.followup.send(embed=embed)
+        await interaction.followup.send(embed=embed, ephemeral=ephemeral)
         return
 
     if not target_uid:
@@ -7091,7 +7169,7 @@ async def cmd_vip_plan(
         return
 
     chosen_mode = mode.value if mode else "maintain"
-    await interaction.response.defer()
+    await interaction.response.defer(ephemeral=ephemeral)
     try:
         ctx, err = await fetch_vip_plan_context(
             bot.api,
@@ -7099,19 +7177,21 @@ async def cmd_vip_plan(
             target_uid,
             max_companies=max_companies,
         )
-    except Exception as exc:
-        await interaction.followup.send(f"試算 VIP 產品消費規劃失敗：{exc}")
+    except Exception:
+        err_id = f"ERR-{secrets.token_hex(3).upper()}"
+        log.exception("[%s] /vip_plan 消費規劃失敗", err_id)
+        await interaction.followup.send(f"試算 VIP 產品消費規劃時發生錯誤，請稍後再試（錯誤代碼：`{err_id}`）。", ephemeral=ephemeral)
         return
 
     if not ctx:
-        await interaction.followup.send(err)
+        await interaction.followup.send(err, ephemeral=ephemeral)
         return
 
     if not ctx["entries"] and chosen_mode != "purchases":
         chosen_mode = "purchases"
     embed, _ = build_vip_plan_embed(ctx, mode=chosen_mode, page=0)
     view = VipPlanView(ctx, mode=chosen_mode)
-    await interaction.followup.send(embed=embed, view=view)
+    await interaction.followup.send(embed=embed, view=view, ephemeral=ephemeral)
 
 
 @bot.tree.command(
@@ -7121,8 +7201,9 @@ async def cmd_vip_plan(
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
-    user="選填：從下拉選單選取玩家，或模糊搜尋名稱／別稱、貼上網址／User ID（留空查已綁定帳號）",
+    user="選填：從下拉選單選取玩家，或模糊搜尋名稱／別稱、貼上網址／User ID（留空查已綁定帳號，預設僅自己可見）",
     limit="持股顯示筆數（1~20，預設 10）",
+    public="留空查詢自己已綁定帳號時是否公開顯示於頻道（預設為否，僅自己可見）",
 )
 @app_commands.autocomplete(user=user_autocomplete)
 @app_commands.checks.cooldown(1, 5.0)
@@ -7130,11 +7211,13 @@ async def cmd_player(
     interaction: discord.Interaction,
     user: str | None = None,
     limit: app_commands.Range[int, 1, 20] = 10,
+    public: bool = False,
 ) -> None:
     raw_q = user.strip() if user else ""
     fuzzy_note: str | None = None
     fuzzy_candidates: list[SavedUser] = []
     target_uid: str | None = None
+    is_self = False
 
     if raw_q:
         links = extract_acgn_links(raw_q)
@@ -7161,21 +7244,26 @@ async def cmd_player(
             )
             return
         target_uid = bound.acgn_user_id
+        is_self = True
 
-    await interaction.response.defer()
+    ephemeral = (not public) if is_self else False
+    await interaction.response.defer(ephemeral=ephemeral)
     try:
         embed, err = await build_holdings_embed(bot.api, bot.store, target_uid, limit=limit)
-    except Exception as exc:
-        await interaction.followup.send(f"查詢玩家資料失敗：{exc}")
+    except Exception:
+        err_id = f"ERR-{secrets.token_hex(3).upper()}"
+        log.exception("[%s] /player 查詢玩家資料失敗", err_id)
+        await interaction.followup.send(f"查詢玩家資料時發生錯誤，請稍後再試（錯誤代碼：`{err_id}`）。", ephemeral=ephemeral)
         return
 
     if not embed:
-        await interaction.followup.send(err)
+        await interaction.followup.send(err, ephemeral=ephemeral)
         return
     await interaction.followup.send(
         content=fuzzy_note,
         embed=embed,
         view=HoldingsActionView(target_uid, limit=limit, fuzzy_candidates=fuzzy_candidates),
+        ephemeral=ephemeral,
     )
 
 
@@ -8558,9 +8646,12 @@ def build_status_embed() -> discord.Embed:
         if (sys_cfg := bot.get_system_notify_config())
         else "• **系統監控通知**：⚪ 未開啟（點下方按鈕於此頻道開啟）"
     )
+    catchup_cap_line = (
+        f"• **斷線有限補發**：`{CATCHUP_MAX_AGE_SEC // 3600}` 小時內／每公司每類上限 `{CATCHUP_MAX_ITEMS_PER_COMPANY}` 筆（防洗版）"
+    )
     embed.add_field(
         name="🔔 維運與監控",
-        value=f"{sys_notify_line}\n{museum_due_line}",
+        value=f"{sys_notify_line}\n{museum_due_line}\n{catchup_cap_line}",
         inline=False,
     )
 
@@ -11999,8 +12090,9 @@ async def on_app_command_error(
     if isinstance(error, app_commands.CommandOnCooldown):
         msg = f"指令冷卻中，請在 `{error.retry_after:.1f}` 秒後再試。"
     else:
-        log.exception("Slash command error: %s", error)
-        msg = f"執行指令時發生錯誤：{error}"
+        err_id = f"ERR-{secrets.token_hex(3).upper()}"
+        log.exception("[%s] Slash command error: %s", err_id, error)
+        msg = f"執行指令時發生未預期錯誤，請稍後再試（錯誤代碼：`{err_id}`）。"
 
     if interaction.response.is_done():
         await interaction.followup.send(msg, ephemeral=True)
