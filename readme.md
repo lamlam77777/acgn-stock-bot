@@ -89,6 +89,7 @@
 ├── privacy.md                  # 隱私權政策
 ├── tests/test_storage.py       # 核心資料庫單元測試（綁定、個人名冊、黑名單、換季與優化）
 ├── tests/test_reliability.py   # 通知可靠性、DDP 背壓、價格鎖、跨來源配對與 SSRF 防護測試
+├── .github/workflows/ci.yml     # Pull Request 多版本 Python（3.11–3.13）自動測試工作流程
 ├── .github/dependabot.yml      # Dependabot 每週相依套件與 Actions 自動更新檢查
 └── .github/workflows/deploy.yml # GitHub Actions 自動語法檢查與 SSH 部署工作流程
 
@@ -98,7 +99,7 @@
 
 ### 1. 環境需求
 
-* Python 3.10 以上
+* Python 3.11 以上
 
 * 一個已在 [Discord Developer Portal](https://discord.com/developers/applications) 建立的 Bot 並取得 Token
 
