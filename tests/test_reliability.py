@@ -2899,5 +2899,86 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已完成同步", sent_titles[1])
 
 
+    async def test_ddp_batch_sync_watchdog_uses_real_system_status_notice_return_value(self) -> None:
+        """透過真實 _send_system_status_notice 驗證成功回傳 True、無效頻道／發送異常回傳 False，避免誤判洗版。"""
+
+        class _MessageableChannel(bot_mod.discord.abc.Messageable):
+            def __init__(self, should_fail: bool = False) -> None:
+                self.should_fail = should_fail
+                self.sent_embeds: list[object] = []
+
+            async def _get_channel(self):
+                return self
+
+            async def send(self, content=None, *, embed=None, allowed_mentions=None):
+                if self.should_fail:
+                    raise RuntimeError("discord transient error")
+                self.sent_embeds.append(embed)
+                return None
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst._ddp_sync_pending_since_mono = 0.0
+        bot_inst._ddp_sync_stalled_alerted = False
+        bot_inst._last_ddp_sync_stalled_notice_ts = 0.0
+        bot_inst.get_system_notify_config = lambda: {"channel_id": 100, "user_id": 200}  # type: ignore[method-assign]
+        bot_inst.realtime = types.SimpleNamespace(
+            is_connected=True,
+            desired_sub_count=36,
+            ready_sub_count=18,
+            failed_sub_count=0,
+            resub_state="syncing",
+            is_subscriptions_synced=False,
+        )
+
+        # 1. 非 Messageable 頻道 -> 真實 _send_system_status_notice 回傳 False
+        bot_inst.get_channel = lambda cid: object()  # type: ignore[method-assign]
+        self.assertEqual(await bot_inst._check_ddp_sync_watchdog(now_mono=100.0, now_wall=1000.0), "pending")
+        self.assertEqual(
+            await bot_inst._check_ddp_sync_watchdog(now_mono=401.0, now_wall=1301.0),
+            "stalled_notify_failed",
+        )
+        self.assertFalse(bot_inst._ddp_sync_stalled_alerted)
+
+        # 2. Messageable 頻道發送拋錯 -> 回傳 False，不寫節流時間戳
+        ch = _MessageableChannel(should_fail=True)
+        bot_inst.get_channel = lambda cid: ch  # type: ignore[method-assign]
+        self.assertEqual(
+            await bot_inst._check_ddp_sync_watchdog(now_mono=430.0, now_wall=1330.0),
+            "stalled_notify_failed",
+        )
+        self.assertFalse(bot_inst._ddp_sync_stalled_alerted)
+        self.assertEqual(bot_inst._last_ddp_sync_stalled_notice_ts, 0.0)
+
+        # 3. 發送成功 -> 回傳 True，正確進入 alerted 與 600s 節流（不會洗版）
+        ch.should_fail = False
+        self.assertEqual(
+            await bot_inst._check_ddp_sync_watchdog(now_mono=460.0, now_wall=1360.0),
+            "stalled_alerted",
+        )
+        self.assertTrue(bot_inst._ddp_sync_stalled_alerted)
+        self.assertEqual(len(ch.sent_embeds), 1)
+        self.assertEqual(
+            await bot_inst._check_ddp_sync_watchdog(now_mono=490.0, now_wall=1390.0),
+            "stalled_throttled",
+        )
+        self.assertEqual(len(ch.sent_embeds), 1)
+
+        # 4. 同步恢復並成功發送恢復通知 -> 清除狀態且不再重複發送
+        bot_inst.realtime.ready_sub_count = 36
+        bot_inst.realtime.resub_state = "synced"
+        bot_inst.realtime.is_subscriptions_synced = True
+        self.assertEqual(
+            await bot_inst._check_ddp_sync_watchdog(now_mono=520.0, now_wall=1420.0),
+            "recovered",
+        )
+        self.assertFalse(bot_inst._ddp_sync_stalled_alerted)
+        self.assertEqual(len(ch.sent_embeds), 2)
+        self.assertEqual(
+            await bot_inst._check_ddp_sync_watchdog(now_mono=550.0, now_wall=1450.0),
+            "synced",
+        )
+        self.assertEqual(len(ch.sent_embeds), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
