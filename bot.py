@@ -3876,6 +3876,7 @@ class ACGNStockBot(discord.Client):
 
     OWNER_CACHE_TTL_SEC: float = 600.0
     OWNER_CACHE_MAX_STALE_SEC: float = 1800.0
+    OWNER_CACHE_RETRY_BACKOFF_SEC: float = 60.0
 
     @staticmethod
     def _get_env_owner_ids() -> set[int]:
@@ -3905,21 +3906,19 @@ class ACGNStockBot(discord.Client):
 
         ttl = float(getattr(self, "OWNER_CACHE_TTL_SEC", 600.0))
         max_stale = max(ttl, float(getattr(self, "OWNER_CACHE_MAX_STALE_SEC", 1800.0)))
+        retry_backoff = max(0.0, float(getattr(self, "OWNER_CACHE_RETRY_BACKOFF_SEC", 60.0)))
         now_mono = time.monotonic()
         fetched_at = float(getattr(self, "_owner_ids_fetched_at", 0.0))
         next_retry_at = float(getattr(self, "_owner_ids_next_retry_at", 0.0))
         cache_fresh = self._owner_ids is not None and not force_refresh and (now_mono - fetched_at) < ttl
 
-        if not cache_fresh and (force_refresh or self._owner_ids is None or now_mono >= next_retry_at):
+        if force_refresh or (not cache_fresh and now_mono >= next_retry_at):
             async with self._get_owner_refresh_lock():
                 now_mono = time.monotonic()
                 fetched_at = float(getattr(self, "_owner_ids_fetched_at", 0.0))
                 next_retry_at = float(getattr(self, "_owner_ids_next_retry_at", 0.0))
-                need_fetch = (
-                    force_refresh
-                    or self._owner_ids is None
-                    or ((now_mono - fetched_at) >= ttl and now_mono >= next_retry_at)
-                )
+                cache_fresh = self._owner_ids is not None and not force_refresh and (now_mono - fetched_at) < ttl
+                need_fetch = force_refresh or (not cache_fresh and now_mono >= next_retry_at)
                 if need_fetch:
                     team_owners: set[int] = set()
                     app_info_ok = False
@@ -3953,14 +3952,12 @@ class ACGNStockBot(discord.Client):
                         self._owner_ids = team_owners
                         self._owner_ids_fetched_at = now_mono
                         self._owner_ids_next_retry_at = 0.0
-                    elif self._owner_ids is not None:
-                        if (now_mono - fetched_at) >= max_stale:
-                            # 超過最長寬限期仍無法向 Discord 驗證：fail-closed 失效過期 Team 管理員快取
+                    else:
+                        # 無論首次失敗或過期刷新失敗一律設定退避時間，防止 Discord API 故障時反覆呼叫
+                        self._owner_ids_next_retry_at = now_mono + min(retry_backoff, ttl)
+                        if self._owner_ids is not None and (now_mono - fetched_at) >= max_stale:
+                            # 超過最長寬限期仍無法向 Discord 驗證：fail-closed 失效過期 Team 管理員快取並保留退避
                             self._owner_ids = None
-                            self._owner_ids_next_retry_at = 0.0
-                        else:
-                            # 寬限期內保留既有快取並於 60 秒後再試（不延長 _owner_ids_fetched_at）
-                            self._owner_ids_next_retry_at = now_mono + min(60.0, ttl)
 
         if self._owner_ids is None:
             return False
