@@ -101,7 +101,7 @@
 
 ### 1. 環境需求
 
-* Python 3.11 以上
+* Python 3.11 以上（CI 已驗證 Python 3.11、3.12、3.13）
 
 * 一個已在 [Discord Developer Portal](https://discord.com/developers/applications) 建立的 Bot 並取得 Token
 
