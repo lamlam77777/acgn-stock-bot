@@ -283,6 +283,9 @@ class TestSubscriptionStore(unittest.TestCase):
             {"u_alice": "愛麗絲", "u_bob": "鮑伯"},
         )
         self.assertEqual(self.store.get_saved_user_names([]), {})
+        counts = self.store.get_status_db_counts()
+        self.assertEqual(counts["saved_users"], 2)
+        self.assertEqual(counts["blacklisted_users"], 0)
 
 
 if __name__ == "__main__":

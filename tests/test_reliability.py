@@ -10,6 +10,7 @@ import json
 
 import asyncio
 import os
+import threading
 import sys
 import tempfile
 import types
@@ -3084,46 +3085,68 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         import threading
         import time
 
-        # 1. 靜態 AST 檢查：全檔 bot.py 所有 async 函式（含 Slash Command、View、Autocomplete）皆不得直接同步呼叫 store.*() 或同步 SQLite helper，且禁止對 _connect 使用 _run_db/to_thread
+        # 1. 靜態 AST + Call-Graph 檢查：推導全檔所有直接或間接觸碰 SQLite 的同步函式，確認沒有任何 async def 直接呼叫它們（必須經 _run_db / to_thread），且禁止對 _connect 使用 _run_db / to_thread
         bot_path = Path(__file__).resolve().parent.parent / "bot.py"
         tree = ast.parse(bot_path.read_text(encoding="utf-8"))
-        sync_db_helpers = {
-            "get_system_notify_config",
-            "set_system_notify_config",
-            "get_current_intervals",
-            "apply_intervals",
-            "_compute_next_round_wake",
-            "_load_log_watermarks",
-            "_save_log_watermarks",
-            "_record_log_watermark",
-            "_load_market_begins",
-            "_save_market_begins",
-            "_load_tracked_foundations",
-            "_save_tracked_foundations",
-            "schedule_foundation_end_check",
-            "_schedule_market_window_reminder",
-            "reschedule_market_window_reminders",
-        }
-        direct_hits: list[tuple[str, int, str]] = []
+
+        sync_defs: dict[str, ast.FunctionDef] = {}
+        direct_db_sync: set[str] = set()
+        sync_calls: dict[str, set[str]] = {}
         bad_connect_offload: list[int] = []
 
+        # 收集所有同步函式定義與其直接呼叫
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("_run_db", "to_thread")
+                and node.args
+                and isinstance(node.args[0], ast.Attribute)
+                and node.args[0].attr == "_connect"
+            ):
+                bad_connect_offload.append(node.lineno)
+            if isinstance(node, ast.FunctionDef):
+                sync_defs[node.name] = node
+                callees: set[str] = set()
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call):
+                        if isinstance(sub.func, ast.Attribute):
+                            val = sub.func.value
+                            if (isinstance(val, ast.Attribute) and val.attr == "store") or (
+                                isinstance(val, ast.Name) and val.id == "store"
+                            ):
+                                direct_db_sync.add(node.name)
+                            elif isinstance(val, ast.Name) and val.id in ("self", "bot"):
+                                callees.add(sub.func.attr)
+                        elif isinstance(sub.func, ast.Name):
+                            callees.add(sub.func.id)
+                sync_calls[node.name] = callees
+
+        # Fixed-point 傳播：凡直接或間接呼叫到 SQLite 的同步函式全部納入集合
+        db_touching_sync: set[str] = set(direct_db_sync)
+        changed = True
+        while changed:
+            changed = False
+            for fn_name, callees in sync_calls.items():
+                if fn_name not in db_touching_sync and (callees & db_touching_sync):
+                    db_touching_sync.add(fn_name)
+                    changed = True
+
+        direct_hits: list[tuple[str, int, str]] = []
+
         def _scan(node: ast.AST, async_fn: str | None) -> None:
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                if (
-                    node.func.attr in ("_run_db", "to_thread")
-                    and node.args
-                    and isinstance(node.args[0], ast.Attribute)
-                    and node.args[0].attr == "_connect"
-                ):
-                    bad_connect_offload.append(node.lineno)
+            if isinstance(node, ast.Call):
                 if async_fn is not None:
-                    val = node.func.value
-                    if (isinstance(val, ast.Attribute) and val.attr == "store") or (
-                        isinstance(val, ast.Name) and val.id == "store"
-                    ):
-                        direct_hits.append((async_fn, node.lineno, f"store.{node.func.attr}"))
-                    elif isinstance(val, ast.Name) and val.id in ("self", "bot") and node.func.attr in sync_db_helpers:
-                        direct_hits.append((async_fn, node.lineno, node.func.attr))
+                    if isinstance(node.func, ast.Attribute):
+                        val = node.func.value
+                        if (isinstance(val, ast.Attribute) and val.attr == "store") or (
+                            isinstance(val, ast.Name) and val.id == "store"
+                        ):
+                            direct_hits.append((async_fn, node.lineno, f"store.{node.func.attr}"))
+                        elif isinstance(val, ast.Name) and val.id in ("self", "bot") and node.func.attr in db_touching_sync:
+                            direct_hits.append((async_fn, node.lineno, node.func.attr))
+                    elif isinstance(node.func, ast.Name) and node.func.id in db_touching_sync:
+                        direct_hits.append((async_fn, node.lineno, node.func.id))
             if isinstance(node, ast.AsyncFunctionDef):
                 for ch in ast.iter_child_nodes(node):
                     _scan(ch, node.name)
@@ -3181,6 +3204,27 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(db_tids), 1)
         self.assertNotEqual(db_tids[0], main_tid)
         self.assertGreaterEqual(ticks, 3)
+
+
+    async def test_persist_tracked_foundation_concurrent_threads_do_not_overwrite(self) -> None:
+        """多執行緒並發持久化不同新創紀錄時，_meta_json_lock 必須確保 read-modify-write 不互相覆蓋。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "test_found.db")
+            store = SubscriptionStore(db_path)
+            bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+            bot_inst.store = store
+            bot_inst._meta_json_lock = threading.Lock()
+
+            foundations = [
+                {"_id": f"fid_{i}", "companyName": f"公司{i}", "founder": f"u_{i}", "end_ts": 1_800_000_000 + i}
+                for i in range(10)
+            ]
+            results = await asyncio.gather(
+                *(bot_inst._run_db(bot_inst._persist_tracked_foundation, f) for f in foundations)
+            )
+            self.assertEqual(len(results), 10)
+            saved = bot_inst._load_tracked_foundations()
+            self.assertEqual(set(saved.keys()), {f"fid_{i}" for i in range(10)})
 
 
 if __name__ == "__main__":
