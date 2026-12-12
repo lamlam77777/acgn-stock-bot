@@ -4522,6 +4522,8 @@ class ACGNStockBot(discord.Client):
     @refresh_rank_users_loop.before_loop
     async def before_refresh_rank_users(self) -> None:
         await self.wait_until_ready()
+        # 啟動後稍候 20 秒再開始排行榜與職位徽章批次掃描，優先讓常駐 DDP 訂閱完成就緒
+        await asyncio.sleep(20.0)
 
     # ---------- 背景任務 0C：依官方賽季起訖時間自動排程換季清理與 30 天後博物館更新 ----------
     async def _check_and_run_museum_refresh(self) -> None:
