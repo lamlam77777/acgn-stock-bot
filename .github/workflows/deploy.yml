@@ -10,6 +10,9 @@ on:
       - ".github/workflows/deploy.yml"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: deploy-gcp-main
   cancel-in-progress: false
@@ -46,6 +49,7 @@ jobs:
     name: Deploy to GCP VM
     needs: test
     runs-on: ubuntu-latest
+    permissions: {}
 
     steps:
       - name: Deploy to GCP VM via SSH
