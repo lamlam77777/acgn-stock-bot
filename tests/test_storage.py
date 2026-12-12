@@ -1,1 +1,183 @@
+"""
+ACGN Stock Bot 核心資料庫單元測試（零外部依賴，可直接由 GitHub Actions CI 執行）。
+執行方式：python -m unittest discover -s tests -v
+"""
 
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import tempfile
+import time
+import unittest
+
+from storage import SubscriptionStore
+
+
+class TestSubscriptionStore(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self._td.name, "test.db")
+        self.store = SubscriptionStore(self.db_path)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_wal_and_unique_binding_index(self) -> None:
+        with sqlite3.connect(self.db_path) as conn:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            self.assertEqual(str(mode).lower(), "wal")
+            idx_sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_user_bindings_acgn_user_id'"
+            ).fetchone()[0]
+            self.assertIn("UNIQUE", idx_sql.upper())
+
+    def test_one_to_one_account_binding_and_conflict(self) -> None:
+        status, existing = self.store.bind_account(1001, "acgn_a", "PlayerA")
+        self.assertEqual(status, "ok")
+        self.assertIsNone(existing)
+
+        # 同一 Discord 重複綁同一 ACGN
+        status, existing = self.store.bind_account(1001, "acgn_a", "PlayerA")
+        self.assertEqual(status, "already_bound_same")
+        self.assertIsNotNone(existing)
+
+        # 同一 Discord 嘗試改綁不同 ACGN
+        status, existing = self.store.bind_account(1001, "acgn_b", "PlayerB")
+        self.assertEqual(status, "already_bound_other")
+        self.assertEqual(existing.acgn_user_id, "acgn_a")
+
+        # 其他 Discord 嘗試搶綁同一個 ACGN
+        status, existing = self.store.bind_account(2002, "acgn_a", "PlayerA")
+        self.assertEqual(status, "acgn_taken")
+        self.assertEqual(existing.discord_user_id, 1001)
+
+        # 資料庫層 UNIQUE 約束應直接攔截重複插入
+        with sqlite3.connect(self.db_path) as conn:
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO user_bindings (discord_user_id, acgn_user_id, acgn_user_name, updated_at) "
+                    "VALUES (3003, 'acgn_a', 'PlayerA', 1.0)"
+                )
+
+    def test_legacy_duplicate_bindings_dedup_on_migration(self) -> None:
+        legacy_db = os.path.join(self._td.name, "legacy_dup.db")
+        with sqlite3.connect(legacy_db) as conn:
+            conn.execute(
+                """
+                CREATE TABLE user_bindings (
+                    discord_user_id INTEGER PRIMARY KEY,
+                    acgn_user_id TEXT NOT NULL,
+                    acgn_user_name TEXT NOT NULL,
+                    updated_at REAL NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute("CREATE INDEX idx_user_bindings_acgn_user_id ON user_bindings(acgn_user_id)")
+            conn.execute("INSERT INTO user_bindings VALUES (1001, 'acgn_dup', 'OldOwner', 100.0)")
+            conn.execute("INSERT INTO user_bindings VALUES (2002, 'acgn_dup', 'NewOwner', 200.0)")
+
+        migrated = SubscriptionStore(legacy_db)
+        self.assertIsNone(migrated.get_bound_account(1001))
+        kept = migrated.get_bound_account(2002)
+        self.assertIsNotNone(kept)
+        self.assertEqual(kept.acgn_user_id, "acgn_dup")
+
+    def test_per_discord_user_roster_prefs_isolation(self) -> None:
+        self.store.upsert_user(user_id="u1", name="Alice", roles=["fscMember"])
+        self.store.upsert_user(user_id="u2", name="Bob")
+        self.store.set_user_roster_pref(1001, "u1", alias="大佬A", pinned=True)
+        self.store.set_user_roster_pref(2002, "u2", alias="好友B", pinned=True)
+
+        r1 = self.store.search_users("", limit=10, discord_user_id=1001)
+        self.assertEqual(r1[0].user_id, "u1")
+        self.assertTrue(r1[0].pinned)
+        self.assertEqual(r1[0].alias, "大佬A")
+        self.assertFalse(r1[1].pinned)
+        self.assertEqual(r1[1].alias, "")
+
+        # 彼此別稱互不可見
+        self.assertEqual(self.store.search_users("好友B", limit=10, discord_user_id=1001), [])
+        r2 = self.store.search_users("好友B", limit=10, discord_user_id=2002)
+        self.assertEqual(len(r2), 1)
+        self.assertEqual(r2[0].user_id, "u2")
+
+        # 移除不影響另一位使用者
+        self.assertTrue(self.store.remove_user_roster_pref(1001, "u1"))
+        self.assertFalse(self.store.remove_user_roster_pref(1001, "u1"))
+        r2_after = self.store.search_users("", limit=10, discord_user_id=2002)
+        self.assertEqual(r2_after[0].user_id, "u2")
+        self.assertTrue(r2_after[0].pinned)
+
+    def test_cleanup_for_new_round_retention(self) -> None:
+        self.store.upsert_user(user_id="u_bound", name="BoundUser", rank_pos=1, rank_wealth=9000)
+        self.store.upsert_user(user_id="u_pinned", name="PinnedUser", rank_pos=2, rank_wealth=8000)
+        self.store.upsert_user(user_id="u_plain", name="PlainUser", rank_pos=3, rank_wealth=7000)
+        self.store.bind_account(1001, "u_bound", "BoundUser")
+        self.store.set_user_roster_pref(2002, "u_pinned", alias="釘選", pinned=True)
+        self.store.upsert_scheduled_sub(100, 1001, "c1", "Co1", 60)
+
+        res = self.store.cleanup_for_new_round()
+        self.assertEqual(res["deleted_scheduled"], 1)
+        self.assertEqual(res["deleted_users"], 1)
+        self.assertEqual(res["kept_users"], 2)
+
+    def test_blacklist_and_remove_all_user_subscriptions(self) -> None:
+        self.store.upsert_scheduled_sub(100, 5001, "c1", "Co1", 60)
+        self.store.upsert_price_alert(100, 5001, "c1", "Co1", 100, 100)
+        self.store.upsert_trade_alert(100, 5001, "c1", "Co1", min_total=1000)
+
+        self.assertTrue(self.store.add_blacklisted_user(5001, reason="spam", added_by=9999))
+        self.assertIsNotNone(self.store.get_blacklisted_user(5001))
+        self.assertIn(5001, self.store.list_blacklisted_user_ids())
+        removed_total = self.store.remove_all_user_subscriptions(5001)
+        self.assertEqual(removed_total, 3)
+
+        self.assertTrue(self.store.remove_blacklisted_user(5001))
+        self.assertIsNone(self.store.get_blacklisted_user(5001))
+
+    def test_optimize_database_dry_run_and_real_run(self) -> None:
+        self.store.upsert_user(user_id="u1", name="Alice")
+        self.store.set_user_roster_pref(1001, "u1", alias="有效", pinned=True)
+        self.store.set_user_roster_pref(1002, "u_ghost", alias="孤兒", pinned=True)
+        self.store.set_user_roster_pref(1003, "u1", alias="", pinned=False)
+
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO target_price_alerts (channel_id, user_id, company_id, company_name, price_field, direction, target_price, one_shot, triggered) "
+                "VALUES (100, 1, 'c1', 'Co1', 'listPrice', 'gte', 100, 1, 1)"
+            )
+            conn.execute(
+                "INSERT INTO bot_meta (key, value) VALUES ('interval_round_watch_min', '5')"
+            )
+            stale_tf = {"f1": {"end_ts": int(time.time()) - 90000}}
+            conn.execute(
+                "INSERT INTO bot_meta (key, value) VALUES ('tracked_foundations', ?)",
+                (json.dumps(stale_tf),),
+            )
+            conn.execute(
+                "INSERT INTO scheduled_subs (channel_id, user_id, company_id, company_name, interval_minutes) "
+                "VALUES (999, 1, 'c1', 'Co1', 60)"
+            )
+
+        dry = self.store.optimize_database(dead_channel_ids={999}, dry_run=True)
+        self.assertEqual(dry["integrity"], "ok")
+        self.assertEqual(dry["deleted_triggered_targets"], 1)
+        self.assertEqual(dry["deleted_deprecated_meta"], 1)
+        self.assertEqual(dry["deleted_stale_foundations"], 1)
+        self.assertEqual(dry["deleted_dead_channel_subs"], 1)
+        self.assertEqual(dry["deleted_orphan_roster_prefs"], 2)
+
+        real = self.store.optimize_database(dead_channel_ids={999}, dry_run=False)
+        self.assertEqual(real["integrity"], "ok")
+        self.assertEqual(real["deleted_orphan_roster_prefs"], 2)
+        self.assertEqual(real["indexes_ensured"], 6)
+
+        second = self.store.optimize_database(dead_channel_ids={999}, dry_run=False)
+        self.assertEqual(second["deleted_triggered_targets"], 0)
+        self.assertEqual(second["deleted_orphan_roster_prefs"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
