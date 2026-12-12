@@ -274,9 +274,15 @@ class TestSubscriptionStore(unittest.TestCase):
 
     def test_get_saved_user_name(self) -> None:
         self.store.upsert_user("u_alice", "愛麗絲")
+        self.store.upsert_user("u_bob", "鮑伯")
         self.assertEqual(self.store.get_saved_user_name("u_alice"), "愛麗絲")
         self.assertIsNone(self.store.get_saved_user_name("u_missing"))
         self.assertIsNone(self.store.get_saved_user_name(""))
+        self.assertEqual(
+            self.store.get_saved_user_names(["u_alice", "u_missing", "u_bob", "u_alice", ""]),
+            {"u_alice": "愛麗絲", "u_bob": "鮑伯"},
+        )
+        self.assertEqual(self.store.get_saved_user_names([]), {})
 
 
 if __name__ == "__main__":
