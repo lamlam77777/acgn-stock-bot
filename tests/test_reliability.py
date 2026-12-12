@@ -2719,5 +2719,67 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         sub_old_idx = events.index(("sub", ["comp_old"]))
         self.assertLess(unsub_end_idx, sub_old_idx)
 
+    def test_deploy_workflow_enforces_main_branch_guard(self) -> None:
+        """deploy.yml 必須限制僅允許 refs/heads/main 觸發正式部署，防止非主分支手動部署。"""
+        deploy_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "deploy.yml"
+        content = deploy_path.read_text(encoding="utf-8")
+        self.assertIn("verify-branch:", content)
+        self.assertIn("github.ref != 'refs/heads/main'", content)
+        self.assertIn("github.ref == 'refs/heads/main'", content)
+        self.assertIn("needs: [verify-branch, test]", content)
+
+    async def test_ddp_batch_sync_watchdog_alerts_on_timeout_and_notifies_recovery(self) -> None:
+        """BATCH_SYNCING 長時間未達 synced 時應主動發出逾時警報，節流重複告警，並於同步完成後發送恢復通知。"""
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst._ddp_sync_pending_since_mono = 0.0
+        bot_inst._ddp_sync_stalled_alerted = False
+        bot_inst._last_ddp_sync_stalled_notice_ts = 0.0
+        bot_inst.get_system_notify_config = lambda: (100, 200)  # type: ignore[method-assign]
+
+        sent_titles: list[str] = []
+
+        async def _fake_notice(embed) -> bool:
+            sent_titles.append(str(getattr(embed, "title", "")))
+            return True
+
+        bot_inst._send_system_status_notice = _fake_notice  # type: ignore[method-assign]
+
+        # 36 條訂閱 -> 門檻為 max(300, ceil(36/18)*60 + 180) = 300s
+        bot_inst.realtime = types.SimpleNamespace(
+            is_connected=True,
+            desired_sub_count=36,
+            ready_sub_count=18,
+            failed_sub_count=0,
+            resub_state="syncing",
+            is_subscriptions_synced=False,
+        )
+
+        self.assertEqual(await bot_inst._check_ddp_sync_watchdog(now_mono=1000.0, now_wall=5000.0), "pending")
+        self.assertEqual(sent_titles, [])
+
+        # 仍在 300s 寬限內不告警
+        self.assertEqual(await bot_inst._check_ddp_sync_watchdog(now_mono=1299.0, now_wall=5299.0), "pending")
+        self.assertEqual(sent_titles, [])
+
+        # 超過 300s -> 觸發超時告警
+        self.assertEqual(await bot_inst._check_ddp_sync_watchdog(now_mono=1301.0, now_wall=5301.0), "stalled_alerted")
+        self.assertEqual(len(sent_titles), 1)
+        self.assertIn("超時", sent_titles[0])
+
+        # 600s 內重複檢查應節流不洗版
+        self.assertEqual(await bot_inst._check_ddp_sync_watchdog(now_mono=1400.0, now_wall=5400.0), "stalled_throttled")
+        self.assertEqual(len(sent_titles), 1)
+
+        # 後續完整同步就緒 -> 觸發恢復通知並重設狀態
+        bot_inst.realtime.ready_sub_count = 36
+        bot_inst.realtime.resub_state = "synced"
+        bot_inst.realtime.is_subscriptions_synced = True
+        self.assertEqual(await bot_inst._check_ddp_sync_watchdog(now_mono=1450.0, now_wall=5450.0), "recovered")
+        self.assertEqual(len(sent_titles), 2)
+        self.assertIn("已完成同步", sent_titles[1])
+        self.assertFalse(bot_inst._ddp_sync_stalled_alerted)
+        self.assertEqual(bot_inst._ddp_sync_pending_since_mono, 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
