@@ -7,7 +7,6 @@ on:
     paths:
       - "**.py"
       - "requirements.txt"
-      - "requirements.lock"
       - ".github/workflows/deploy.yml"
   workflow_dispatch:
 
@@ -28,15 +27,10 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-          cache-dependency-path: "requirements.*"
+          cache-dependency-path: "requirements.txt"
 
       - name: Install dependencies
-        run: |
-          if [ -f requirements.lock ]; then
-            pip install -r requirements.lock
-          else
-            pip install -r requirements.txt
-          fi
+        run: pip install -r requirements.txt
 
       - name: Compile check & unit tests
         run: |
@@ -56,18 +50,10 @@ jobs:
             PREV_SHA="$(git rev-parse HEAD)"
             echo "Previous commit: $PREV_SHA"
 
-            install_deps() {
-              if [ -f requirements.lock ]; then
-                ./venv/bin/pip install -q -r requirements.lock
-              else
-                ./venv/bin/pip install -q -r requirements.txt
-              fi
-            }
-
             rollback() {
               echo "Deploy failed! Rolling back to $PREV_SHA ..."
               git reset --hard "$PREV_SHA" || true
-              install_deps || true
+              ./venv/bin/pip install -q -r requirements.txt || true
               sudo systemctl restart acgn-bot || true
               exit 1
             }
@@ -75,18 +61,20 @@ jobs:
 
             git fetch origin main
             git reset --hard origin/main
-            install_deps
+            ./venv/bin/pip install -q -r requirements.txt
             sudo systemctl restart acgn-bot
 
-            # 應用層健康檢查：輪詢最多 30 秒，確認 systemd 存活、PID 一致且 Discord Ready + DDP Connected
+            # 應用層健康檢查：輪詢最多 30 秒，確認 systemd 存活、PID 一致、Discord Ready、DDP Connected 與訂閱就緒
             READY=0
             for i in $(seq 1 15); do
               sleep 2
               sudo systemctl is-active --quiet acgn-bot
               MAIN_PID="$(systemctl show -p MainPID --value acgn-bot)"
-              if ./venv/bin/python -c 'import json, os, sys; pid = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 0; d = json.load(open("bot_health.json", encoding="utf-8")) if pid > 0 and os.path.exists("bot_health.json") else {}; sys.exit(0 if int(d.get("pid") or 0) == pid and bool(d.get("discord_ready")) and bool(d.get("ddp_connected")) else 1)' "$MAIN_PID"; then
+              if ./venv/bin/python -c 'import json, os, sys; pid = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 0; d = json.load(open("bot_health.json", encoding="utf-8")) if pid > 0 and os.path.exists("bot_health.json") else {}; desired = int(d.get("desired_subs") or 0); ready = int(d.get("ready_subs") or 0); subs_ok = bool(d.get("ddp_subs_synced")) or (desired > 18 and ready >= 15); sys.exit(0 if int(d.get("pid") or 0) == pid and bool(d.get("discord_ready")) and bool(d.get("ddp_connected")) and subs_ok else 1)' "$MAIN_PID"; then
                 READY=1
-                echo "App readiness check passed (PID=$MAIN_PID, attempt $i/15)."
+                echo "App readiness check passed (PID=$MAIN_PID, attempt $i/15):"
+                cat bot_health.json 2>/dev/null || true
+                echo ""
                 break
               fi
             done
