@@ -16,7 +16,7 @@
 
 * **帳號綁定與分紅試算**：透過 `/bind` 綁定 ACGN 帳號後，查詢 `/stock` 會自動帶入個人持股與 VIP 等級估算單股分紅，並可用 `/dividends` 與 `/vip_plan` 統計本季總分紅與消費規劃。
 
-* **DDP WebSocket 即時推播與斷線自動補回**：使用單一持久 WebSocket 長連線即時監聽股價變動、目標價觸發、新掛買賣單、實際成交紀錄、系統市場事件，以及新創發起與 12 小時到期結算，所有通知皆自動 `@mention` 訂閱者；若遭伺服器限流／重啟／斷線恢復後自動補發遺漏通知（附 6 小時防洗版上限）。
+* **DDP WebSocket 即時推播與斷線自動補回**：使用單一持久 WebSocket 長連線即時監聽股價變動、目標價觸發、新掛買賣單、實際成交紀錄、系統市場事件，以及新創發起與 12 小時到期結算，所有通知皆自動 `@mention` 訂閱者；若遭伺服器限流／重啟／斷線恢復後自動補發遺漏通知（6 小時內有限補發，每家公司每類事件上限 8 筆，避免重連洗版）。
 
 * **商業季報與歷史博物館**：`/season_report` 支援五大排行榜（營利、熱門、市值、資本額、大富翁）即時切換與前後翻頁；`/museum_top3` 以多卡片呈現各賽季前三名的角色圖像、股價、董事長與經理；`/museum_stock` 與 `/museum_player` 跨賽季搜尋並支援多頁互動選單切換。
 
@@ -88,6 +88,7 @@
 ├── terms.md                    # 服務條款
 ├── privacy.md                  # 隱私權政策
 ├── tests/test_storage.py       # 核心資料庫單元測試（綁定、個人名冊、黑名單、換季與優化）
+├── tests/test_reliability.py   # 通知可靠性、DDP 背壓、價格鎖、跨來源配對與 SSRF 防護測試
 ├── .github/dependabot.yml      # Dependabot 每週相依套件與 Actions 自動更新檢查
 └── .github/workflows/deploy.yml # GitHub Actions 自動語法檢查與 SSH 部署工作流程
 
