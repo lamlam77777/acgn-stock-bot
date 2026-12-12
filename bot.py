@@ -3854,6 +3854,7 @@ class ACGNStockBot(discord.Client):
         self._mention_link_cooldowns: dict[int, float] = {}
         self._pending_binds: dict[int, dict[str, object]] = {}
         self._last_ddp_disconnect_notice_ts: float = 0.0
+        self._last_ddp_partial_failure_notice_ts: float = 0.0
         self._last_delivery_prune_ts: float = 0.0
         self._last_rate_limit_notice_ts: dict[str, float] = {}
         self._shutdown_notified: bool = False
@@ -4311,7 +4312,10 @@ class ACGNStockBot(discord.Client):
         metric_sec: float,
     ) -> None:
         self._write_health_status()
-        if state in ("connected", "synced", "partial_failure"):
+        if state == "synced":
+            self._last_ddp_partial_failure_notice_ts = 0.0
+            return
+        if state == "connected":
             return
         if not self.get_system_notify_config():
             return
@@ -4340,6 +4344,32 @@ class ACGNStockBot(discord.Client):
             )
             embed.add_field(name="斷線持續時間", value=f"`{_fmt_uptime(metric_sec)}`", inline=True)
             embed.add_field(name="目標訂閱數", value=f"`{len(self.realtime._desired_subs)}` 項", inline=True)
+            _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
+            await self._send_system_status_notice(embed)
+        elif state == "partial_failure":
+            now = time.time()
+            last_pf = float(getattr(self, "_last_ddp_partial_failure_notice_ts", 0.0))
+            if (now - last_pf) < 300.0:
+                return
+            self._last_ddp_partial_failure_notice_ts = now
+            failed_map = dict(getattr(self.realtime, "failed_subs", {}) or {})
+            ready_cnt = int(getattr(self.realtime, "ready_sub_count", 0))
+            desired_cnt = int(getattr(self.realtime, "desired_sub_count", 0))
+            detail_lines = [
+                f"• `{truncate_label(k, 48)}`：{truncate_label(v, 100)}"
+                for k, v in list(failed_map.items())[:5]
+            ]
+            if len(failed_map) > 5:
+                detail_lines.append(f"• …其餘 `{len(failed_map) - 5}` 項失敗")
+            embed = discord.Embed(
+                title="🚨 [系統警報] DDP 部分即時訂閱失敗",
+                color=discord.Color.red(),
+                description="部分 DDP 即時訂閱遭伺服器拒絕或多次重試仍失敗，該些公司／類型的即時推播可能受影響。",
+            )
+            embed.add_field(name="訂閱就緒進度", value=f"`{ready_cnt}/{desired_cnt}` 項", inline=True)
+            embed.add_field(name="失敗數量", value=f"`{len(failed_map)}` 項", inline=True)
+            if detail_lines:
+                embed.add_field(name="失敗明細", value="\n".join(detail_lines), inline=False)
             _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
             await self._send_system_status_notice(embed)
 
@@ -8937,7 +8967,7 @@ def build_status_embed() -> discord.Embed:
         ]
     )
 
-    all_running = bot.realtime.is_connected and rs_running and all(
+    all_running = bot.realtime.is_connected and rt_synced and rs_running and all(
         lp.is_running() for lp, _ in periodic_loops
     )
 

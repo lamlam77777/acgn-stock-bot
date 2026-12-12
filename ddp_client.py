@@ -526,6 +526,26 @@ def _is_rate_limit_error(err: Any) -> bool:
     return "too-many-requests" in txt or "too many requests" in txt or "429" in txt
 
 
+def _is_permanent_nosub_error(err: Any) -> bool:
+    """判斷 Meteor DDP nosub 錯誤是否屬於明確的永久性用戶端／權限／查無資料錯誤（無須重試）。"""
+    permanent_codes = {"400", "401", "403", "404", "422", "match-error", "validation-error"}
+    permanent_keywords = (
+        "forbidden",
+        "access denied",
+        "unauthorized",
+        "not found",
+        "match failed",
+        "invalid",
+    )
+    if isinstance(err, dict):
+        code = str(err.get("error") or "").strip().lower()
+        reason = str(err.get("reason") or err.get("message") or "").strip().lower()
+        if code in permanent_codes or any(k in reason for k in permanent_keywords):
+            return True
+    txt = str(err or "").lower()
+    return any(k in txt for k in permanent_keywords)
+
+
 class DDPSubRateLimiter:
     """跨長短連線共用的 DDP 訂閱滑動視窗限流器（預設每 60 秒最多 18 次 sub，低於伺服器 20 次／分上限）。"""
 
@@ -2505,6 +2525,10 @@ class DDPRealtimeWatcher:
         return sum(1 for k in self._desired_subs if k in self._failed_subs)
 
     @property
+    def failed_subs(self) -> dict[str, str]:
+        return {k: v for k, v in self._failed_subs.items() if k in self._desired_subs}
+
+    @property
     def is_subscriptions_synced(self) -> bool:
         if not self._connected:
             return False
@@ -2831,10 +2855,29 @@ class DDPRealtimeWatcher:
                         )
                     if key in self._desired_subs and self._running:
                         asyncio.create_task(self._retry_single_sub(key, delay=retry_delay))
-                else:
+                elif _is_permanent_nosub_error(err):
                     if key:
                         self._sub_retry_attempts.pop(key, None)
                         if key in self._desired_subs:
+                            self._failed_subs[key] = reason_txt
+                else:
+                    # 5xx／暫時性／未知錯誤：允許有限次（最多 3 次）指數退避重試，超過上限才標記為 partial_failure
+                    if key and key in self._desired_subs:
+                        attempt = self._sub_retry_attempts.get(key, 0) + 1
+                        if attempt <= 3 and self._running:
+                            self._sub_retry_attempts[key] = attempt
+                            self._resub_state = "degraded"
+                            retry_delay = min(30.0, 5.0 * (2 ** (attempt - 1)))
+                            self._log.warning(
+                                "長連線訂閱暫時失敗 (%s)，第 %d/3 次將於 %.0f 秒後重試: %s",
+                                key,
+                                attempt,
+                                retry_delay,
+                                reason_txt,
+                            )
+                            asyncio.create_task(self._retry_single_sub(key, delay=retry_delay))
+                        else:
+                            self._sub_retry_attempts.pop(key, None)
                             self._failed_subs[key] = reason_txt
                 self._refresh_resub_state()
             return
