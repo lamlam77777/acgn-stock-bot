@@ -2323,8 +2323,11 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         allow_send_finish = asyncio.Event()
         events_order: list[str] = []
 
-        class _SlowChannel:
+        class _SlowChannel(bot_mod.discord.abc.Messageable):
             id = 7701
+
+            async def _get_channel(self):
+                return self
 
             async def send(self, **kwargs):
                 send_started.set()
@@ -2349,7 +2352,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
                     recipient_user_ids=[target_uid],
                 )
             )
-            await send_started.wait()
+            await asyncio.wait_for(send_started.wait(), timeout=2.0)
 
             target_user = types.SimpleNamespace(id=target_uid, display_name="TargetUser")
             modal = bot_mod.BlacklistReasonModal.__new__(bot_mod.BlacklistReasonModal)
@@ -2385,7 +2388,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             self.assertIn(target_uid, bot_inst.blacklisted_user_ids)
 
             allow_send_finish.set()
-            await asyncio.gather(send_task, modal_task)
+            await asyncio.wait_for(asyncio.gather(send_task, modal_task), timeout=2.0)
             self.assertEqual(events_order, ["send_finished", "modal_completed"])
         finally:
             bot_mod.bot = orig_bot
@@ -2433,6 +2436,37 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         await scheduled_retry
         self.assertNotIn(("companyDetail", ["c_race"]), sent_subs)
         self.assertNotIn("company:c_race", watcher._active_subs)
+
+    async def test_ddp_generation_dict_pruned_after_unsubscribe_and_retry_exit(self) -> None:
+        """取消訂閱後（含無待重試與舊重試結束後），_sub_key_generations 必須自動清理閒置鍵避免長期累積。"""
+        watcher = DDPRealtimeWatcher()
+        watcher._connected = True
+        watcher._running = True
+        watcher._ws = object()
+
+        async def _noop_send(payload: dict) -> None:
+            return None
+
+        watcher._send_json = _noop_send  # type: ignore[method-assign]
+
+        # 1) 無待執行重試時退訂：立即清除 generation key
+        watcher._desired_subs["company:c_idle"] = ("companyDetail", ["c_idle"])
+        watcher._active_subs["company:c_idle"] = "sid_idle"
+        watcher._id_to_key["sid_idle"] = "company:c_idle"
+        watcher._sub_key_generations["company:c_idle"] = 5
+        await watcher.sync_subscriptions(company_ids=set(), order_watches={}, watch_foundations=False)
+        self.assertNotIn("company:c_idle", watcher._sub_key_generations)
+
+        # 2) 有待執行重試時退訂：先保留遞增後的 generation 阻斷舊任務，待舊任務結束後自動清除
+        watcher._desired_subs["company:c_pending"] = ("companyDetail", ["c_pending"])
+        retry_task = watcher._schedule_sub_retry("company:c_pending", delay=0.04)
+        await asyncio.sleep(0.01)
+        watcher._sub_retry_attempts["company:c_pending"] = 1
+        await watcher.sync_subscriptions(company_ids=set(), order_watches={}, watch_foundations=False)
+        self.assertIn("company:c_pending", watcher._sub_key_generations)
+        await asyncio.wait_for(retry_task, timeout=2.0)
+        self.assertNotIn("company:c_pending", watcher._sub_key_generations)
+        self.assertNotIn("company:c_pending", watcher._pending_retry_counts)
 
 if __name__ == "__main__":
     unittest.main()
