@@ -4315,7 +4315,7 @@ class ACGNStockBot(discord.Client):
         if state == "synced":
             self._last_ddp_partial_failure_notice_ts = 0.0
             return
-        if state == "connected":
+        if state in ("connected", "sync_progress"):
             return
         if not self.get_system_notify_config():
             return
