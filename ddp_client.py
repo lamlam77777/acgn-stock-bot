@@ -2385,6 +2385,12 @@ class DDPRealtimeWatcher:
                 await self._task
             except asyncio.CancelledError:
                 pass
+        pending_cbs = [t for t in list(self._callback_tasks) if not t.done()]
+        for t in pending_cbs:
+            t.cancel()
+        if pending_cbs:
+            await asyncio.gather(*pending_cbs, return_exceptions=True)
+        self._callback_tasks.clear()
 
     def _spawn_callback(self, coro: Any) -> asyncio.Task[Any]:
         """以 Semaphore 限制同時執行中的事件回呼上限，避免尖峰事件暴增造成記憶體與 CPU 壓力。"""

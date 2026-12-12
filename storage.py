@@ -277,6 +277,17 @@ class SubscriptionStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS notification_deliveries (
+                    event_key TEXT NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'delivered',
+                    updated_at REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (event_key, channel_id)
+                )
+                """
+            )
             if "lead_minutes" not in self._table_columns(conn, "market_event_alerts"):
                 conn.execute(
                     "ALTER TABLE market_event_alerts ADD COLUMN lead_minutes INTEGER NOT NULL DEFAULT 0"
@@ -433,6 +444,7 @@ class SubscriptionStore:
             ).rowcount
             conn.execute("UPDATE saved_users SET rank_pos = NULL, rank_wealth = 0")
             conn.execute("UPDATE foundation_alerts SET seen_foundation_ids = '[]'")
+            conn.execute("DELETE FROM notification_deliveries")
 
             kept_bindings = conn.execute("SELECT COUNT(*) AS c FROM user_bindings").fetchone()["c"]
             kept_users = conn.execute("SELECT COUNT(*) AS c FROM saved_users").fetchone()["c"]
@@ -1449,6 +1461,67 @@ class SubscriptionStore:
             for r in rows
         ]
 
+    # ---------- 通知送達紀錄（每筆事件 × 每個頻道獨立追蹤） ----------
+    def get_delivered_channel_ids(self, event_key: str) -> set[int]:
+        """取得指定事件已完成（delivered）或永久失效（permanent）的頻道 ID 集合。"""
+        if not event_key:
+            return set()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT channel_id FROM notification_deliveries
+                WHERE event_key = ? AND status IN ('delivered', 'permanent')
+                """,
+                (event_key,),
+            ).fetchall()
+        return {int(r["channel_id"]) for r in rows}
+
+    def has_pending_delivery(self, event_key: str) -> bool:
+        """檢查指定事件是否仍有暫時失敗待補發（pending）的頻道。"""
+        if not event_key:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM notification_deliveries
+                WHERE event_key = ? AND status = 'pending'
+                LIMIT 1
+                """,
+                (event_key,),
+            ).fetchone()
+        return row is not None
+
+    def mark_notification_delivery(
+        self,
+        event_key: str,
+        channel_id: int,
+        status: str = "delivered",
+    ) -> None:
+        """記錄單一事件對單一頻道的送達狀態（delivered / pending / permanent）。"""
+        if not event_key:
+            return
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO notification_deliveries (event_key, channel_id, status, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(event_key, channel_id) DO UPDATE SET
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (event_key, int(channel_id), status, now),
+            )
+
+    def prune_old_notification_deliveries(self, max_age_sec: int = 7 * 86400) -> int:
+        """清理超過指定天數的舊通知送達紀錄。"""
+        cutoff = time.time() - max(60, int(max_age_sec))
+        with self._connect() as conn:
+            return conn.execute(
+                "DELETE FROM notification_deliveries WHERE updated_at < ?",
+                (cutoff,),
+            ).rowcount
+
     # ---------- 資料庫索引與維護優化（限 Bot 擁有者 /db_optimize） ----------
     def _ensure_indexes(self, conn: sqlite3.Connection) -> int:
         index_ddls = [
@@ -1458,6 +1531,7 @@ class SubscriptionStore:
             "CREATE INDEX IF NOT EXISTS idx_target_channel_user ON target_price_alerts(channel_id, user_id)",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_user_bindings_acgn_user_id ON user_bindings(acgn_user_id)",
             "CREATE INDEX IF NOT EXISTS idx_user_roster_prefs_owner_pin ON user_roster_prefs(discord_user_id, pinned DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_notification_deliveries_updated ON notification_deliveries(updated_at)",
         ]
         for ddl in index_ddls:
             conn.execute(ddl)
@@ -1518,6 +1592,7 @@ class SubscriptionStore:
         trimmed_seen_rows = 0
         deleted_dead_channel_subs = 0
         deleted_orphan_roster_prefs = 0
+        deleted_old_deliveries = 0
         indexes_ensured = 0
         integrity = "ok"
         freelist_before = 0
@@ -1622,6 +1697,20 @@ class SubscriptionStore:
             if not dry_run and deleted_orphan_roster_prefs > 0:
                 conn.execute(f"DELETE FROM user_roster_prefs WHERE {orphan_pref_where}")
 
+            # 7) 清理超過 7 天的舊通知送達紀錄
+            delivery_cutoff = time.time() - 7 * 86400
+            deleted_old_deliveries = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM notification_deliveries WHERE updated_at < ?",
+                    (delivery_cutoff,),
+                ).fetchone()[0]
+            )
+            if not dry_run and deleted_old_deliveries > 0:
+                conn.execute(
+                    "DELETE FROM notification_deliveries WHERE updated_at < ?",
+                    (delivery_cutoff,),
+                )
+
             if not dry_run:
                 indexes_ensured = self._ensure_indexes(conn)
 
@@ -1659,6 +1748,7 @@ class SubscriptionStore:
             "trimmed_seen_rows": trimmed_seen_rows,
             "deleted_dead_channel_subs": deleted_dead_channel_subs,
             "deleted_orphan_roster_prefs": deleted_orphan_roster_prefs,
+            "deleted_old_deliveries": deleted_old_deliveries,
             "dead_channels_count": len(dead_chs),
             "indexes_ensured": indexes_ensured,
             "elapsed_ms": elapsed_ms,

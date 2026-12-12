@@ -4879,6 +4879,7 @@ class ACGNStockBot(discord.Client):
 
             # 1) 補回新買賣單（含公司釋股）
             if has_order_sub:
+                order_catchup_ok = True
                 if last_order_ms > 0:
                     cutoff_o = max(last_order_ms, min_allowed_ms)
                     missed_orders: list[dict] = []
@@ -4889,7 +4890,8 @@ class ACGNStockBot(discord.Client):
                         doc_id = str(doc.get("_id") or "")
                         synth_id = f"log:{doc_id}"
                         doc_ms = _ejson_unix_ms(doc.get("createdAt"))
-                        if not doc_id or doc_ms <= cutoff_o or synth_id in seen_ids:
+                        has_pending = doc_id and doc_ms >= min_allowed_ms and self.store.has_pending_delivery(f"order:{cid}:{synth_id}")
+                        if not doc_id or (not has_pending and (doc_ms <= cutoff_o or synth_id in seen_ids)):
                             continue
                         if ltype == "公司釋股":
                             uid = "!system"
@@ -4912,11 +4914,14 @@ class ACGNStockBot(discord.Client):
                             }
                         )
                     for item in missed_orders[-CATCHUP_MAX_ITEMS_PER_COMPANY:]:
-                        await self._on_realtime_order_added(item)
-                self._record_log_watermark(cid, "order", created_ms=now_ms)
+                        if not await self._on_realtime_order_added(item):
+                            order_catchup_ok = False
+                if order_catchup_ok:
+                    self._record_log_watermark(cid, "order", created_ms=now_ms)
 
             # 2) 補回即時成交
             if has_trade_sub:
+                trade_catchup_ok = True
                 if last_trade_ms > 0:
                     cutoff_t = max(last_trade_ms, min_allowed_ms)
                     missed_trades: list[dict] = []
@@ -4925,14 +4930,17 @@ class ACGNStockBot(discord.Client):
                             continue
                         doc_id = str(doc.get("_id") or "")
                         doc_ms = _ejson_unix_ms(doc.get("createdAt"))
-                        if not doc_id or doc_ms <= cutoff_t or doc_id in seen_ids:
+                        has_pending = doc_id and doc_ms >= min_allowed_ms and self.store.has_pending_delivery(f"trade:{cid}:{doc_id}")
+                        if not doc_id or (not has_pending and (doc_ms <= cutoff_t or doc_id in seen_ids)):
                             continue
                         item = dict(doc)
                         item["_catchup"] = True
                         missed_trades.append(item)
                     for item in missed_trades[-CATCHUP_MAX_ITEMS_PER_COMPANY:]:
-                        await self._on_realtime_trade_added(item)
-                self._record_log_watermark(cid, "trade", created_ms=now_ms)
+                        if not await self._on_realtime_trade_added(item):
+                            trade_catchup_ok = False
+                if trade_catchup_ok:
+                    self._record_log_watermark(cid, "trade", created_ms=now_ms)
         except Exception as exc:
             log.warning("補回公司 %s 斷線期間掛單／成交紀錄失敗: %s", cid, exc)
 
@@ -4969,13 +4977,14 @@ class ACGNStockBot(discord.Client):
         log.warning("頻道 %s 通知重試 %d 次後仍暫時失敗: %s", channel_id, max_attempts, last_exc)
         return (None, "transient")
 
-    async def _on_realtime_order_added(self, order: dict) -> None:
+    async def _on_realtime_order_added(self, order: dict) -> bool:
         oid = str(order.get("_id") or "")
         cid = str(order.get("companyId") or "")
         otype_raw = order.get("orderType", "")
         t_key = "buy" if otype_raw == "購入" else ("sell" if otype_raw == "賣出" else "")
         if not oid or not cid or not t_key:
-            return
+            return True
+        event_key = f"order:{cid}:{oid}"
 
         source = str(order.get("_source") or "orders")
         uid = str(order.get("userId") or "")
@@ -5019,7 +5028,10 @@ class ACGNStockBot(discord.Client):
             return f"`${fmt_num(price)}` × `{fmt_num(rem_qty)}` 股（{display_name}）"
 
         if matched_idx is not None:
-            matched_entry = self._recent_order_fingerprints.pop(matched_idx)
+            matched_entry = self._recent_order_fingerprints[matched_idx]
+            partner_ids: list[str] = matched_entry.setdefault("partner_ids", [])
+            if oid not in partner_ids:
+                partner_ids.append(oid)
             # 若兩來源揭露了「原釋出／原掛單股數 > 盤口剩餘股數」（下單瞬間部分成交），
             # 原地更新已發送的卡片（或寫入合併股數給尚未送完的第一筆任務）
             merged_orig = max(int(matched_entry.get("amount") or 0), total_amount)
@@ -5043,17 +5055,26 @@ class ACGNStockBot(discord.Client):
                             await sent_msg.edit(embed=updated_embed)
                         except Exception:
                             pass
-            # 雖略過重複推播，仍補記水位與已看過 ID，避免後續斷線重連誤判為漏發
-            try:
-                self._record_log_watermark(
-                    cid,
-                    "order",
-                    doc_id=oid,
-                    created_ms=_ejson_unix_ms(order.get("createdAt")) or int(now_ts * 1000),
-                )
-            except Exception:
-                pass
-            return
+            # 僅在第一來源已完整送達時才補記第二來源送達狀態與水位；若第一來源仍在發送中，交由其完成後統一寫入
+            if matched_entry.get("done"):
+                for ch_id in matched_entry.get("succeeded_channels") or []:
+                    self.store.mark_notification_delivery(event_key, ch_id, "delivered")
+                for ch_id in matched_entry.get("permanent_channels") or []:
+                    self.store.mark_notification_delivery(event_key, ch_id, "permanent")
+                for ch_id in matched_entry.get("pending_channels") or []:
+                    self.store.mark_notification_delivery(event_key, ch_id, "pending")
+                if not matched_entry.get("had_transient_failure"):
+                    try:
+                        self._record_log_watermark(
+                            cid,
+                            "order",
+                            doc_id=oid,
+                            created_ms=_ejson_unix_ms(order.get("createdAt")) or int(now_ts * 1000),
+                        )
+                    except Exception:
+                        pass
+                return not bool(matched_entry.get("had_transient_failure"))
+            return True
 
         fp_entry: dict[str, Any] = {
             "cid": cid,
@@ -5069,6 +5090,12 @@ class ACGNStockBot(discord.Client):
             "embed": None,
             "label": None,
             "uname": None,
+            "partner_ids": [],
+            "done": False,
+            "had_transient_failure": False,
+            "succeeded_channels": [],
+            "permanent_channels": [],
+            "pending_channels": [],
         }
         self._recent_order_fingerprints.append(fp_entry)
 
@@ -5081,7 +5108,8 @@ class ACGNStockBot(discord.Client):
                 and oid not in set(s.seen_order_ids)
             ]
             if not subs:
-                return
+                fp_entry["done"] = True
+                return True
 
             # 優先從本地 SQLite 名冊 0ms 取得玩家名稱，查不到才以 1.2 秒超時向遠端補查
             raw_uname: str | None = None
@@ -5144,9 +5172,17 @@ class ACGNStockBot(discord.Client):
             fp_entry["label"] = label
             fp_entry["uname"] = uname
 
+            already_done_chs = self.store.get_delivered_channel_ids(event_key)
             sent_msgs: list[discord.Message] = []
+            succeeded_chs: list[int] = []
+            permanent_chs: list[int] = []
+            pending_chs: list[int] = []
             had_transient_failure = False
+
             for ch_id, ch_subs in by_channel.items():
+                if ch_id in already_done_chs:
+                    succeeded_chs.append(ch_id)
+                    continue
                 mentions = format_mentions([s.user_id for s in ch_subs])
                 msg_obj, send_status = await self._send_channel_notification(
                     ch_id,
@@ -5156,12 +5192,34 @@ class ACGNStockBot(discord.Client):
                 )
                 if send_status == "ok" and msg_obj is not None:
                     sent_msgs.append(msg_obj)
+                    succeeded_chs.append(ch_id)
+                    self.store.mark_notification_delivery(event_key, ch_id, "delivered")
                 elif send_status == "permanent":
+                    permanent_chs.append(ch_id)
+                    self.store.mark_notification_delivery(event_key, ch_id, "permanent")
                     log.warning("即時新單通知頻道 %s 無法存取（已刪除或無權限，略過重試）(%s)", ch_id, cid)
                 else:
                     had_transient_failure = True
+                    pending_chs.append(ch_id)
+                    self.store.mark_notification_delivery(event_key, ch_id, "pending")
 
             fp_entry["sent_messages"] = sent_msgs
+            fp_entry["succeeded_channels"] = succeeded_chs
+            fp_entry["permanent_channels"] = permanent_chs
+            fp_entry["pending_channels"] = pending_chs
+            fp_entry["had_transient_failure"] = had_transient_failure
+            fp_entry["done"] = True
+
+            # 同步送達狀態至發送期間配對進來的跨來源 ID
+            for p_oid in list(fp_entry.get("partner_ids") or []):
+                p_key = f"order:{cid}:{p_oid}"
+                for ch_id in succeeded_chs:
+                    self.store.mark_notification_delivery(p_key, ch_id, "delivered")
+                for ch_id in permanent_chs:
+                    self.store.mark_notification_delivery(p_key, ch_id, "permanent")
+                for ch_id in pending_chs:
+                    self.store.mark_notification_delivery(p_key, ch_id, "pending")
+
             # 若另一來源恰好在 channel.send 進行期間完成配對，補做一次原地更新
             late_merged = fp_entry.get("merged_qty")
             if late_merged and late_merged != (init_orig, init_rem) and sent_msgs:
@@ -5187,19 +5245,22 @@ class ACGNStockBot(discord.Client):
                     for o in self.realtime.docs["orders"].values()
                     if o.get("companyId") == cid and o.get("_id")
                 ]
-                if oid not in current_ids:
-                    current_ids.append(oid)
+                for done_oid in [oid] + list(fp_entry.get("partner_ids") or []):
+                    if done_oid not in current_ids:
+                        current_ids.append(done_oid)
+                    self._record_log_watermark(
+                        cid,
+                        "order",
+                        doc_id=done_oid,
+                        created_ms=_ejson_unix_ms(order.get("createdAt")) or int(time.time() * 1000),
+                    )
                 self.store.update_order_alert_seen(cid, current_ids)
-                self._record_log_watermark(
-                    cid,
-                    "order",
-                    doc_id=oid,
-                    created_ms=_ejson_unix_ms(order.get("createdAt")) or int(time.time() * 1000),
-                )
-            else:
-                log.warning("即時新單 %s (%s) 仍有頻道暫時發送失敗，保留補發水位待下次補發", oid, cid)
+                return True
+            log.warning("即時新單 %s (%s) 仍有頻道暫時發送失敗，保留 pending 狀態待下次補發", oid, cid)
+            return False
         except Exception as exc:
             log.warning("處理即時新買賣單事件失敗 (%s): %s", cid, exc)
+            return False
 
     # ---------- 即時長連線回呼 3：新創計畫推播與到期結果排程 ----------
     def _load_tracked_foundations(self) -> dict[str, dict]:
@@ -5495,22 +5556,26 @@ class ACGNStockBot(discord.Client):
 
 
     # ---------- 即時長連線回呼 4：即時成交交易追蹤 ----------
-    async def _on_realtime_trade_added(self, trade_log: dict) -> None:
+    async def _on_realtime_trade_added(self, trade_log: dict) -> bool:
         cid = str(trade_log.get("companyId") or "")
         if not cid:
-            return
+            return True
         trade_id = str(trade_log.get("_id") or "")
+        event_key = f"trade:{cid}:{trade_id}" if trade_id else ""
         if trade_id:
             wm_entry = self._load_log_watermarks().get(cid) or {}
-            if trade_id in set(str(x) for x in (wm_entry.get("seen_ids") or [])):
-                return
+            if (
+                trade_id in set(str(x) for x in (wm_entry.get("seen_ids") or []))
+                and not self.store.has_pending_delivery(event_key)
+            ):
+                return True
         try:
             data = trade_log.get("data") or {}
             price = int(data.get("price") or 0)
             amount = int(data.get("amount") or 0)
             total_money = price * amount
             if price <= 0 or amount <= 0:
-                return
+                return True
 
             subs = [
                 s
@@ -5518,7 +5583,7 @@ class ACGNStockBot(discord.Client):
                 if s.company_id == cid and total_money >= s.min_total
             ]
             if not subs:
-                return
+                return True
 
             uids = trade_log.get("userId") or []
             buyer_uid = str(uids[0]) if len(uids) >= 1 and uids[0] else ""
@@ -5571,8 +5636,11 @@ class ACGNStockBot(discord.Client):
             for s in subs:
                 by_channel[s.channel_id].append(s)
 
+            already_done_chs = self.store.get_delivered_channel_ids(event_key) if event_key else set()
             had_transient_failure = False
             for ch_id, ch_subs in by_channel.items():
+                if ch_id in already_done_chs:
+                    continue
                 mentions = format_mentions([s.user_id for s in ch_subs])
                 _, send_status = await self._send_channel_notification(
                     ch_id,
@@ -5580,10 +5648,17 @@ class ACGNStockBot(discord.Client):
                     embed=embed,
                     allowed_mentions=discord.AllowedMentions(users=True),
                 )
-                if send_status == "permanent":
+                if send_status == "ok":
+                    if event_key:
+                        self.store.mark_notification_delivery(event_key, ch_id, "delivered")
+                elif send_status == "permanent":
+                    if event_key:
+                        self.store.mark_notification_delivery(event_key, ch_id, "permanent")
                     log.warning("即時成交通知頻道 %s 無法存取（已刪除或無權限，略過重試）(%s)", ch_id, cid)
-                elif send_status == "transient":
+                else:
                     had_transient_failure = True
+                    if event_key:
+                        self.store.mark_notification_delivery(event_key, ch_id, "pending")
 
             if not had_transient_failure:
                 self._record_log_watermark(
@@ -5592,10 +5667,12 @@ class ACGNStockBot(discord.Client):
                     doc_id=trade_id or None,
                     created_ms=_ejson_unix_ms(trade_log.get("createdAt")) or int(time.time() * 1000),
                 )
-            else:
-                log.warning("即時成交 %s (%s) 仍有頻道暫時發送失敗，保留補發水位待下次補發", trade_id or "-", cid)
+                return True
+            log.warning("即時成交 %s (%s) 仍有頻道暫時發送失敗，保留 pending 狀態待下次補發", trade_id or "-", cid)
+            return False
         except Exception as exc:
             log.warning("處理即時成交事件失敗 (%s): %s", cid, exc)
+            return False
 
 
     # ---------- 即時長連線回呼 5：系統市場事件（股價更新／高價釋股／低量釋股） ----------
@@ -8445,6 +8522,7 @@ async def cmd_db_optimize(
             f"• 過期未結算新創快取：`{stats['deleted_stale_foundations']}` 筆\n"
             f"• 修剪過長歷史 ID 快照：`{stats['trimmed_seen_rows']}` 筆\n"
             f"• 無效／孤兒個人名冊設定：`{stats['deleted_orphan_roster_prefs']}` 筆\n"
+            f"• 過期通知送達紀錄：`{stats['deleted_old_deliveries']}` 筆\n"
             + (
                 f"• 失效頻道幽靈訂閱：`{stats['deleted_dead_channel_subs']}` 筆（`{stats['dead_channels_count']}` 個頻道）"
                 if prune_dead_channels
