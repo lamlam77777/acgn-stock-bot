@@ -10,6 +10,10 @@ on:
       - ".github/workflows/deploy.yml"
   workflow_dispatch:
 
+concurrency:
+  group: deploy-gcp-main
+  cancel-in-progress: false
+
 jobs:
   check-and-deploy:
     runs-on: ubuntu-latest
