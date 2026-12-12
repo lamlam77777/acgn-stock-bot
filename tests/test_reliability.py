@@ -2468,5 +2468,67 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("company:c_pending", watcher._sub_key_generations)
         self.assertNotIn("company:c_pending", watcher._pending_retry_counts)
 
+    async def test_is_bot_owner_refreshes_after_ttl_and_revokes_removed_admin(self) -> None:
+        """is_bot_owner() 快取超過 TTL 後必須重新查詢 Discord Application Info，即時撤銷已移除之管理員權限。"""
+        import time as _time
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst._owner_ids = None
+        bot_inst._owner_ids_fetched_at = 0.0
+        bot_inst.OWNER_CACHE_TTL_SEC = 10.0
+
+        team_members = [
+            types.SimpleNamespace(id=1001, membership_state="accepted", role="owner"),
+            types.SimpleNamespace(id=2002, membership_state="accepted", role="admin"),
+        ]
+
+        async def _fake_app_info():
+            return types.SimpleNamespace(
+                team=types.SimpleNamespace(owner_id=1001, members=list(team_members))
+            )
+
+        bot_inst.application_info = _fake_app_info  # type: ignore[method-assign]
+
+        # 首次查詢：2002 為有效管理員
+        self.assertTrue(await bot_inst.is_bot_owner(2002))
+        # 模擬 2002 被移出 Discord Developer Team，且快取超過 TTL
+        team_members.pop()
+        bot_inst._owner_ids_fetched_at = _time.monotonic() - 20.0
+        self.assertFalse(await bot_inst.is_bot_owner(2002))
+        self.assertTrue(await bot_inst.is_bot_owner(1001))
+
+    async def test_ddp_unsubscribe_bumps_generation_when_only_pending_retry_remains(self) -> None:
+        """即使 _sub_retry_attempts 已被清除，只要 _pending_retry_counts 仍有舊重試任務，取消訂閱仍必須遞增 generation 令其失效。"""
+        watcher = DDPRealtimeWatcher()
+        watcher._connected = True
+        watcher._running = True
+        watcher._ws = object()
+
+        sent_subs: list[tuple[object, object]] = []
+
+        async def _fake_send(payload: dict) -> None:
+            if payload.get("msg") == "sub":
+                sent_subs.append((payload.get("name"), payload.get("params")))
+
+        watcher._send_json = _fake_send  # type: ignore[method-assign]
+
+        watcher._desired_subs["company:c_narrow"] = ("companyDetail", ["c_narrow"])
+        retry_task = watcher._schedule_sub_retry("company:c_narrow", delay=0.05)
+        await asyncio.sleep(0.01)
+
+        # 模擬 _active_subs / _sub_retry_attempts 皆已被清除，僅剩 _pending_retry_counts 存在
+        watcher._active_subs.pop("company:c_narrow", None)
+        watcher._sub_retry_attempts.pop("company:c_narrow", None)
+        watcher._failed_subs.pop("company:c_narrow", None)
+        watcher._ready_keys.discard("company:c_narrow")
+        watcher._sub_sent_at.pop("company:c_narrow", None)
+
+        await watcher.sync_subscriptions(company_ids=set(), order_watches={}, watch_foundations=False)
+
+        # 在舊重試醒來前重新放回 _desired_subs：舊重試必須因 generation 已遞增而中止，不得補送 sub
+        watcher._desired_subs["company:c_narrow"] = ("companyDetail", ["c_narrow"])
+        await asyncio.wait_for(retry_task, timeout=2.0)
+        self.assertNotIn(("companyDetail", ["c_narrow"]), sent_subs)
+
 if __name__ == "__main__":
     unittest.main()
