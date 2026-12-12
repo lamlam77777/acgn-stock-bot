@@ -131,6 +131,10 @@ class SubscriptionStore:
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.DatabaseError:
+                pass
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS scheduled_subs (
@@ -362,6 +366,29 @@ class SubscriptionStore:
                 conn.execute("DROP TABLE saved_users")
                 conn.execute("ALTER TABLE saved_users_new RENAME TO saved_users")
 
+            # 確保 user_bindings.acgn_user_id 無重複紀錄後再升級為 UNIQUE INDEX
+            conn.execute(
+                """
+                DELETE FROM user_bindings
+                WHERE rowid NOT IN (
+                    SELECT rowid FROM (
+                        SELECT rowid,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY acgn_user_id
+                                   ORDER BY updated_at DESC, rowid DESC
+                               ) AS rn
+                        FROM user_bindings
+                    )
+                    WHERE rn = 1
+                )
+                """
+            )
+            idx_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_user_bindings_acgn_user_id'"
+            ).fetchone()
+            if idx_row and idx_row["sql"] and "UNIQUE" not in str(idx_row["sql"]).upper():
+                conn.execute("DROP INDEX idx_user_bindings_acgn_user_id")
+
             self._ensure_indexes(conn)
 
     # ---------- 系統狀態與賽季自動清理 ----------
@@ -465,13 +492,27 @@ class SubscriptionStore:
             if other_row:
                 return ("acgn_taken", BoundAccount(**dict(other_row)))
 
-            conn.execute(
-                """
-                INSERT INTO user_bindings (discord_user_id, acgn_user_id, acgn_user_name, updated_at)
-                VALUES (?, ?, ?, ?)
-                """,
-                (uid, acgn_user_id, acgn_user_name, now),
-            )
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO user_bindings (discord_user_id, acgn_user_id, acgn_user_name, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (uid, acgn_user_id, acgn_user_name, now),
+                )
+            except sqlite3.IntegrityError:
+                conflict_self = conn.execute(
+                    "SELECT discord_user_id, acgn_user_id, acgn_user_name, updated_at FROM user_bindings WHERE discord_user_id = ?",
+                    (uid,),
+                ).fetchone()
+                if conflict_self:
+                    existing = BoundAccount(**dict(conflict_self))
+                    return ("already_bound_same" if existing.acgn_user_id == acgn_user_id else "already_bound_other", existing)
+                conflict_other = conn.execute(
+                    "SELECT discord_user_id, acgn_user_id, acgn_user_name, updated_at FROM user_bindings WHERE acgn_user_id = ? LIMIT 1",
+                    (acgn_user_id,),
+                ).fetchone()
+                return ("acgn_taken", BoundAccount(**dict(conflict_other)) if conflict_other else None)
         return ("ok", None)
 
     def unbind_account(self, discord_user_id: int) -> bool:
@@ -1415,7 +1456,7 @@ class SubscriptionStore:
             "CREATE INDEX IF NOT EXISTS idx_saved_users_rank ON saved_users(rank_pos)",
             "CREATE INDEX IF NOT EXISTS idx_target_company_trig ON target_price_alerts(company_id, triggered)",
             "CREATE INDEX IF NOT EXISTS idx_target_channel_user ON target_price_alerts(channel_id, user_id)",
-            "CREATE INDEX IF NOT EXISTS idx_user_bindings_acgn_user_id ON user_bindings(acgn_user_id)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_user_bindings_acgn_user_id ON user_bindings(acgn_user_id)",
             "CREATE INDEX IF NOT EXISTS idx_user_roster_prefs_owner_pin ON user_roster_prefs(discord_user_id, pinned DESC)",
         ]
         for ddl in index_ddls:
@@ -1591,6 +1632,10 @@ class SubscriptionStore:
                 vconn.execute("ANALYZE")
                 vconn.execute("PRAGMA optimize")
                 vconn.execute("VACUUM")
+                try:
+                    vconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.DatabaseError:
+                    pass
                 fl2 = vconn.execute("PRAGMA freelist_count").fetchone()
                 freelist_after = int(fl2[0]) if fl2 else 0
             finally:

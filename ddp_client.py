@@ -2346,6 +2346,8 @@ class DDPRealtimeWatcher:
         self._running: bool = False
         self._task: asyncio.Task | None = None
         self._send_lock = asyncio.Lock()
+        self._callback_sem = asyncio.Semaphore(10)
+        self._callback_tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def is_connected(self) -> bool:
@@ -2383,6 +2385,22 @@ class DDPRealtimeWatcher:
                 await self._task
             except asyncio.CancelledError:
                 pass
+
+    def _spawn_callback(self, coro: Any) -> asyncio.Task[Any]:
+        """以 Semaphore 限制同時執行中的事件回呼上限，避免尖峰事件暴增造成記憶體與 CPU 壓力。"""
+        async def _runner() -> None:
+            async with self._callback_sem:
+                try:
+                    await coro
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._log.warning("DDP 事件回呼執行失敗: %s", exc)
+
+        task = asyncio.create_task(_runner())
+        self._callback_tasks.add(task)
+        task.add_done_callback(self._callback_tasks.discard)
+        return task
 
     async def _send_json(self, payload: dict[str, Any]) -> None:
         ws = self._ws
@@ -2504,7 +2522,7 @@ class DDPRealtimeWatcher:
                 if key:
                     self._ready_keys.add(key)
                     if key == "variables" and self.on_variable_changed:
-                        asyncio.create_task(
+                        self._spawn_callback(
                             self.on_variable_changed("__ready__", None, None, self.get_variables_snapshot())
                         )
                     elif key.startswith("log:") and self.on_log_ready:
@@ -2515,7 +2533,7 @@ class DDPRealtimeWatcher:
                             if str(d.get("companyId") or "") == cid
                         ]
                         company_logs.sort(key=lambda d: _ejson_date_ms(d.get("createdAt")))
-                        asyncio.create_task(self.on_log_ready(cid, company_logs))
+                        self._spawn_callback(self.on_log_ready(cid, company_logs))
             return
 
         if mtype == "nosub":
@@ -2533,7 +2551,7 @@ class DDPRealtimeWatcher:
                     else str(err)
                 )
                 if self.on_rate_limited and (_is_rate_limit_error(err) or key in self._desired_subs):
-                    asyncio.create_task(
+                    self._spawn_callback(
                         self.on_rate_limited("ddp_realtime", str(key or "unknown"), reason_txt, 20.0)
                     )
                 if key in self._desired_subs and self._running:
@@ -2555,18 +2573,18 @@ class DDPRealtimeWatcher:
                 otype_raw = fields.get("orderType", "")
                 t_key = "buy" if otype_raw == "購入" else ("sell" if otype_raw == "賣出" else "")
                 if f"orders:{cid}:{t_key}" in self._ready_keys:
-                    asyncio.create_task(self.on_order_added(dict(fields)))
+                    self._spawn_callback(self.on_order_added(dict(fields)))
 
             elif col == "foundations" and self.on_foundation_added:
                 if "foundations" in self._ready_keys:
-                    asyncio.create_task(self.on_foundation_added(dict(fields)))
+                    self._spawn_callback(self.on_foundation_added(dict(fields)))
 
             elif col == "log":
                 cid = str(fields.get("companyId") or "")
                 if f"log:{cid}" in self._ready_keys:
                     ltype = fields.get("logType")
                     if ltype == "交易紀錄" and self.on_trade_added:
-                        asyncio.create_task(self.on_trade_added(dict(fields)))
+                        self._spawn_callback(self.on_trade_added(dict(fields)))
                     elif ltype in ("購買下單", "販賣下單", "公司釋股") and self.on_order_added:
                         if ltype == "公司釋股":
                             uid = "!system"
@@ -2585,15 +2603,15 @@ class DDPRealtimeWatcher:
                             "createdAt": fields.get("createdAt"),
                             "_source": "log",
                         }
-                        asyncio.create_task(self.on_order_added(synth_order))
+                        self._spawn_callback(self.on_order_added(synth_order))
 
             elif col == "companies" and self.on_company_changed:
                 # 首次 added 也觸發一次比對（用來補通知斷線期間發生的股價變動或達標）
-                asyncio.create_task(self.on_company_changed(dict(fields), None, None))
+                self._spawn_callback(self.on_company_changed(dict(fields), None, None))
 
             elif col == "variables" and self.on_variable_changed:
                 if "variables" in self._ready_keys:
-                    asyncio.create_task(
+                    self._spawn_callback(
                         self.on_variable_changed(str(doc_id), None, fields.get("value"), self.get_variables_snapshot())
                     )
 
@@ -2616,11 +2634,11 @@ class DDPRealtimeWatcher:
                 new_last = existing.get("lastPrice")
                 new_list = existing.get("listPrice")
                 if new_last != old_last or new_list != old_list:
-                    asyncio.create_task(self.on_company_changed(dict(existing), old_last, old_list))
+                    self._spawn_callback(self.on_company_changed(dict(existing), old_last, old_list))
             elif col == "variables" and self.on_variable_changed:
                 new_val = existing.get("value")
                 if new_val != old_val:
-                    asyncio.create_task(
+                    self._spawn_callback(
                         self.on_variable_changed(str(doc_id), old_val, new_val, self.get_variables_snapshot())
                     )
 

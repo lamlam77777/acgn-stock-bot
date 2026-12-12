@@ -4936,6 +4936,39 @@ class ACGNStockBot(discord.Client):
         except Exception as exc:
             log.warning("補回公司 %s 斷線期間掛單／成交紀錄失敗: %s", cid, exc)
 
+    async def _send_channel_notification(
+        self,
+        channel_id: int,
+        *,
+        content: str | None = None,
+        embed: discord.Embed,
+        allowed_mentions: discord.AllowedMentions | None = None,
+        max_attempts: int = 3,
+    ) -> tuple[discord.Message | None, str]:
+        """發送頻道通知，區分永久失效（403/404）與暫時性失敗（自動短退避重試）。
+        回傳 (message_or_none, status)，status 為 'ok' | 'permanent' | 'transient'。
+        """
+        last_exc: Exception | None = None
+        for attempt in range(max_attempts):
+            try:
+                channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+                if not isinstance(channel, discord.abc.Messageable):
+                    return (None, "permanent")
+                msg_obj = await channel.send(
+                    content=content,
+                    embed=embed,
+                    allowed_mentions=allowed_mentions,
+                )
+                return (msg_obj, "ok")
+            except (discord.NotFound, discord.Forbidden):
+                return (None, "permanent")
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < max_attempts:
+                    await asyncio.sleep(1.0 * (2 ** attempt))
+        log.warning("頻道 %s 通知重試 %d 次後仍暫時失敗: %s", channel_id, max_attempts, last_exc)
+        return (None, "transient")
+
     async def _on_realtime_order_added(self, order: dict) -> None:
         oid = str(order.get("_id") or "")
         cid = str(order.get("companyId") or "")
@@ -5112,19 +5145,21 @@ class ACGNStockBot(discord.Client):
             fp_entry["uname"] = uname
 
             sent_msgs: list[discord.Message] = []
+            had_transient_failure = False
             for ch_id, ch_subs in by_channel.items():
-                try:
-                    channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
-                    mentions = format_mentions([s.user_id for s in ch_subs])
-                    if isinstance(channel, discord.abc.Messageable):
-                        msg_obj = await channel.send(
-                            content=_build_push_content(embed, mentions),
-                            embed=embed,
-                            allowed_mentions=discord.AllowedMentions(users=True),
-                        )
-                        sent_msgs.append(msg_obj)
-                except Exception as ch_exc:
-                    log.warning("即時新單通知發送至頻道 %s 失敗 (%s): %s", ch_id, cid, ch_exc)
+                mentions = format_mentions([s.user_id for s in ch_subs])
+                msg_obj, send_status = await self._send_channel_notification(
+                    ch_id,
+                    content=_build_push_content(embed, mentions),
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                )
+                if send_status == "ok" and msg_obj is not None:
+                    sent_msgs.append(msg_obj)
+                elif send_status == "permanent":
+                    log.warning("即時新單通知頻道 %s 無法存取（已刪除或無權限，略過重試）(%s)", ch_id, cid)
+                else:
+                    had_transient_failure = True
 
             fp_entry["sent_messages"] = sent_msgs
             # 若另一來源恰好在 channel.send 進行期間完成配對，補做一次原地更新
@@ -5145,21 +5180,24 @@ class ACGNStockBot(discord.Client):
                         except Exception:
                             pass
 
-            # 更新該公司已看過的掛單快照
-            current_ids = [
-                str(o["_id"])
-                for o in self.realtime.docs["orders"].values()
-                if o.get("companyId") == cid and o.get("_id")
-            ]
-            if oid not in current_ids:
-                current_ids.append(oid)
-            self.store.update_order_alert_seen(cid, current_ids)
-            self._record_log_watermark(
-                cid,
-                "order",
-                doc_id=oid,
-                created_ms=_ejson_unix_ms(order.get("createdAt")) or int(time.time() * 1000),
-            )
+            # 僅在無暫時性發送失敗時才標記已送達與推進補發水位，避免暫時異常導致通知永久遺失
+            if not had_transient_failure:
+                current_ids = [
+                    str(o["_id"])
+                    for o in self.realtime.docs["orders"].values()
+                    if o.get("companyId") == cid and o.get("_id")
+                ]
+                if oid not in current_ids:
+                    current_ids.append(oid)
+                self.store.update_order_alert_seen(cid, current_ids)
+                self._record_log_watermark(
+                    cid,
+                    "order",
+                    doc_id=oid,
+                    created_ms=_ejson_unix_ms(order.get("createdAt")) or int(time.time() * 1000),
+                )
+            else:
+                log.warning("即時新單 %s (%s) 仍有頻道暫時發送失敗，保留補發水位待下次補發", oid, cid)
         except Exception as exc:
             log.warning("處理即時新買賣單事件失敗 (%s): %s", cid, exc)
 
@@ -5533,25 +5571,29 @@ class ACGNStockBot(discord.Client):
             for s in subs:
                 by_channel[s.channel_id].append(s)
 
+            had_transient_failure = False
             for ch_id, ch_subs in by_channel.items():
-                try:
-                    channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
-                    mentions = format_mentions([s.user_id for s in ch_subs])
-                    if isinstance(channel, discord.abc.Messageable):
-                        await channel.send(
-                            content=_build_push_content(embed, mentions),
-                            embed=embed,
-                            allowed_mentions=discord.AllowedMentions(users=True),
-                        )
-                except Exception as ch_exc:
-                    log.warning("即時成交通知發送至頻道 %s 失敗 (%s): %s", ch_id, cid, ch_exc)
+                mentions = format_mentions([s.user_id for s in ch_subs])
+                _, send_status = await self._send_channel_notification(
+                    ch_id,
+                    content=_build_push_content(embed, mentions),
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                )
+                if send_status == "permanent":
+                    log.warning("即時成交通知頻道 %s 無法存取（已刪除或無權限，略過重試）(%s)", ch_id, cid)
+                elif send_status == "transient":
+                    had_transient_failure = True
 
-            self._record_log_watermark(
-                cid,
-                "trade",
-                doc_id=trade_id or None,
-                created_ms=_ejson_unix_ms(trade_log.get("createdAt")) or int(time.time() * 1000),
-            )
+            if not had_transient_failure:
+                self._record_log_watermark(
+                    cid,
+                    "trade",
+                    doc_id=trade_id or None,
+                    created_ms=_ejson_unix_ms(trade_log.get("createdAt")) or int(time.time() * 1000),
+                )
+            else:
+                log.warning("即時成交 %s (%s) 仍有頻道暫時發送失敗，保留補發水位待下次補發", trade_id or "-", cid)
         except Exception as exc:
             log.warning("處理即時成交事件失敗 (%s): %s", cid, exc)
 
