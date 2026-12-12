@@ -1377,5 +1377,100 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(data["active_subs"], 4)
 
 
+    async def test_one_shot_target_alert_retries_after_auto_delete_and_respects_manual_cancel(self) -> None:
+        """單次目標價提醒首次失敗並自動刪除後，背景重試仍必須補發；但手動退訂或黑名單清除後則不得補發。"""
+        alert_id_1 = self.store.add_target_price_alert(
+            channel_id=9301,
+            user_id=301,
+            company_id="comp_t1",
+            company_name="單次目標公司",
+            price_field="lastPrice",
+            direction="above",
+            target_price=100,
+            one_shot=True,
+        )
+        alert_id_2 = self.store.add_target_price_alert(
+            channel_id=9301,
+            user_id=302,
+            company_id="comp_t1",
+            company_name="單次目標公司",
+            price_field="lastPrice",
+            direction="above",
+            target_price=100,
+            one_shot=True,
+        )
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._in_flight_events = set()
+        bot_inst._delivery_lock_stripes = tuple(asyncio.Lock() for _ in range(256))
+        bot_inst._company_price_locks = defaultdict(asyncio.Lock)
+        bot_inst._blacklisted_user_ids = set()
+        bot_inst._last_delivery_prune_ts = 10**12
+        bot_inst.company_catalog = []
+
+        async def _fake_vip_extra(cid: str, use_cache: bool = True) -> float:
+            return 0.0
+
+        async def _fake_sync() -> None:
+            return None
+
+        bot_inst.api = types.SimpleNamespace(get_company_vip_extra_shares=_fake_vip_extra)
+        bot_inst.sync_realtime_watchers = _fake_sync
+
+        # 第一次觸發：模擬 Discord 暫時失敗 -> 兩筆皆進 pending，且單次提醒均自動刪除
+        async def _fail_send(ch_id: int, **kwargs):
+            return (None, "transient")
+
+        bot_inst._send_channel_notification = _fail_send
+        await bot_inst._on_realtime_company_changed(
+            {"_id": "comp_t1", "companyName": "單次目標公司", "lastPrice": 120, "listPrice": 120},
+            90,
+            90,
+        )
+        self.assertEqual(self.store.list_all_target_price_alerts(), [])
+
+        # 使用者 302 後來被加入黑名單（清除 pending）；301 未取消，應正常補發
+        self.store.remove_all_user_subscriptions(302)
+
+        # 將 next_retry_at 調為立即到期
+        with self.store._connect() as conn:
+            conn.execute("UPDATE notification_deliveries SET next_retry_at = 0 WHERE status = 'pending'")
+
+        delivered_contents: list[str] = []
+
+        async def _ok_send(ch_id: int, *, content=None, **kwargs):
+            delivered_contents.append(str(content or ""))
+            return (object(), "ok")
+
+        bot_inst._send_channel_notification = _ok_send
+        await bot_inst._retry_pending_deliveries()
+
+        self.assertEqual(len(delivered_contents), 1)
+        self.assertIn("<@301>", delivered_contents[0])
+        self.assertNotIn("<@302>", delivered_contents[0])
+
+    async def test_discord_disconnect_and_resume_update_health_status(self) -> None:
+        """on_disconnect 必須將 discord_ready 更新為 False，on_resumed 必須恢復為 True。"""
+        import os as _os
+        import tempfile as _tempfile
+
+        with _tempfile.TemporaryDirectory() as tmpd:
+            health_path = _os.path.join(tmpd, "bot_health.json")
+            bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+            bot_inst._health_file = health_path
+            bot_inst._started_at = 1700000000.0
+            bot_inst._discord_ready = True
+            bot_inst.realtime = types.SimpleNamespace(is_connected=True, active_sub_count=2)
+
+            await bot_inst.on_disconnect()
+            with open(health_path, "r", encoding="utf-8") as fh:
+                self.assertFalse(json.load(fh)["discord_ready"])
+
+            await bot_inst.on_resumed()
+            with open(health_path, "r", encoding="utf-8") as fh:
+                self.assertTrue(json.load(fh)["discord_ready"])
+
+
 if __name__ == "__main__":
     unittest.main()
