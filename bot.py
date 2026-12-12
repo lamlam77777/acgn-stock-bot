@@ -5080,6 +5080,18 @@ class ACGNStockBot(discord.Client):
                     for item in missed_orders[-CATCHUP_MAX_ITEMS_PER_COMPANY:]:
                         if not await self._on_realtime_order_added(item):
                             order_catchup_ok = False
+                    if len(missed_orders) > CATCHUP_MAX_ITEMS_PER_COMPANY:
+                        overflow_orders = missed_orders[:-CATCHUP_MAX_ITEMS_PER_COMPANY]
+                        oldest_log_ms = min((_ejson_unix_ms(d.get("createdAt")) for d in logs), default=0)
+                        may_have_more = len(logs) >= 58 and oldest_log_ms > cutoff_o
+                        await self._send_catchup_overflow_summary(
+                            cid=cid,
+                            kind="order",
+                            overflow_count=len(overflow_orders),
+                            may_have_more=may_have_more,
+                            cutoff_ms=cutoff_o,
+                            first_overflow_id=str(overflow_orders[0].get("_id") or ""),
+                        )
                 if order_catchup_ok:
                     self._record_log_watermark(cid, "order", created_ms=now_ms)
 
@@ -5103,10 +5115,74 @@ class ACGNStockBot(discord.Client):
                     for item in missed_trades[-CATCHUP_MAX_ITEMS_PER_COMPANY:]:
                         if not await self._on_realtime_trade_added(item):
                             trade_catchup_ok = False
+                    if len(missed_trades) > CATCHUP_MAX_ITEMS_PER_COMPANY:
+                        overflow_trades = missed_trades[:-CATCHUP_MAX_ITEMS_PER_COMPANY]
+                        oldest_log_ms = min((_ejson_unix_ms(d.get("createdAt")) for d in logs), default=0)
+                        may_have_more = len(logs) >= 58 and oldest_log_ms > cutoff_t
+                        await self._send_catchup_overflow_summary(
+                            cid=cid,
+                            kind="trade",
+                            overflow_count=len(overflow_trades),
+                            may_have_more=may_have_more,
+                            cutoff_ms=cutoff_t,
+                            first_overflow_id=str(overflow_trades[0].get("_id") or ""),
+                        )
                 if trade_catchup_ok:
                     self._record_log_watermark(cid, "trade", created_ms=now_ms)
         except Exception as exc:
             log.warning("補回公司 %s 斷線期間掛單／成交紀錄失敗: %s", cid, exc)
+
+    async def _send_catchup_overflow_summary(
+        self,
+        *,
+        cid: str,
+        kind: str,
+        overflow_count: int,
+        may_have_more: bool,
+        cutoff_ms: int,
+        first_overflow_id: str,
+    ) -> None:
+        """當斷線補發事件超過單公司防洗版上限（8 筆）時，補發一張精簡摘要卡提示訂閱者尚有較舊紀錄未逐筆展開。"""
+        if overflow_count <= 0:
+            return
+        if kind == "order":
+            subs = [s for s in self.store.list_all_order_alerts() if s.company_id == cid]
+            kind_label = "新買賣單"
+        else:
+            subs = [s for s in self.store.list_all_trade_alerts() if s.company_id == cid]
+            kind_label = "即時成交紀錄"
+        if not subs:
+            return
+
+        cname = subs[0].company_name
+        count_text = f"至少 `{overflow_count}` 筆" if may_have_more else f"`{overflow_count}` 筆"
+        embed = discord.Embed(
+            title=f"[補發超額摘要] {cname}",
+            url=f"{BASE_URL}/company/detail/{cid}",
+            description=(
+                f"斷線／重啟期間此公司遺漏的{kind_label}超過防洗版上限；"
+                f"已逐筆補發最新 `{CATCHUP_MAX_ITEMS_PER_COMPANY}` 筆，另有 {count_text} 較舊紀錄未逐筆展開。\n"
+                f"請點擊上方標題前往公司頁面查看完整紀錄。"
+            ),
+            color=discord.Color.orange(),
+        )
+        _set_timed_footer(embed, f"Company ID: {cid}")
+
+        by_channel: dict[int, list] = defaultdict(list)
+        for s in subs:
+            by_channel[s.channel_id].append(s)
+
+        summary_key = f"catchup_overflow:{kind}:{cid}:{cutoff_ms}:{first_overflow_id}"
+        for ch_id, ch_subs in by_channel.items():
+            mentions = format_mentions([s.user_id for s in ch_subs])
+            await self._deliver_to_channel(
+                summary_key,
+                ch_id,
+                content=_build_push_content(embed, mentions),
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions(users=True),
+                recipient_user_ids=[s.user_id for s in ch_subs],
+            )
 
     async def _send_channel_notification(
         self,
