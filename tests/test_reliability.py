@@ -939,5 +939,66 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIn(ch_id, self.store.get_delivered_channel_ids(ev_key))
 
 
+    async def test_catchup_overflow_sends_summary_card(self) -> None:
+        """斷線期間遺漏事件超過每公司 8 筆上限時，應逐筆補發最新 8 筆並額外送出 1 張超額摘要卡。"""
+        import time as _time
+
+        self.store.upsert_trade_alert(
+            channel_id=7001,
+            user_id=70,
+            company_id="comp_ov",
+            company_name="超額測試公司",
+        )
+        self.store.upsert_user(user_id="buyer_1", name="買方1")
+        self.store.upsert_user(user_id="seller_1", name="賣方1")
+        now_ms = int(_time.time() * 1000)
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._in_flight_events = set()
+        bot_inst._channel_delivery_locks = defaultdict(asyncio.Lock)
+        bot_inst.fsc_member_ids = set()
+        bot_inst.user_roles_map = {}
+        bot_inst.realtime = DDPRealtimeWatcher()
+        async def _fake_user_info(uid):
+            return {"name": uid}
+        bot_inst.api = types.SimpleNamespace(get_user_info_http=_fake_user_info)
+        # 設定水位為 10 分鐘前，讓 11 筆近期成交都落入補發範圍
+        bot_inst._record_log_watermark("comp_ov", "trade", created_ms=now_ms - 600_000)
+
+        sent_titles: list[tuple[str, str]] = []
+
+        async def _fake_deliver(event_key: str, ch_id: int, *, embed, **kwargs):
+            sent_titles.append((event_key, str(getattr(embed, "title", ""))))
+            self.store.mark_notification_delivery(event_key, ch_id, "delivered")
+            return (object(), "ok")
+
+        bot_inst._deliver_to_channel = _fake_deliver
+
+        # 模擬 11 筆遺漏的成交紀錄（超過 CATCHUP_MAX_ITEMS_PER_COMPANY = 8，溢出 3 筆）
+        logs = [
+            {
+                "_id": f"tr_{i}",
+                "logType": "交易紀錄",
+                "companyId": "comp_ov",
+                "userId": ["buyer_1", "seller_1"],
+                "data": {"price": 100 + i, "amount": 2},
+                "createdAt": {"$date": now_ms - (11 - i) * 10_000},
+            }
+            for i in range(11)
+        ]
+        await bot_inst._on_realtime_log_ready("comp_ov", logs)
+
+        trade_events = [ek for ek, _ in sent_titles if ek.startswith("trade:comp_ov:")]
+        overflow_events = [(ek, title) for ek, title in sent_titles if ek.startswith("catchup_overflow:trade:comp_ov:")]
+        self.assertEqual(len(trade_events), bot_mod.CATCHUP_MAX_ITEMS_PER_COMPANY)
+        # 確認逐筆補發的是最新 8 筆（tr_3 ~ tr_10）
+        self.assertEqual(trade_events[0], "trade:comp_ov:tr_3")
+        self.assertEqual(trade_events[-1], "trade:comp_ov:tr_10")
+        # 確認額外送出 1 張超額摘要卡
+        self.assertEqual(len(overflow_events), 1)
+        self.assertIn("補發超額摘要", overflow_events[0][1])
+
+
 if __name__ == "__main__":
     unittest.main()
