@@ -1,0 +1,21 @@
+# 必填：Discord Bot Token
+DISCORD_BOT_TOKEN=your_discord_bot_token_here
+
+# 選填：SQLite 資料庫路徑（預設為 acgn_bot.db）
+DB_PATH=acgn_bot.db
+
+# 選填：歷史博物館本地壓縮快取目錄（預設為 DB_PATH 同目錄下的 museum_cache/）
+# MUSEUM_CACHE_DIR=museum_cache
+# MUSEUM_PREFETCH_ENABLED=true
+# MUSEUM_PREFETCH_DELAY_SEC=2.0
+
+# 選填：系統監控通知頻道 ID（建議直接使用 /status 面板一鍵開關）
+SYSTEM_NOTIFY_CHANNEL_ID=
+
+# 選填：額外指定的 Bot 擁有者 Discord User ID（多位可用逗號分隔；留空會自動讀取 Discord App 擁有者）
+BOT_OWNER_ID=
+
+# 選填：背景排程週期預設值（透過 /set_intervals 調整後會以資料庫設定為主）
+SCHEDULE_CHECK_SECONDS=30
+CATALOG_REFRESH_MINUTES=15
+RANK_SYNC_HOURS=6

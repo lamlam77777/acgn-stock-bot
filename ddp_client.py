@@ -2715,10 +2715,9 @@ class DDPRealtimeWatcher:
         # 常駐訂閱系統變數（股價更新／高價釋股／低量釋股區間與門檻，單一連線 0 次/分）
         desired["variables"] = ("variables", [])
 
-        self._desired_subs = desired
-
-        # 取消不再需要的訂閱（涵蓋 _active_subs 與已收 nosub／正等待重試／失敗中的殘留狀態）
+        # 在同步鎖內原子更新 _desired_subs 並取消不再需要的訂閱，避免並發 sync_subscriptions 交錯誤退
         async with self._sub_sync_lock:
+            self._desired_subs = desired
             tracked_keys = (
                 set(self._active_subs.keys())
                 | set(self._ready_keys)
