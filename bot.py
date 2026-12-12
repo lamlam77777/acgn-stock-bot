@@ -4452,13 +4452,14 @@ class ACGNStockBot(discord.Client):
         now_mono: float | None = None,
         now_wall: float | None = None,
     ) -> str:
-        """監察 DDP 已連線後的批次訂閱同步進度，逾時未達 synced 時主動告警並於完成後回報恢復。"""
+        """監察 DDP 已連線後的 syncing／degraded 批次同步進度，逾時未達 synced 時主動告警並於完成後回報恢復。"""
         realtime = getattr(self, "realtime", None)
         mono = time.monotonic() if now_mono is None else float(now_mono)
         wall = time.time() if now_wall is None else float(now_wall)
         if not realtime or not bool(getattr(realtime, "is_connected", False)):
             self._ddp_sync_pending_since_mono = 0.0
             self._ddp_sync_stalled_alerted = False
+            self._last_ddp_sync_stalled_notice_ts = 0.0
             return "inactive"
 
         desired_cnt = int(getattr(realtime, "desired_sub_count", 0))
@@ -4470,16 +4471,13 @@ class ACGNStockBot(discord.Client):
         if desired_cnt <= 0:
             self._ddp_sync_pending_since_mono = 0.0
             self._ddp_sync_stalled_alerted = False
+            self._last_ddp_sync_stalled_notice_ts = 0.0
             return "inactive"
 
         if is_synced:
             if getattr(self, "_ddp_sync_stalled_alerted", False):
                 started_mono = float(getattr(self, "_ddp_sync_pending_since_mono", 0.0))
                 elapsed = max(0.0, mono - started_mono) if started_mono > 0.0 else 0.0
-                self._ddp_sync_pending_since_mono = 0.0
-                self._ddp_sync_stalled_alerted = False
-                self._last_ddp_sync_stalled_notice_ts = 0.0
-                log.info("DDP 批次訂閱已完成完整同步（%d/%d，耗時 %.0fs）", ready_cnt, desired_cnt, elapsed)
                 if self.get_system_notify_config():
                     embed = discord.Embed(
                         title="✅ [系統恢復] DDP 批次即時訂閱已完成同步",
@@ -4489,10 +4487,24 @@ class ACGNStockBot(discord.Client):
                     embed.add_field(name="訂閱就緒進度", value=f"`{ready_cnt}/{desired_cnt}` 項", inline=True)
                     embed.add_field(name="同步耗時", value=f"`{_fmt_uptime(elapsed)}`", inline=True)
                     _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
-                    await self._send_system_status_notice(embed)
+                    sent = await self._send_system_status_notice(embed)
+                    if not sent:
+                        return "recovery_notify_failed"
+                log.info("DDP 批次訂閱已完成完整同步（%d/%d，耗時 %.0fs）", ready_cnt, desired_cnt, elapsed)
+                self._ddp_sync_pending_since_mono = 0.0
+                self._ddp_sync_stalled_alerted = False
+                self._last_ddp_sync_stalled_notice_ts = 0.0
                 return "recovered"
             self._ddp_sync_pending_since_mono = 0.0
+            self._last_ddp_sync_stalled_notice_ts = 0.0
             return "synced"
+
+        # 僅監察仍在進行中或暫時降級的同步狀態；partial_failure 已有專屬失敗警報，idle 則非同步中
+        if resub_state not in ("syncing", "degraded"):
+            self._ddp_sync_pending_since_mono = 0.0
+            self._ddp_sync_stalled_alerted = False
+            self._last_ddp_sync_stalled_notice_ts = 0.0
+            return f"ignored:{resub_state}"
 
         started_mono = float(getattr(self, "_ddp_sync_pending_since_mono", 0.0))
         if started_mono <= 0.0:
@@ -4508,17 +4520,6 @@ class ACGNStockBot(discord.Client):
         if last_notice > 0.0 and (wall - last_notice) < 600.0:
             return "stalled_throttled"
 
-        self._ddp_sync_stalled_alerted = True
-        self._last_ddp_sync_stalled_notice_ts = wall
-        log.warning(
-            "DDP 批次訂閱同步超時：已持續 %.0fs（門檻 %.0fs），就緒 %d/%d（失敗 %d，狀態=%s）",
-            elapsed,
-            timeout_sec,
-            ready_cnt,
-            desired_cnt,
-            failed_cnt,
-            resub_state,
-        )
         if self.get_system_notify_config():
             embed = discord.Embed(
                 title="⚠️ [系統警報] DDP 批次即時訂閱同步超時",
@@ -4533,8 +4534,40 @@ class ACGNStockBot(discord.Client):
             embed.add_field(name="同步狀態", value=f"`{resub_state}`", inline=True)
             embed.add_field(name="已等待時間", value=f"`{_fmt_uptime(elapsed)}`", inline=True)
             _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
-            await self._send_system_status_notice(embed)
-        return "stalled_alerted"
+            sent = await self._send_system_status_notice(embed)
+            if not sent:
+                log.warning(
+                    "DDP 批次訂閱同步超時通知發送失敗，將於下輪排程重試（就緒 %d/%d，狀態=%s）",
+                    ready_cnt,
+                    desired_cnt,
+                    resub_state,
+                )
+                return "stalled_notify_failed"
+            self._ddp_sync_stalled_alerted = True
+            self._last_ddp_sync_stalled_notice_ts = wall
+            log.warning(
+                "DDP 批次訂閱同步超時：已持續 %.0fs（門檻 %.0fs），就緒 %d/%d（失敗 %d，狀態=%s）",
+                elapsed,
+                timeout_sec,
+                ready_cnt,
+                desired_cnt,
+                failed_cnt,
+                resub_state,
+            )
+            return "stalled_alerted"
+
+        # 系統通知未啟用：僅寫入節流後的 warning 日誌，不標記已發送 Discord 警報
+        self._last_ddp_sync_stalled_notice_ts = wall
+        log.warning(
+            "DDP 批次訂閱同步超時（系統通知未啟用）：已持續 %.0fs（門檻 %.0fs），就緒 %d/%d（失敗 %d，狀態=%s）",
+            elapsed,
+            timeout_sec,
+            ready_cnt,
+            desired_cnt,
+            failed_cnt,
+            resub_state,
+        )
+        return "stalled_logged"
 
     async def _on_rate_limited(
         self,
