@@ -3795,7 +3795,19 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await bot_inst.get_approximate_user_install_count(), 58)
         self.assertEqual(bot_inst.application_info.await_count, 1)
 
-        # 5. API 失敗後於退避期間不重複呼叫 Discord API
+        # 5. Discord 成功回應但省略 approximate_user_install_count 時，應清除舊值並快取 None（TTL 內不重複呼叫）
+        app_info_omitted = types.SimpleNamespace(
+            approximate_user_install_count=None,
+            owner=types.SimpleNamespace(id=999),
+            team=None,
+        )
+        bot_inst.application_info = AsyncMock(return_value=app_info_omitted)  # type: ignore[method-assign]
+        self.assertIsNone(await bot_inst.get_approximate_user_install_count(force_refresh=True))
+        self.assertIsNone(await bot_inst.get_approximate_user_install_count())
+        self.assertEqual(bot_inst.application_info.await_count, 1)
+
+        # 6. API 失敗後於退避期間不重複呼叫 Discord API
+        bot_inst._user_install_count_has_cache = False
         bot_inst._user_install_count_cache = None
         bot_inst._user_install_count_fetched_at = 0.0
         bot_inst._user_install_count_next_retry_at = 0.0
@@ -3804,7 +3816,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await bot_inst.get_approximate_user_install_count())
         self.assertEqual(bot_inst.application_info.await_count, 1)
 
-        # 6. cmd_status 與 StatusRefreshView.refresh_btn 必須先 defer 再執行 build_status_embed（避免 3 秒互動超時）
+        # 7. cmd_status 與 StatusRefreshView.refresh_btn 必須先 defer 再執行 build_status_embed（避免 3 秒互動超時）
         from unittest.mock import patch
 
         order_log: list[str] = []
