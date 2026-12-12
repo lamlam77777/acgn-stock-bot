@@ -331,7 +331,7 @@ def _install_minimal_stubs() -> None:
 _install_minimal_stubs()
 
 import bot as bot_mod  # noqa: E402
-from ddp_client import DDPRealtimeWatcher, validate_museum_url  # noqa: E402
+from ddp_client import ACGNStockClient, DDPRealtimeWatcher, validate_museum_url  # noqa: E402
 from storage import SubscriptionStore  # noqa: E402
 
 
@@ -668,6 +668,73 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
                 os.environ["BOT_OWNER_ID"] = prev_id
             if prev_ids is not None:
                 os.environ["BOT_OWNER_IDS"] = prev_ids
+
+
+    async def test_fetch_museum_text_safe_redirect_guards(self) -> None:
+        """_fetch_museum_text_safe 必須允許同網域重導向、阻擋外部重導向並在超限時中止。"""
+        import logging
+        client = ACGNStockClient.__new__(ACGNStockClient)
+        client._log = logging.getLogger('test-ddp-client')
+
+        class _FakeResp:
+            def __init__(self, status: int, text_val: str = "", headers: dict | None = None):
+                self.status = status
+                self._text = text_val
+                self.headers = headers or {}
+
+            async def text(self) -> str:
+                return self._text
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        class _FakeSession:
+            def __init__(self, responses: list[_FakeResp]):
+                self._responses = list(responses)
+                self.calls: list[tuple[str, bool]] = []
+
+            def get(self, url: str, *, allow_redirects: bool = True):
+                self.calls.append((url, allow_redirects))
+                return self._responses.pop(0)
+
+        # 1) 同網域合法重導向 -> 200 成功
+        s_ok = _FakeSession([
+            _FakeResp(302, headers={"Location": "/round1/seasonalReport/final/"}),
+            _FakeResp(200, text_val="<html>ok</html>"),
+        ])
+        body, final_url = await client._fetch_museum_text_safe(
+            s_ok, "https://museum.acgn-stock.com/round1/seasonalReport/"
+        )
+        self.assertEqual(body, "<html>ok</html>")
+        self.assertEqual(final_url, "https://museum.acgn-stock.com/round1/seasonalReport/final/")
+        self.assertEqual(len(s_ok.calls), 2)
+        self.assertTrue(all(allow_redir is False for _, allow_redir in s_ok.calls))
+
+        # 2) 重導向至外部主機 -> 立即拒絕，不發送第二跳請求
+        s_evil = _FakeSession([
+            _FakeResp(302, headers={"Location": "https://evil.example/steal"}),
+            _FakeResp(200, text_val="should never be fetched"),
+        ])
+        body_evil, url_evil = await client._fetch_museum_text_safe(
+            s_evil, "https://museum.acgn-stock.com/round1/seasonalReport/"
+        )
+        self.assertIsNone(body_evil)
+        self.assertIsNone(url_evil)
+        self.assertEqual(len(s_evil.calls), 1)
+
+        # 3) 超過 max_redirects 上限 -> 安全中止
+        s_loop = _FakeSession([
+            _FakeResp(302, headers={"Location": f"/round1/hop/{i}"}) for i in range(5)
+        ])
+        body_loop, url_loop = await client._fetch_museum_text_safe(
+            s_loop, "https://museum.acgn-stock.com/round1/start", max_redirects=2
+        )
+        self.assertIsNone(body_loop)
+        self.assertIsNone(url_loop)
+        self.assertEqual(len(s_loop.calls), 3)
 
 
 if __name__ == "__main__":
