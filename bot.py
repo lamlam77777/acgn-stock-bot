@@ -4280,10 +4280,11 @@ class ACGNStockBot(discord.Client):
                 ),
             )
 
-    async def _send_system_status_notice(self, embed: discord.Embed, timeout: float = 8.0) -> None:
+    async def _send_system_status_notice(self, embed: discord.Embed, timeout: float = 8.0) -> bool:
+        """發送系統監控狀態通知，成功送出時回傳 True，未設定、頻道無效或發送失敗時回傳 False。"""
         cfg = self.get_system_notify_config()
         if not cfg:
-            return
+            return False
         ch_id = cfg["channel_id"]
         uid = cfg.get("user_id") or 0
         mentions = format_mentions([uid]) if uid else None
@@ -4291,17 +4292,21 @@ class ACGNStockBot(discord.Client):
             channel = self.get_channel(ch_id) or await asyncio.wait_for(
                 self.fetch_channel(ch_id), timeout=timeout
             )
-            if isinstance(channel, discord.abc.Messageable):
-                await asyncio.wait_for(
-                    channel.send(
-                        content=_build_push_content(embed, mentions),
-                        embed=embed,
-                        allowed_mentions=discord.AllowedMentions(users=True),
-                    ),
-                    timeout=timeout,
-                )
+            if not isinstance(channel, discord.abc.Messageable):
+                log.warning("發送系統狀態通知至頻道 %s 失敗: 頻道不可發送訊息", ch_id)
+                return False
+            await asyncio.wait_for(
+                channel.send(
+                    content=_build_push_content(embed, mentions),
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                ),
+                timeout=timeout,
+            )
+            return True
         except Exception as exc:
             log.warning("發送系統狀態通知至頻道 %s 失敗: %s", ch_id, exc)
+            return False
 
     async def _notify_startup_ready(self) -> None:
         await self.wait_until_ready()
