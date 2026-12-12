@@ -5436,6 +5436,20 @@ class ACGNStockBot(discord.Client):
         except Exception as exc:
             log.warning("儲存系統事件水位失敗: %s", exc)
 
+    def _merge_market_begins(self, updates: dict[str, int]) -> dict[str, int]:
+        """在鎖內原子合併 catchup_market_begins，避免多 worker 交錯寫回舊快照覆蓋其他事件。"""
+        with self._get_meta_json_lock():
+            current = self._load_market_begins()
+            changed = False
+            for ev_key, ts in updates.items():
+                val = int(ts)
+                if val > 0 and current.get(ev_key) != val:
+                    current[ev_key] = val
+                    changed = True
+            if changed:
+                self._save_market_begins(current)
+            return current
+
     async def _on_realtime_log_ready(self, cid: str, logs: list[dict]) -> None:
         """
         companyLog 訂閱就緒時，依 SQLite 水位時間戳自動補回斷線／重啟期間遺漏的：
@@ -6203,6 +6217,33 @@ class ACGNStockBot(discord.Client):
             self._save_tracked_foundations(tracked)
         return fid, end_ts, record
 
+    def _prune_expired_tracked_foundations(self, now_ts: float) -> list[dict]:
+        """在鎖內原子清理超過 24 小時的過期新創紀錄並回傳仍有效的追蹤清單。"""
+        with self._get_meta_json_lock():
+            tracked = self._load_tracked_foundations()
+            pruned = False
+            active: list[dict] = []
+            for fid, info in list(tracked.items()):
+                end_ts = int(info.get("end_ts") or 0)
+                if not end_ts or (now_ts - end_ts) > 86400:
+                    tracked.pop(fid, None)
+                    pruned = True
+                else:
+                    active.append(dict(info))
+            if pruned:
+                self._save_tracked_foundations(tracked)
+            return active
+
+    def _remove_tracked_foundation(self, fid: str) -> bool:
+        """在鎖內原子移除單筆已結算的新創追蹤紀錄，避免覆蓋同時新增的其他新創。"""
+        with self._get_meta_json_lock():
+            tracked = self._load_tracked_foundations()
+            if fid not in tracked:
+                return False
+            tracked.pop(fid, None)
+            self._save_tracked_foundations(tracked)
+            return True
+
     def _ensure_foundation_end_task(self, fid: str, end_ts: int, record: dict) -> int:
         existing = self._foundation_end_tasks.get(fid)
         if existing and not existing.done():
@@ -6233,18 +6274,10 @@ class ACGNStockBot(discord.Client):
         await self.wait_until_ready()
         try:
             now = time.time()
-            # 1) 恢復 SQLite 裡先前已追蹤但尚未結算的新創（超過 24 小時的過期舊紀錄直接清掉）
-            tracked = await self._run_db(self._load_tracked_foundations)
-            pruned = False
-            for fid, info in list(tracked.items()):
-                end_ts = int(info.get("end_ts") or 0)
-                if not end_ts or (now - end_ts) > 86400:
-                    tracked.pop(fid, None)
-                    pruned = True
-                else:
-                    await self.schedule_foundation_end_check_async(info)
-            if pruned:
-                await self._run_db(self._save_tracked_foundations, tracked)
+            # 1) 恢復 SQLite 裡先前已追蹤但尚未結算的新創（鎖內原子清理超過 24 小時的過期舊紀錄）
+            active_infos = await self._run_db(self._prune_expired_tracked_foundations, now)
+            for info in active_infos:
+                await self.schedule_foundation_end_check_async(info)
 
             # 2) 主動抓取一次盤面目前進行中的新創並排入到期檢查，同時補發斷線期間剛發起且未通知的新創
             items = await self.api.get_foundation_list(keyword="", offset=0, use_cache=False)
@@ -6387,10 +6420,7 @@ class ACGNStockBot(discord.Client):
             log.warning("新創到期結果檢查任務異常 (%s): %s", fid, exc)
         finally:
             self._foundation_end_tasks.pop(fid, None)
-            tracked = await self._run_db(self._load_tracked_foundations)
-            if fid in tracked:
-                tracked.pop(fid, None)
-                await self._run_db(self._save_tracked_foundations, tracked)
+            await self._run_db(self._remove_tracked_foundation, fid)
 
     async def _on_realtime_foundation_added(self, foundation: dict) -> None:
         fid = str(foundation.get("_id") or "")
@@ -6826,7 +6856,7 @@ class ACGNStockBot(discord.Client):
         try:
             if var_id == "__ready__":
                 saved_begins = await self._run_db(self._load_market_begins)
-                updated_begins = dict(saved_begins)
+                pending_updates: dict[str, int] = {}
                 now_sec = int(time.time())
                 for ev_key, meta in MARKET_EVENT_META.items():
                     b_sec = _var_unix_sec(snapshot.get(meta["begin_key"]))
@@ -6848,11 +6878,11 @@ class ACGNStockBot(discord.Client):
                             is_catchup=True,
                         )
                         self._last_notified_market_begin[ev_key] = b_sec
-                    if b_sec:
-                        updated_begins[ev_key] = b_sec
+                    if b_sec and b_sec != prev_begin:
+                        pending_updates[ev_key] = b_sec
                     await self._schedule_market_window_reminder_async(ev_key, b_sec, e_sec)
-                if updated_begins != saved_begins:
-                    await self._run_db(self._save_market_begins, updated_begins)
+                if pending_updates:
+                    await self._run_db(self._merge_market_begins, pending_updates)
                 return
 
             ev_key = MARKET_BEGIN_KEY_TO_EVENT.get(var_id)
@@ -6881,9 +6911,7 @@ class ACGNStockBot(discord.Client):
                 snapshot=latest_snap,
             )
             self._last_notified_market_begin[ev_key] = new_begin
-            saved_begins = await self._run_db(self._load_market_begins)
-            saved_begins[ev_key] = new_begin
-            await self._run_db(self._save_market_begins, saved_begins)
+            await self._run_db(self._merge_market_begins, {ev_key: new_begin})
         except Exception as exc:
             log.warning("處理系統市場事件變動失敗 (%s): %s", var_id, exc)
 
@@ -9147,7 +9175,10 @@ async def build_status_embed() -> discord.Embed:
     mem_txt = f"`{mem_mb:.1f} MB`" if mem_mb is not None else "`N/A`"
 
     cfg = await bot._run_db(bot.get_current_intervals)
-    m_stats = bot.api.get_museum_cache_stats()
+    m_stats = {
+        **bot.api.get_museum_memory_cache_stats(),
+        **(await bot._run_db(bot.api.get_museum_disk_cache_stats)),
+    }
     _cr = m_stats["company_rounds"]
     m_rounds_suffix = (
         f"；已載入 {', '.join(_cr[:5])}{'…' if len(_cr) > 5 else ''}"

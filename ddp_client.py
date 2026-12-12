@@ -781,8 +781,8 @@ class ACGNStockClient:
                 await asyncio.sleep(delay_sec)
         return results
 
-    def get_museum_cache_stats(self) -> dict[str, Any]:
-        """統計目前記憶體與本地磁碟中的博物館快取分佈（先順手清理已過期記憶體鍵）。"""
+    def get_museum_memory_cache_stats(self) -> dict[str, Any]:
+        """統計目前記憶體中的博物館快取分佈（純記憶體操作，應於事件迴圈執行避免字典競爭）。"""
         now = time.monotonic()
         expired = [k for k, (exp, _) in self._cache.items() if exp <= now]
         for k in expired:
@@ -820,7 +820,19 @@ class ACGNStockClient:
         user_rounds.sort(key=_rnum, reverse=True)
         wealth_rounds.sort(key=_rnum, reverse=True)
 
-        # 統計本地漸進式磁碟快取
+        return {
+            "has_rounds": has_rounds,
+            "company_rounds": company_rounds,
+            "user_rounds": user_rounds,
+            "wealth_rounds": wealth_rounds,
+            "player_stocks_count": player_stocks_count,
+            "profile_count": profile_count,
+            "total_museum_entries": total_museum,
+            "total_cache_entries": len(self._cache),
+        }
+
+    def get_museum_disk_cache_stats(self) -> dict[str, Any]:
+        """統計本地磁碟中的博物館快取檔案與容量（純磁碟 I/O，不觸碰記憶體快取字典，可安全交由背景執行緒執行）。"""
         disk_files = 0
         disk_size_bytes = 0
         disk_company_rounds = 0
@@ -855,14 +867,6 @@ class ACGNStockClient:
                         disk_profile_count += 1
 
         return {
-            "has_rounds": has_rounds,
-            "company_rounds": company_rounds,
-            "user_rounds": user_rounds,
-            "wealth_rounds": wealth_rounds,
-            "player_stocks_count": player_stocks_count,
-            "profile_count": profile_count,
-            "total_museum_entries": total_museum,
-            "total_cache_entries": len(self._cache),
             "disk_dir": str(self.museum_cache_dir) if self.museum_cache_dir else "",
             "disk_files": disk_files,
             "disk_size_bytes": disk_size_bytes,
@@ -871,6 +875,13 @@ class ACGNStockClient:
             "disk_wealth_rounds": disk_wealth_rounds,
             "disk_player_stocks_count": disk_player_stocks_count,
             "disk_profile_count": disk_profile_count,
+        }
+
+    def get_museum_cache_stats(self) -> dict[str, Any]:
+        """統計目前記憶體與本地磁碟中的博物館快取分佈（先順手清理已過期記憶體鍵）。"""
+        return {
+            **self.get_museum_memory_cache_stats(),
+            **self.get_museum_disk_cache_stats(),
         }
 
     def clear_museum_disk_cache(self) -> int:
