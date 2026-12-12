@@ -520,5 +520,87 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         )
 
 
+    async def test_live_order_pairing_consumes_fingerprint_once(self) -> None:
+        """即時跨來源掛單配對成功後必須消耗指紋，60 秒內同條件的第二筆獨立 log 單仍須通知。"""
+        self.store.upsert_order_alert(
+            channel_id=3001,
+            user_id=20,
+            company_id="comp_2",
+            company_name="即時測試公司",
+            watch_type="buy",
+        )
+        self.store.upsert_user(user_id="user_b", name="玩家B")
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._recent_order_fingerprints = []
+        bot_inst._in_flight_events = set()
+        bot_inst.fsc_member_ids = set()
+        bot_inst.user_roles_map = {}
+        bot_inst.realtime = DDPRealtimeWatcher()
+
+        sent_records: list[tuple[str, int]] = []
+
+        async def _fake_deliver(event_key: str, ch_id: int, **kwargs):
+            sent_records.append((event_key, ch_id))
+            self.store.mark_notification_delivery(event_key, ch_id, "delivered")
+            return (object(), "ok")
+
+        bot_inst._deliver_to_channel = _fake_deliver
+
+        now_ms = 1_700_000_100_000
+        # 1) 第一筆來自 companyOrders 的即時掛單
+        ord_1 = {
+            "_id": "ord_live_1",
+            "_source": "orders",
+            "companyId": "comp_2",
+            "orderType": "購入",
+            "userId": "user_b",
+            "unitPrice": 80,
+            "amount": 5,
+            "done": 0,
+            "createdAt": {"$date": now_ms},
+        }
+        self.assertTrue(await bot_inst._on_realtime_order_added(ord_1))
+        self.assertEqual(sent_records, [("order:comp_2:ord_live_1", 3001)])
+
+        # 2) 第一筆對應的 companyLog 即時到達：應與 ord_live_1 配對去重並消耗該指紋
+        log_1 = {
+            "_id": "log:live_doc_1",
+            "_source": "log",
+            "companyId": "comp_2",
+            "orderType": "購入",
+            "userId": "user_b",
+            "unitPrice": 80,
+            "amount": 5,
+            "done": 0,
+            "createdAt": {"$date": now_ms + 200},
+        }
+        self.assertTrue(await bot_inst._on_realtime_order_added(log_1))
+        self.assertEqual(sent_records, [("order:comp_2:ord_live_1", 3001)])
+
+        # 3) 60 秒內第二筆獨立的同用戶、同價、同股數 log 訂單（例如瞬間成交未留在掛單簿）：
+        #    因 ord_live_1 指紋已被一次性消耗，第二筆必須正常發出自己的通知
+        log_2 = {
+            "_id": "log:live_doc_2",
+            "_source": "log",
+            "companyId": "comp_2",
+            "orderType": "購入",
+            "userId": "user_b",
+            "unitPrice": 80,
+            "amount": 5,
+            "done": 0,
+            "createdAt": {"$date": now_ms + 5_000},
+        }
+        self.assertTrue(await bot_inst._on_realtime_order_added(log_2))
+        self.assertEqual(
+            sent_records,
+            [
+                ("order:comp_2:ord_live_1", 3001),
+                ("order:comp_2:log:live_doc_2", 3001),
+            ],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
