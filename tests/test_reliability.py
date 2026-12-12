@@ -341,7 +341,7 @@ def _install_minimal_stubs() -> None:
 _install_minimal_stubs()
 
 import bot as bot_mod  # noqa: E402
-from ddp_client import ACGNStockClient, DDPRealtimeWatcher, validate_museum_url  # noqa: E402
+from ddp_client import ACGNStockClient, DDPRealtimeWatcher, DDPSubRateLimiter, validate_museum_url  # noqa: E402
 from storage import SubscriptionStore  # noqa: E402
 
 
@@ -892,6 +892,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
 
         ev_key = "trade:comp_z:tr_1"
         ch_id = 6001
+        self.store.upsert_trade_alert(channel_id=ch_id, user_id=303, company_id="comp_z", company_name="鎖測試公司")
         payload = json.dumps(
             {
                 "content": "成交 <@303>",
@@ -1208,6 +1209,172 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rl_calls, [])
         self.assertNotIn("company:c_bad", watcher._sub_retry_attempts)
         self.assertNotIn("company:c_bad", watcher._active_subs)
+
+
+    def test_sending_lease_claim_and_expired_recovery(self) -> None:
+        """claim_pending_delivery 必須原子認領 pending -> sending，且租約過期時可由 recover 恢復重試。"""
+        import time as _time
+
+        ev_key = "trade:comp_lease:tr_lease_1"
+        ch_id = 9001
+        payload = json.dumps({"content": "hi", "embed": {"title": "t"}}, ensure_ascii=False)
+        self.store.mark_notification_delivery(ev_key, ch_id, "pending", payload_json=payload, retry_delay_sec=0)
+
+        claimed = self.store.claim_pending_delivery(ev_key, ch_id, lease_sec=30.0)
+        self.assertIsNotNone(claimed)
+        # 第二次同時認領應回傳 None
+        self.assertIsNone(self.store.claim_pending_delivery(ev_key, ch_id, lease_sec=30.0))
+
+        # 模擬程序崩潰導致租約過期
+        with self.store._connect() as conn:
+            conn.execute(
+                "UPDATE notification_deliveries SET next_retry_at = ? WHERE event_key = ? AND channel_id = ?",
+                (_time.time() - 5.0, ev_key, ch_id),
+            )
+        recovered = self.store.recover_expired_sending_deliveries()
+        self.assertEqual(recovered, 1)
+        reclaimed = self.store.claim_pending_delivery(ev_key, ch_id, lease_sec=30.0)
+        self.assertIsNotNone(reclaimed)
+
+    async def test_unsubscribe_race_before_send_strips_mention_in_retry_and_realtime(self) -> None:
+        """發送前若收件人剛退訂，背景重試與即時發送都必須在送出前即時過濾有效收件人。"""
+        self.store.upsert_trade_alert(channel_id=9101, user_id=101, company_id="comp_race", company_name="競態公司")
+        self.store.upsert_trade_alert(channel_id=9101, user_id=202, company_id="comp_race", company_name="競態公司")
+
+        # 1) 背景重試情境：payload 原本含 [101, 202]，但 101 剛從訂閱表被移除
+        ev_retry = "trade:comp_race:tr_r1"
+        payload = json.dumps(
+            {
+                "content": "成交 <@101> <@202>",
+                "content_without_mentions": "成交",
+                "recipient_user_ids": [101, 202],
+                "embed": {"title": "成交通知"},
+            },
+            ensure_ascii=False,
+        )
+        self.store.mark_notification_delivery(ev_retry, 9101, "pending", payload_json=payload, retry_delay_sec=0)
+        # 刻意直接從 trade_alerts 移除 101，模擬 payload 已讀入或尚未清理時的競態
+        with self.store._connect() as conn:
+            conn.execute("DELETE FROM trade_alerts WHERE channel_id = 9101 AND user_id = 101 AND company_id = 'comp_race'")
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._in_flight_events = set()
+        bot_inst._delivery_lock_stripes = tuple(asyncio.Lock() for _ in range(256))
+        bot_inst._last_delivery_prune_ts = 10**12
+
+        sent_contents: list[str] = []
+
+        async def _fake_send(ch_id: int, *, content=None, **kwargs):
+            sent_contents.append(str(content or ""))
+            return (object(), "ok")
+
+        bot_inst._send_channel_notification = _fake_send
+        await bot_inst._retry_pending_deliveries()
+
+        self.assertEqual(len(sent_contents), 1)
+        self.assertNotIn("<@101>", sent_contents[0])
+        self.assertIn("<@202>", sent_contents[0])
+
+        # 2) 即時發送情境：202 也退訂後，_deliver_to_channel 必須完全取消發送
+        self.store.remove_trade_alert(9101, 202, "comp_race")
+        await bot_inst._deliver_to_channel(
+            "trade:comp_race:tr_r2",
+            9101,
+            content="成交 <@202>",
+            embed=bot_mod.discord.Embed(title="成交2"),
+            recipient_user_ids=[202],
+        )
+        self.assertEqual(len(sent_contents), 1)
+
+    async def test_shared_ddp_rate_limiter_across_short_and_long_connections(self) -> None:
+        """短連線 ACGNStockClient 與長連線 DDPRealtimeWatcher 共用同一個 DDPSubRateLimiter。"""
+        limiter = DDPSubRateLimiter(max_per_window=2, window_sec=1.0)
+        api_client = ACGNStockClient()
+        watcher = DDPRealtimeWatcher()
+        api_client._sub_rate_limiter = limiter
+        watcher._sub_rate_limiter = limiter
+
+        await api_client._sub_rate_limiter.acquire()
+        await watcher._acquire_sub_slot()
+        self.assertEqual(len(limiter._timestamps), 2)
+
+        # 第三次請求會進入等待，驗證不會立刻通過
+        third_task = asyncio.create_task(api_client._sub_rate_limiter.acquire())
+        await asyncio.sleep(0.05)
+        self.assertFalse(third_task.done())
+        third_task.cancel()
+        try:
+            await third_task
+        except asyncio.CancelledError:
+            pass
+
+    async def test_fetch_museum_text_safe_enforces_max_bytes(self) -> None:
+        """_fetch_museum_text_safe 必須阻擋超過 max_bytes 的 Content-Length 或串流回應。"""
+        client = ACGNStockClient()
+
+        class _FakeStream:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+
+            async def read(self, n: int = -1) -> bytes:
+                return self._data[:n] if n >= 0 else self._data
+
+        class _FakeResp:
+            def __init__(self, status: int, headers: dict, body: bytes) -> None:
+                self.status = status
+                self.headers = headers
+                self.content = _FakeStream(body)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class _FakeSession:
+            def __init__(self, resp) -> None:
+                self._resp = resp
+
+            def get(self, url, allow_redirects=False):
+                return self._resp
+
+        # 1) Content-Length 超限
+        s1 = _FakeSession(_FakeResp(200, {"Content-Length": "5000"}, b"x" * 10))
+        txt1, _ = await client._fetch_museum_text_safe(
+            s1, "https://museum.acgn-stock.com/round1/", max_bytes=2048
+        )
+        self.assertIsNone(txt1)
+
+        # 2) 無 Content-Length 但實際內容超限
+        s2 = _FakeSession(_FakeResp(200, {}, b"a" * 3000))
+        txt2, _ = await client._fetch_museum_text_safe(
+            s2, "https://museum.acgn-stock.com/round1/", max_bytes=2048
+        )
+        self.assertIsNone(txt2)
+
+    def test_health_status_file_written_atomically(self) -> None:
+        """_write_health_status 必須原子寫入含 pid / discord_ready / ddp_connected 的健康狀態檔。"""
+        import os as _os
+        import tempfile as _tempfile
+
+        with _tempfile.TemporaryDirectory() as tmpd:
+            health_path = _os.path.join(tmpd, "bot_health.json")
+            bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+            bot_inst._health_file = health_path
+            bot_inst._started_at = 1700000000.0
+            bot_inst._discord_ready = False
+            bot_inst.realtime = types.SimpleNamespace(is_connected=True, active_sub_count=4)
+
+            bot_inst._write_health_status(discord_ready=True)
+            self.assertTrue(_os.path.exists(health_path))
+            self.assertFalse(_os.path.exists(f"{health_path}.tmp"))
+            with open(health_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            self.assertEqual(data["pid"], _os.getpid())
+            self.assertTrue(data["discord_ready"])
+            self.assertTrue(data["ddp_connected"])
+            self.assertEqual(data["active_subs"], 4)
 
 
 if __name__ == "__main__":
