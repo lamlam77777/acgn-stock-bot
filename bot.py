@@ -5157,6 +5157,8 @@ class ACGNStockBot(discord.Client):
         ]
         matched_idx: int | None = None
         for idx, e in enumerate(self._recent_order_fingerprints):
+            if e.get("consumed"):
+                continue
             if e["source"] == source:
                 continue
             if (
@@ -5184,6 +5186,8 @@ class ACGNStockBot(discord.Client):
 
         if matched_idx is not None:
             matched_entry = self._recent_order_fingerprints[matched_idx]
+            # 一次性消耗此筆即時指紋，避免 60 秒內另一筆同條件的獨立訂單（例如瞬間成交的 log 單）被誤配對
+            matched_entry["consumed"] = True
             partner_ids: list[str] = matched_entry.setdefault("partner_ids", [])
             if oid not in partner_ids:
                 partner_ids.append(oid)
@@ -5261,6 +5265,7 @@ class ACGNStockBot(discord.Client):
             "label": None,
             "uname": None,
             "partner_ids": [],
+            "consumed": False,
             "done": False,
             "had_transient_failure": False,
             "succeeded_channels": [],
