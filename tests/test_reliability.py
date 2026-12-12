@@ -3652,6 +3652,31 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r1, {"c1": []})
             self.assertEqual(r2, {"c2": []})
 
+        # 情境 5：使用真實 DDPSubRateLimiter，驗證 (a) 排隊等 _ddp_sem 時不提前記帳，(b) 配額滿時等待不佔用 _ddp_sem
+        real_limiter = ddp_mod.DDPSubRateLimiter(max_per_window=1, window_sec=0.2)
+        client._sub_rate_limiter = real_limiter
+        with patch.object(ddp_mod.websockets, "connect", side_effect=lambda *a, **k: _QuickOKWS()):
+            # 先佔滿 _ddp_sem 的 2 個名額，驗證等待中的查詢不會提前消耗限流配額
+            await client._ddp_sem.acquire()
+            await client._ddp_sem.acquire()
+            queued_task = asyncio.create_task(client._ddp_subscribe("pub_q", [], {"cq"}))
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(real_limiter._timestamps), 0)
+
+            client._ddp_sem.release()
+            client._ddp_sem.release()
+            self.assertEqual(await asyncio.wait_for(queued_task, timeout=2.0), {"cq": []})
+            self.assertEqual(len(real_limiter._timestamps), 1)
+
+            # 此時 1/0.2s 配額已滿；啟動下一個查詢應在鎖外等待，期間 _ddp_sem 必須立即可取得
+            throttled_task = asyncio.create_task(client._ddp_subscribe("pub_t", [], {"ct"}))
+            await asyncio.sleep(0.02)
+            sem_free_during_rate_wait = False
+            async with client._ddp_sem:
+                sem_free_during_rate_wait = True
+            self.assertTrue(sem_free_during_rate_wait)
+            self.assertEqual(await asyncio.wait_for(throttled_task, timeout=2.0), {"ct": []})
+
 
 if __name__ == "__main__":
     unittest.main()
