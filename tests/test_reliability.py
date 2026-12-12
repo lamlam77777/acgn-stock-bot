@@ -3030,5 +3030,53 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIsNot(bot_mod.ACGNStockBot.ddp_sync_watchdog_loop, bot_mod.ACGNStockBot.scheduled_push_loop)
 
 
+    async def test_retry_pending_deliveries_offloads_sqlite_without_blocking_event_loop(self) -> None:
+        """背景補發執行同步 SQLite 查詢時應透過 _run_db 移至背景執行緒，不阻塞主 asyncio 事件迴圈。"""
+        import threading
+        import time
+
+        main_tid = threading.get_ident()
+        db_tids: list[int] = []
+
+        class _SlowStore:
+            def recover_expired_sending_deliveries(self):
+                db_tids.append(threading.get_ident())
+                time.sleep(0.12)
+                return 0
+
+            def expire_stale_pending_deliveries(self, *, max_age_sec: float):
+                db_tids.append(threading.get_ident())
+                return 0
+
+            def list_due_pending_deliveries(self, *, max_age_sec: float, limit: int):
+                db_tids.append(threading.get_ident())
+                return []
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = _SlowStore()
+        bot_inst._last_delivery_prune_ts = time.time()
+        bot_inst._in_flight_events = set()
+
+        ticks = 0
+        stop_ticker = False
+
+        async def _ticker() -> None:
+            nonlocal ticks
+            while not stop_ticker:
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        ticker_task = asyncio.create_task(_ticker())
+        try:
+            await bot_inst._retry_pending_deliveries()
+        finally:
+            stop_ticker = True
+            await ticker_task
+
+        self.assertGreaterEqual(len(db_tids), 3)
+        self.assertTrue(all(tid != main_tid for tid in db_tids))
+        self.assertGreaterEqual(ticks, 3)
+
+
 if __name__ == "__main__":
     unittest.main()
