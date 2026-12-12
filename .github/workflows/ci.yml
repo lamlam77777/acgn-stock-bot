@@ -13,18 +13,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: test
+  test-matrix:
+    name: Test (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Set up Python
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: "pip"
           cache-dependency-path: "requirements.txt"
 
@@ -36,3 +40,12 @@ jobs:
 
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
+
+  test:
+    name: test
+    needs: test-matrix
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Verify matrix passed
+        run: echo "All Python 3.11, 3.12, and 3.13 test suites passed."
