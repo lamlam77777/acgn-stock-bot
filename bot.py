@@ -3898,6 +3898,59 @@ class ACGNStockBot(discord.Client):
             self._owner_refresh_lock = lock
         return lock
 
+    USER_INSTALL_COUNT_CACHE_TTL_SEC: float = 300.0
+    USER_INSTALL_COUNT_RETRY_BACKOFF_SEC: float = 60.0
+
+    def _get_user_install_refresh_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_user_install_refresh_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._user_install_refresh_lock = lock
+        return lock
+
+    def _cache_user_install_count_from_app_info(self, app_info: object, now_mono: float | None = None) -> int | None:
+        """從 Discord AppInfo 萃取並快取 approximate_user_install_count（欄位缺漏時亦快取 None 並套用 TTL）。"""
+        raw_cnt = getattr(app_info, "approximate_user_install_count", None)
+        ts = time.monotonic() if now_mono is None else now_mono
+        self._user_install_count_has_cache = True
+        self._user_install_count_fetched_at = ts
+        self._user_install_count_next_retry_at = 0.0
+        if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 0:
+            self._user_install_count_cache = raw_cnt
+            return raw_cnt
+        self._user_install_count_cache = None
+        return None
+
+    async def get_approximate_user_install_count(self, *, force_refresh: bool = False) -> int | None:
+        """取得 Discord Bot 個人應用程式安裝（User Install）估計人數，含短期快取、空值快取、並行合併、失敗退避與逾時降級。"""
+        ttl = float(getattr(self, "USER_INSTALL_COUNT_CACHE_TTL_SEC", 300.0))
+        retry_backoff = max(0.0, float(getattr(self, "USER_INSTALL_COUNT_RETRY_BACKOFF_SEC", 60.0)))
+        now_mono = time.monotonic()
+        has_cache = bool(getattr(self, "_user_install_count_has_cache", False))
+        cached = getattr(self, "_user_install_count_cache", None)
+        fetched_at = float(getattr(self, "_user_install_count_fetched_at", 0.0))
+        next_retry_at = float(getattr(self, "_user_install_count_next_retry_at", 0.0))
+        cache_fresh = has_cache and not force_refresh and (now_mono - fetched_at) < ttl
+        if cache_fresh or (not force_refresh and now_mono < next_retry_at):
+            return cached
+
+        async with self._get_user_install_refresh_lock():
+            now_mono = time.monotonic()
+            has_cache = bool(getattr(self, "_user_install_count_has_cache", False))
+            cached = getattr(self, "_user_install_count_cache", None)
+            fetched_at = float(getattr(self, "_user_install_count_fetched_at", 0.0))
+            next_retry_at = float(getattr(self, "_user_install_count_next_retry_at", 0.0))
+            cache_fresh = has_cache and not force_refresh and (now_mono - fetched_at) < ttl
+            if cache_fresh or (not force_refresh and now_mono < next_retry_at):
+                return cached
+            try:
+                app_info = await asyncio.wait_for(self.application_info(), timeout=2.0)
+                return self._cache_user_install_count_from_app_info(app_info, time.monotonic())
+            except Exception as exc:
+                self._user_install_count_next_retry_at = time.monotonic() + min(retry_backoff, ttl)
+                log.debug("取得 Discord 使用者安裝估計人數失敗，沿用快取或顯示未知: %s", exc)
+                return cached
+
     async def is_bot_owner(self, user_id: int, *, force_refresh: bool = False) -> bool:
         """檢查使用者是否為 Bot 擁有者／Developer Team 管理員。
         環境變數指定的擁有者獨立常駐有效；Discord Team 名單依 TTL 刷新並設最長寬限期（超時未刷新則 fail-closed）。
@@ -3926,6 +3979,7 @@ class ACGNStockBot(discord.Client):
                     app_info_ok = False
                     try:
                         app_info = await self.application_info()
+                        self._cache_user_install_count_from_app_info(app_info, now_mono)
                         team = getattr(app_info, "team", None)
                         if team:
                             team_owner_id = getattr(team, "owner_id", None)
@@ -9308,7 +9362,13 @@ async def build_status_embed() -> discord.Embed:
     )
     embed.add_field(name="📡 Discord 延遲", value=f"`{latency_ms} ms`", inline=True)
     embed.add_field(name="💾 記憶體佔用", value=mem_txt, inline=True)
-    embed.add_field(name="🌐 所在伺服器", value=f"`{len(bot.guilds)}` 個", inline=True)
+    user_install_count = await bot.get_approximate_user_install_count()
+    user_install_txt = f"約 `{user_install_count}` 人" if user_install_count is not None else "`未知`"
+    embed.add_field(
+        name="🌐 安裝規模",
+        value=f"伺服器 `{len(bot.guilds)}` 個｜個人 {user_install_txt}",
+        inline=True,
+    )
 
     embed.add_field(
         name="⏱️ 連續運行時間",
@@ -9394,25 +9454,27 @@ class StatusRefreshView(discord.ui.View):
 
     @discord.ui.button(label="🔄 重新整理倒數與狀態", style=discord.ButtonStyle.secondary)
     async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.defer()
         if not await bot.is_bot_owner(interaction.user.id):
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "⛔ 僅限 Bot 擁有者可重新整理狀態。", ephemeral=True
             )
             return
-        await interaction.response.edit_message(embed=await build_status_embed(), view=self)
+        await interaction.edit_original_response(embed=await build_status_embed(), view=self)
 
     @discord.ui.button(label="🧹 清除記憶體快取", style=discord.ButtonStyle.secondary)
     async def clear_museum_cache_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        await interaction.response.defer()
         if not await bot.is_bot_owner(interaction.user.id):
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "⛔ 僅限 Bot 擁有者可清除快取。", ephemeral=True
             )
             return
         removed = bot.api.clear_museum_cache(include_disk=False)
         gc.collect()
-        await interaction.response.edit_message(embed=await build_status_embed(), view=self)
+        await interaction.edit_original_response(embed=await build_status_embed(), view=self)
         await interaction.followup.send(
             f"已清除 `{removed}` 筆博物館記憶體快取並執行記憶體回收（本地磁碟快取保留）。",
             ephemeral=True,
@@ -9422,8 +9484,9 @@ class StatusRefreshView(discord.ui.View):
     async def clear_museum_disk_cache_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        await interaction.response.defer()
         if not await bot.is_bot_owner(interaction.user.id):
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "⛔ 僅限 Bot 擁有者可清除快取。", ephemeral=True
             )
             return
@@ -9433,7 +9496,7 @@ class StatusRefreshView(discord.ui.View):
         disk_removed = await asyncio.to_thread(bot.api.clear_museum_disk_cache)
         bot._museum_prefetch_state = "已清空（可點「立即背景預熱」重建）"
         gc.collect()
-        await interaction.response.edit_message(embed=await build_status_embed(), view=self)
+        await interaction.edit_original_response(embed=await build_status_embed(), view=self)
         await interaction.followup.send(
             f"已清除 `{mem_removed}` 筆記憶體快取與 `{disk_removed}` 個本地博物館快取檔案，並執行記憶體回收。",
             ephemeral=True,
@@ -9443,13 +9506,14 @@ class StatusRefreshView(discord.ui.View):
     async def start_museum_prefetch_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        await interaction.response.defer()
         if not await bot.is_bot_owner(interaction.user.id):
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "⛔ 僅限 Bot 擁有者可啟動背景預熱。", ephemeral=True
             )
             return
         started = bot.start_museum_prefetch(initial_delay=1.0)
-        await interaction.response.edit_message(embed=await build_status_embed(), view=self)
+        await interaction.edit_original_response(embed=await build_status_embed(), view=self)
         if started:
             await interaction.followup.send(
                 "已啟動博物館本地快取背景預熱（自動跳過已存在的賽季檔案，低速限流不影響正常指令）。",
@@ -9465,8 +9529,9 @@ class StatusRefreshView(discord.ui.View):
     async def toggle_sys_notify_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        await interaction.response.defer()
         if not await bot.is_bot_owner(interaction.user.id):
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "⛔ 僅限 Bot 擁有者可設定系統監控通知。", ephemeral=True
             )
             return
@@ -9476,7 +9541,7 @@ class StatusRefreshView(discord.ui.View):
             msg = "已關閉系統監控通知。"
         else:
             if not interaction.channel_id:
-                await interaction.response.send_message("無法取得目前頻道 ID。", ephemeral=True)
+                await interaction.followup.send("無法取得目前頻道 ID。", ephemeral=True)
                 return
             await bot._run_db(bot.set_system_notify_config, interaction.channel_id, interaction.user.id)
             msg = (
@@ -9485,7 +9550,7 @@ class StatusRefreshView(discord.ui.View):
             )
         new_cfg = await bot._run_db(bot.get_system_notify_config)
         self._sync_sys_notify_btn(bool(new_cfg))
-        await interaction.response.edit_message(embed=await build_status_embed(), view=self)
+        await interaction.edit_original_response(embed=await build_status_embed(), view=self)
         await interaction.followup.send(msg, ephemeral=True)
 
     @discord.ui.button(label="📜 查看最近日誌", style=discord.ButtonStyle.secondary, row=1)
@@ -9608,14 +9673,19 @@ class StatusLogView(discord.ui.View):
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def cmd_status(interaction: discord.Interaction) -> None:
+    await interaction.response.defer(ephemeral=True, thinking=True)
     if not await bot.is_bot_owner(interaction.user.id):
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "⛔ 此指令僅限 Bot 擁有者使用。", ephemeral=True
         )
         return
     sys_cfg = await bot._run_db(bot.get_system_notify_config)
     embed = await build_status_embed()
-    await interaction.response.send_message(embed=embed, view=StatusRefreshView(sys_notify_enabled=bool(sys_cfg)), ephemeral=True)
+    await interaction.followup.send(
+        embed=embed,
+        view=StatusRefreshView(sys_notify_enabled=bool(sys_cfg)),
+        ephemeral=True,
+    )
 
 
 @bot.tree.command(
