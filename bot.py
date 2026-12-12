@@ -342,13 +342,7 @@ async def resolve_company_officers(
             return f"⚙️ [系統:{uid[1:]}]"
         raw_name: str | None = None
         try:
-            with store._connect() as conn:
-                row = conn.execute(
-                    "SELECT name FROM saved_users WHERE user_id = ?",
-                    (uid,),
-                ).fetchone()
-            if row and row["name"]:
-                raw_name = str(row["name"])
+            raw_name = await asyncio.to_thread(store.get_saved_user_name, uid)
         except Exception:
             raw_name = None
         if not raw_name:
@@ -356,7 +350,7 @@ async def resolve_company_officers(
                 uinfo = await asyncio.wait_for(api.get_user_info_http(uid), timeout=2.0)
                 raw_name = (uinfo or {}).get("name")
                 if raw_name:
-                    store.upsert_user(user_id=uid, name=raw_name)
+                    await asyncio.to_thread(store.upsert_user, user_id=uid, name=raw_name)
             except Exception:
                 raw_name = None
         disp = format_user_display(
@@ -402,13 +396,7 @@ async def build_company_profile_embed(
             return f"⚙️ [系統:{uid[1:]}]"
         raw_name: str | None = None
         try:
-            with store._connect() as conn:
-                row = conn.execute(
-                    "SELECT name FROM saved_users WHERE user_id = ?",
-                    (uid,),
-                ).fetchone()
-            if row and row["name"]:
-                raw_name = str(row["name"])
+            raw_name = await asyncio.to_thread(store.get_saved_user_name, uid)
         except Exception:
             raw_name = None
         if not raw_name:
@@ -416,7 +404,7 @@ async def build_company_profile_embed(
                 uinfo = await asyncio.wait_for(api.get_user_info_http(uid), timeout=2.0)
                 raw_name = (uinfo or {}).get("name")
                 if raw_name:
-                    store.upsert_user(user_id=uid, name=raw_name)
+                    await asyncio.to_thread(store.upsert_user, user_id=uid, name=raw_name)
             except Exception:
                 raw_name = None
         disp = format_user_display(
@@ -781,7 +769,7 @@ async def build_orders_embed(
             uname = (info or {}).get("name")
             user_map[uid] = uname or ""
             if uname:
-                store.upsert_user(user_id=uid, name=uname)
+                await asyncio.to_thread(store.upsert_user, user_id=uid, name=uname)
 
     def format_orders(orders: list[dict]) -> str:
         if not orders:
@@ -842,7 +830,7 @@ async def build_directors_embed_and_options(
         uname = (info or {}).get("name")
         user_map[uid] = uname or ""
         if uname:
-            store.upsert_user(user_id=uid, name=uname)
+            await asyncio.to_thread(store.upsert_user, user_id=uid, name=uname)
 
     start_rank = offset + 1
     end_rank = offset + len(page_items)
@@ -1038,7 +1026,7 @@ class CompanyDashboardView(discord.ui.View):
     async def _on_my_holding(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
         try:
-            bound = bot.store.get_bound_account(interaction.user.id)
+            bound = await bot._run_db(bot.store.get_bound_account, interaction.user.id)
             if not bound:
                 await interaction.followup.send(
                     "您尚未綁定 ACGN 遊戲帳號，請先使用 `/bind` 綁定後再查看本公司個人持股與預估分紅。",
@@ -2003,7 +1991,7 @@ async def fetch_vip_plan_context(
     profile = (account_doc or {}).get("profile") or {}
     player_name = profile.get("name") or (user_http or {}).get("name") or user_id
     if profile.get("name") or (user_http or {}).get("name"):
-        store.upsert_user(user_id=user_id, name=player_name)
+        await asyncio.to_thread(store.upsert_user, user_id=user_id, name=player_name)
 
     cur_season = seasons[0] if seasons else {}
     season_id = str(cur_season.get("_id") or "")
@@ -2238,7 +2226,7 @@ async def build_single_company_vip_embed(
         vouchers = profile.get("vouchers")
         money = profile.get("money")
         if profile.get("name") or (user_http or {}).get("name"):
-            store.upsert_user(user_id=user_id, name=player_name)
+            await asyncio.to_thread(store.upsert_user, user_id=user_id, name=player_name)
 
         for v in vip_rows:
             if str(v.get("companyId") or "") == cid:
@@ -2389,7 +2377,7 @@ async def build_portfolio_dividends_embed(
 
     player_name = (user_http or {}).get("name") or user_id
     if (user_http or {}).get("name"):
-        store.upsert_user(user_id=user_id, name=player_name)
+        await asyncio.to_thread(store.upsert_user, user_id=user_id, name=player_name)
 
     if summary["totalHeldCount"] == 0:
         return None, f"玩家 **{player_name}** 目前查無持股資料。"
@@ -2978,25 +2966,25 @@ class UnsubscribeView(discord.ui.View):
         for val in selected_values:
             kind, key = val.split(":", 1)
             if kind == "sched":
-                if bot.store.remove_scheduled_sub(self.channel_id, self.target_user_id, key):
+                if await bot._run_db(bot.store.remove_scheduled_sub, self.channel_id, self.target_user_id, key):
                     removed_count += 1
             elif kind == "price":
-                if bot.store.remove_price_alert(self.channel_id, self.target_user_id, key):
+                if await bot._run_db(bot.store.remove_price_alert, self.channel_id, self.target_user_id, key):
                     removed_count += 1
             elif kind == "target":
-                if bot.store.remove_target_price_alert(self.channel_id, self.target_user_id, int(key)):
+                if await bot._run_db(bot.store.remove_target_price_alert, self.channel_id, self.target_user_id, int(key)):
                     removed_count += 1
             elif kind == "order":
-                if bot.store.remove_order_alert(self.channel_id, self.target_user_id, key):
+                if await bot._run_db(bot.store.remove_order_alert, self.channel_id, self.target_user_id, key):
                     removed_count += 1
             elif kind == "trade":
-                if bot.store.remove_trade_alert(self.channel_id, self.target_user_id, key):
+                if await bot._run_db(bot.store.remove_trade_alert, self.channel_id, self.target_user_id, key):
                     removed_count += 1
             elif kind == "mkt":
-                if bot.store.remove_market_event_alert(self.channel_id, self.target_user_id, key):
+                if await bot._run_db(bot.store.remove_market_event_alert, self.channel_id, self.target_user_id, key):
                     removed_count += 1
             elif kind == "foundation":
-                if bot.store.remove_foundation_alert(self.channel_id, self.target_user_id):
+                if await bot._run_db(bot.store.remove_foundation_alert, self.channel_id, self.target_user_id):
                     removed_count += 1
 
         if removed_count > 0:
@@ -3139,13 +3127,9 @@ class HoldingsActionView(discord.ui.View):
             fallback_name: str | None = None
             if not matches:
                 try:
-                    with bot.store._connect() as conn:
-                        row = conn.execute(
-                            "SELECT name FROM saved_users WHERE user_id = ?",
-                            (self.user_id,),
-                        ).fetchone()
-                    if row and row["name"]:
-                        fallback_name = str(row["name"]).strip()
+                    raw_fb = await bot._run_db(bot.store.get_saved_user_name, self.user_id)
+                    if raw_fb:
+                        fallback_name = raw_fb.strip()
                 except Exception:
                     fallback_name = None
                 if fallback_name:
@@ -3313,7 +3297,7 @@ async def build_holdings_embed(
         fsc_member_ids=bot.fsc_member_ids,
     )
     if player_name and not is_special_account_id(user_id):
-        store.upsert_user(user_id=user_id, name=player_name, roles=roles)
+        await asyncio.to_thread(store.upsert_user, user_id=user_id, name=player_name, roles=roles)
         if roles:
             bot.user_roles_map[user_id] = list(roles)
 
@@ -3550,20 +3534,16 @@ async def build_acgn_link_previews(
                     founder_name = ""
                     if f_uid:
                         try:
-                            with bot.store._connect() as conn:
-                                row = conn.execute(
-                                    "SELECT name FROM saved_users WHERE user_id = ?",
-                                    (f_uid,),
-                                ).fetchone()
-                            if row and row["name"]:
-                                founder_name = str(row["name"])
+                            raw_fn = await bot._run_db(bot.store.get_saved_user_name, f_uid)
+                            if raw_fn:
+                                founder_name = raw_fn
                         except Exception:
                             pass
                         if not founder_name:
                             uinfo = await bot.api.get_user_info_http(f_uid)
                             if uinfo and uinfo.get("name"):
                                 founder_name = str(uinfo["name"])
-                                bot.store.upsert_user(user_id=f_uid, name=founder_name)
+                                await bot._run_db(bot.store.upsert_user, user_id=f_uid, name=founder_name)
                     embeds.append(
                         build_foundation_preview_embed(
                             foundation,
@@ -4067,7 +4047,7 @@ class ACGNStockBot(discord.Client):
         # 先快照上一個進程留下的最後存活時間，避免 scheduled_push_loop 啟動後搶先覆寫 last_alive_ts
         self._prev_alive_ts_raw = await self._run_db(self.store.get_meta, "last_alive_ts")
         await self.tree.sync()
-        cfg = self.apply_intervals()
+        cfg = await self._run_db(self.apply_intervals)
         await self.sync_realtime_watchers()
         self.realtime.start()
         self.refresh_company_catalog_loop.start()
@@ -6812,6 +6792,19 @@ class ACGNStockBot(discord.Client):
             e_sec = _var_unix_sec(snap.get(meta["end_key"]))
             self._schedule_market_window_reminder(ev_key, b_sec, e_sec)
 
+    async def reschedule_market_window_reminders_async(self, event_types: list[str] | None = None) -> None:
+        """非同步版本：於背景執行緒查詢設定後重整提早提醒排程。"""
+        snap = self.realtime.get_variables_snapshot()
+        if not snap:
+            return
+        for ev_key in (event_types or list(MARKET_EVENT_ORDER)):
+            meta = MARKET_EVENT_META.get(ev_key)
+            if not meta:
+                continue
+            b_sec = _var_unix_sec(snap.get(meta["begin_key"]))
+            e_sec = _var_unix_sec(snap.get(meta["end_key"]))
+            await self._schedule_market_window_reminder_async(ev_key, b_sec, e_sec)
+
     async def _on_realtime_variable_changed(
         self,
         var_id: str,
@@ -7045,9 +7038,9 @@ async def user_autocomplete(
     try:
         q = current.strip()
         if not q:
-            users = bot.store.search_users("", limit=25, discord_user_id=interaction.user.id)
+            users = await bot._run_db(bot.store.search_users, "", limit=25, discord_user_id=interaction.user.id)
         else:
-            all_users = bot.store.search_users("", limit=5000, discord_user_id=interaction.user.id)
+            all_users = await bot._run_db(bot.store.search_users, "", limit=5000, discord_user_id=interaction.user.id)
             users = search_saved_users_fuzzy(
                 all_users, q, limit=25, allow_fuzzy=(len(all_users) <= 3000)
             )
@@ -7097,7 +7090,7 @@ async def channel_schedule_autocomplete(
     try:
         if interaction.channel_id is None:
             return []
-        subs = bot.store.list_channel_scheduled_subs(interaction.channel_id, user_id=interaction.user.id)
+        subs = await bot._run_db(bot.store.list_channel_scheduled_subs, interaction.channel_id, user_id=interaction.user.id)
         q = current.strip().lower()
         choices = []
         for s in subs:
@@ -7119,7 +7112,7 @@ async def channel_price_alert_autocomplete(
     try:
         if interaction.channel_id is None:
             return []
-        alerts = bot.store.list_channel_price_alerts(interaction.channel_id, user_id=interaction.user.id)
+        alerts = await bot._run_db(bot.store.list_channel_price_alerts, interaction.channel_id, user_id=interaction.user.id)
         q = current.strip().lower()
         choices = []
         for a in alerts:
@@ -7141,7 +7134,7 @@ async def channel_target_alert_autocomplete(
     try:
         if interaction.channel_id is None:
             return []
-        targets = bot.store.list_channel_target_price_alerts(interaction.channel_id, user_id=interaction.user.id)
+        targets = await bot._run_db(bot.store.list_channel_target_price_alerts, interaction.channel_id, user_id=interaction.user.id)
         q = current.strip().lower()
         choices = []
         for t in targets:
@@ -7167,7 +7160,7 @@ async def channel_order_alert_autocomplete(
     try:
         if interaction.channel_id is None:
             return []
-        subs = bot.store.list_channel_order_alerts(interaction.channel_id, user_id=interaction.user.id)
+        subs = await bot._run_db(bot.store.list_channel_order_alerts, interaction.channel_id, user_id=interaction.user.id)
         q = current.strip().lower()
         choices = []
         for o in subs:
@@ -7249,7 +7242,7 @@ async def channel_trade_alert_autocomplete(
     try:
         if interaction.channel_id is None:
             return []
-        subs = bot.store.list_channel_trade_alerts(interaction.channel_id, user_id=interaction.user.id)
+        subs = await bot._run_db(bot.store.list_channel_trade_alerts, interaction.channel_id, user_id=interaction.user.id)
         q = current.strip().lower()
         choices = []
         for t in subs:
@@ -7450,7 +7443,7 @@ class BindVerifyView(discord.ui.View):
         # 驗證通過 → 寫入資料庫（維持嚴格 1 對 1 唯一檢查防搶綁）
         bot._pending_binds.pop(self.discord_user_id, None)
         self._disable_all()
-        status, conflict = bot.store.bind_account(
+        status, conflict = await bot._run_db(bot.store.bind_account, 
             discord_user_id=self.discord_user_id,
             acgn_user_id=self.acgn_user_id,
             acgn_user_name=self.acgn_name,
@@ -7480,7 +7473,7 @@ class BindVerifyView(discord.ui.View):
             )
             return
 
-        bot.store.upsert_user(user_id=self.acgn_user_id, name=self.acgn_name)
+        await bot._run_db(bot.store.upsert_user, user_id=self.acgn_user_id, name=self.acgn_name)
         ok_embed = discord.Embed(
             title="✅ 驗證通過，已完成帳號綁定",
             description=(
@@ -7545,7 +7538,7 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
     uid = _normalize_user_id_input(user)
 
     # 1) 先檢查自己是否已有綁定（免多打外部 API）
-    existing_self = bot.store.get_bound_account(interaction.user.id)
+    existing_self = await bot._run_db(bot.store.get_bound_account, interaction.user.id)
     if existing_self is not None:
         if existing_self.acgn_user_id == uid:
             await interaction.followup.send(
@@ -7563,7 +7556,7 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
     # 2) 解析並確認 ACGN 帳號存在
     acgn_name = await _resolve_acgn_account_name(uid)
     if not acgn_name:
-        all_saved = bot.store.search_users("", limit=5000, discord_user_id=interaction.user.id)
+        all_saved = await bot._run_db(bot.store.search_users, "", limit=5000, discord_user_id=interaction.user.id)
         q_low = uid.lower()
         exact_saved = [
             u for u in all_saved
@@ -7582,7 +7575,7 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
         return
 
     # 3) 檢查目標 ACGN 帳號是否已被其他 Discord 帳號綁定
-    existing_acgn = bot.store.get_bound_account_by_acgn_id(uid)
+    existing_acgn = await bot._run_db(bot.store.get_bound_account_by_acgn_id, uid)
     if existing_acgn is not None and existing_acgn.discord_user_id != interaction.user.id:
         await interaction.followup.send(
             f"⛔ ACGN 帳號 **{acgn_name}**（`{uid}`）已被其他 Discord 帳號綁定，禁止重複綁定。",
@@ -7649,7 +7642,7 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def cmd_unbind(interaction: discord.Interaction) -> None:
-    removed = bot.store.unbind_account(interaction.user.id)
+    removed = await bot._run_db(bot.store.unbind_account, interaction.user.id)
     if removed:
         await interaction.response.send_message("已解除你的 ACGN 帳號綁定。", ephemeral=True)
     else:
@@ -7669,7 +7662,7 @@ async def cmd_me(
     limit: app_commands.Range[int, 1, 20] = 10,
     public: bool = False,
 ) -> None:
-    bound = bot.store.get_bound_account(interaction.user.id)
+    bound = await bot._run_db(bot.store.get_bound_account, interaction.user.id)
     if not bound:
         await interaction.response.send_message(
             "你尚未綁定 ACGN 帳號，請先使用 `/bind` 綁定。",
@@ -7717,7 +7710,7 @@ async def cmd_dividends(
     target_uid = _normalize_user_id_input(user) if user else None
     is_self = not target_uid
     if is_self:
-        bound = bot.store.get_bound_account(interaction.user.id)
+        bound = await bot._run_db(bot.store.get_bound_account, interaction.user.id)
         if not bound:
             await interaction.response.send_message(
                 "請從選單選取玩家，或先使用 `/bind` 綁定自己的 ACGN 帳號。",
@@ -7781,7 +7774,7 @@ async def cmd_vip_plan(
     target_uid = _normalize_user_id_input(user) if user else None
     used_self_binding = False
     if not target_uid:
-        bound = bot.store.get_bound_account(interaction.user.id)
+        bound = await bot._run_db(bot.store.get_bound_account, interaction.user.id)
         if bound:
             target_uid = bound.acgn_user_id
             used_self_binding = True
@@ -7872,7 +7865,7 @@ async def cmd_player(
         if links or (len(norm_uid) == 17 and norm_uid.isalnum()) or norm_uid.startswith("!"):
             target_uid = norm_uid
         else:
-            all_users = bot.store.search_users("", limit=5000, discord_user_id=interaction.user.id)
+            all_users = await bot._run_db(bot.store.search_users, "", limit=5000, discord_user_id=interaction.user.id)
             matched_users = search_saved_users_fuzzy(all_users, raw_q, limit=25, allow_fuzzy=True)
             if matched_users:
                 picked = matched_users[0]
@@ -7883,7 +7876,7 @@ async def cmd_player(
             else:
                 target_uid = norm_uid
     else:
-        bound = bot.store.get_bound_account(interaction.user.id)
+        bound = await bot._run_db(bot.store.get_bound_account, interaction.user.id)
         if not bound:
             await interaction.response.send_message(
                 "請從選單選取玩家、輸入玩家名稱，或先用 `/bind` 綁定自己的 ACGN 帳號。",
@@ -7937,8 +7930,8 @@ async def cmd_user_add(
         )
         return
 
-    bot.store.upsert_user(user_id=uid, name=acgn_name)
-    bot.store.set_user_roster_pref(discord_user_id=interaction.user.id, user_id=uid, alias=alias, pinned=True)
+    await bot._run_db(bot.store.upsert_user, user_id=uid, name=acgn_name)
+    await bot._run_db(bot.store.set_user_roster_pref, discord_user_id=interaction.user.id, user_id=uid, alias=alias, pinned=True)
     alias_txt = f"（別稱：`{alias.strip()}`）" if alias.strip() else ""
     await interaction.followup.send(
         f"已於你的**個人名冊**釘選玩家 ★ **{acgn_name}**{alias_txt}，往後在任何伺服器與私訊都會優先顯示於你的下拉選單最上方（不影響其他使用者）。",
@@ -7953,7 +7946,7 @@ async def cmd_user_add(
 @app_commands.autocomplete(user=user_autocomplete)
 async def cmd_user_remove(interaction: discord.Interaction, user: str) -> None:
     uid = _normalize_user_id_input(user)
-    removed = bot.store.remove_user_roster_pref(discord_user_id=interaction.user.id, user_id=uid)
+    removed = await bot._run_db(bot.store.remove_user_roster_pref, discord_user_id=interaction.user.id, user_id=uid)
     if removed:
         await interaction.response.send_message(
             f"已從你的**個人名冊**取消玩家 `{uid}` 的釘選與自訂別稱（不影響其他使用者）。",
@@ -8005,7 +7998,7 @@ async def cmd_sync_rank_users(
                 limit=limit,
                 use_cache=False,
             )
-            count = bot.store.bulk_upsert_rank_users(rank_users)
+            count = await bot._run_db(bot.store.bulk_upsert_rank_users, rank_users)
             bot._last_manual_rank_sync_ts = time.time()
         except Exception as exc:
             await interaction.followup.send(_format_safe_error("匯入財富排行榜", exc), ephemeral=True)
@@ -8041,7 +8034,7 @@ async def cmd_sub_schedule(
         await interaction.followup.send(f"找不到符合「{company}」的公司。")
         return
 
-    bot.store.upsert_scheduled_sub(
+    await bot._run_db(bot.store.upsert_scheduled_sub, 
         channel_id=interaction.channel_id,
         user_id=interaction.user.id,
         company_id=comp["_id"],
@@ -8074,7 +8067,7 @@ async def cmd_unsub_schedule(interaction: discord.Interaction, company: str | No
     await interaction.response.defer()
     comp = await bot.api.resolve_company(company)
     cid = comp["_id"] if comp else company.strip()
-    removed = bot.store.remove_scheduled_sub(interaction.channel_id, interaction.user.id, cid)
+    removed = await bot._run_db(bot.store.remove_scheduled_sub, interaction.channel_id, interaction.user.id, cid)
     if removed:
         await bot.sync_realtime_watchers()
         await interaction.followup.send(f"已取消你的 **{comp.get('companyName') if comp else cid}** 定時推播。")
@@ -8094,7 +8087,7 @@ async def cmd_sub_price(interaction: discord.Interaction, company: str) -> None:
         await interaction.followup.send(f"找不到符合「{company}」的公司。")
         return
 
-    bot.store.upsert_price_alert(
+    await bot._run_db(bot.store.upsert_price_alert, 
         channel_id=interaction.channel_id,
         user_id=interaction.user.id,
         company_id=comp["_id"],
@@ -8129,7 +8122,7 @@ async def cmd_unsub_price(interaction: discord.Interaction, company: str | None 
     await interaction.response.defer()
     comp = await bot.api.resolve_company(company)
     cid = comp["_id"] if comp else company.strip()
-    removed = bot.store.remove_price_alert(interaction.channel_id, interaction.user.id, cid)
+    removed = await bot._run_db(bot.store.remove_price_alert, interaction.channel_id, interaction.user.id, cid)
     if removed:
         await bot.sync_realtime_watchers()
         await interaction.followup.send(f"已取消你的 **{comp.get('companyName') if comp else cid}** 股價更新通知。")
@@ -8173,7 +8166,7 @@ async def cmd_sub_target(
         return
 
     field_val = price_type.value if price_type else "lastPrice"
-    alert_id = bot.store.add_target_price_alert(
+    alert_id = await bot._run_db(bot.store.add_target_price_alert, 
         channel_id=interaction.channel_id,
         user_id=interaction.user.id,
         company_id=comp["_id"],
@@ -8208,7 +8201,7 @@ async def cmd_unsub_target(interaction: discord.Interaction, alert_id: int | Non
         await interaction.response.send_message("請從下方選單勾選要取消的指定價位通知：", view=view, ephemeral=True)
         return
 
-    removed = bot.store.remove_target_price_alert(interaction.channel_id, interaction.user.id, alert_id)
+    removed = await bot._run_db(bot.store.remove_target_price_alert, interaction.channel_id, interaction.user.id, alert_id)
     if removed:
         await bot.sync_realtime_watchers()
         await interaction.response.send_message(f"已取消你的指定價位通知 `#{alert_id}`。")
@@ -8255,7 +8248,7 @@ async def cmd_sub_orders(
     except Exception:
         seen_ids = []
 
-    bot.store.upsert_order_alert(
+    await bot._run_db(bot.store.upsert_order_alert, 
         channel_id=interaction.channel_id,
         user_id=interaction.user.id,
         company_id=cid,
@@ -8263,7 +8256,7 @@ async def cmd_sub_orders(
         watch_type=wtype,
         seen_order_ids=seen_ids,
     )
-    bot._record_log_watermark(cid, "order", created_ms=int(time.time() * 1000))
+    await bot._run_db(bot._record_log_watermark, cid, "order", created_ms=int(time.time() * 1000))
     await bot.sync_realtime_watchers()
     await interaction.followup.send(
         f"已為 {interaction.user.mention} 開啟 **{comp.get('companyName')}** 新買賣單追蹤"
@@ -8291,7 +8284,7 @@ async def cmd_unsub_orders(interaction: discord.Interaction, company: str | None
     await interaction.response.defer()
     comp = await bot.api.resolve_company(company)
     cid = comp["_id"] if comp else company.strip()
-    removed = bot.store.remove_order_alert(interaction.channel_id, interaction.user.id, cid)
+    removed = await bot._run_db(bot.store.remove_order_alert, interaction.channel_id, interaction.user.id, cid)
     if removed:
         await bot.sync_realtime_watchers()
         await interaction.followup.send(f"已取消你的 **{comp.get('companyName') if comp else cid}** 新買賣單追蹤通知。")
@@ -8308,13 +8301,12 @@ async def _resolve_foundation_user_names(uids: set[str]) -> dict[str, str]:
 
     missing: list[str] = []
     try:
-        with bot.store._connect() as conn:
-            for u in clean_uids:
-                row = conn.execute("SELECT name FROM saved_users WHERE user_id = ?", (u,)).fetchone()
-                if row and row["name"]:
-                    result[u] = str(row["name"])
-                else:
-                    missing.append(u)
+        found_names = await bot._run_db(bot.store.get_saved_user_names, clean_uids)
+        for u in clean_uids:
+            if u in found_names:
+                result[u] = found_names[u]
+            else:
+                missing.append(u)
     except Exception:
         missing = list(clean_uids)
 
@@ -8324,7 +8316,7 @@ async def _resolve_foundation_user_names(uids: set[str]) -> dict[str, str]:
                 info = await asyncio.wait_for(bot.api.get_user_info_http(uid), timeout=2.0)
                 name = (info or {}).get("name")
                 if name:
-                    bot.store.upsert_user(user_id=uid, name=str(name))
+                    await bot._run_db(bot.store.upsert_user, user_id=uid, name=str(name))
                 return uid, str(name) if name else None
             except Exception:
                 return uid, None
@@ -8406,7 +8398,7 @@ async def build_foundation_detail_embed(foundation: dict) -> discord.Embed:
     )
 
     created_sec = _ejson_unix_sec(foundation.get("createdAt"))
-    end_ts = bot.schedule_foundation_end_check(foundation)
+    end_ts = await bot.schedule_foundation_end_check_async(foundation)
     if created_sec:
         embed.add_field(
             name="發起時間",
@@ -8667,12 +8659,12 @@ async def cmd_sub_foundation(interaction: discord.Interaction) -> None:
         items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=False)
         seen_ids = [str(f["_id"]) for f in items if f.get("_id")]
         for f in items:
-            bot.schedule_foundation_end_check(f)
+            await bot.schedule_foundation_end_check_async(f)
     except Exception:
         items = []
         seen_ids = []
 
-    bot.store.upsert_foundation_alert(
+    await bot._run_db(bot.store.upsert_foundation_alert, 
         channel_id=interaction.channel_id,
         user_id=interaction.user.id,
         seen_foundation_ids=seen_ids,
@@ -8688,7 +8680,7 @@ async def cmd_sub_foundation(interaction: discord.Interaction) -> None:
 @app_commands.allowed_installs(guilds=True, users=False)
 @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 async def cmd_unsub_foundation(interaction: discord.Interaction) -> None:
-    removed = bot.store.remove_foundation_alert(interaction.channel_id, interaction.user.id)
+    removed = await bot._run_db(bot.store.remove_foundation_alert, interaction.channel_id, interaction.user.id)
     if removed:
         await bot.sync_realtime_watchers()
         await interaction.response.send_message("已取消你在本頻道的新創計畫通知。")
@@ -8716,14 +8708,14 @@ async def cmd_sub_trades(
         return
 
     cid = comp["_id"]
-    bot.store.upsert_trade_alert(
+    await bot._run_db(bot.store.upsert_trade_alert, 
         channel_id=interaction.channel_id,
         user_id=interaction.user.id,
         company_id=cid,
         company_name=comp.get("companyName", cid),
         min_total=min_total,
     )
-    bot._record_log_watermark(cid, "trade", created_ms=int(time.time() * 1000))
+    await bot._run_db(bot._record_log_watermark, cid, "trade", created_ms=int(time.time() * 1000))
     await bot.sync_realtime_watchers()
     cond_txt = f"成交總額 ≥ `${fmt_num(min_total)}`" if min_total > 0 else "全部成交"
     await interaction.followup.send(
@@ -8752,7 +8744,7 @@ async def cmd_unsub_trades(interaction: discord.Interaction, company: str | None
     await interaction.response.defer()
     comp = await bot.api.resolve_company(company)
     cid = comp["_id"] if comp else company.strip()
-    removed = bot.store.remove_trade_alert(interaction.channel_id, interaction.user.id, cid)
+    removed = await bot._run_db(bot.store.remove_trade_alert, interaction.channel_id, interaction.user.id, cid)
     if removed:
         await bot.sync_realtime_watchers()
         await interaction.followup.send(f"已取消你的 **{comp.get('companyName') if comp else cid}** 即時成交追蹤。")
@@ -8841,14 +8833,14 @@ async def cmd_sub_market_events(
     eff_lead = int(lead_minutes) if mode_val in ("both", "window_start") else 0
     target_events = list(MARKET_EVENT_ORDER) if event.value == "all" else [event.value]
     for ev_key in target_events:
-        bot.store.upsert_market_event_alert(
+        await bot._run_db(bot.store.upsert_market_event_alert, 
             channel_id=interaction.channel_id,
             user_id=interaction.user.id,
             event_type=ev_key,
             notify_mode=mode_val,
             lead_minutes=eff_lead,
         )
-    bot.reschedule_market_window_reminders(target_events)
+    await bot.reschedule_market_window_reminders_async(target_events)
     ev_names = "、".join(str(MARKET_EVENT_META[k]["short"]) for k in target_events)
     mode_lbl = MARKET_NOTIFY_MODE_LABEL.get(mode_val, mode_val)
     lead_note = f"，進區間前 **提早 `{eff_lead}` 分鐘** 預警" if eff_lead > 0 else ""
@@ -8891,10 +8883,10 @@ async def cmd_unsub_market_events(
     removed = sum(
         1
         for ev_key in targets
-        if bot.store.remove_market_event_alert(interaction.channel_id, interaction.user.id, ev_key)
+        if await bot._run_db(bot.store.remove_market_event_alert, interaction.channel_id, interaction.user.id, ev_key)
     )
     if removed:
-        bot.reschedule_market_window_reminders(targets)
+        await bot.reschedule_market_window_reminders_async(targets)
         await interaction.response.send_message(
             f"已為 {interaction.user.mention} 取消 **{removed}** 筆系統市場事件通知。"
         )
@@ -9047,7 +9039,7 @@ async def cmd_set_intervals(
         for v in (schedule_check_sec, catalog_refresh_min, rank_sync_hours)
     )
     if changed:
-        cfg = bot.apply_intervals(
+        cfg = await bot._run_db(bot.apply_intervals, 
             schedule_check_sec=schedule_check_sec,
             catalog_refresh_min=catalog_refresh_min,
             rank_sync_hours=rank_sync_hours,
@@ -9055,7 +9047,7 @@ async def cmd_set_intervals(
         title = "✅ 已即時更新背景排程週期"
         color = discord.Color.green()
     else:
-        cfg = bot.get_current_intervals()
+        cfg = await bot._run_db(bot.get_current_intervals)
         title = "⏱️ 目前排程與串流設定"
         color = discord.Color.blurple()
 
@@ -9410,15 +9402,15 @@ class StatusRefreshView(discord.ui.View):
                 "⛔ 僅限 Bot 擁有者可設定系統監控通知。", ephemeral=True
             )
             return
-        cur = bot.get_system_notify_config()
+        cur = await bot._run_db(bot.get_system_notify_config)
         if cur:
-            bot.set_system_notify_config(None)
+            await bot._run_db(bot.set_system_notify_config, None)
             msg = "已關閉系統監控通知。"
         else:
             if not interaction.channel_id:
                 await interaction.response.send_message("無法取得目前頻道 ID。", ephemeral=True)
                 return
-            bot.set_system_notify_config(interaction.channel_id, interaction.user.id)
+            await bot._run_db(bot.set_system_notify_config, interaction.channel_id, interaction.user.id)
             msg = (
                 f"已開啟系統監控通知，後續 Bot 啟動／重啟／關閉、DDP 斷線／恢復、伺服器限流、"
                 f"換賽季清理公告與歷史博物館更新將通知於 <#{interaction.channel_id}>。"
@@ -9579,7 +9571,7 @@ async def cmd_db_optimize(
 
     dead_chs: set[int] = set()
     if prune_dead_channels:
-        for ch_id in bot.store.list_all_subscribed_channel_ids():
+        for ch_id in await bot._run_db(bot.store.list_all_subscribed_channel_ids):
             if bot.get_channel(ch_id) is not None:
                 continue
             try:
@@ -9668,7 +9660,7 @@ async def blacklist_user_autocomplete(
     if not await bot.is_bot_owner(interaction.user.id):
         return []
     q = current.strip().lower()
-    entries = bot.store.list_blacklisted_users()
+    entries = await bot._run_db(bot.store.list_blacklisted_users)
     choices: list[app_commands.Choice[str]] = []
     for entry in entries:
         uid_str = str(entry.user_id)
@@ -9720,7 +9712,7 @@ async def cmd_blacklist(
 
     act = action.value
     if act == "list":
-        entries = bot.store.list_blacklisted_users()
+        entries = await bot._run_db(bot.store.list_blacklisted_users)
         if not entries:
             await interaction.response.send_message(
                 "📋 目前全域黑名單為空。",
@@ -9801,7 +9793,7 @@ async def cmd_blacklist(
         return
 
     if act == "remove":
-        removed = bot.store.remove_blacklisted_user(target_id)
+        removed = await bot._run_db(bot.store.remove_blacklisted_user, target_id)
         bot.blacklisted_user_ids.discard(target_id)
         if not removed:
             await interaction.response.send_message(
@@ -9826,7 +9818,7 @@ async def bound_account_autocomplete(
     if not await bot.is_bot_owner(interaction.user.id):
         return []
     q = current.strip().lower()
-    bindings = bot.store.list_bound_accounts()
+    bindings = await bot._run_db(bot.store.list_bound_accounts)
     choices: list[app_commands.Choice[str]] = []
     for b in bindings:
         did_str = str(b.discord_user_id)
@@ -9886,7 +9878,7 @@ async def cmd_force_bind(
         )
         return
 
-    status, conflicts = bot.store.force_bind_account(
+    status, conflicts = await bot._run_db(bot.store.force_bind_account, 
         discord_user_id=target_discord_id,
         acgn_user_id=uid,
         acgn_user_name=acgn_name,
@@ -9906,7 +9898,7 @@ async def cmd_force_bind(
         return
 
     bot._pending_binds.pop(target_discord_id, None)
-    bot.store.upsert_user(user_id=uid, name=acgn_name)
+    await bot._run_db(bot.store.upsert_user, user_id=uid, name=acgn_name)
     desc_lines = [
         f"• Discord：<@{target_discord_id}> (`{target_discord_id}`)",
         f"• ACGN：**{acgn_name}** (`{uid}`)",
@@ -9958,14 +9950,14 @@ async def cmd_force_unbind(
     removed_records = []
     discord_id = _parse_discord_user_id(raw)
     if discord_id is not None:
-        existing = bot.store.get_bound_account(discord_id)
-        if existing is not None and bot.store.unbind_account(discord_id):
+        existing = await bot._run_db(bot.store.get_bound_account, discord_id)
+        if existing is not None and (await bot._run_db(bot.store.unbind_account, discord_id)):
             removed_records.append(existing)
 
     if not removed_records:
         acgn_id = _normalize_user_id_input(raw)
         if acgn_id:
-            removed_records = bot.store.unbind_by_acgn_user_id(acgn_id)
+            removed_records = await bot._run_db(bot.store.unbind_by_acgn_user_id, acgn_id)
 
     if not removed_records:
         await interaction.response.send_message(
@@ -10193,7 +10185,7 @@ class SeasonReportView(discord.ui.View):
                     uname = (info or {}).get("name")
                     self.user_names[u] = uname or u[:8]
                     if uname:
-                        bot.store.upsert_user(user_id=u, name=uname)
+                        await bot._run_db(bot.store.upsert_user, user_id=u, name=uname)
         else:
             missing_cids = [
                 r["companyId"]
@@ -10312,7 +10304,7 @@ async def cmd_season_report(
             uname = (info or {}).get("name")
             user_names[uid] = uname or uid[:8]
             if uname:
-                bot.store.upsert_user(user_id=uid, name=uname)
+                await bot._run_db(bot.store.upsert_user, user_id=uid, name=uname)
     except Exception as exc:
         await interaction.followup.send(_format_safe_error("查詢商業季度報告", exc), ephemeral=True)
         return
@@ -12228,7 +12220,7 @@ async def cmd_museum_player(
                 raw_query = val
                 break
     else:
-        bound = bot.store.get_bound_account(interaction.user.id)
+        bound = await bot._run_db(bot.store.get_bound_account, interaction.user.id)
         if not bound:
             await interaction.response.send_message(
                 "請輸入歷史玩家名稱／User ID，或先使用 `/bind` 綁定自己的 ACGN 帳號。",
@@ -12525,7 +12517,7 @@ class BlacklistManageView(discord.ui.View):
             )
             return
         target_id = int(self.target.id)
-        removed = bot.store.remove_blacklisted_user(target_id)
+        removed = await bot._run_db(bot.store.remove_blacklisted_user, target_id)
         bot.blacklisted_user_ids.discard(target_id)
         for child in self.children:
             if hasattr(child, "disabled"):
@@ -12594,7 +12586,7 @@ async def ctx_manage_blacklist(
         )
         return
 
-    existing = bot.store.get_blacklisted_user(target_id)
+    existing = await bot._run_db(bot.store.get_blacklisted_user, target_id)
     if existing is None:
         await interaction.response.send_modal(BlacklistReasonModal(member))
         return
@@ -12646,7 +12638,7 @@ class ForceUnbindConfirmView(discord.ui.View):
             )
             return
         target_id = int(self.target.id)
-        removed = bot.store.unbind_account(target_id)
+        removed = await bot._run_db(bot.store.unbind_account, target_id)
         self._disable_all()
         if removed:
             embed = discord.Embed(
@@ -12701,7 +12693,7 @@ async def ctx_force_unbind(
         return
 
     target_id = int(member.id)
-    existing = bot.store.get_bound_account(target_id)
+    existing = await bot._run_db(bot.store.get_bound_account, target_id)
     if existing is None:
         await interaction.response.send_message(
             f"ℹ️ <@{target_id}>（{member.display_name} / `{target_id}`）目前尚未綁定任何 ACGN 帳號。",

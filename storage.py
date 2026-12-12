@@ -698,6 +698,24 @@ class SubscriptionStore:
             return str(row["name"])
         return None
 
+    def get_saved_user_names(self, user_ids: list[str]) -> dict[str, str]:
+        """批次從本地玩家名冊查詢多個 user_id 的名稱（於單一短生命週期連線內完成）。"""
+        clean_ids = [str(u or "").strip() for u in user_ids if str(u or "").strip()]
+        if not clean_ids:
+            return {}
+        unique_ids = list(dict.fromkeys(clean_ids))
+        placeholders = ",".join("?" for _ in unique_ids)
+        result: dict[str, str] = {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT user_id, name FROM saved_users WHERE user_id IN ({placeholders})",
+                unique_ids,
+            ).fetchall()
+        for row in rows:
+            if row["name"]:
+                result[str(row["user_id"])] = str(row["name"])
+        return result
+
     def upsert_user(
         self,
         user_id: str,
