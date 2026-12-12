@@ -4040,22 +4040,22 @@ class ACGNStockBot(discord.Client):
     async def sync_realtime_watchers(self) -> None:
         """從 SQLite 彙整所有訂閱項目並同步到單一常駐 DDP 長連線。"""
         company_ids: set[str] = set()
-        for a in self.store.list_all_price_alerts():
+        for a in await self._run_db(self.store.list_all_price_alerts):
             company_ids.add(a.company_id)
-        for t in self.store.list_all_target_price_alerts():
+        for t in await self._run_db(self.store.list_all_target_price_alerts):
             company_ids.add(t.company_id)
-        for s in self.store.list_due_scheduled_subs(now_ts=time.time() + 86400 * 365):
+        for s in await self._run_db(self.store.list_due_scheduled_subs, now_ts=time.time() + 86400 * 365):
             company_ids.add(s.company_id)
 
         order_watches: dict[str, set[str]] = defaultdict(set)
-        for o in self.store.list_all_order_alerts():
+        for o in await self._run_db(self.store.list_all_order_alerts):
             if o.watch_type in ("both", "buy"):
                 order_watches[o.company_id].add("buy")
             if o.watch_type in ("both", "sell"):
                 order_watches[o.company_id].add("sell")
 
         watch_foundations = True  # 常駐監聽新創計畫以自動排定 12 小時結算與新股快取補查（單一長連線，0 次/分）
-        trade_company_ids = {t.company_id for t in self.store.list_all_trade_alerts()}
+        trade_company_ids = {t.company_id for t in await self._run_db(self.store.list_all_trade_alerts)}
         await self.realtime.sync_subscriptions(
             company_ids=company_ids,
             order_watches=order_watches,
@@ -4065,7 +4065,7 @@ class ACGNStockBot(discord.Client):
 
     async def setup_hook(self) -> None:
         # 先快照上一個進程留下的最後存活時間，避免 scheduled_push_loop 啟動後搶先覆寫 last_alive_ts
-        self._prev_alive_ts_raw = self.store.get_meta("last_alive_ts")
+        self._prev_alive_ts_raw = await self._run_db(self.store.get_meta, "last_alive_ts")
         await self.tree.sync()
         cfg = self.apply_intervals()
         await self.sync_realtime_watchers()
@@ -4315,7 +4315,7 @@ class ACGNStockBot(discord.Client):
         await asyncio.sleep(2.0)
         now = time.time()
         last_alive_raw = self._prev_alive_ts_raw
-        self.store.set_meta("last_alive_ts", str(int(now)))
+        await self._run_db(self.store.set_meta, "last_alive_ts", str(int(now)))
         if not self.get_system_notify_config():
             return
 
@@ -4623,7 +4623,7 @@ class ACGNStockBot(discord.Client):
 
     async def close(self) -> None:
         try:
-            self.store.set_meta("last_alive_ts", str(int(time.time())))
+            await self._run_db(self.store.set_meta, "last_alive_ts", str(int(time.time())))
             if not self._shutdown_notified and not self.is_closed() and self.get_system_notify_config():
                 self._shutdown_notified = True
                 embed = discord.Embed(
@@ -4740,7 +4740,7 @@ class ACGNStockBot(discord.Client):
                 profile = (acc or {}).get("profile") or {}
                 roles = [str(r) for r in (profile.get("roles") or []) if r]
                 real_name = profile.get("name") or name or uid[:8]
-                self.store.upsert_user(user_id=uid, name=real_name, roles=roles)
+                await self._run_db(self.store.upsert_user, user_id=uid, name=real_name, roles=roles)
                 if roles:
                     self.user_roles_map[uid] = roles
                     updated += 1
@@ -4760,7 +4760,7 @@ class ACGNStockBot(discord.Client):
                 limit=100,
                 use_cache=False,
             )
-            count = self.store.bulk_upsert_rank_users(rank_users)
+            count = await self._run_db(self.store.bulk_upsert_rank_users, rank_users)
             log.info("已從財富排行榜（季度 %s）匯入 %d 位玩家至選單名冊。", season_id, count)
             await self._preload_fsc_members(force=True)
             if rank_users:
@@ -4776,13 +4776,13 @@ class ACGNStockBot(discord.Client):
 
     # ---------- 背景任務 0C：依官方賽季起訖時間自動排程換季清理與 30 天後博物館更新 ----------
     async def _check_and_run_museum_refresh(self) -> None:
-        raw_due = self.store.get_meta("museum_refresh_due_ts")
+        raw_due = await self._run_db(self.store.get_meta, "museum_refresh_due_ts")
         if not raw_due:
             return
         try:
             due_ts = float(raw_due)
         except ValueError:
-            self.store.set_meta("museum_refresh_due_ts", "")
+            await self._run_db(self.store.set_meta, "museum_refresh_due_ts", "")
             return
 
         if time.time() < due_ts:
@@ -4818,7 +4818,7 @@ class ACGNStockBot(discord.Client):
         sys_cfg = self.get_system_notify_config()
         if not sys_cfg:
             log.info("未開啟系統監控通知頻道，略過發送歷史博物館自動更新公告")
-            self.store.set_meta("museum_refresh_due_ts", "")
+            await self._run_db(self.store.set_meta, "museum_refresh_due_ts", "")
             return
         ch_id = sys_cfg["channel_id"]
         uid = sys_cfg.get("user_id") or 0
@@ -4831,7 +4831,7 @@ class ACGNStockBot(discord.Client):
                 view=view,
                 allowed_mentions=discord.AllowedMentions(users=True),
             )
-        self.store.set_meta("museum_refresh_due_ts", "")
+        await self._run_db(self.store.set_meta, "museum_refresh_due_ts", "")
 
     def _compute_next_round_wake(self, end_sec: int | None, now_ts: float | None = None) -> tuple[float, str]:
         """依據伺服器記錄的賽季結束時間與博物館 30 天更新時間，計算下一次精準喚醒時間點。"""
@@ -4875,21 +4875,21 @@ class ACGNStockBot(discord.Client):
             return None, None
 
         new_round_id = str(round_doc["_id"])
-        saved_round_id = self.store.get_meta("current_round_id")
+        saved_round_id = await self._run_db(self.store.get_meta, "current_round_id")
         begin_sec = _ejson_unix_sec(round_doc.get("beginDate"))
         end_sec = _ejson_unix_sec(round_doc.get("endDate"))
 
         if begin_sec:
-            self.store.set_meta("round_begin_ts", str(begin_sec))
+            await self._run_db(self.store.set_meta, "round_begin_ts", str(begin_sec))
         if end_sec:
-            self.store.set_meta("round_end_ts", str(end_sec))
+            await self._run_db(self.store.set_meta, "round_end_ts", str(end_sec))
 
         # 首次啟動僅記錄當前賽季 ID，若本賽季尚未滿 30 天則順便排定博物館自動更新
         if not saved_round_id:
-            self.store.set_meta("current_round_id", new_round_id)
+            await self._run_db(self.store.set_meta, "current_round_id", new_round_id)
             if begin_sec and (begin_sec + 30 * 86400) > time.time():
                 due_ts = begin_sec + 30 * 86400
-                self.store.set_meta("museum_refresh_due_ts", str(int(due_ts)))
+                await self._run_db(self.store.set_meta, "museum_refresh_due_ts", str(int(due_ts)))
                 log.info("首次記錄賽季 ID：%s（結束 %s），排定博物館自動更新於 %d", new_round_id, end_sec, due_ts)
             else:
                 log.info("首次記錄當前賽季 ID：%s（結束 %s）", new_round_id, end_sec)
@@ -4899,10 +4899,10 @@ class ACGNStockBot(discord.Client):
             return begin_sec, end_sec
 
         # 偵測到新賽季：清理非保留資料、更新賽季紀錄，並排定 30 天後自動更新博物館
-        stats = self.store.cleanup_for_new_round()
-        self.store.set_meta("current_round_id", new_round_id)
+        stats = await self._run_db(self.store.cleanup_for_new_round)
+        await self._run_db(self.store.set_meta, "current_round_id", new_round_id)
         due_ts = int((begin_sec or time.time()) + 30 * 86400)
-        self.store.set_meta("museum_refresh_due_ts", str(due_ts))
+        await self._run_db(self.store.set_meta, "museum_refresh_due_ts", str(due_ts))
         self.company_catalog = []
         self._save_json_meta("cache_company_catalog", [])
         self.api._cache.clear()
@@ -5237,10 +5237,10 @@ class ACGNStockBot(discord.Client):
                     break
 
             price_subs = [
-                a for a in self.store.list_all_price_alerts() if a.company_id == cid
+                a for a in await self._run_db(self.store.list_all_price_alerts) if a.company_id == cid
             ]
             target_subs = [
-                t for t in self.store.list_all_target_price_alerts() if t.company_id == cid
+                t for t in await self._run_db(self.store.list_all_target_price_alerts) if t.company_id == cid
             ]
             if not price_subs and not target_subs:
                 return
@@ -5315,7 +5315,7 @@ class ACGNStockBot(discord.Client):
                     if send_status == "permanent":
                         log.warning("即時股價通知頻道 %s 無法存取（已刪除或無權限）(%s)", ch_id, cid)
 
-                self.store.update_price_alert_snapshot(cid, new_last, new_list)
+                await self._run_db(self.store.update_price_alert_snapshot, cid, new_last, new_list)
 
             # 2) 指定價位達標通知
             need_resync = False
@@ -5367,12 +5367,12 @@ class ACGNStockBot(discord.Client):
                     if send_status == "permanent":
                         log.warning("指定價位通知頻道 %s 無法存取（已刪除或無權限）(%s)", alert.channel_id, cid)
                     if alert.one_shot:
-                        self.store.delete_target_price_alert_by_id(alert.id)
+                        await self._run_db(self.store.delete_target_price_alert_by_id, alert.id)
                         need_resync = True
                     else:
-                        self.store.set_target_price_triggered(alert.id, True)
+                        await self._run_db(self.store.set_target_price_triggered, alert.id, True)
                 elif not hit and alert.triggered:
-                    self.store.set_target_price_triggered(alert.id, False)
+                    await self._run_db(self.store.set_target_price_triggered, alert.id, False)
 
             if need_resync:
                 await self.sync_realtime_watchers()
@@ -5462,8 +5462,8 @@ class ACGNStockBot(discord.Client):
             last_order_ms = int(entry.get("last_order_ms") or 0)
             last_trade_ms = int(entry.get("last_trade_ms") or 0)
 
-            has_order_sub = any(s.company_id == cid for s in self.store.list_all_order_alerts())
-            has_trade_sub = any(s.company_id == cid for s in self.store.list_all_trade_alerts())
+            has_order_sub = any(s.company_id == cid for s in await self._run_db(self.store.list_all_order_alerts))
+            has_trade_sub = any(s.company_id == cid for s in await self._run_db(self.store.list_all_trade_alerts))
 
             # 若離線期間熱門股超過預設 30 筆 companyLog 視窗，最多向後補查 1 頁（offset=30，共約 60 筆）
             extra_page_failed = False
@@ -5505,7 +5505,7 @@ class ACGNStockBot(discord.Client):
                         doc_id = str(doc.get("_id") or "")
                         synth_id = f"log:{doc_id}"
                         doc_ms = _ejson_unix_ms(doc.get("createdAt"))
-                        has_pending = doc_id and doc_ms >= min_allowed_ms and self.store.has_pending_delivery(f"order:{cid}:{synth_id}")
+                        has_pending = doc_id and doc_ms >= min_allowed_ms and (await self._run_db(self.store.has_pending_delivery, f"order:{cid}:{synth_id}"))
                         if not doc_id or (not has_pending and (doc_ms <= cutoff_o or synth_id in seen_ids)):
                             continue
                         if ltype == "公司釋股":
@@ -5558,7 +5558,7 @@ class ACGNStockBot(discord.Client):
                             continue
                         doc_id = str(doc.get("_id") or "")
                         doc_ms = _ejson_unix_ms(doc.get("createdAt"))
-                        has_pending = doc_id and doc_ms >= min_allowed_ms and self.store.has_pending_delivery(f"trade:{cid}:{doc_id}")
+                        has_pending = doc_id and doc_ms >= min_allowed_ms and (await self._run_db(self.store.has_pending_delivery, f"trade:{cid}:{doc_id}"))
                         if not doc_id or (not has_pending and (doc_ms <= cutoff_t or doc_id in seen_ids)):
                             continue
                         item = dict(doc)
@@ -5599,10 +5599,10 @@ class ACGNStockBot(discord.Client):
         if overflow_count <= 0:
             return
         if kind == "order":
-            subs = [s for s in self.store.list_all_order_alerts() if s.company_id == cid]
+            subs = [s for s in await self._run_db(self.store.list_all_order_alerts) if s.company_id == cid]
             kind_label = "新買賣單"
         else:
-            subs = [s for s in self.store.list_all_trade_alerts() if s.company_id == cid]
+            subs = [s for s in await self._run_db(self.store.list_all_trade_alerts) if s.company_id == cid]
             kind_label = "即時成交紀錄"
         if not subs:
             return
@@ -5655,7 +5655,7 @@ class ACGNStockBot(discord.Client):
         clear_subs: bool = True,
     ) -> tuple[bool, int]:
         """將使用者加入黑名單、清理待發佇列並等待該使用者的在途發送鎖釋放，防止黑名單競態。"""
-        is_new = self.store.add_blacklisted_user(
+        is_new = await self._run_db(self.store.add_blacklisted_user, 
             target_id,
             reason=reason,
             added_by=added_by,
@@ -5664,11 +5664,11 @@ class ACGNStockBot(discord.Client):
         removed_subs = 0
         try:
             if clear_subs:
-                removed_subs = self.store.remove_all_user_subscriptions(target_id)
+                removed_subs = await self._run_db(self.store.remove_all_user_subscriptions, target_id)
                 if removed_subs > 0:
                     await self.sync_realtime_watchers()
             else:
-                self.store.prune_user_from_pending_deliveries(target_id)
+                await self._run_db(self.store.prune_user_from_pending_deliveries, target_id)
         finally:
             # 柵欄等待放進 finally：即使訂閱同步發生例外，仍必須等待該使用者的在途發送鎖結算
             async with contextlib.AsyncExitStack() as stack:
@@ -5765,14 +5765,14 @@ class ACGNStockBot(discord.Client):
 
         lock_key = f"{event_key}#{channel_id}"
         async with self._get_delivery_lock(lock_key):
-            if channel_id in self.store.get_delivered_channel_ids(event_key):
+            if channel_id in (await self._run_db(self.store.get_delivered_channel_ids, event_key)):
                 return (None, "ok")
             if recipient_user_ids is not None:
                 uniq_recips = list(dict.fromkeys(int(u) for u in recipient_user_ids if int(u) > 0))
                 if uniq_recips:
                     mem_bl = getattr(self, "blacklisted_user_ids", set())
                     active_recips = [
-                        u for u in self.store.filter_active_recipients_for_event(event_key, channel_id, uniq_recips)
+                        u for u in await self._run_db(self.store.filter_active_recipients_for_event, event_key, channel_id, uniq_recips)
                         if u not in mem_bl
                     ]
                     if not active_recips:
@@ -5791,12 +5791,12 @@ class ACGNStockBot(discord.Client):
                     content_without_mentions=_build_push_content(embed, ""),
                 )
                 if send_status == "ok":
-                    self.store.mark_notification_delivery(event_key, channel_id, "delivered")
+                    await self._run_db(self.store.mark_notification_delivery, event_key, channel_id, "delivered")
                 elif send_status == "cancelled":
-                    self.store.delete_pending_delivery(event_key, channel_id)
+                    await self._run_db(self.store.delete_pending_delivery, event_key, channel_id)
                     return (None, "ok")
                 elif send_status == "permanent":
-                    self.store.mark_notification_delivery(event_key, channel_id, "permanent")
+                    await self._run_db(self.store.mark_notification_delivery, event_key, channel_id, "permanent")
                 else:
                     payload_obj: dict[str, Any] = {
                         "content": content,
@@ -5813,7 +5813,7 @@ class ACGNStockBot(discord.Client):
                         ensure_ascii=False,
                         separators=(",", ":"),
                     )
-                    self.store.mark_notification_delivery(
+                    await self._run_db(self.store.mark_notification_delivery, 
                         event_key,
                         channel_id,
                         "pending",
@@ -5914,7 +5914,7 @@ class ACGNStockBot(discord.Client):
             if matched_entry.get("done"):
                 primary_ek = str(matched_entry.get("event_key") or "")
                 if primary_ek:
-                    self.store.record_order_source_link(
+                    await self._run_db(self.store.record_order_source_link, 
                         event_key=event_key,
                         source=source,
                         company_id=cid,
@@ -5926,11 +5926,11 @@ class ACGNStockBot(discord.Client):
                         created_ms=order_created_ms,
                         matched_event_key=primary_ek,
                     )
-                    self.store.bind_order_source_pair(primary_ek, event_key)
+                    await self._run_db(self.store.bind_order_source_pair, primary_ek, event_key)
                 for ch_id in matched_entry.get("succeeded_channels") or []:
-                    self.store.mark_notification_delivery(event_key, ch_id, "delivered")
+                    await self._run_db(self.store.mark_notification_delivery, event_key, ch_id, "delivered")
                 for ch_id in matched_entry.get("permanent_channels") or []:
-                    self.store.mark_notification_delivery(event_key, ch_id, "permanent")
+                    await self._run_db(self.store.mark_notification_delivery, event_key, ch_id, "permanent")
                 # pending 由第一來源 event_key 持久化 payload 負責背景補發，不另建重複 pending
                 if not matched_entry.get("had_transient_failure"):
                     try:
@@ -5978,7 +5978,7 @@ class ACGNStockBot(discord.Client):
         try:
             subs = [
                 s
-                for s in self.store.list_all_order_alerts()
+                for s in await self._run_db(self.store.list_all_order_alerts)
                 if s.company_id == cid
                 and s.watch_type in ("both", t_key)
                 and oid not in set(s.seen_order_ids)
@@ -5991,7 +5991,7 @@ class ACGNStockBot(discord.Client):
             raw_uname: str | None = None
             if uid and not is_special_account_id(uid):
                 try:
-                    with self.store._connect() as conn:
+                    with await self._run_db(self.store._connect) as conn:
                         row = conn.execute(
                             "SELECT name FROM saved_users WHERE user_id = ?",
                             (uid,),
@@ -6005,7 +6005,7 @@ class ACGNStockBot(discord.Client):
                         uinfo = await asyncio.wait_for(self.api.get_user_info_http(uid), timeout=1.2)
                         raw_uname = (uinfo or {}).get("name")
                         if raw_uname:
-                            self.store.upsert_user(user_id=uid, name=raw_uname)
+                            await self._run_db(self.store.upsert_user, user_id=uid, name=raw_uname)
                     except Exception:
                         raw_uname = None
             uname = format_user_display(uid, raw_uname, fsc_member_ids=self.fsc_member_ids, user_roles_map=self.user_roles_map)
@@ -6050,10 +6050,10 @@ class ACGNStockBot(discord.Client):
 
             # 持久化一次性 1 對 1 跨來源掛單配對：重連補發時原子認領尚未配對的異來源紀錄並繼承其送達狀態，
             # 確保同一用戶在同分鐘內以相同價格掛出多筆同方向單時，第二筆補發不會被第一筆的紀錄誤跳過。
-            already_done_chs = self.store.get_delivered_channel_ids(event_key)
+            already_done_chs = await self._run_db(self.store.get_delivered_channel_ids, event_key)
             claimed_partner_key: str | None = None
             if is_catchup:
-                claimed_partner_key = self.store.claim_cross_source_order_link(
+                claimed_partner_key = await self._run_db(self.store.claim_cross_source_order_link, 
                     event_key=event_key,
                     source=source,
                     company_id=cid,
@@ -6065,9 +6065,9 @@ class ACGNStockBot(discord.Client):
                     created_ms=order_created_ms,
                 )
                 if claimed_partner_key:
-                    partner_done_chs = self.store.get_delivered_channel_ids(claimed_partner_key)
+                    partner_done_chs = await self._run_db(self.store.get_delivered_channel_ids, claimed_partner_key)
                     for ch_id in partner_done_chs:
-                        self.store.mark_notification_delivery(event_key, ch_id, "delivered")
+                        await self._run_db(self.store.mark_notification_delivery, event_key, ch_id, "delivered")
                     already_done_chs = already_done_chs | partner_done_chs
             sent_msgs: list[discord.Message] = []
             succeeded_chs: list[int] = []
@@ -6106,7 +6106,7 @@ class ACGNStockBot(discord.Client):
             fp_entry["done"] = True
 
             # 持久化此筆掛單來源紀錄（若重連補發時已認領對方則記錄綁定關係）
-            self.store.record_order_source_link(
+            await self._run_db(self.store.record_order_source_link, 
                 event_key=event_key,
                 source=source,
                 company_id=cid,
@@ -6122,11 +6122,11 @@ class ACGNStockBot(discord.Client):
             # 同步送達狀態與配對綁定至發送期間配對進來的跨來源 ID
             for p_oid in list(fp_entry.get("partner_ids") or []):
                 p_key = f"order:{cid}:{p_oid}"
-                self.store.bind_order_source_pair(event_key, p_key)
+                await self._run_db(self.store.bind_order_source_pair, event_key, p_key)
                 for ch_id in succeeded_chs:
-                    self.store.mark_notification_delivery(p_key, ch_id, "delivered")
+                    await self._run_db(self.store.mark_notification_delivery, p_key, ch_id, "delivered")
                 for ch_id in permanent_chs:
-                    self.store.mark_notification_delivery(p_key, ch_id, "permanent")
+                    await self._run_db(self.store.mark_notification_delivery, p_key, ch_id, "permanent")
                 # pending 由主事件 event_key 持久化 payload 負責背景補發，避免重複排入兩筆 pending
 
             # 若另一來源恰好在 channel.send 進行期間完成配對，補做一次原地更新
@@ -6164,7 +6164,7 @@ class ACGNStockBot(discord.Client):
                         created_ms=_ejson_unix_ms(order.get("createdAt")) or int(time.time() * 1000),
                         advance_ms=not bool(order.get("_preserve_watermark")),
                     )
-                self.store.update_order_alert_seen(cid, current_ids)
+                await self._run_db(self.store.update_order_alert_seen, cid, current_ids)
                 return True
             log.warning("即時新單 %s (%s) 仍有頻道暫時發送失敗，已持久化 pending 佇列待背景補發", oid, cid)
             return False
@@ -6245,7 +6245,7 @@ class ACGNStockBot(discord.Client):
 
             # 2) 主動抓取一次盤面目前進行中的新創並排入到期檢查，同時補發斷線期間剛發起且未通知的新創
             items = await self.api.get_foundation_list(keyword="", offset=0, use_cache=False)
-            foundation_subs = self.store.list_all_foundation_alerts()
+            foundation_subs = await self._run_db(self.store.list_all_foundation_alerts)
             for f in items:
                 self.schedule_foundation_end_check(f)
                 fid = str(f.get("_id") or "")
@@ -6319,7 +6319,7 @@ class ACGNStockBot(discord.Client):
                 log.info("新創計畫 %s (%s) 未成立（募資不足或已撤回）。", cname, fid)
 
             # 通知所有訂閱新創的頻道與用戶（@mention）
-            subs = self.store.list_all_foundation_alerts()
+            subs = await self._run_db(self.store.list_all_foundation_alerts)
             if subs:
                 founder_name = "未知"
                 if founder_uid:
@@ -6400,7 +6400,7 @@ class ACGNStockBot(discord.Client):
         try:
             subs = [
                 s
-                for s in self.store.list_all_foundation_alerts()
+                for s in await self._run_db(self.store.list_all_foundation_alerts)
                 if fid not in set(s.seen_foundation_ids)
             ]
             if not subs:
@@ -6410,7 +6410,7 @@ class ACGNStockBot(discord.Client):
             uinfo = await self.api.get_user_info_http(f_uid) if f_uid else None
             founder_name = (uinfo or {}).get("name") or (f_uid[:8] if f_uid else "未知")
             if (uinfo or {}).get("name") and f_uid:
-                self.store.upsert_user(user_id=f_uid, name=founder_name)
+                await self._run_db(self.store.upsert_user, user_id=f_uid, name=founder_name)
 
             cname = foundation.get("companyName") or fid
             invest_list = foundation.get("invest") or []
@@ -6453,7 +6453,7 @@ class ACGNStockBot(discord.Client):
                 return
             self._in_flight_events.add(f_event_key)
             try:
-                already_done_chs = self.store.get_delivered_channel_ids(f_event_key)
+                already_done_chs = await self._run_db(self.store.get_delivered_channel_ids, f_event_key)
                 had_transient_failure = False
                 for ch_id, ch_subs in by_channel.items():
                     if ch_id in already_done_chs:
@@ -6476,7 +6476,7 @@ class ACGNStockBot(discord.Client):
                     current_ids = [str(k) for k in self.realtime.docs["foundations"].keys()]
                     if fid not in current_ids:
                         current_ids.append(fid)
-                    self.store.update_all_foundation_seen(current_ids)
+                    await self._run_db(self.store.update_all_foundation_seen, current_ids)
                 else:
                     log.warning("即時新創 %s 仍有頻道暫時發送失敗，已持久化 pending 佇列待背景補發", fid)
             finally:
@@ -6496,7 +6496,7 @@ class ACGNStockBot(discord.Client):
             wm_entry = self._load_log_watermarks().get(cid) or {}
             if (
                 trade_id in set(str(x) for x in (wm_entry.get("seen_ids") or []))
-                and not self.store.has_pending_delivery(event_key)
+                and not (await self._run_db(self.store.has_pending_delivery, event_key))
             ):
                 return True
         if event_key and event_key in self._in_flight_events:
@@ -6513,7 +6513,7 @@ class ACGNStockBot(discord.Client):
 
             subs = [
                 s
-                for s in self.store.list_all_trade_alerts()
+                for s in await self._run_db(self.store.list_all_trade_alerts)
                 if s.company_id == cid and total_money >= s.min_total
             ]
             if not subs:
@@ -6531,7 +6531,7 @@ class ACGNStockBot(discord.Client):
                     uname = (info or {}).get("name")
                     name_map[u] = uname or u[:8]
                     if uname:
-                        self.store.upsert_user(user_id=u, name=uname)
+                        await self._run_db(self.store.upsert_user, user_id=u, name=uname)
 
             buyer_name = format_user_display(
                 buyer_uid,
@@ -6570,7 +6570,7 @@ class ACGNStockBot(discord.Client):
             for s in subs:
                 by_channel[s.channel_id].append(s)
 
-            already_done_chs = self.store.get_delivered_channel_ids(event_key) if event_key else set()
+            already_done_chs = (await self._run_db(self.store.get_delivered_channel_ids, event_key)) if event_key else set()
             had_transient_failure = False
             for ch_id, ch_subs in by_channel.items():
                 if ch_id in already_done_chs:
@@ -6621,7 +6621,7 @@ class ACGNStockBot(discord.Client):
     ) -> None:
         subs = [
             s
-            for s in self.store.list_all_market_event_alerts(event_type=event_type)
+            for s in await self._run_db(self.store.list_all_market_event_alerts, event_type=event_type)
             if s.notify_mode in ("both", trigger_kind)
             and (trigger_kind != "window_start" or lead_minutes is None or s.lead_minutes == lead_minutes)
         ]
@@ -6692,7 +6692,7 @@ class ACGNStockBot(discord.Client):
             by_channel[s.channel_id].append(s)
 
         mkt_event_key = f"market:{event_type}:{trigger_kind}:{begin_sec or 0}:{lead_minutes or 0}"
-        already_done_chs = self.store.get_delivered_channel_ids(mkt_event_key)
+        already_done_chs = await self._run_db(self.store.get_delivered_channel_ids, mkt_event_key)
         for ch_id, ch_subs in by_channel.items():
             if ch_id in already_done_chs:
                 continue
