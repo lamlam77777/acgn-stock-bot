@@ -43,7 +43,6 @@ jobs:
           username: ${{ secrets.GCP_USER }}
           key: ${{ secrets.GCP_SSH_KEY }}
           port: 22
-          script_stop: true
           script: |
             set -e
             cd ~
