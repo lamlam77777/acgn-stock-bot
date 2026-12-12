@@ -3909,33 +3909,38 @@ class ACGNStockBot(discord.Client):
         return lock
 
     def _cache_user_install_count_from_app_info(self, app_info: object, now_mono: float | None = None) -> int | None:
-        """從 Discord AppInfo 萃取並快取 approximate_user_install_count。"""
+        """從 Discord AppInfo 萃取並快取 approximate_user_install_count（欄位缺漏時亦快取 None 並套用 TTL）。"""
         raw_cnt = getattr(app_info, "approximate_user_install_count", None)
+        ts = time.monotonic() if now_mono is None else now_mono
+        self._user_install_count_has_cache = True
+        self._user_install_count_fetched_at = ts
+        self._user_install_count_next_retry_at = 0.0
         if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 0:
             self._user_install_count_cache = raw_cnt
-            self._user_install_count_fetched_at = time.monotonic() if now_mono is None else now_mono
-            self._user_install_count_next_retry_at = 0.0
             return raw_cnt
-        return getattr(self, "_user_install_count_cache", None)
+        self._user_install_count_cache = None
+        return None
 
     async def get_approximate_user_install_count(self, *, force_refresh: bool = False) -> int | None:
-        """取得 Discord Bot 個人應用程式安裝（User Install）估計人數，含短期快取、並行合併、失敗退避與逾時降級。"""
+        """取得 Discord Bot 個人應用程式安裝（User Install）估計人數，含短期快取、空值快取、並行合併、失敗退避與逾時降級。"""
         ttl = float(getattr(self, "USER_INSTALL_COUNT_CACHE_TTL_SEC", 300.0))
         retry_backoff = max(0.0, float(getattr(self, "USER_INSTALL_COUNT_RETRY_BACKOFF_SEC", 60.0)))
         now_mono = time.monotonic()
+        has_cache = bool(getattr(self, "_user_install_count_has_cache", False))
         cached = getattr(self, "_user_install_count_cache", None)
         fetched_at = float(getattr(self, "_user_install_count_fetched_at", 0.0))
         next_retry_at = float(getattr(self, "_user_install_count_next_retry_at", 0.0))
-        cache_fresh = cached is not None and not force_refresh and (now_mono - fetched_at) < ttl
+        cache_fresh = has_cache and not force_refresh and (now_mono - fetched_at) < ttl
         if cache_fresh or (not force_refresh and now_mono < next_retry_at):
             return cached
 
         async with self._get_user_install_refresh_lock():
             now_mono = time.monotonic()
+            has_cache = bool(getattr(self, "_user_install_count_has_cache", False))
             cached = getattr(self, "_user_install_count_cache", None)
             fetched_at = float(getattr(self, "_user_install_count_fetched_at", 0.0))
             next_retry_at = float(getattr(self, "_user_install_count_next_retry_at", 0.0))
-            cache_fresh = cached is not None and not force_refresh and (now_mono - fetched_at) < ttl
+            cache_fresh = has_cache and not force_refresh and (now_mono - fetched_at) < ttl
             if cache_fresh or (not force_refresh and now_mono < next_retry_at):
                 return cached
             try:
