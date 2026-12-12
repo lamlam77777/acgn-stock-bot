@@ -250,8 +250,9 @@ def _install_minimal_stubs() -> None:
                 return _passthrough_decorator()
 
         class _DummyTask:
-            def __init__(self, fn):
+            def __init__(self, fn, *, seconds=None):
                 self.fn = fn
+                self.seconds = seconds
 
             def __call__(self, *args, **kwargs):
                 return self.fn(*args, **kwargs)
@@ -328,7 +329,7 @@ def _install_minimal_stubs() -> None:
 
         ext_mod = types.ModuleType("discord.ext")
         tasks_mod = types.ModuleType("discord.ext.tasks")
-        tasks_mod.loop = lambda *a, **kw: (lambda fn: _DummyTask(fn))
+        tasks_mod.loop = lambda *a, **kw: (lambda fn: _DummyTask(fn, seconds=kw.get("seconds")))
         ext_mod.tasks = tasks_mod
         discord_mod.ext = ext_mod
 
@@ -2978,6 +2979,55 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             "synced",
         )
         self.assertEqual(len(ch.sent_embeds), 2)
+
+
+    async def test_ddp_watchdog_separates_log_and_discord_throttle_and_runs_independent_loop(self) -> None:
+        """關閉通知期間的日誌節流不得阻擋重新開啟通知後的首次告警，且 watchdog 須為獨立固定 30 秒任務。"""
+
+        class _OkChannel(bot_mod.discord.abc.Messageable):
+            def __init__(self) -> None:
+                self.sent_embeds: list[object] = []
+
+            async def _get_channel(self):
+                return self
+
+            async def send(self, content=None, *, embed=None, allowed_mentions=None):
+                self.sent_embeds.append(embed)
+                return None
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst._ddp_sync_pending_since_mono = 0.0
+        bot_inst._ddp_sync_stalled_alerted = False
+        bot_inst._last_ddp_sync_stalled_notice_ts = 0.0
+        bot_inst._last_ddp_sync_stalled_log_ts = 0.0
+        bot_inst.realtime = types.SimpleNamespace(
+            is_connected=True,
+            desired_sub_count=36,
+            ready_sub_count=18,
+            failed_sub_count=0,
+            resub_state="syncing",
+            is_subscriptions_synced=False,
+        )
+
+        # 1. 通知關閉時：逾時先寫日誌並節流日誌，但不寫入 Discord 通知節流時間戳
+        bot_inst.get_system_notify_config = lambda: None  # type: ignore[method-assign]
+        self.assertEqual(await bot_inst._check_ddp_sync_watchdog(now_mono=100.0, now_wall=1000.0), "pending")
+        self.assertEqual(await bot_inst._check_ddp_sync_watchdog(now_mono=401.0, now_wall=1301.0), "stalled_logged")
+        self.assertEqual(bot_inst._last_ddp_sync_stalled_notice_ts, 0.0)
+        self.assertEqual(bot_inst._last_ddp_sync_stalled_log_ts, 1301.0)
+        self.assertEqual(await bot_inst._check_ddp_sync_watchdog(now_mono=430.0, now_wall=1330.0), "stalled_throttled")
+
+        # 2. 管理員於 10 分鐘內開啟通知（不重設時間戳）：應立即送出首次 Discord 告警
+        ch = _OkChannel()
+        bot_inst.get_system_notify_config = lambda: {"channel_id": 100, "user_id": 200}  # type: ignore[method-assign]
+        bot_inst.get_channel = lambda cid: ch  # type: ignore[method-assign]
+        self.assertEqual(await bot_inst._check_ddp_sync_watchdog(now_mono=460.0, now_wall=1360.0), "stalled_alerted")
+        self.assertEqual(len(ch.sent_embeds), 1)
+        self.assertEqual(bot_inst._last_ddp_sync_stalled_notice_ts, 1360.0)
+
+        # 3. 驗證 ddp_sync_watchdog_loop 為獨立固定 30 秒週期任務，不受 scheduled_push_loop 週期調整影響
+        self.assertEqual(bot_mod.ACGNStockBot.ddp_sync_watchdog_loop.seconds, 30)
+        self.assertIsNot(bot_mod.ACGNStockBot.ddp_sync_watchdog_loop, bot_mod.ACGNStockBot.scheduled_push_loop)
 
 
 if __name__ == "__main__":
