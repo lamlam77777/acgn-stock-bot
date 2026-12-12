@@ -1857,12 +1857,13 @@ class SubscriptionStore:
                     (ch_id, ev_type),
                 ).fetchall()
                 active_set = {int(r["user_id"]) for r in rows}
+        bl_ids = self.list_blacklisted_user_ids()
         if active_set is None:
-            return uniq
-        # 舊資料若含 user_id = 0 表示全頻道訂閱，相容保留
+            return [u for u in uniq if u not in bl_ids]
+        # 舊資料若含 user_id = 0 表示全頻道訂閱，相容保留（仍排除黑名單）
         if 0 in active_set:
-            return uniq
-        return [u for u in uniq if u in active_set]
+            return [u for u in uniq if u not in bl_ids]
+        return [u for u in uniq if u in active_set and u not in bl_ids]
 
     def expire_stale_pending_deliveries(self, max_age_sec: int = 6 * 3600) -> int:
         """將超過補發視窗的過期 pending 紀錄轉為 dead_letter 並清空 payload，避免無限期重試。"""
@@ -2057,12 +2058,12 @@ class SubscriptionStore:
         now = time.time()
         if channel_id is not None:
             rows = conn.execute(
-                "SELECT event_key, channel_id, payload_json FROM notification_deliveries WHERE status = 'pending' AND channel_id = ?",
+                "SELECT event_key, channel_id, payload_json FROM notification_deliveries WHERE status IN ('pending', 'sending') AND channel_id = ?",
                 (int(channel_id),),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT event_key, channel_id, payload_json FROM notification_deliveries WHERE status = 'pending'"
+                "SELECT event_key, channel_id, payload_json FROM notification_deliveries WHERE status IN ('pending', 'sending')"
             ).fetchall()
 
         for row in rows:
@@ -2086,7 +2087,7 @@ class SubscriptionStore:
             remaining = [x for x in norm_recips if x != uid]
             if not remaining:
                 conn.execute(
-                    "DELETE FROM notification_deliveries WHERE event_key = ? AND channel_id = ? AND status = 'pending'",
+                    "DELETE FROM notification_deliveries WHERE event_key = ? AND channel_id = ? AND status IN ('pending', 'sending')",
                     (ev_key, ch_id),
                 )
                 updated_or_deleted += 1
@@ -2102,7 +2103,7 @@ class SubscriptionStore:
                     data["content"] = " ".join(cleaned.split()) or mention_str
                 new_payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
                 conn.execute(
-                    "UPDATE notification_deliveries SET payload_json = ?, updated_at = ? WHERE event_key = ? AND channel_id = ? AND status = 'pending'",
+                    "UPDATE notification_deliveries SET payload_json = ?, updated_at = ? WHERE event_key = ? AND channel_id = ? AND status IN ('pending', 'sending')",
                     (new_payload, now, ev_key, ch_id),
                 )
                 updated_or_deleted += 1

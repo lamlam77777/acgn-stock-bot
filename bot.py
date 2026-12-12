@@ -4782,11 +4782,16 @@ class ACGNStockBot(discord.Client):
                         recips = data.get("recipient_user_ids")
                         if isinstance(recips, list):
                             norm_recips = [int(x) for x in recips if str(x).isdigit()]
+                            mem_bl = getattr(self, "blacklisted_user_ids", set())
+                            db_bl = self.store.list_blacklisted_user_ids()
+                            all_bl = mem_bl | db_bl
                             if bool(data.get("skip_subscription_recheck")):
-                                bl_ids = getattr(self, "_blacklisted_user_ids", set())
-                                active_recips = [u for u in norm_recips if u not in bl_ids]
+                                active_recips = [u for u in norm_recips if u not in all_bl]
                             else:
-                                active_recips = self.store.filter_active_recipients_for_event(ev_key, ch_id, norm_recips)
+                                active_recips = [
+                                    u for u in self.store.filter_active_recipients_for_event(ev_key, ch_id, norm_recips)
+                                    if u not in all_bl
+                                ]
                             if not active_recips:
                                 self.store.delete_pending_delivery(ev_key, ch_id)
                                 continue
@@ -4829,6 +4834,7 @@ class ACGNStockBot(discord.Client):
     async def scheduled_push_loop(self) -> None:
         try:
             self.store.set_meta("last_alive_ts", str(int(time.time())))
+            self._write_health_status()
             await self._retry_pending_deliveries()
             due_subs = self.store.list_due_scheduled_subs()
             if not due_subs:
@@ -5389,7 +5395,11 @@ class ACGNStockBot(discord.Client):
             if recipient_user_ids is not None:
                 uniq_recips = list(dict.fromkeys(int(u) for u in recipient_user_ids if int(u) > 0))
                 if uniq_recips:
-                    active_recips = self.store.filter_active_recipients_for_event(event_key, channel_id, uniq_recips)
+                    mem_bl = getattr(self, "blacklisted_user_ids", set())
+                    active_recips = [
+                        u for u in self.store.filter_active_recipients_for_event(event_key, channel_id, uniq_recips)
+                        if u not in mem_bl
+                    ]
                     if not active_recips:
                         return (None, "ok")
                     if active_recips != uniq_recips:
