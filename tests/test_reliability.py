@@ -642,6 +642,9 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             "//evil.example/protocol-relative",
             "https://museum.acgn-stock.com@evil.example/path",
             "https://museum.acgn-stock.com:8443/custom-port",
+            "https://museum.acgn-stock.com:abc/invalid-port",
+            "https://museum.acgn-stock.com:99999/port-out-of-range",
+            "https://[bad-ipv6/path",
             "file:///etc/passwd",
         ]:
             self.assertIsNone(validate_museum_url(bad_url), f"Expected blocked URL: {bad_url}")
@@ -1318,14 +1321,22 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         client = ACGNStockClient()
 
         class _FakeStream:
-            def __init__(self, data: bytes) -> None:
-                self._data = data
+            def __init__(self, data: bytes | list[bytes]) -> None:
+                self._chunks = list(data) if isinstance(data, list) else ([data] if data else [])
+                self.read_calls = 0
 
             async def read(self, n: int = -1) -> bytes:
-                return self._data[:n] if n >= 0 else self._data
+                self.read_calls += 1
+                if not self._chunks:
+                    return b""
+                head = self._chunks.pop(0)
+                if n >= 0 and len(head) > n:
+                    self._chunks.insert(0, head[n:])
+                    return head[:n]
+                return head
 
         class _FakeResp:
-            def __init__(self, status: int, headers: dict, body: bytes) -> None:
+            def __init__(self, status: int, headers: dict, body: bytes | list[bytes]) -> None:
                 self.status = status
                 self.headers = headers
                 self.content = _FakeStream(body)
@@ -1356,6 +1367,23 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             s2, "https://museum.acgn-stock.com/round1/", max_bytes=2048
         )
         self.assertIsNone(txt2)
+
+        # 3) 多分段到達且未超限時必須完整組合至 EOF，不得提早截斷
+        s3 = _FakeSession(_FakeResp(200, {}, [b"hello ", b"museum ", b"world!"]))
+        txt3, final3 = await client._fetch_museum_text_safe(
+            s3, "https://museum.acgn-stock.com/round1/", max_bytes=2048
+        )
+        self.assertEqual(txt3, "hello museum world!")
+        self.assertEqual(final3, "https://museum.acgn-stock.com/round1/")
+
+        # 4) 多分段累積超限時應立即中止並回傳 None
+        resp4 = _FakeResp(200, {}, [b"a" * 1000, b"b" * 1000, b"c" * 200, b"d" * 1000])
+        s4 = _FakeSession(resp4)
+        txt4, _ = await client._fetch_museum_text_safe(
+            s4, "https://museum.acgn-stock.com/round1/", max_bytes=2048
+        )
+        self.assertIsNone(txt4)
+        self.assertLessEqual(resp4.content.read_calls, 3)
 
     def test_health_status_file_written_atomically(self) -> None:
         """_write_health_status 必須原子寫入含 pid / discord_ready / ddp_connected 的健康狀態檔。"""
@@ -3289,7 +3317,16 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             await bot_inst._run_db(bot_inst._merge_market_begins, {"stock_price": 1_800_000_100})
             self.assertEqual(bot_inst._load_market_begins()["stock_price"], 1_800_000_400)
 
-            # /status 的資料庫大小應於背景執行緒的 get_status_db_counts 內一併回傳（含非零主庫 + WAL + SHM）
+            # /status 的資料庫大小應於背景執行緒的 get_status_db_counts 內一併回傳（無額外連線與有額外連線皆驗證）
+            solo_counts = await bot_inst._run_db(store.get_status_db_counts)
+            self.assertGreater(solo_counts["db_size_bytes"], 0)
+            self.assertEqual(
+                solo_counts["db_total_size_bytes"],
+                solo_counts["db_size_bytes"]
+                + solo_counts["db_wal_size_bytes"]
+                + solo_counts["db_shm_size_bytes"],
+            )
+
             import sqlite3 as _sqlite3
             hold_conn = _sqlite3.connect(store.db_path)
             try:
