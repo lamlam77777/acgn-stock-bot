@@ -18,13 +18,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Check Python syntax before deploying
+      - name: Check Python syntax and run unit tests
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
-      - name: Compile check
-        run: python -m py_compile bot.py ddp_client.py storage.py
+      - name: Compile check & unit tests
+        run: |
+          python -m py_compile bot.py ddp_client.py storage.py
+          python -m unittest discover -s tests -v
 
       - name: Deploy to GCP VM via SSH
         uses: appleboy/ssh-action@v1.2.5
@@ -37,10 +39,28 @@ jobs:
           script: |
             set -e
             cd ~
+            PREV_SHA="$(git rev-parse HEAD)"
+            echo "Previous commit: $PREV_SHA"
+
+            rollback() {
+              echo "Deploy failed! Rolling back to $PREV_SHA ..."
+              git reset --hard "$PREV_SHA" || true
+              ./venv/bin/pip install -q -r requirements.txt || true
+              sudo systemctl restart acgn-bot || true
+              exit 1
+            }
+            trap rollback ERR
+
             git fetch origin main
             git reset --hard origin/main
             ./venv/bin/pip install -q -r requirements.txt
             sudo systemctl restart acgn-bot
+
+            # 分兩階段確認服務啟動後未立即崩潰（共 5 秒）
+            sleep 3
+            sudo systemctl is-active --quiet acgn-bot
             sleep 2
             sudo systemctl is-active --quiet acgn-bot
-            echo "Deploy succeeded: acgn-bot is active."
+
+            trap - ERR
+            echo "Deploy succeeded: acgn-bot is active on $(git rev-parse --short HEAD)."
