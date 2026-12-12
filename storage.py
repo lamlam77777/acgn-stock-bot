@@ -1774,6 +1774,27 @@ class SubscriptionStore:
                 "next_retry_at": float(row["next_retry_at"] or 0.0),
             }
 
+    def release_sending_delivery_without_penalty(
+        self,
+        event_key: str,
+        channel_id: int,
+        *,
+        retry_delay_sec: float = 30.0,
+    ) -> bool:
+        """因資料庫暫時錯誤釋放已認領的 sending 通知回 pending，不遞增 retry_count、不清空 payload、不轉 dead_letter。"""
+        now = time.time()
+        next_retry = now + max(1.0, float(retry_delay_sec))
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE notification_deliveries
+                SET status = 'pending', next_retry_at = ?
+                WHERE event_key = ? AND channel_id = ? AND status = 'sending'
+                """,
+                (next_retry, event_key, int(channel_id)),
+            )
+            return cur.rowcount > 0
+
     def delete_pending_delivery(self, event_key: str, channel_id: int) -> bool:
         """刪除尚未送達（pending 或 sending）的通知佇列紀錄。"""
         with self._connect() as conn:

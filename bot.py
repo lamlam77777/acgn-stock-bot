@@ -43,6 +43,7 @@ VIP 加權分紅試算、VIP 產品消費規劃與本季購買明細（含超額
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import difflib
 import gc
 import io
@@ -3845,6 +3846,7 @@ class ACGNStockBot(discord.Client):
         self._company_price_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         # 統一即時推播與背景補發的 (event_key, channel_id) 鎖定，避免兩邊同時發送同一通知
         self._delivery_lock_stripes: tuple[asyncio.Lock, ...] = tuple(asyncio.Lock() for _ in range(256))
+        self._user_delivery_lock_stripes: tuple[asyncio.Lock, ...] = tuple(asyncio.Lock() for _ in range(64))
         self._health_file: str = os.getenv("HEALTH_FILE", "bot_health.json")
         self._discord_ready: bool = False
         self._market_window_tasks: dict[tuple[str, int], asyncio.Task] = {}
@@ -4278,6 +4280,9 @@ class ACGNStockBot(discord.Client):
             "discord_ready": bool(getattr(self, "_discord_ready", False)),
             "ddp_connected": bool(getattr(realtime, "is_connected", False)) if realtime else False,
             "active_subs": int(getattr(realtime, "active_sub_count", 0)) if realtime else 0,
+            "desired_subs": int(getattr(realtime, "desired_sub_count", 0)) if realtime else 0,
+            "ddp_subs_synced": bool(getattr(realtime, "is_subscriptions_synced", False)) if realtime else False,
+            "ddp_resub_state": str(getattr(realtime, "resub_state", "idle")) if realtime else "idle",
         }
         tmp_path = f"{health_path}.tmp"
         try:
@@ -4786,6 +4791,12 @@ class ACGNStockBot(discord.Client):
                         log.warning("通知 %s（頻道 %s）payload 解析失敗，已轉為 dead_letter: %s", ev_key, ch_id, parse_exc)
                         continue
 
+                    active_recips_for_send: list[int] | None = None
+                    base_content_for_send: str | None = (
+                        data.get("content_without_mentions")
+                        if isinstance(data.get("content_without_mentions"), str)
+                        else None
+                    )
                     try:
                         recips = data.get("recipient_user_ids")
                         if isinstance(recips, list):
@@ -4803,18 +4814,18 @@ class ACGNStockBot(discord.Client):
                             if not active_recips:
                                 self.store.delete_pending_delivery(ev_key, ch_id)
                                 continue
+                            active_recips_for_send = active_recips
                             if active_recips != norm_recips:
                                 mention_str = format_mentions(active_recips)
-                                base_content = data.get("content_without_mentions")
-                                if isinstance(base_content, str):
-                                    content = f"{base_content} {mention_str}".strip() if base_content else mention_str
+                                if base_content_for_send is not None:
+                                    content = f"{base_content_for_send} {mention_str}".strip() if base_content_for_send else mention_str
                                 else:
                                     content = _build_push_content(embed, mention_str)
                     except Exception as db_exc:
-                        # SQLite 暫時性錯誤不得誤判為 payload 損壞，保留原始 payload 退回 pending 稍後重試
+                        # SQLite 暫時性錯誤不得誤判為 payload 損壞，也不得消耗 Discord 發送重試額度
                         log.warning("通知 %s（頻道 %s）查詢有效收件人時資料庫暫時失敗，保留待重試: %s", ev_key, ch_id, db_exc)
                         try:
-                            self.store.mark_notification_delivery(ev_key, ch_id, "pending")
+                            self.store.release_sending_delivery_without_penalty(ev_key, ch_id, retry_delay_sec=30.0)
                         except Exception:
                             pass
                         continue
@@ -4826,10 +4837,14 @@ class ACGNStockBot(discord.Client):
                             content=content,
                             embed=embed,
                             allowed_mentions=discord.AllowedMentions(users=True),
+                            recipient_user_ids=active_recips_for_send,
+                            content_without_mentions=base_content_for_send,
                         )
                         if send_status == "ok":
                             self.store.mark_notification_delivery(ev_key, ch_id, "delivered")
                             log.info("背景補發成功：%s → 頻道 %s", ev_key, ch_id)
+                        elif send_status == "cancelled":
+                            self.store.delete_pending_delivery(ev_key, ch_id)
                         elif send_status == "permanent":
                             self.store.mark_notification_delivery(ev_key, ch_id, "permanent")
                             log.warning("背景補發頻道 %s 永久失效（403/404），停止重試 (%s)", ch_id, ev_key)
@@ -4889,12 +4904,15 @@ class ACGNStockBot(discord.Client):
                         if not active_subs:
                             continue
                         try:
-                            mentions = format_mentions([s.user_id for s in active_subs])
+                            recip_ids = [s.user_id for s in active_subs]
+                            mentions = format_mentions(recip_ids)
                             _, send_status = await self._send_channel_notification(
                                 ch_id,
                                 content=_build_push_content(embed, mentions),
                                 embed=embed,
                                 allowed_mentions=discord.AllowedMentions(users=True),
+                                recipient_user_ids=recip_ids,
+                                content_without_mentions=_build_push_content(embed, ""),
                             )
                             if send_status == "ok":
                                 log.info("定時推播已發送：公司=%s 頻道=%s 訂閱數=%d", cid, ch_id, len(active_subs))
@@ -5349,6 +5367,43 @@ class ACGNStockBot(discord.Client):
                 recipient_user_ids=[s.user_id for s in ch_subs],
             )
 
+    def _get_user_delivery_locks(self, user_ids: list[int] | set[int] | tuple[int, ...]) -> list[asyncio.Lock]:
+        """以固定 64 條 User ID 條紋鎖池回傳遞增排序後的鎖清單，協調黑名單操作與在途發送並避免死鎖。"""
+        stripes = getattr(self, "_user_delivery_lock_stripes", None)
+        if not stripes:
+            stripes = tuple(asyncio.Lock() for _ in range(64))
+            self._user_delivery_lock_stripes = stripes
+        indices = sorted({int(u) % len(stripes) for u in user_ids if int(u) > 0})
+        return [stripes[i] for i in indices]
+
+    async def add_user_to_blacklist_and_sync(
+        self,
+        target_id: int,
+        *,
+        reason: str = "",
+        added_by: int = 0,
+        clear_subs: bool = True,
+    ) -> tuple[bool, int]:
+        """將使用者加入黑名單、清理待發佇列並等待該使用者的在途發送鎖釋放，防止黑名單競態。"""
+        is_new = self.store.add_blacklisted_user(
+            target_id,
+            reason=reason,
+            added_by=added_by,
+        )
+        self.blacklisted_user_ids.add(target_id)
+        removed_subs = 0
+        if clear_subs:
+            removed_subs = self.store.remove_all_user_subscriptions(target_id)
+            if removed_subs > 0:
+                await self.sync_realtime_watchers()
+        else:
+            self.store.prune_user_from_pending_deliveries(target_id)
+        # 柵欄等待：取得並釋放該使用者的發送鎖，確保所有在途發送結算後才回報黑名單生效
+        async with contextlib.AsyncExitStack() as stack:
+            for lock in self._get_user_delivery_locks([target_id]):
+                await stack.enter_async_context(lock)
+        return is_new, removed_subs
+
     async def _send_channel_notification(
         self,
         channel_id: int,
@@ -5357,21 +5412,51 @@ class ACGNStockBot(discord.Client):
         embed: discord.Embed,
         allowed_mentions: discord.AllowedMentions | None = None,
         max_attempts: int = 3,
+        recipient_user_ids: list[int] | None = None,
+        content_without_mentions: str | None = None,
     ) -> tuple[discord.Message | None, str]:
-        """發送頻道通知，區分永久失效（403/404）與暫時性失敗（自動短退避重試）。
-        回傳 (message_or_none, status)，status 為 'ok' | 'permanent' | 'transient'。
+        """發送頻道通知，區分永久失效（403/404）、已取消（黑名單阻斷）與暫時性失敗（自動短退避重試）。
+        每次實際呼叫 channel.send() 前皆於使用者鎖內複核黑名單，避免黑名單與在途發送競態。
+        回傳 (message_or_none, status)，status 為 'ok' | 'cancelled' | 'permanent' | 'transient'。
         """
+        norm_recips: list[int] = (
+            list(dict.fromkeys(int(u) for u in recipient_user_ids if int(u) > 0))
+            if recipient_user_ids is not None
+            else []
+        )
         last_exc: Exception | None = None
         for attempt in range(max_attempts):
             try:
                 channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
                 if not isinstance(channel, discord.abc.Messageable):
                     return (None, "permanent")
-                msg_obj = await channel.send(
-                    content=content,
-                    embed=embed,
-                    allowed_mentions=allowed_mentions,
-                )
+                async with contextlib.AsyncExitStack() as stack:
+                    if norm_recips:
+                        for lock in self._get_user_delivery_locks(norm_recips):
+                            await stack.enter_async_context(lock)
+                        mem_bl = getattr(self, "blacklisted_user_ids", set())
+                        active_recips = [u for u in norm_recips if u not in mem_bl]
+                        if not active_recips:
+                            return (None, "cancelled")
+                        if active_recips != norm_recips:
+                            mention_str = format_mentions(active_recips)
+                            if content_without_mentions is not None:
+                                attempt_content = (
+                                    f"{content_without_mentions} {mention_str}".strip()
+                                    if content_without_mentions
+                                    else mention_str
+                                )
+                            else:
+                                attempt_content = _build_push_content(embed, mention_str)
+                        else:
+                            attempt_content = content
+                    else:
+                        attempt_content = content
+                    msg_obj = await channel.send(
+                        content=attempt_content,
+                        embed=embed,
+                        allowed_mentions=allowed_mentions,
+                    )
                 return (msg_obj, "ok")
             except (discord.NotFound, discord.Forbidden):
                 return (None, "permanent")
@@ -5430,9 +5515,14 @@ class ACGNStockBot(discord.Client):
                     content=content,
                     embed=embed,
                     allowed_mentions=allowed_mentions,
+                    recipient_user_ids=recipient_user_ids,
+                    content_without_mentions=_build_push_content(embed, ""),
                 )
                 if send_status == "ok":
                     self.store.mark_notification_delivery(event_key, channel_id, "delivered")
+                elif send_status == "cancelled":
+                    self.store.delete_pending_delivery(event_key, channel_id)
+                    return (None, "ok")
                 elif send_status == "permanent":
                     self.store.mark_notification_delivery(event_key, channel_id, "permanent")
                 else:
@@ -8792,8 +8882,14 @@ def build_status_embed() -> discord.Embed:
         else 0.0
     )
 
-    rt_icon = "🟢" if bot.realtime.is_connected else "🟡"
-    rt_state = "連線中" if bot.realtime.is_connected else "重連中"
+    rt_synced = getattr(bot.realtime, "is_subscriptions_synced", bot.realtime.is_connected)
+    rt_icon = "🟢" if (bot.realtime.is_connected and rt_synced) else "🟡"
+    if not bot.realtime.is_connected:
+        rt_state = "重連中"
+    elif not rt_synced and getattr(bot.realtime, "desired_sub_count", 0) > 0:
+        rt_state = f"連線中（訂閱同步中 {bot.realtime.active_sub_count}/{bot.realtime.desired_sub_count}）"
+    else:
+        rt_state = "連線中"
     rs_running = bot.is_round_scheduler_running()
     rs_icon = "🟢" if rs_running else "🔴"
     if bot._round_next_wake_ts:
@@ -9360,18 +9456,12 @@ async def cmd_blacklist(
 
         await interaction.response.defer(ephemeral=True)
         clean_reason = (reason or "").strip()[:200]
-        is_new = bot.store.add_blacklisted_user(
+        is_new, removed_subs = await bot.add_user_to_blacklist_and_sync(
             target_id,
             reason=clean_reason,
             added_by=interaction.user.id,
+            clear_subs=clear_subs,
         )
-        bot.blacklisted_user_ids.add(target_id)
-
-        removed_subs = 0
-        if clear_subs:
-            removed_subs = bot.store.remove_all_user_subscriptions(target_id)
-            if removed_subs > 0:
-                await bot.sync_realtime_watchers()
 
         user_label = f"<@{target_id}> (`{target_id}`)"
         u_obj = bot.get_user(target_id)

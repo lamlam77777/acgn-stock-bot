@@ -2466,6 +2466,7 @@ class DDPRealtimeWatcher:
 
         self._ws: Any = None
         self._connected: bool = False
+        self._resub_state: str = "idle"
         self._running: bool = False
         self._task: asyncio.Task | None = None
         self._send_lock = asyncio.Lock()
@@ -2484,6 +2485,22 @@ class DDPRealtimeWatcher:
     @property
     def active_sub_count(self) -> int:
         return len(self._active_subs)
+
+    @property
+    def desired_sub_count(self) -> int:
+        return len(self._desired_subs)
+
+    @property
+    def resub_state(self) -> str:
+        return self._resub_state
+
+    @property
+    def is_subscriptions_synced(self) -> bool:
+        if not self._connected:
+            return False
+        if not self._desired_subs:
+            return True
+        return self._resub_state == "synced" and all(k in self._active_subs for k in self._desired_subs)
 
     def get_company_snapshot(self, company_id: str) -> dict[str, Any] | None:
         doc = self.docs["companies"].get(company_id)
@@ -2867,12 +2884,43 @@ class DDPRealtimeWatcher:
 
                     # 先在背景啟動重訂與心跳，避免限流等待阻塞 WebSocket 讀取迴圈與伺服器 ping/pong 回應
                     async def _run_resubscribe() -> None:
-                        try:
-                            await self._resubscribe_all()
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as resub_exc:
-                            self._log.warning("背景重訂 DDP 訂閱失敗: %s", resub_exc)
+                        retry_delay = 5.0
+                        first_pass = True
+                        while self._running and self._connected and self._ws is ws:
+                            self._resub_state = "syncing"
+                            try:
+                                if first_pass:
+                                    await self._resubscribe_all()
+                                    first_pass = False
+                                else:
+                                    # 補償重試僅補送尚未啟用的訂閱，避免清除已恢復項目
+                                    async with self._sub_sync_lock:
+                                        missing_keys = [
+                                            k for k in self._desired_subs.keys() if k not in self._active_subs
+                                        ]
+                                    for idx, key in enumerate(missing_keys):
+                                        if not (self._running and self._connected and self._ws is ws):
+                                            return
+                                        sent = await self._send_sub_if_desired(key, require_running=True)
+                                        if sent and idx < len(missing_keys) - 1:
+                                            await asyncio.sleep(0.35)
+                                if all(k in self._active_subs for k in self._desired_subs):
+                                    self._resub_state = "synced"
+                                    return
+                                self._resub_state = "degraded"
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as resub_exc:
+                                self._resub_state = "degraded"
+                                self._log.warning(
+                                    "背景重訂 DDP 訂閱失敗，%.0f 秒後補償重試: %s",
+                                    retry_delay,
+                                    resub_exc,
+                                )
+                            if not (self._running and self._connected and self._ws is ws):
+                                return
+                            await asyncio.sleep(retry_delay)
+                            retry_delay = min(30.0, retry_delay * 2.0)
 
                     resub_task = asyncio.create_task(_run_resubscribe())
 
@@ -2923,6 +2971,7 @@ class DDPRealtimeWatcher:
                         except asyncio.CancelledError:
                             pass
                 self._connected = False
+                self._resub_state = "idle"
                 self._ws = None
                 self._active_subs.clear()
                 self._id_to_key.clear()
