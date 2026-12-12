@@ -3365,5 +3365,86 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(disk_stats["disk_size_bytes"], 6)
 
 
+    async def test_company_catalog_skips_unchanged_persist_and_logs_utc8(self) -> None:
+        """公司選單無變動時應略過重複寫入與 INFO 洗版，且日誌格式器應固定輸出 UTC+8。"""
+        import logging as _logging
+        from datetime import datetime as _dt, timezone as _tz
+
+        fmt = bot_mod._UTC8LogFormatter("%(asctime)s %(message)s", "%m/%d %H:%M:%S")
+        rec = _logging.LogRecord("acgn-stock-bot", _logging.INFO, __file__, 1, "ping", (), None)
+        rec.created = _dt(2026, 12, 12, 15, 50, 42, tzinfo=_tz.utc).timestamp()
+        self.assertEqual(fmt.format(rec), "12/12 23:50:42 ping")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SubscriptionStore(os.path.join(tmpdir, "catalog.db"))
+            bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+            bot_inst.store = store
+            bot_inst.company_catalog = []
+
+            sample = [
+                {
+                    "_id": "comp_1",
+                    "companyName": "測試公司",
+                    "lastPrice": 100,
+                    "listPrice": 100,
+                    "totalValue": 50000,
+                    "tags": ["ACG"],
+                    "pictureSmall": "",
+                }
+            ]
+
+            class _FakeAPI:
+                async def search_companies(self, *, offset: int = 0, **kwargs):
+                    return [dict(c) for c in sample] if offset == 0 else []
+
+            bot_inst.api = _FakeAPI()
+            save_calls = {"n": 0}
+            orig_save = bot_inst._save_json_meta
+
+            def _counting_save(key: str, payload):
+                save_calls["n"] += 1
+                return orig_save(key, payload)
+
+            bot_inst._save_json_meta = _counting_save  # type: ignore[method-assign]
+
+            # 首次刷新應寫入 SQLite
+            cnt1 = await bot_inst._refresh_company_catalog_once()
+            self.assertEqual(cnt1, 1)
+            self.assertEqual(save_calls["n"], 1)
+
+            # 內容完全相同時第二次刷新應略過寫入
+            cnt2 = await bot_inst._refresh_company_catalog_once()
+            self.assertEqual(cnt2, 1)
+            self.assertEqual(save_calls["n"], 1)
+
+            # 股價變動後第三次刷新：模擬 SQLite 暫時寫入失敗，記憶體更新但持久化不得標記完成
+            sample[0]["lastPrice"] = 120
+            orig_set_meta = store.set_meta
+            fail_once = {"fail": True}
+
+            def _flaky_set_meta(k: str, v: str) -> None:
+                if fail_once["fail"]:
+                    fail_once["fail"] = False
+                    raise RuntimeError("sqlite busy")
+                orig_set_meta(k, v)
+
+            store.set_meta = _flaky_set_meta  # type: ignore[method-assign]
+            cnt3 = await bot_inst._refresh_company_catalog_once()
+            self.assertEqual(cnt3, 1)
+            self.assertEqual(bot_inst.company_catalog[0]["lastPrice"], 120)
+            self.assertEqual(save_calls["n"], 2)
+
+            # 第四次刷新資料未再變動，但因前次持久化失敗必須自動重試寫入並成功落地
+            cnt4 = await bot_inst._refresh_company_catalog_once()
+            self.assertEqual(cnt4, 1)
+            self.assertEqual(save_calls["n"], 3)
+            persisted_json = json.loads(store.get_meta("cache_company_catalog") or "[]")
+            self.assertEqual(persisted_json[0]["lastPrice"], 120)
+
+            # 第五次刷新資料仍相同且已成功持久化，應略過重複寫入
+            cnt5 = await bot_inst._refresh_company_catalog_once()
+            self.assertEqual(cnt5, 1)
+            self.assertEqual(save_calls["n"], 3)
+
 if __name__ == "__main__":
     unittest.main()
