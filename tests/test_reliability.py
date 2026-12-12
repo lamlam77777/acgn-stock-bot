@@ -2062,5 +2062,92 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIn(901, bot_inst.blacklisted_user_ids)
 
 
+
+    async def test_ddp_transient_5xx_nosub_retries_before_partial_failure(self) -> None:
+        """5xx／暫時性 nosub 應先退避重試最多 3 次（維持 degraded），第 4 次仍失敗才轉 partial_failure。"""
+        watcher = DDPRealtimeWatcher()
+        watcher._connected = True
+        watcher._running = True
+        watcher._desired_subs["company:c_503"] = ("companyDetail", ["c_503"])
+
+        scheduled_delays: list[float] = []
+
+        async def _fake_retry(key: str, delay: float = 20.0) -> None:
+            scheduled_delays.append(delay)
+
+        watcher._retry_single_sub = _fake_retry  # type: ignore[method-assign]
+
+        for i in range(1, 4):
+            watcher._active_subs["company:c_503"] = f"sid_{i}"
+            watcher._id_to_key[f"sid_{i}"] = "company:c_503"
+            await watcher._handle_message(
+                {"msg": "nosub", "id": f"sid_{i}", "error": {"error": 503, "reason": "Service unavailable"}}
+            )
+            self.assertEqual(watcher.resub_state, "degraded")
+            self.assertEqual(watcher.failed_sub_count, 0)
+
+        await asyncio.sleep(0.02)
+        self.assertEqual(len(scheduled_delays), 3)
+
+        # 第 4 次仍失敗：應轉為 partial_failure 並記入 failed_subs
+        watcher._active_subs["company:c_503"] = "sid_4"
+        watcher._id_to_key["sid_4"] = "company:c_503"
+        await watcher._handle_message(
+            {"msg": "nosub", "id": "sid_4", "error": {"error": 503, "reason": "Service unavailable"}}
+        )
+        self.assertEqual(watcher.resub_state, "partial_failure")
+        self.assertEqual(watcher.failed_sub_count, 1)
+        self.assertIn("company:c_503", watcher.failed_subs)
+
+    async def test_partial_failure_sends_throttled_system_alert(self) -> None:
+        """DDP 轉為 partial_failure 時應發送系統監控警報，300 秒內節流不洗版，恢復 synced 後重置冷卻。"""
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst._health_file = ""
+        bot_inst._discord_ready = True
+        bot_inst._last_ddp_disconnect_notice_ts = 0.0
+        bot_inst._last_ddp_partial_failure_notice_ts = 0.0
+        bot_inst._write_health_status = lambda **kw: None
+        bot_inst.get_system_notify_config = lambda: {"channel_id": 9999, "user_id": 1}
+        bot_inst.realtime = types.SimpleNamespace(
+            is_connected=True,
+            ready_sub_count=12,
+            desired_sub_count=13,
+            failed_subs={"company:c_err": "Forbidden"},
+        )
+
+        sent_embeds: list[object] = []
+
+        async def _capture_notice(embed, timeout: float = 8.0) -> None:
+            sent_embeds.append(embed)
+
+        bot_inst._send_system_status_notice = _capture_notice
+
+        await bot_inst._on_realtime_connection_state("partial_failure", None, 0.0)
+        self.assertEqual(len(sent_embeds), 1)
+        self.assertIn("部分即時訂閱失敗", str(getattr(sent_embeds[0], "title", "")))
+
+        # 300 秒內再次觸發應被節流
+        await bot_inst._on_realtime_connection_state("partial_failure", None, 0.0)
+        self.assertEqual(len(sent_embeds), 1)
+
+        # 恢復 synced 後再遇 partial_failure 應重新發報
+        await bot_inst._on_realtime_connection_state("synced", None, 0.0)
+        await bot_inst._on_realtime_connection_state("partial_failure", None, 0.0)
+        self.assertEqual(len(sent_embeds), 2)
+
+    def test_deploy_yml_locks_github_sha_and_rejects_failed_subs(self) -> None:
+        """deploy.yml 必須鎖定 github.sha 部署且健康檢查拒絕 failed_subs > 0。"""
+        from pathlib import Path as _Path
+
+        root = _Path(__file__).resolve().parent.parent
+        ypath = root / ".github" / "workflows" / "deploy.yml"
+        if not ypath.exists():
+            ypath = root / "deploy.yml"
+        ytext = ypath.read_text(encoding="utf-8")
+        self.assertIn("TARGET_SHA: ${{ github.sha }}", ytext)
+        self.assertIn('git reset --hard "$TARGET_SHA"', ytext)
+        self.assertIn("failed == 0", ytext)
+
+
 if __name__ == "__main__":
     unittest.main()
