@@ -6330,6 +6330,36 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIs(bot_mod.ACGNStockClient, ACGNStockClient)
         self.assertIsInstance(bot_mod.bot, bot_mod.ACGNStockBot)
 
+    def test_museum_submodule_runtime_injection_wiring(self) -> None:
+        """確認階段 2 博物館子模組的執行期依賴注入與 bot.py re-export 皆指向同一物件身分。"""
+        import acgnbot.museum as museum_mod
+
+        self.assertIs(museum_mod.bot, bot_mod.bot)
+        self.assertIs(museum_mod.HoldingsActionView, bot_mod.HoldingsActionView)
+        self.assertIs(museum_mod.build_holdings_embed, bot_mod.build_holdings_embed)
+
+        moved_symbols = (
+            "MUSEUM_TOP3_TABS",
+            "MuseumPlayerView",
+            "MuseumStockView",
+            "MuseumTop3View",
+            "_extract_museum_picture_url",
+            "_format_museum_user",
+            "_resolve_museum_round",
+            "build_museum_company_directors_embed",
+            "build_museum_company_embed",
+            "build_museum_company_profile_embed",
+            "build_museum_player_embed",
+            "build_museum_top3_embeds",
+            "museum_company_autocomplete",
+            "museum_player_autocomplete",
+            "museum_round_autocomplete",
+            "search_museum_companies_across_rounds",
+            "search_museum_players_across_rounds",
+        )
+        for sym in moved_symbols:
+            self.assertIs(getattr(bot_mod, sym), getattr(museum_mod, sym), sym)
+
     def test_acgnbot_submodules_forbid_runtime_bot_import(self) -> None:
         """掃描 acgnbot/**/*.py：禁止於 if TYPE_CHECKING 以外執行期靜態或透過動態別名匯入 bot（防範 __main__ 雙重載入）。"""
         root_dir = Path(__file__).resolve().parent.parent
