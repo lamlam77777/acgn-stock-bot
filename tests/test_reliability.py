@@ -1293,9 +1293,9 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
             class_mixin_hosts[b_cls].add(host_cls)
             queue.extend(class_internal_bases.get(b_cls, ()))
 
-    def _resolve_class_method(
+    def _resolve_class_methods(
         cls_key: ClassKey, attr: str, *, skip_self_class: bool = False
-    ) -> SymbolId | None:
+    ) -> tuple[SymbolId, ...]:
         queue: list[ClassKey] = (
             list(class_internal_bases.get(cls_key, ())) if skip_self_class else [cls_key]
         )
@@ -1306,13 +1306,28 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
                 continue
             visited.add(cur_cls)
             if attr in class_methods.get(cur_cls, {}):
-                return class_methods[cur_cls][attr]
+                return (class_methods[cur_cls][attr],)
             queue.extend(class_internal_bases.get(cur_cls, ()))
-        # Mixin fallback：僅在該類別確實被宿主類別繼承時，允許解析宿主上的方法（不會跨無關類別污染）
-        for host_cls in class_mixin_hosts.get(cls_key, ()):
-            if host_cls not in visited and attr in class_methods.get(host_cls, {}):
-                return class_methods[host_cls][attr]
-        return None
+        # Mixin fallback：當 Mixin 被多個宿主類別繼承時，以確定性順序收集所有命中該屬性的宿主方法（含宿主的其餘基底），避免受 PYTHONHASHSEED 影響而漏報
+        matched_host_syms: list[SymbolId] = []
+        seen_syms: set[SymbolId] = set()
+        for host_cls in sorted(class_mixin_hosts.get(cls_key, ())):
+            host_queue: list[ClassKey] = [host_cls]
+            host_visited: set[ClassKey] = set(visited)
+            while host_queue:
+                cur_host = host_queue.pop(0)
+                if cur_host in host_visited:
+                    continue
+                host_visited.add(cur_host)
+                if attr in class_methods.get(cur_host, {}):
+                    sym = class_methods[cur_host][attr]
+                    if sym not in seen_syms:
+                        seen_syms.add(sym)
+                        matched_host_syms.append(sym)
+                    break
+                host_queue.extend(class_internal_bases.get(cur_host, ()))
+        matched_host_syms.sort(key=lambda s: (s.module, s.qualname))
+        return tuple(matched_host_syms)
 
     def _class_hierarchy_has_external_base(cls_key: ClassKey) -> bool:
         queue: list[ClassKey] = [cls_key]
@@ -1367,22 +1382,19 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
                 return syms, clss
             cls_target = _resolve_class_expr(expr.value, scope)
             if cls_target is not None:
-                m_sym = _resolve_class_method(cls_target, expr.attr)
-                return ({m_sym} if m_sym else set()), set()
+                return set(_resolve_class_methods(cls_target, expr.attr)), set()
             if (
                 isinstance(expr.value, ast.Name)
                 and expr.value.id in ("self", "cls")
                 and scope.enclosing_class is not None
             ):
-                m_sym = _resolve_class_method(scope.enclosing_class, expr.attr)
-                return ({m_sym} if m_sym else set()), set()
+                return set(_resolve_class_methods(scope.enclosing_class, expr.attr)), set()
             if (
                 isinstance(expr.value, ast.Name)
                 and expr.value.id == "bot"
                 and _lookup_module_alias("bot", scope) is None
             ):
-                m_sym = _resolve_class_method(("bot", ("ACGNStockBot",)), expr.attr)
-                return ({m_sym} if m_sym else set()), set()
+                return set(_resolve_class_methods(("bot", ("ACGNStockBot",)), expr.attr)), set()
         return set(), set()
 
     # 解析區域／模組變數別名（含 fn = lambda: ...、fn = mod.helper、m = mod、fn = getattr(...)、s = bot.store 及 mod.install(...) 注入）
@@ -1512,10 +1524,8 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
 
     def _class_init_symbols(clss: set[ClassKey]) -> set[SymbolId]:
         out: set[SymbolId] = set()
-        for c_key in clss:
-            init_sym = _resolve_class_method(c_key, "__init__")
-            if init_sym is not None:
-                out.add(init_sym)
+        for c_key in sorted(clss):
+            out.update(_resolve_class_methods(c_key, "__init__"))
         return out
 
     def _resolve_call_node(
@@ -1619,9 +1629,9 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
             # F2. 內部類別靜態／類別方法呼叫：MyClass.method()
             cls_target = _resolve_class_expr(val, scope)
             if cls_target is not None:
-                m_sym = _resolve_class_method(cls_target, attr)
-                if m_sym is not None:
-                    return {m_sym}, None
+                m_syms = _resolve_class_methods(cls_target, attr)
+                if m_syms:
+                    return set(m_syms), None
                 if (
                     not _class_hierarchy_has_external_base(cls_target)
                     or attr not in _KNOWN_EXTERNAL_BASE_METHODS
@@ -1636,11 +1646,11 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
                 and val.func.id == "super"
                 and scope.enclosing_class is not None
             ):
-                m_sym = _resolve_class_method(
+                m_syms = _resolve_class_methods(
                     scope.enclosing_class, attr, skip_self_class=True
                 )
-                if m_sym is not None:
-                    return {m_sym}, None
+                if m_syms:
+                    return set(m_syms), None
                 if not _class_hierarchy_has_external_base(scope.enclosing_class):
                     _record_unresolved(scope, call_node, "unresolved_super_method")
                 return set(), None
@@ -1651,9 +1661,9 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
                 and val.id in ("self", "cls")
                 and scope.enclosing_class is not None
             ):
-                m_sym = _resolve_class_method(scope.enclosing_class, attr)
-                if m_sym is not None:
-                    return {m_sym}, None
+                m_syms = _resolve_class_methods(scope.enclosing_class, attr)
+                if m_syms:
+                    return set(m_syms), None
                 if (
                     not _class_hierarchy_has_external_base(scope.enclosing_class)
                     or attr not in _KNOWN_EXTERNAL_BASE_METHODS
@@ -1668,9 +1678,9 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
                 and _lookup_module_alias("bot", scope) is None
             ):
                 bot_cls_key: ClassKey = ("bot", ("ACGNStockBot",))
-                m_sym = _resolve_class_method(bot_cls_key, attr)
-                if m_sym is not None:
-                    return {m_sym}, None
+                m_syms = _resolve_class_methods(bot_cls_key, attr)
+                if m_syms:
+                    return set(m_syms), None
                 if attr not in _KNOWN_EXTERNAL_BASE_METHODS:
                     _record_unresolved(scope, call_node, "unresolved_bot_method")
                 return set(), None
@@ -1680,10 +1690,8 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
                 for s in _iter_lexical_chain(scope):
                     if val.id in s.instance_var_classes:
                         found_methods: set[SymbolId] = set()
-                        for inst_cls in s.instance_var_classes[val.id]:
-                            m_sym = _resolve_class_method(inst_cls, attr)
-                            if m_sym is not None:
-                                found_methods.add(m_sym)
+                        for inst_cls in sorted(s.instance_var_classes[val.id]):
+                            found_methods.update(_resolve_class_methods(inst_cls, attr))
                         return found_methods, None
                     if val.id in s.internal_getattr_vars:
                         _record_unresolved(scope, call_node, "dynamic_getattr_receiver_call")
@@ -6700,6 +6708,40 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             scan_hits_bot_ga,
             [("bot.py", "bad_bot_dyn_getattr", 6, "<unresolved:dynamic_getattr_call:method()>")],
         )
+
+        # 7. 多宿主 Mixin 確定性驗證：同一 Mixin 同時被純宿主與呼叫 store.* 的宿主繼承時，
+        #    Mixin 的 async 方法呼叫 self.sync_op() 必定收集所有命中宿主並穩定攔截（不受 PYTHONHASHSEED 影響）
+        multi_host_mixin_sources = [
+            (
+                "acgnbot/core/shared_mixin.py",
+                "class SharedMixin:\n"
+                "    async def run_in_mixin(self):\n"
+                "        return self.sync_op()\n",
+            ),
+            (
+                "bot.py",
+                "from acgnbot.core.shared_mixin import SharedMixin\n"
+                "class PureHost(SharedMixin):\n"
+                "    def sync_op(self):\n"
+                "        return 'pure'\n"
+                "class DbHost(SharedMixin):\n"
+                "    def sync_op(self):\n"
+                "        return self.store.get_meta('k')\n",
+            ),
+        ]
+        res_mixin = _analyze_sqlite_offload(multi_host_mixin_sources)
+        self.assertEqual(
+            res_mixin.direct_hits,
+            [
+                (
+                    "acgnbot/core/shared_mixin.py",
+                    "SharedMixin.run_in_mixin",
+                    3,
+                    "bot.DbHost.sync_op",
+                )
+            ],
+        )
+        self.assertEqual(res_mixin.unresolved_calls, [])
 
 
 if __name__ == "__main__":
