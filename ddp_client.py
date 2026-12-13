@@ -1612,7 +1612,33 @@ class ACGNStockClient:
         self,
         limit: int = 100,
         use_cache: bool = True,
+        current_round_only: bool = True,
     ) -> tuple[str | None, list[dict[str, Any]]]:
+        """取得最新一期財富排行榜玩家清單。
+
+        當 ``current_round_only=True``（預設）時，僅會搜尋開始時間落於當前賽季
+        （``currentRound.beginDate`` 之後，容許 60 秒時間誤差）內的商業季度：
+        - 同一賽季內新商業季度進行中時，仍會正常回退取用本賽季前一商業季度已結算排行榜。
+        - 新賽季剛開服且本賽季尚無任何已結算商業季度時，不會誤取上一賽季舊排行榜，
+          讓呼叫端能正確觸發季初活躍玩家備援同步。
+        """
+        round_begin_ms = 0
+        if current_round_only:
+            try:
+                current_round = await self.get_current_round(use_cache=use_cache)
+                round_begin_ms = _ejson_date_ms((current_round or {}).get("beginDate"))
+            except Exception as exc:
+                self._log.warning(
+                    "取得當前賽季資訊失敗，略過排行榜同步以避免誤讀上一賽季資料: %s",
+                    exc,
+                )
+                return None, []
+            if round_begin_ms <= 0:
+                self._log.warning(
+                    "當前賽季缺少有效開始時間，略過排行榜同步以避免誤讀上一賽季資料。"
+                )
+                return None, []
+
         seasons = await self.get_recent_seasons(use_cache=use_cache)
         target_season_id: str | None = None
         rank_rows: list[dict[str, Any]] = []
@@ -1621,6 +1647,10 @@ class ACGNStockClient:
             sid = s.get("_id")
             if not sid:
                 continue
+            if current_round_only:
+                season_begin_ms = _ejson_date_ms(s.get("beginDate"))
+                if season_begin_ms <= 0 or season_begin_ms < round_begin_ms - 60_000:
+                    continue
             rows = await self.get_wealth_rank_list(sid, use_cache=use_cache)
             if rows:
                 target_season_id = sid
@@ -1651,6 +1681,111 @@ class ACGNStockClient:
             *(resolve_one(idx, row) for idx, row in enumerate(rank_rows, start=1))
         )
         return target_season_id, [r for r in resolved if r is not None]
+
+    async def get_early_season_fallback_users(
+        self,
+        limit: int = 100,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        """季初尚未產生財富排行榜時的備援探索：依序從新創計畫、上市公司與金管會彙整活躍玩家並以 HTTP /userInfo 補齊暱稱。"""
+        max_users = max(1, int(limit))
+        ordered_uids: list[str] = []
+        seen: set[str] = set()
+
+        def _add_uid(raw: Any) -> None:
+            uid = str(raw or "").strip()
+            if not uid or uid.startswith("!") or uid in seen:
+                return
+            seen.add(uid)
+            ordered_uids.append(uid)
+
+        # 1. 新創計畫（開季初期最活躍來源：創立人、經理人與依金額排序之出資者）
+        try:
+            foundations = await self.get_foundation_list("", offset=0, use_cache=use_cache)
+            for f in foundations:
+                if not isinstance(f, dict):
+                    continue
+                _add_uid(f.get("founder"))
+                _add_uid(f.get("manager"))
+                invest_list = [i for i in (f.get("invest") or []) if isinstance(i, dict)]
+                invest_list.sort(key=lambda i: int(i.get("amount") or 0), reverse=True)
+                for inv in invest_list:
+                    _add_uid(inv.get("userId"))
+                    if len(ordered_uids) >= max_users:
+                        break
+                if len(ordered_uids) >= max_users:
+                    break
+        except Exception as exc:
+            self._log.debug("季初備援探索新創計畫玩家失敗: %s", exc)
+
+        # 2. 上市公司清單（董事長與經理人，依每頁 12 家完整分頁直到達上限或無更多公司）
+        if len(ordered_uids) < max_users:
+            try:
+                company_page_size = 12
+                max_company_pages = 25
+                seen_company_ids: set[str] = set()
+                for page_idx in range(max_company_pages):
+                    if len(ordered_uids) >= max_users:
+                        break
+                    offset = page_idx * company_page_size
+                    companies = await self.search_companies("", offset=offset, use_cache=use_cache)
+                    if not companies:
+                        break
+                    page_has_any_id = False
+                    page_has_new_id = False
+                    for c in companies:
+                        if not isinstance(c, dict):
+                            continue
+                        cid = str(c.get("_id") or "").strip()
+                        if cid:
+                            page_has_any_id = True
+                            if cid not in seen_company_ids:
+                                seen_company_ids.add(cid)
+                                page_has_new_id = True
+                        _add_uid(c.get("chairman"))
+                        _add_uid(c.get("manager"))
+                        if len(ordered_uids) >= max_users:
+                            break
+                    if len(companies) < company_page_size:
+                        break
+                    if page_has_any_id and not page_has_new_id:
+                        break
+            except Exception as exc:
+                self._log.debug("季初備援探索上市公司經營團隊失敗: %s", exc)
+
+        # 3. 金管會成員（1 小時快取，僅於尚未達上限時補充）
+        if len(ordered_uids) < max_users:
+            try:
+                fsc_ids = await self.get_fsc_member_ids(use_cache=use_cache)
+                for uid in sorted(fsc_ids):
+                    _add_uid(uid)
+                    if len(ordered_uids) >= max_users:
+                        break
+            except Exception as exc:
+                self._log.debug("季初備援探索金管會成員失敗: %s", exc)
+
+        target_uids = ordered_uids[:max_users]
+        if not target_uids:
+            return []
+
+        sem = asyncio.Semaphore(8)
+
+        async def _resolve_uid(uid: str) -> dict[str, Any]:
+            info: dict[str, Any] | None = None
+            async with sem:
+                try:
+                    info = await self.get_user_info_http(uid)
+                except Exception as exc:
+                    self._log.debug("季初備援查詢玩家暱稱失敗 (%s): %s", uid, exc)
+            resolved_name = str((info or {}).get("name") or "").strip()
+            return {
+                "userId": uid,
+                "name": resolved_name or uid[:8],
+                "nameFallback": not bool(resolved_name),
+            }
+
+        resolved = await asyncio.gather(*(_resolve_uid(uid) for uid in target_uids))
+        return list(resolved)
 
     async def get_account_chairman_titles(
         self,
