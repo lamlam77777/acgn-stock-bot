@@ -3975,6 +3975,113 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIn("本輪尚無財富排行榜", sent_msgs[0])
         self.assertIn("新創／公司／金管會", sent_msgs[0])
 
+    async def test_wealth_rank_sync_ignores_previous_round_and_triggers_fallback(self) -> None:
+        """新賽季最新商業季無排行榜且上一賽季仍有排行榜時，應過濾舊賽季並觸發備援；同賽季前一商業季則應正常沿用。"""
+        from unittest.mock import AsyncMock, patch
+
+        round_begin_ms = 1_800_000_000_000
+        seven_days_ms = 7 * 24 * 3600 * 1000
+
+        client = bot_mod.ACGNStockClient.__new__(bot_mod.ACGNStockClient)
+        client._log = bot_mod.logging.getLogger("acgn-ddp-client")
+        client.get_current_round = AsyncMock(  # type: ignore[method-assign]
+            return_value={"_id": "round_new", "beginDate": {"$date": round_begin_ms}}
+        )
+        client.get_user_info_http = AsyncMock(return_value={"name": "本季榜首"})  # type: ignore[method-assign]
+
+        # 情境 1：新賽季第一商業季尚無排行榜，但上一賽季舊商業季有資料 -> 應回傳空並觸發備援
+        client.get_recent_seasons = AsyncMock(return_value=[  # type: ignore[method-assign]
+            {"_id": "s_new_1", "beginDate": {"$date": round_begin_ms}},
+            {"_id": "s_prev_round_12", "beginDate": {"$date": round_begin_ms - seven_days_ms}},
+        ])
+        queried_sids: list[str] = []
+
+        async def _fake_rank_list(sid: str, use_cache: bool = True):
+            queried_sids.append(sid)
+            if sid == "s_prev_round_12":
+                return [{"userId": "u_old_round", "money": 999999, "stocksValue": 0}]
+            return []
+
+        client.get_wealth_rank_list = AsyncMock(side_effect=_fake_rank_list)  # type: ignore[method-assign]
+
+        sid_res, users_res = await client.get_latest_wealth_rank_users(limit=10, use_cache=False)
+        self.assertIsNone(sid_res)
+        self.assertEqual(users_res, [])
+        self.assertEqual(queried_sids, ["s_new_1"])
+
+        # 驗證 /sync_rank_users 與 refresh_rank_users_loop 串接真實 get_latest_wealth_rank_users 皆會觸發備援
+        sent_msgs: list[str] = []
+
+        class _FakeResp:
+            async def defer(self, **kwargs) -> None:
+                return None
+
+            async def send_message(self, msg: str, **kwargs) -> None:
+                sent_msgs.append(msg)
+
+        class _FakeFollowup:
+            async def send(self, msg: str, **kwargs) -> None:
+                sent_msgs.append(msg)
+
+        class _FakeInter:
+            user = types.SimpleNamespace(id=999)
+            response = _FakeResp()
+            followup = _FakeFollowup()
+
+        cmd_cb = getattr(bot_mod.cmd_sync_rank_users, "callback", bot_mod.cmd_sync_rank_users)
+        mock_fallback = AsyncMock(return_value=[{"userId": "u_founder", "name": "開季玩家"}])
+        mock_run_db = AsyncMock(return_value=1)
+
+        with (
+            patch.object(bot_mod.bot, "is_bot_owner", new=AsyncMock(return_value=True)),
+            patch.object(
+                bot_mod.bot.api,
+                "get_current_round",
+                new=AsyncMock(return_value={"_id": "round_new", "beginDate": {"$date": round_begin_ms}}),
+            ),
+            patch.object(
+                bot_mod.bot.api,
+                "get_recent_seasons",
+                new=AsyncMock(return_value=[
+                    {"_id": "s_new_1", "beginDate": {"$date": round_begin_ms}},
+                    {"_id": "s_prev_round_12", "beginDate": {"$date": round_begin_ms - seven_days_ms}},
+                ]),
+            ),
+            patch.object(bot_mod.bot.api, "get_wealth_rank_list", new=AsyncMock(side_effect=_fake_rank_list)),
+            patch.object(bot_mod.bot.api, "get_early_season_fallback_users", new=mock_fallback),
+            patch.object(bot_mod.bot, "_run_db", new=mock_run_db),
+            patch.object(bot_mod.bot, "_preload_fsc_members", new=AsyncMock()),
+            patch.object(bot_mod.bot, "_sync_roles_for_users", new=AsyncMock()),
+        ):
+            await cmd_cb(_FakeInter(), 20)
+            loop_obj = bot_mod.ACGNStockBot.refresh_rank_users_loop
+            loop_coro = getattr(loop_obj, "coro", None) or getattr(loop_obj, "fn", loop_obj)
+            await loop_coro(bot_mod.bot)
+
+        self.assertEqual(mock_fallback.await_count, 2)
+        self.assertEqual(mock_run_db.await_count, 2)
+        self.assertEqual(mock_run_db.await_args_list[0].args[0], bot_mod.bot.store.bulk_upsert_discovered_users)
+        self.assertEqual(mock_run_db.await_args_list[1].args[0], bot_mod.bot.store.bulk_upsert_discovered_users)
+        self.assertTrue(any("新創／公司／金管會" in m for m in sent_msgs))
+
+        # 情境 2：同賽季第二商業季進行中（空），但本賽季第一商業季已結算 -> 應正常取得第一商業季排行榜
+        client.get_recent_seasons = AsyncMock(return_value=[  # type: ignore[method-assign]
+            {"_id": "s_new_2", "beginDate": {"$date": round_begin_ms + seven_days_ms}},
+            {"_id": "s_new_1", "beginDate": {"$date": round_begin_ms}},
+        ])
+
+        async def _fake_rank_list_mid_round(sid: str, use_cache: bool = True):
+            if sid == "s_new_1":
+                return [{"userId": "u_rank1", "money": 50000, "stocksValue": 10000}]
+            return []
+
+        client.get_wealth_rank_list = AsyncMock(side_effect=_fake_rank_list_mid_round)  # type: ignore[method-assign]
+        sid_mid, users_mid = await client.get_latest_wealth_rank_users(limit=10, use_cache=False)
+        self.assertEqual(sid_mid, "s_new_1")
+        self.assertEqual(len(users_mid), 1)
+        self.assertEqual(users_mid[0]["userId"], "u_rank1")
+        self.assertEqual(users_mid[0]["totalWealth"], 60000)
+
 
 if __name__ == "__main__":
     unittest.main()

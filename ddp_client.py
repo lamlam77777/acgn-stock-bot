@@ -1612,8 +1612,25 @@ class ACGNStockClient:
         self,
         limit: int = 100,
         use_cache: bool = True,
+        current_round_only: bool = True,
     ) -> tuple[str | None, list[dict[str, Any]]]:
+        """取得最新一期財富排行榜玩家清單。
+
+        當 ``current_round_only=True``（預設）時，僅會搜尋開始時間落於當前賽季
+        （``currentRound.beginDate`` 之後，容許 60 秒時間誤差）內的商業季度：
+        - 同一賽季內新商業季度進行中時，仍會正常回退取用本賽季前一商業季度已結算排行榜。
+        - 新賽季剛開服且本賽季尚無任何已結算商業季度時，不會誤取上一賽季舊排行榜，
+          讓呼叫端能正確觸發季初活躍玩家備援同步。
+        """
         seasons = await self.get_recent_seasons(use_cache=use_cache)
+        round_begin_ms = 0
+        if current_round_only:
+            try:
+                current_round = await self.get_current_round(use_cache=use_cache)
+                round_begin_ms = _ejson_date_ms((current_round or {}).get("beginDate"))
+            except Exception as exc:
+                self._log.debug("取得當前賽季資訊以過濾排行榜季度失敗: %s", exc)
+
         target_season_id: str | None = None
         rank_rows: list[dict[str, Any]] = []
 
@@ -1621,6 +1638,10 @@ class ACGNStockClient:
             sid = s.get("_id")
             if not sid:
                 continue
+            if round_begin_ms > 0:
+                season_begin_ms = _ejson_date_ms(s.get("beginDate"))
+                if season_begin_ms > 0 and season_begin_ms < round_begin_ms - 60_000:
+                    continue
             rows = await self.get_wealth_rank_list(sid, use_cache=use_cache)
             if rows:
                 target_season_id = sid
