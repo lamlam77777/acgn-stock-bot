@@ -5,6 +5,7 @@ ACGN Stock Bot 核心資料庫單元測試（零外部依賴，可直接由 GitH
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -24,8 +25,16 @@ class TestSubscriptionStore(unittest.TestCase):
     def tearDown(self) -> None:
         self._td.cleanup()
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _open_db(path: str):
+        """開啟暫時 SQLite 連線，離開區塊時自動提交並確實 close()（避免 Windows WinError 32 與 ResourceWarning）。"""
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            with conn:
+                yield conn
+
     def test_wal_and_unique_binding_index(self) -> None:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._open_db(self.db_path) as conn:
             mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
             self.assertEqual(str(mode).lower(), "wal")
             idx_sql = conn.execute(
@@ -54,7 +63,7 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertEqual(existing.discord_user_id, 1001)
 
         # 資料庫層 UNIQUE 約束應直接攔截重複插入
-        with sqlite3.connect(self.db_path) as conn:
+        with self._open_db(self.db_path) as conn:
             with self.assertRaises(sqlite3.IntegrityError):
                 conn.execute(
                     "INSERT INTO user_bindings (discord_user_id, acgn_user_id, acgn_user_name, updated_at) "
@@ -63,7 +72,7 @@ class TestSubscriptionStore(unittest.TestCase):
 
     def test_legacy_duplicate_bindings_dedup_on_migration(self) -> None:
         legacy_db = os.path.join(self._td.name, "legacy_dup.db")
-        with sqlite3.connect(legacy_db) as conn:
+        with self._open_db(legacy_db) as conn:
             conn.execute(
                 """
                 CREATE TABLE user_bindings (
@@ -143,7 +152,7 @@ class TestSubscriptionStore(unittest.TestCase):
         self.store.set_user_roster_pref(1002, "u_ghost", alias="孤兒", pinned=True)
         self.store.set_user_roster_pref(1003, "u1", alias="", pinned=False)
 
-        with sqlite3.connect(self.db_path) as conn:
+        with self._open_db(self.db_path) as conn:
             conn.execute(
                 "INSERT INTO target_price_alerts (channel_id, user_id, company_id, company_name, price_field, direction, target_price, one_shot, triggered) "
                 "VALUES (100, 1, 'c1', 'Co1', 'listPrice', 'gte', 100, 1, 1)"
@@ -199,7 +208,7 @@ class TestSubscriptionStore(unittest.TestCase):
 
         # 超過 6 小時的過期 pending 會自動過期清除
         stale_ts = time.time() - 7 * 3600
-        with sqlite3.connect(self.db_path) as conn:
+        with self._open_db(self.db_path) as conn:
             conn.execute(
                 "INSERT INTO notification_deliveries (event_key, channel_id, status, updated_at) "
                 "VALUES ('order:c1:o_stale', 1002, 'pending', ?)",
@@ -213,7 +222,7 @@ class TestSubscriptionStore(unittest.TestCase):
 
         # 過期送達紀錄可透過 optimize_database 清理
         old_ts = time.time() - 10 * 86400
-        with sqlite3.connect(self.db_path) as conn:
+        with self._open_db(self.db_path) as conn:
             conn.execute(
                 "INSERT INTO notification_deliveries (event_key, channel_id, status, updated_at) "
                 "VALUES ('trade:c1:t_old', 1001, 'delivered', ?)",
@@ -265,7 +274,7 @@ class TestSubscriptionStore(unittest.TestCase):
 
         # 新事件送達後立即清空 payload_json
         restarted.mark_notification_delivery("price:c1:100:110", 1002, "delivered")
-        with sqlite3.connect(self.db_path) as conn:
+        with self._open_db(self.db_path) as conn:
             row = conn.execute(
                 "SELECT status, payload_json FROM notification_deliveries WHERE event_key='price:c1:100:110' AND channel_id=1002"
             ).fetchone()
