@@ -318,6 +318,15 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertEqual(row_ranked, (3, 50000))
         self.assertEqual(row_new, (None, 0))
 
+        # nameFallback=True 不得覆蓋既有真實暱稱，但應可寫入尚無紀錄的新玩家
+        inserted_fb = self.store.bulk_upsert_discovered_users([
+            {"userId": "u_ranked", "name": "u_ranked", "nameFallback": True},
+            {"userId": "u_fallback_only_1234", "name": "u_fallba", "nameFallback": True},
+        ])
+        self.assertEqual(inserted_fb, 2)
+        self.assertEqual(self.store.get_saved_user_name("u_ranked"), "NewRanked")
+        self.assertEqual(self.store.get_saved_user_name("u_fallback_only_1234"), "u_fallba")
+
 
 if __name__ == "__main__":
     unittest.main()

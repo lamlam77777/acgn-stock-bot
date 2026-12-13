@@ -1770,20 +1770,22 @@ class ACGNStockClient:
 
         sem = asyncio.Semaphore(8)
 
-        async def _resolve_uid(uid: str) -> dict[str, Any] | None:
+        async def _resolve_uid(uid: str) -> dict[str, Any]:
+            info: dict[str, Any] | None = None
             async with sem:
                 try:
                     info = await self.get_user_info_http(uid)
                 except Exception as exc:
                     self._log.debug("季初備援查詢玩家暱稱失敗 (%s): %s", uid, exc)
-                    return None
-            name = str((info or {}).get("name") or "").strip()
-            if not name:
-                return None
-            return {"userId": uid, "name": name}
+            resolved_name = str((info or {}).get("name") or "").strip()
+            return {
+                "userId": uid,
+                "name": resolved_name or uid[:8],
+                "nameFallback": not bool(resolved_name),
+            }
 
         resolved = await asyncio.gather(*(_resolve_uid(uid) for uid in target_uids))
-        return [r for r in resolved if r is not None]
+        return list(resolved)
 
     async def get_account_chairman_titles(
         self,

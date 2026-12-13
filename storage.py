@@ -832,15 +832,16 @@ class SubscriptionStore:
         return len(rank_users)
 
     def bulk_upsert_discovered_users(self, users: list[dict]) -> int:
-        """批次匯入非排行榜來源（如季初新創／公司／金管會）探索到的玩家，保留既有排名與財富值不被覆蓋。"""
+        """批次匯入非排行榜來源（如季初新創／公司／金管會）探索到的玩家，保留既有排名、財富值與既有真實暱稱不被覆蓋。"""
         now = time.time()
-        rows: list[tuple[str, str, float]] = []
+        rows: list[tuple[str, str, float, int]] = []
         for u in users:
             uid = str(u.get("userId") or "").strip()
             name = str(u.get("name") or "").strip()
             if not uid or not name:
                 continue
-            rows.append((uid, name, now))
+            is_fallback = 1 if u.get("nameFallback") else 0
+            rows.append((uid, name, now, is_fallback))
         if not rows:
             return 0
         with self._connect() as conn:
@@ -849,7 +850,10 @@ class SubscriptionStore:
                 INSERT INTO saved_users (user_id, name, rank_pos, rank_wealth, updated_at)
                 VALUES (?, ?, NULL, 0, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
-                    name = excluded.name,
+                    name = CASE
+                        WHEN ? = 0 OR saved_users.name = '' THEN excluded.name
+                        ELSE saved_users.name
+                    END,
                     updated_at = excluded.updated_at
                 """,
                 rows,

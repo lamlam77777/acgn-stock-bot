@@ -3931,9 +3931,14 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         users = await client.get_early_season_fallback_users(limit=10, use_cache=False)
         self.assertEqual(
             [u["userId"] for u in users],
-            ["u_founder", "u_inv_big", "u_inv_small", "u_chair", "u_fsc_1"],
+            ["u_founder", "u_inv_big", "u_inv_small", "u_chair", "u_mgr", "u_fsc_1"],
         )
         self.assertEqual(users[0]["name"], "創立人A")
+        self.assertFalse(users[0]["nameFallback"])
+        # /userInfo 查詢失敗時仍應保留該玩家並降級使用 uid[:8]
+        mgr_entry = next(u for u in users if u["userId"] == "u_mgr")
+        self.assertEqual(mgr_entry["name"], "u_mgr"[:8])
+        self.assertTrue(mgr_entry["nameFallback"])
         # limit 生效且不應包含 !none / !FSC / !system
         limited = await client.get_early_season_fallback_users(limit=2, use_cache=False)
         self.assertEqual([u["userId"] for u in limited], ["u_founder", "u_inv_big"])
