@@ -44,11 +44,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import difflib
 import gc
 import io
 import json
-import logging
+import logging  # noqa: F401  # 保留供 tests 透過 bot_mod.logging 存取
 import math
 import os
 import signal
@@ -56,10 +55,8 @@ import re
 import secrets
 import threading
 import time
-from collections import defaultdict, deque
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from urllib.parse import quote as url_quote
+from collections import defaultdict
+from datetime import datetime
 
 import discord
 from discord import app_commands
@@ -77,7 +74,6 @@ from ddp_client import (
     estimate_next_season_capital,
     extract_acgn_company_id,
     extract_acgn_links,
-    extract_acgn_user_id,
     extract_museum_company_link,
     get_vip_thresholds,
     normalize_museum_round_title,
@@ -86,265 +82,68 @@ from ddp_client import (
 from storage import SavedUser, SubscriptionStore
 
 load_dotenv()
-_LOG_TZ_UTC8 = timezone(timedelta(hours=8))
 
-
-class _UTC8LogFormatter(logging.Formatter):
-    """將日誌時間統一格式化為 UTC+8，避免雲端主機 UTC 與狀態面板時區不一致。"""
-
-    def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
-        dt = datetime.fromtimestamp(record.created, tz=_LOG_TZ_UTC8)
-        if datefmt:
-            return dt.strftime(datefmt)
-        return dt.strftime("%Y-%m-%d %H:%M:%S")
-
-
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-for _root_handler in logging.getLogger().handlers:
-    _root_handler.setFormatter(_UTC8LogFormatter("%(asctime)s [%(levelname)s] %(message)s"))
-
-
-class _MemoryLogHandler(logging.Handler):
-    """常駐於記憶體的環形日誌緩衝區，供 /status 面板即時檢視與下載（不寫磁碟）。"""
-
-    def __init__(self, maxlen: int = 500) -> None:
-        super().__init__()
-        self.records: deque[tuple[int, str]] = deque(maxlen=maxlen)
-        self.setFormatter(_UTC8LogFormatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", "%m/%d %H:%M:%S"))
-
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            msg = self.format(record)
-            self.records.append((record.levelno, msg))
-        except Exception:
-            pass
-
-    def get_lines(self, *, warnings_only: bool = False) -> list[str]:
-        min_lvl = logging.WARNING if warnings_only else logging.NOTSET
-        return [line for lvl, line in list(self.records) if lvl >= min_lvl]
-
-
-MEMORY_LOG_HANDLER = _MemoryLogHandler(maxlen=500)
-logging.getLogger().addHandler(MEMORY_LOG_HANDLER)
-log = logging.getLogger("acgn-stock-bot")
-
-SCHEDULE_CHECK_SECONDS = max(15, int(os.getenv("SCHEDULE_CHECK_SECONDS", "30")))
-CATALOG_REFRESH_MINUTES = max(5, int(os.getenv("CATALOG_REFRESH_MINUTES", "15")))
-RANK_SYNC_HOURS = max(1, int(os.getenv("RANK_SYNC_HOURS", "6")))
-MUSEUM_PREFETCH_ENABLED = os.getenv("MUSEUM_PREFETCH_ENABLED", "true").strip().lower() not in (
-    "0",
-    "false",
-    "no",
-    "off",
+from acgnbot.logsetup import (  # noqa: E402
+    MEMORY_LOG_HANDLER,
+    _LOG_TZ_UTC8,
+    _MemoryLogHandler,
+    _UTC8LogFormatter,
+    log,
 )
-try:
-    MUSEUM_PREFETCH_DELAY_SEC = max(0.5, float(os.getenv("MUSEUM_PREFETCH_DELAY_SEC", "2.0")))
-except ValueError:
-    MUSEUM_PREFETCH_DELAY_SEC = 2.0
-FOUNDATION_EXPIRE_SECONDS = 43200  # 官方 config.js foundExpireTime = 43,200,000 ms（12 小時）
-
-PRICE_FIELD_LABEL = {
-    "lastPrice": "最後價格",
-    "listPrice": "參考價格",
-}
-MARKET_EVENT_META: dict[str, dict[str, str | None]] = {
-    "price_update": {
-        "label": "📈 股價更新",
-        "short": "股價更新",
-        "begin_key": "recordListPriceBegin",
-        "end_key": "recordListPriceEnd",
-        "threshold_key": None,
-        "threshold_label": None,
-    },
-    "high_release": {
-        "label": "⬆️ 高價釋股",
-        "short": "高價釋股",
-        "begin_key": "releaseStocksForHighPriceBegin",
-        "end_key": "releaseStocksForHighPriceEnd",
-        "threshold_key": "highPriceThreshold",
-        "threshold_label": "高價公司價格下限",
-    },
-    "low_release": {
-        "label": "⬇️ 低量釋股",
-        "short": "低量釋股",
-        "begin_key": "releaseStocksForNoDealBegin",
-        "end_key": "releaseStocksForNoDealEnd",
-        "threshold_key": "lowPriceThreshold",
-        "threshold_label": "低價公司價格上限",
-    },
-}
-MARKET_EVENT_ORDER = ("price_update", "high_release", "low_release")
-MARKET_BEGIN_KEY_TO_EVENT = {
-    str(meta["begin_key"]): ev_key for ev_key, meta in MARKET_EVENT_META.items()
-}
-MARKET_NOTIFY_MODE_LABEL = {
-    "both": "觸發＋進區間",
-    "triggered": "僅剛觸發",
-    "window_start": "僅進區間提醒",
-}
-
-
-TZ_HKT = timezone(timedelta(hours=8))
-
-
-def _now_sec_str() -> str:
-    """回傳 UTC+8（台灣／香港時間）精確到秒的字串，供 Embed 底部 Footer 顯示。"""
-    return datetime.now(TZ_HKT).strftime("%Y/%m/%d %H:%M:%S")
-
-
-def _format_utc8_ts(ts: float | int) -> str:
-    """將 Unix 時間戳格式化為可讀的 UTC+8 時間字串（YYYY-MM-DD HH:MM:SS (UTC+8)）。"""
-    return datetime.fromtimestamp(float(ts), tz=TZ_HKT).strftime("%Y-%m-%d %H:%M:%S (UTC+8)")
-
-
-def _set_timed_footer(embed: discord.Embed, text: str = "") -> None:
-    """在 Embed 底部 Footer 統一附上精確到秒的時間（取代 Discord 僅顯示到分鐘的原生 timestamp）。"""
-    ts = _now_sec_str()
-    embed.set_footer(text=f"{text}｜{ts}" if text else ts)
-
-
-def _moegirl_search_link(name: str) -> str:
-    """產生萌娘百科與維基百科繁體搜尋連結（若有同名條目會自動跳轉）。"""
-    clean = str(name or "").strip()
-    if not clean:
-        return ""
-    q = url_quote(clean, safe="")
-    label = truncate_label(clean, 30)
-    moegirl_url = f"https://zh.moegirl.org.cn/index.php?search={q}&variant=zh-hant"
-    wiki_url = f"https://zh.wikipedia.org/w/index.php?search={q}&variant=zh-hant"
-    return f"[🔍 萌娘百科]({moegirl_url})｜[🌐 維基百科]({wiki_url})（搜尋「{label}」）"
-
-
-def _format_discord_markdown(raw: str, max_len: int = 3800, empty_text: str = "") -> str:
-    """整理角色／新創簡介的原始 Markdown，讓 Discord Embed 完整正確渲染。"""
-    text = str(raw or "").replace("\r\n", "\n").strip()
-    if not text:
-        return empty_text
-    # 將 Discord 不渲染的四級以上標題轉為三級標題
-    text = re.sub(r"(?m)^#{4,6}\s+", "### ", text)
-    # 將 Markdown 水平分隔線轉為清晰視覺分隔線
-    text = re.sub(r"(?m)^\s*(?:[-*_]\s*){3,}$", "──────────", text)
-    # 將 Discord Embed 不支援的行內圖片語法轉為可點擊連結
-    text = re.sub(
-        r"!\[([^\]]*)\]\((https?://[^)\s]+)\)",
-        lambda m: f"[🖼️ {m.group(1).strip() or '圖片'}]({m.group(2)})",
-        text,
-    )
-    text = re.sub(r"\n{3,}", "\n\n", text).strip()
-    if len(text) > max_len:
-        text = text[: max_len - 1].rstrip() + "…"
-    return text
-
-
-def _var_unix_sec(val: object) -> int | None:
-    """將 dbVariables 時間值（EJSON $date、毫秒或秒數）統一轉為 Unix 秒數。"""
-    sec = _ejson_unix_sec(val)
-    if sec:
-        return sec
-    if isinstance(val, (int, float)) and val > 0:
-        return int(val / 1000) if val > 1e12 else int(val)
-    return None
-
-
-DIRECTION_LABEL = {
-    "above": "高於等於 (≥)",
-    "below": "低於等於 (≤)",
-}
-SPECIAL_ACCOUNT_LABELS = {
-    "!system": "⚙️ [系統]",
-    "!FSC": "🏛️ [金管會]",
-    "!none": "無",
-    "!all": "📢 [全體]",
-}
-USER_ROLE_BADGES = {
-    "superAdmin": "👑超級管理員",
-    "generalManager": "📋營運總管",
-    "fscMember": "🛡️金管會",
-    "developer": "💻工程部",
-    "planner": "📝企劃部",
-}
-
-
-def is_special_account_id(uid: str | None) -> bool:
-    return bool(uid and str(uid).startswith("!"))
-
-
-def format_user_display(
-    uid: str | None,
-    raw_name: str | None = None,
-    roles: list[str] | None = None,
-    fsc_member_ids: set[str] | None = None,
-    user_roles_map: dict[str, list[str]] | None = None,
-) -> str:
-    """
-    統一格式化帳號顯示名稱：
-    - !system → ⚙️ [系統]
-    - !FSC    → 🏛️ [金管會]
-    - 金管會成員或系統權限組帳號會自動加上對應徽章標示
-    """
-    uid_str = str(uid or "").strip()
-    if uid_str in SPECIAL_ACCOUNT_LABELS:
-        return SPECIAL_ACCOUNT_LABELS[uid_str]
-    if uid_str.startswith("!"):
-        return f"⚙️ [系統:{uid_str[1:]}]"
-
-    base = (raw_name or "").strip() or (uid_str[:8] if uid_str else "未知")
-    badges: list[str] = []
-    role_set = set(roles or [])
-    if user_roles_map and uid_str in user_roles_map:
-        role_set.update(user_roles_map[uid_str])
-    if fsc_member_ids and uid_str in fsc_member_ids:
-        role_set.add("fscMember")
-
-    for rkey in ("superAdmin", "generalManager", "fscMember", "developer", "planner"):
-        if rkey in role_set:
-            badges.append(USER_ROLE_BADGES[rkey])
-
-    if badges:
-        return f"{base} [{'・'.join(badges)}]"
-    return base
-
-
-ORDER_WATCH_LABEL = {
-    "both": "買單與賣單",
-    "buy": "僅買單",
-    "sell": "僅賣單",
-}
-
-
-def fmt_num(val: int | float | None, decimals: int = 0) -> str:
-    if val is None:
-        return "N/A"
-    if decimals == 0:
-        return f"{int(round(val)):,}"
-    return f"{val:,.{decimals}f}"
-
-
-def truncate_label(text: str, max_len: int = 100) -> str:
-    return text if len(text) <= max_len else text[: max_len - 1] + "…"
-
-
-def format_mentions(user_ids: list[int]) -> str | None:
-    """將有效的 Discord User IDs 轉為去重後的 @提及 字串。"""
-    unique = []
-    seen = set()
-    for uid in user_ids:
-        if uid and uid > 0 and uid not in seen:
-            unique.append(f"<@{uid}>")
-            seen.add(uid)
-    return " ".join(unique) if unique else None
-
-
-def _build_push_content(embed: discord.Embed, mentions: str | None) -> str | None:
-    """組合推播訊息本文（摘要標題置前＋@mention），讓手機端彈出通知時直接辨識通知類型與對象。"""
-    title = str(embed.title or "").strip()
-    if title and mentions:
-        text = f"{title} {mentions}"
-    elif title:
-        text = title
-    else:
-        text = mentions or ""
-    return text[:2000] if text else None
+from acgnbot.config import (  # noqa: E402
+    CATALOG_REFRESH_MINUTES,
+    CATCHUP_MAX_AGE_SEC,
+    CATCHUP_MAX_ITEMS_PER_COMPANY,
+    DIRECTION_LABEL,
+    FOUNDATION_EXPIRE_SECONDS,
+    MARKET_BEGIN_KEY_TO_EVENT,
+    MARKET_EVENT_META,
+    MARKET_EVENT_ORDER,
+    MARKET_NOTIFY_MODE_LABEL,
+    MUSEUM_PREFETCH_DELAY_SEC,
+    MUSEUM_PREFETCH_ENABLED,
+    ORDER_WATCH_LABEL,
+    PRICE_FIELD_LABEL,
+    RANK_SYNC_HOURS,
+    SCHEDULE_CHECK_SECONDS,
+    SPECIAL_ACCOUNT_LABELS,
+    TZ_HKT,
+    USER_ROLE_BADGES,
+)
+from acgnbot.formatting import (  # noqa: E402
+    _build_push_content,
+    _ejson_unix_ms,
+    _ejson_unix_sec,
+    _extract_links_from_message,
+    _fmt_interval_label,
+    _fmt_uptime,
+    _format_discord_markdown,
+    _format_safe_error,
+    _format_utc8_ts,
+    _get_memory_mb,
+    _moegirl_search_link,
+    _normalize_user_id_input,
+    _now_sec_str,
+    _parse_discord_user_id,
+    _parse_yes_no_flag,
+    _set_timed_footer,
+    _var_unix_sec,
+    build_bot_help_embed,
+    fmt_num,
+    format_mentions,
+    format_user_display,
+    is_special_account_id,
+    truncate_label,
+)
+from acgnbot.fuzzy import (  # noqa: E402
+    _is_subsequence,
+    _score_museum_company_match,
+    _score_museum_player_match,
+    _score_saved_user_match,
+    search_museum_companies_fuzzy,
+    search_museum_players_fuzzy,
+    search_saved_users_fuzzy,
+)
 
 
 async def resolve_company_officers(
@@ -592,14 +391,6 @@ async def build_company_election_embed(
 
     _set_timed_footer(embed, f"Company ID: {cid}")
     return embed
-
-
-def _format_safe_error(action: str, exc: Exception, context: str = "") -> str:
-    """記錄完整例外堆疊並回傳不含內部細節的錯誤代碼訊息給使用者。"""
-    err_id = f"ERR-{secrets.token_hex(3).upper()}"
-    ctx = f", {context}" if context else ""
-    log.exception("%s 失敗 (%s%s): %s", action, err_id, ctx, exc)
-    return f"{action}失敗，請稍後再試（錯誤代碼：`{err_id}`）。"
 
 
 def build_company_embed(
@@ -2451,16 +2242,6 @@ async def build_portfolio_dividends_embed(
     return embed, ""
 
 
-def _fmt_interval_label(minutes: int) -> str:
-    mins = max(1, int(minutes))
-    if mins % 60 == 0:
-        return f"{mins // 60} 小時"
-    if mins > 60:
-        h, m = divmod(mins, 60)
-        return f"{h} 小時 {m} 分"
-    return f"{mins} 分鐘"
-
-
 def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> discord.Embed:
     """建立本頻道訂閱清單（手機友善精簡排版，依即時行情→盤口成交→定時→新創排列）。"""
     alerts = sorted(
@@ -3228,26 +3009,6 @@ class HoldingsActionView(discord.ui.View):
         await interaction.edit_original_response(embed=embed, view=new_view)
 
 
-def _ejson_unix_sec(val: object) -> int | None:
-    if isinstance(val, dict) and "$date" in val:
-        return int(val["$date"]) // 1000
-    if isinstance(val, (int, float)) and val > 0:
-        return int(val) // 1000
-    return None
-
-
-def _ejson_unix_ms(val: object) -> int:
-    if isinstance(val, dict) and "$date" in val:
-        return int(val["$date"])
-    if isinstance(val, (int, float)) and val > 0:
-        return int(val)
-    return 0
-
-
-CATCHUP_MAX_AGE_SEC = 6 * 3600
-CATCHUP_MAX_ITEMS_PER_COMPANY = 8
-
-
 def format_tax_summary(taxes: list[dict], not_pay_tax: bool = False) -> str:
     """格式化玩家稅務資訊（股票稅、現金稅、殭屍稅、罰金、已繳與繳稅期限）。"""
     status_prefix = "⚠️ **逾期未繳稅狀態**\n" if not_pay_tax else ""
@@ -3417,31 +3178,6 @@ async def build_holdings_embed(
     embed.add_field(name=f"持股清單（前 {len(stocks)} 筆）", value=holdings_text, inline=False)
     _set_timed_footer(embed, f"User ID: {user_id}")
     return embed, ""
-
-
-def _normalize_user_id_input(raw: str) -> str:
-    """若輸入為 acgn-stock.com 玩家網址則擷取 User ID，否則回傳去除空白的字串。"""
-    text = raw.strip()
-    if not text:
-        return ""
-    uid = extract_acgn_user_id(text)
-    return uid if uid else text
-
-
-def _extract_links_from_message(message: discord.Message) -> list[tuple[str, str]]:
-    """從 Discord 訊息本文與 Embed 中擷取去重後的 acgn-stock.com 連結。"""
-    chunks: list[str] = []
-    if message.content:
-        chunks.append(message.content)
-    for emb in message.embeds:
-        if emb.url:
-            chunks.append(str(emb.url))
-        if emb.description:
-            chunks.append(str(emb.description))
-        for fld in emb.fields:
-            if fld.value:
-                chunks.append(str(fld.value))
-    return extract_acgn_links("\n".join(chunks))
 
 
 def build_foundation_preview_embed(foundation: dict, founder_name: str) -> discord.Embed:
@@ -3730,57 +3466,6 @@ async def build_acgn_link_previews(
             notes.append(f"解析 `{item_id}` 時發生錯誤。")
 
     return embeds, view, notes
-
-
-def build_bot_help_embed(bot_user: discord.ClientUser | None = None) -> discord.Embed:
-    """建立 @Bot 提及（未附 ACGN／博物館連結）時回覆的精簡使用說明 Embed。"""
-    bot_name = bot_user.display_name if bot_user else "ACGN Bot"
-    embed = discord.Embed(
-        title=f"📘 {bot_name} 使用說明",
-        description=(
-            "提供 **ACGN 股票交易市場**（`acgn-stock.com`）與**歷史博物館**（`museum.acgn-stock.com`）"
-            "的即時查詢、VIP 產品規劃、連結預覽與即時推播。\n"
-            "輸入 `/` 即可瀏覽指令清單與自動補全。"
-        ),
-        color=discord.Color.blurple(),
-    )
-    embed.add_field(
-        name="📊 市場、帳號與 VIP 查詢（伺服器／個人安裝皆可用）",
-        value=(
-            "• `/stock`：公司五頁儀表板（總覽／買賣單／股東／簡介／競選）\n"
-            "• `/bind` `/unbind` `/me`：綁定帳號與個人資產／持股總覽\n"
-            "• `/dividends` `/vip_plan`：本季分紅估算、VIP 保級／逐階試算與本季購買明細\n"
-            "• `/player` `/foundations` `/market_events`：玩家查詢、新創詳情與市場事件倒數"
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="🏛️ 商業季報與歷史博物館（支援跨賽季模糊搜尋）",
-        value=(
-            "• `/season_report`：最新商業季報五大排行榜\n"
-            "• `/museum_top3`：各歷史賽季五榜前三名多卡片\n"
-            "• `/museum_stock` `/museum_player`：跨賽季模糊搜尋歷史公司與玩家"
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="🔗 連結即時預覽",
-        value=(
-            "• 直接 `@Bot + 網址` 或對訊息右鍵「**解析 ACGN 連結**」\n"
-            "• 支援主站（公司／玩家／新創）與博物館（歷史公司／歷史玩家／賽季季報）"
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="🔔 頻道即時推播訂閱（僅限伺服器）",
-        value=(
-            "• `/sub_schedule` `/sub_price` `/sub_target` `/sub_orders` `/sub_trades`\n"
-            "• `/sub_foundation` `/sub_market_events`｜管理：`/subscriptions` `/unsubscribe`"
-        ),
-        inline=False,
-    )
-    embed.set_footer(text="提示：查詢指令多數可直接貼上 ACGN／博物館網址｜@Bot 內含網址將自動解析預覽")
-    return embed
 
 
 BLACKLIST_DENY_MESSAGE = "⛔ 你已被列入 Bot 黑名單，無法使用此機器人的任何功能。"
@@ -7048,85 +6733,6 @@ discord.ui.View.interaction_check = _global_view_interaction_check  # type: igno
 
 # ==================== Autocomplete 下拉選單 ====================
 
-def _score_saved_user_match(u: SavedUser, query: str, allow_fuzzy: bool = True) -> float:
-    """
-    計算名冊玩家與查詢詞的模糊比對分數（0 表示不符）：
-    105: 精確 User ID
-    100: 精確名稱或別稱
-     90: 名稱或別稱前綴符合
-     80: 名稱、別稱或 ID 包含關鍵字
-     75: 空白分詞全部命中名稱＋別稱
-     62: 跳字順序匹配（長度 >= 2）
-     33~60: SequenceMatcher 編輯相似度（容錯錯字／漏字）
-    """
-    q = query.strip().lower()
-    if not q:
-        return 1.0
-    uid_l = (u.user_id or "").lower()
-    name_l = (u.name or "").lower()
-    alias_l = (u.alias or "").lower()
-
-    if q == uid_l:
-        return 105.0
-    if q == name_l or (alias_l and q == alias_l):
-        return 100.0
-    if name_l.startswith(q) or (alias_l and alias_l.startswith(q)):
-        return 90.0
-    if q in name_l or (alias_l and q in alias_l) or q in uid_l:
-        return 80.0
-
-    tokens = [t for t in q.split() if t]
-    combined = f"{name_l} {alias_l}".strip()
-    if len(tokens) > 1 and all(t in combined for t in tokens):
-        return 75.0
-
-    if not allow_fuzzy:
-        return 0.0
-
-    compact_q = "".join(tokens)
-    if len(compact_q) >= 2:
-        if _is_subsequence(compact_q, name_l) or (alias_l and _is_subsequence(compact_q, alias_l)):
-            return 62.0
-
-    best_ratio = 0.0
-    if name_l and abs(len(name_l) - len(q)) <= max(6, len(q)):
-        best_ratio = difflib.SequenceMatcher(None, q, name_l).ratio()
-    if alias_l and abs(len(alias_l) - len(q)) <= max(6, len(q)):
-        r_alias = difflib.SequenceMatcher(None, q, alias_l).ratio()
-        if r_alias > best_ratio:
-            best_ratio = r_alias
-    if best_ratio >= 0.55:
-        return round(best_ratio * 60.0, 2)
-    return 0.0
-
-
-def search_saved_users_fuzzy(
-    users: list[SavedUser],
-    query: str,
-    limit: int = 25,
-    allow_fuzzy: bool = True,
-) -> list[SavedUser]:
-    """對本地名冊玩家執行模糊搜尋（依分數、釘選、財富排名排序）。"""
-    q = query.strip()
-    if not q:
-        return users[:limit]
-    scored: list[tuple[float, int, int, float, SavedUser]] = []
-    for u in users:
-        sc = _score_saved_user_match(u, q, allow_fuzzy=allow_fuzzy)
-        if sc > 0:
-            scored.append(
-                (
-                    sc,
-                    1 if u.pinned else 0,
-                    -(u.rank_pos if u.rank_pos is not None else 999999),
-                    float(u.updated_at or 0.0),
-                    u,
-                )
-            )
-    scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
-    return [item[4] for item in scored[:limit]]
-
-
 async def company_autocomplete(
     interaction: discord.Interaction,
     current: str,
@@ -9226,42 +8832,6 @@ async def cmd_set_intervals(
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
-def _get_memory_mb() -> float | None:
-    """讀取目前 Python 程序實際佔用記憶體 (RSS, MB)，支援 Linux / macOS。"""
-    try:
-        status_file = Path("/proc/self/status")
-        if status_file.exists():
-            for line in status_file.read_text(encoding="utf-8").splitlines():
-                if line.startswith("VmRSS:"):
-                    kb = int(line.split()[1])
-                    return kb / 1024.0
-    except Exception:
-        pass
-    try:
-        import resource
-        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        return (rss / (1024.0 * 1024.0)) if os.uname().sysname == "Darwin" else (rss / 1024.0)
-    except Exception:
-        return None
-
-
-def _fmt_uptime(seconds: float) -> str:
-    sec = max(0, int(seconds))
-    days, rem = divmod(sec, 86400)
-    hours, rem = divmod(rem, 3600)
-    mins, secs = divmod(rem, 60)
-    parts = []
-    if days:
-        parts.append(f"{days} 天")
-    if hours:
-        parts.append(f"{hours} 小時")
-    if mins:
-        parts.append(f"{mins} 分")
-    if not parts or secs:
-        parts.append(f"{secs} 秒")
-    return " ".join(parts)
-
-
 def _build_round_countdown_text(now: float) -> str:
     round_id = bot.store.get_meta("current_round_id") or "尚未記錄"
     raw_begin = bot.store.get_meta("round_begin_ts")
@@ -9819,14 +9389,6 @@ async def cmd_db_optimize(
     )
     _set_timed_footer(embed)
     await interaction.followup.send(embed=embed, ephemeral=True)
-
-
-def _parse_discord_user_id(raw: str | None) -> int | None:
-    """解析純數字 Discord User ID 或 <@123456789> 提及字串。"""
-    if not raw:
-        return None
-    m = re.fullmatch(r"(?:<@!?)?(\d{15,22})>?", raw.strip())
-    return int(m.group(1)) if m else None
 
 
 async def blacklist_user_autocomplete(
@@ -10871,93 +10433,6 @@ def build_museum_company_embed(
     return embed
 
 
-def _is_subsequence(needle: str, haystack: str) -> bool:
-    """檢查 needle 是否依字元順序出現在 haystack 中（跳字模糊比對）。"""
-    it = iter(haystack)
-    return all(ch in it for ch in needle)
-
-
-def _score_museum_company_match(company: dict, query: str) -> float:
-    """
-    計算博物館公司與查詢字串的模糊比對分數（0 表示不符）：
-    1000: 精確 ID
-     950: 精確公司名稱
-     850: 公司名稱前綴符合
-     700: 公司名稱包含關鍵字（或全部空白分詞皆命中公司名）
-     550: 標籤／別名包含關鍵字（或全部空白分詞命中公司名＋標籤）
-     400: 公司名稱跳字順序匹配（例如「春穹」→「春日野穹」）
-     100~350: SequenceMatcher 編輯相似度（處理錯字／漏字）
-    """
-    kw = query.strip().lower()
-    if not kw:
-        return 1.0
-
-    cid = str(company.get("_id") or "")
-    cid_low = cid.lower()
-    cname = str(company.get("companyName") or "")
-    cname_low = cname.lower()
-    tags_list = [str(t) for t in (company.get("tags") or []) if t]
-    tags_joined = " ".join(tags_list).lower()
-
-    if cid == query.strip() or cid_low == kw:
-        return 1000.0
-    if cname_low == kw:
-        return 950.0
-    if cname_low.startswith(kw):
-        return 850.0
-    if kw in cname_low or kw in cid_low:
-        return 700.0
-
-    tokens = [t for t in kw.split() if t]
-    if len(tokens) > 1 and all(t in cname_low for t in tokens):
-        return 700.0
-
-    if kw in tags_joined:
-        return 550.0
-    combined = f"{cname_low} {tags_joined}"
-    if len(tokens) > 1 and all(t in combined for t in tokens):
-        return 550.0
-
-    compact_kw = "".join(tokens)
-    if len(compact_kw) >= 2 and _is_subsequence(compact_kw, cname_low):
-        return 400.0
-
-    best_ratio = difflib.SequenceMatcher(None, kw, cname_low).ratio()
-    if best_ratio < 0.55 and tags_list:
-        for tag in tags_list[:30]:
-            for seg in str(tag).split("/"):
-                seg_low = seg.strip().lower()
-                if not seg_low:
-                    continue
-                r = difflib.SequenceMatcher(None, kw, seg_low).ratio()
-                if r > best_ratio:
-                    best_ratio = r
-    if best_ratio >= 0.55:
-        return 100.0 + best_ratio * 250.0
-
-    return 0.0
-
-
-def search_museum_companies_fuzzy(
-    companies: list[dict],
-    query: str,
-    limit: int = 25,
-) -> list[dict]:
-    """依模糊比對分數（同分依總市值由高到低）回傳符合的博物館公司清單。"""
-    kw = query.strip()
-    if not kw:
-        return sorted(companies, key=lambda c: float(c.get("totalValue") or 0), reverse=True)[:limit]
-
-    scored: list[tuple[float, float, dict]] = []
-    for c in companies:
-        sc = _score_museum_company_match(c, kw)
-        if sc > 0:
-            scored.append((sc, float(c.get("totalValue") or 0), c))
-
-    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    return [item[2] for item in scored[:limit]]
-
-
 def build_museum_company_profile_embed(
     round_info: dict,
     company: dict,
@@ -11618,73 +11093,6 @@ async def cmd_museum_stock(
     except Exception as exc:
         await interaction.followup.send(_format_safe_error("查詢歷史博物館公司", exc), ephemeral=True)
         return
-
-
-def _score_museum_player_match(uid: str, name: str, kw: str, allow_fuzzy: bool = True) -> float:
-    """分層計算博物館玩家名稱／ID 與查詢詞的比對分數（快速子字串優先，必要時才啟用 difflib 容錯）。"""
-    q = kw.strip().lower()
-    if not q:
-        return 0.0
-    uid_l = uid.lower()
-    name_l = name.lower()
-    if q == uid_l or q == name_l:
-        return 100.0
-    if name_l.startswith(q):
-        return 90.0
-    if q in name_l:
-        return 80.0
-    if " " in q:
-        tokens = [t for t in q.split() if t]
-        if len(tokens) > 1 and all(t in name_l for t in tokens):
-            return 75.0
-    if not allow_fuzzy:
-        return 0.0
-    # 長度差距過大直接略過昂貴的序列比對
-    if abs(len(name_l) - len(q)) > max(6, len(q)):
-        return 0.0
-    it = iter(name_l)
-    if all(ch in it for ch in q):
-        return 62.0
-    ratio = difflib.SequenceMatcher(None, q, name_l).ratio()
-    if ratio >= 0.60:
-        return round(ratio * 60.0, 2)
-    return 0.0
-
-
-def search_museum_players_fuzzy(
-    user_map: dict[str, str],
-    query: str,
-    wealth_rows: list[dict] | None = None,
-    limit: int = 25,
-) -> list[tuple[str, str]]:
-    """依模糊比對分數（同分依最終季報財富由高到低）回傳 [(user_id, name), ...]。"""
-    wealth_map = {str(w.get("userId") or ""): float(w.get("totalWealth") or 0) for w in (wealth_rows or [])}
-    kw = query.strip()
-    if not kw:
-        ordered: list[tuple[str, str]] = []
-        seen: set[str] = set()
-        for w in (wealth_rows or [])[:limit]:
-            uid = str(w.get("userId") or "")
-            if uid and uid not in seen:
-                seen.add(uid)
-                ordered.append((uid, str(w.get("name") or user_map.get(uid) or uid)))
-        if len(ordered) < limit:
-            for uid, uname in user_map.items():
-                if uid not in seen:
-                    seen.add(uid)
-                    ordered.append((uid, uname))
-                    if len(ordered) >= limit:
-                        break
-        return ordered
-
-    scored: list[tuple[float, float, str, str]] = []
-    for uid, uname in user_map.items():
-        sc = _score_museum_player_match(uid, uname, kw)
-        if sc > 0:
-            scored.append((sc, wealth_map.get(uid, 0.0), uid, uname))
-
-    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    return [(uid, uname) for _, _, uid, uname in scored[:limit]]
 
 
 def build_museum_player_embed(
@@ -12572,17 +11980,6 @@ async def ctx_parse_acgn_links(
     if view is not None:
         kwargs["view"] = view
     await interaction.followup.send(**kwargs)
-
-
-def _parse_yes_no_flag(raw: str | None, default: bool = True) -> bool:
-    val = (raw or "").strip().lower()
-    if not val:
-        return default
-    if val in ("n", "no", "false", "0", "否", "不", "不要", "保留"):
-        return False
-    if val in ("y", "yes", "true", "1", "是", "要", "清除"):
-        return True
-    return default
 
 
 class BlacklistReasonModal(discord.ui.Modal):

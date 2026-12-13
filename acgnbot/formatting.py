@@ -1,0 +1,313 @@
+from __future__ import annotations
+
+import os
+import re
+import secrets
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import quote as url_quote
+
+import discord
+
+from acgnbot.config import SPECIAL_ACCOUNT_LABELS, TZ_HKT, USER_ROLE_BADGES
+from acgnbot.logsetup import log
+from ddp_client import extract_acgn_links, extract_acgn_user_id
+
+
+def _now_sec_str() -> str:
+    """回傳 UTC+8（台灣／香港時間）精確到秒的字串，供 Embed 底部 Footer 顯示。"""
+    return datetime.now(TZ_HKT).strftime("%Y/%m/%d %H:%M:%S")
+
+
+def _format_utc8_ts(ts: float | int) -> str:
+    """將 Unix 時間戳格式化為可讀的 UTC+8 時間字串（YYYY-MM-DD HH:MM:SS (UTC+8)）。"""
+    return datetime.fromtimestamp(float(ts), tz=TZ_HKT).strftime("%Y-%m-%d %H:%M:%S (UTC+8)")
+
+
+def _set_timed_footer(embed: discord.Embed, text: str = "") -> None:
+    """在 Embed 底部 Footer 統一附上精確到秒的時間（取代 Discord 僅顯示到分鐘的原生 timestamp）。"""
+    ts = _now_sec_str()
+    embed.set_footer(text=f"{text}｜{ts}" if text else ts)
+
+
+def _moegirl_search_link(name: str) -> str:
+    """產生萌娘百科與維基百科繁體搜尋連結（若有同名條目會自動跳轉）。"""
+    clean = str(name or "").strip()
+    if not clean:
+        return ""
+    q = url_quote(clean, safe="")
+    label = truncate_label(clean, 30)
+    moegirl_url = f"https://zh.moegirl.org.cn/index.php?search={q}&variant=zh-hant"
+    wiki_url = f"https://zh.wikipedia.org/w/index.php?search={q}&variant=zh-hant"
+    return f"[🔍 萌娘百科]({moegirl_url})｜[🌐 維基百科]({wiki_url})（搜尋「{label}」）"
+
+
+def _format_discord_markdown(raw: str, max_len: int = 3800, empty_text: str = "") -> str:
+    """整理角色／新創簡介的原始 Markdown，讓 Discord Embed 完整正確渲染。"""
+    text = str(raw or "").replace("\r\n", "\n").strip()
+    if not text:
+        return empty_text
+    # 將 Discord 不渲染的四級以上標題轉為三級標題
+    text = re.sub(r"(?m)^#{4,6}\s+", "### ", text)
+    # 將 Markdown 水平分隔線轉為清晰視覺分隔線
+    text = re.sub(r"(?m)^\s*(?:[-*_]\s*){3,}$", "──────────", text)
+    # 將 Discord Embed 不支援的行內圖片語法轉為可點擊連結
+    text = re.sub(
+        r"!\[([^\]]*)\]\((https?://[^)\s]+)\)",
+        lambda m: f"[🖼️ {m.group(1).strip() or '圖片'}]({m.group(2)})",
+        text,
+    )
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if len(text) > max_len:
+        text = text[: max_len - 1].rstrip() + "…"
+    return text
+
+
+def _var_unix_sec(val: object) -> int | None:
+    """將 dbVariables 時間值（EJSON $date、毫秒或秒數）統一轉為 Unix 秒數。"""
+    sec = _ejson_unix_sec(val)
+    if sec:
+        return sec
+    if isinstance(val, (int, float)) and val > 0:
+        return int(val / 1000) if val > 1e12 else int(val)
+    return None
+
+
+def is_special_account_id(uid: str | None) -> bool:
+    return bool(uid and str(uid).startswith("!"))
+
+
+def format_user_display(
+    uid: str | None,
+    raw_name: str | None = None,
+    roles: list[str] | None = None,
+    fsc_member_ids: set[str] | None = None,
+    user_roles_map: dict[str, list[str]] | None = None,
+) -> str:
+    """
+    統一格式化帳號顯示名稱：
+    - !system → ⚙️ [系統]
+    - !FSC    → 🏛️ [金管會]
+    - 金管會成員或系統權限組帳號會自動加上對應徽章標示
+    """
+    uid_str = str(uid or "").strip()
+    if uid_str in SPECIAL_ACCOUNT_LABELS:
+        return SPECIAL_ACCOUNT_LABELS[uid_str]
+    if uid_str.startswith("!"):
+        return f"⚙️ [系統:{uid_str[1:]}]"
+
+    base = (raw_name or "").strip() or (uid_str[:8] if uid_str else "未知")
+    badges: list[str] = []
+    role_set = set(roles or [])
+    if user_roles_map and uid_str in user_roles_map:
+        role_set.update(user_roles_map[uid_str])
+    if fsc_member_ids and uid_str in fsc_member_ids:
+        role_set.add("fscMember")
+
+    for rkey in ("superAdmin", "generalManager", "fscMember", "developer", "planner"):
+        if rkey in role_set:
+            badges.append(USER_ROLE_BADGES[rkey])
+
+    if badges:
+        return f"{base} [{'・'.join(badges)}]"
+    return base
+
+
+def fmt_num(val: int | float | None, decimals: int = 0) -> str:
+    if val is None:
+        return "N/A"
+    if decimals == 0:
+        return f"{int(round(val)):,}"
+    return f"{val:,.{decimals}f}"
+
+
+def truncate_label(text: str, max_len: int = 100) -> str:
+    return text if len(text) <= max_len else text[: max_len - 1] + "…"
+
+
+def format_mentions(user_ids: list[int]) -> str | None:
+    """將有效的 Discord User IDs 轉為去重後的 @提及 字串。"""
+    unique = []
+    seen = set()
+    for uid in user_ids:
+        if uid and uid > 0 and uid not in seen:
+            unique.append(f"<@{uid}>")
+            seen.add(uid)
+    return " ".join(unique) if unique else None
+
+
+def _build_push_content(embed: discord.Embed, mentions: str | None) -> str | None:
+    """組合推播訊息本文（摘要標題置前＋@mention），讓手機端彈出通知時直接辨識通知類型與對象。"""
+    title = str(embed.title or "").strip()
+    if title and mentions:
+        text = f"{title} {mentions}"
+    elif title:
+        text = title
+    else:
+        text = mentions or ""
+    return text[:2000] if text else None
+
+
+def _format_safe_error(action: str, exc: Exception, context: str = "") -> str:
+    """記錄完整例外堆疊並回傳不含內部細節的錯誤代碼訊息給使用者。"""
+    err_id = f"ERR-{secrets.token_hex(3).upper()}"
+    ctx = f", {context}" if context else ""
+    log.exception("%s 失敗 (%s%s): %s", action, err_id, ctx, exc)
+    return f"{action}失敗，請稍後再試（錯誤代碼：`{err_id}`）。"
+
+
+def _fmt_interval_label(minutes: int) -> str:
+    mins = max(1, int(minutes))
+    if mins % 60 == 0:
+        return f"{mins // 60} 小時"
+    if mins > 60:
+        h, m = divmod(mins, 60)
+        return f"{h} 小時 {m} 分"
+    return f"{mins} 分鐘"
+
+
+def _ejson_unix_sec(val: object) -> int | None:
+    if isinstance(val, dict) and "$date" in val:
+        return int(val["$date"]) // 1000
+    if isinstance(val, (int, float)) and val > 0:
+        return int(val) // 1000
+    return None
+
+
+def _ejson_unix_ms(val: object) -> int:
+    if isinstance(val, dict) and "$date" in val:
+        return int(val["$date"])
+    if isinstance(val, (int, float)) and val > 0:
+        return int(val)
+    return 0
+
+
+def _normalize_user_id_input(raw: str) -> str:
+    """若輸入為 acgn-stock.com 玩家網址則擷取 User ID，否則回傳去除空白的字串。"""
+    text = raw.strip()
+    if not text:
+        return ""
+    uid = extract_acgn_user_id(text)
+    return uid if uid else text
+
+
+def _extract_links_from_message(message: discord.Message) -> list[tuple[str, str]]:
+    """從 Discord 訊息本文與 Embed 中擷取去重後的 acgn-stock.com 連結。"""
+    chunks: list[str] = []
+    if message.content:
+        chunks.append(message.content)
+    for emb in message.embeds:
+        if emb.url:
+            chunks.append(str(emb.url))
+        if emb.description:
+            chunks.append(str(emb.description))
+        for fld in emb.fields:
+            if fld.value:
+                chunks.append(str(fld.value))
+    return extract_acgn_links("\n".join(chunks))
+
+
+def build_bot_help_embed(bot_user: discord.ClientUser | None = None) -> discord.Embed:
+    """建立 @Bot 提及（未附 ACGN／博物館連結）時回覆的精簡使用說明 Embed。"""
+    bot_name = bot_user.display_name if bot_user else "ACGN Bot"
+    embed = discord.Embed(
+        title=f"📘 {bot_name} 使用說明",
+        description=(
+            "提供 **ACGN 股票交易市場**（`acgn-stock.com`）與**歷史博物館**（`museum.acgn-stock.com`）"
+            "的即時查詢、VIP 產品規劃、連結預覽與即時推播。\n"
+            "輸入 `/` 即可瀏覽指令清單與自動補全。"
+        ),
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(
+        name="📊 市場、帳號與 VIP 查詢（伺服器／個人安裝皆可用）",
+        value=(
+            "• `/stock`：公司五頁儀表板（總覽／買賣單／股東／簡介／競選）\n"
+            "• `/bind` `/unbind` `/me`：綁定帳號與個人資產／持股總覽\n"
+            "• `/dividends` `/vip_plan`：本季分紅估算、VIP 保級／逐階試算與本季購買明細\n"
+            "• `/player` `/foundations` `/market_events`：玩家查詢、新創詳情與市場事件倒數"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="🏛️ 商業季報與歷史博物館（支援跨賽季模糊搜尋）",
+        value=(
+            "• `/season_report`：最新商業季報五大排行榜\n"
+            "• `/museum_top3`：各歷史賽季五榜前三名多卡片\n"
+            "• `/museum_stock` `/museum_player`：跨賽季模糊搜尋歷史公司與玩家"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="🔗 連結即時預覽",
+        value=(
+            "• 直接 `@Bot + 網址` 或對訊息右鍵「**解析 ACGN 連結**」\n"
+            "• 支援主站（公司／玩家／新創）與博物館（歷史公司／歷史玩家／賽季季報）"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="🔔 頻道即時推播訂閱（僅限伺服器）",
+        value=(
+            "• `/sub_schedule` `/sub_price` `/sub_target` `/sub_orders` `/sub_trades`\n"
+            "• `/sub_foundation` `/sub_market_events`｜管理：`/subscriptions` `/unsubscribe`"
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="提示：查詢指令多數可直接貼上 ACGN／博物館網址｜@Bot 內含網址將自動解析預覽")
+    return embed
+
+
+def _get_memory_mb() -> float | None:
+    """讀取目前 Python 程序實際佔用記憶體 (RSS, MB)，支援 Linux / macOS。"""
+    try:
+        status_file = Path("/proc/self/status")
+        if status_file.exists():
+            for line in status_file.read_text(encoding="utf-8").splitlines():
+                if line.startswith("VmRSS:"):
+                    kb = int(line.split()[1])
+                    return kb / 1024.0
+    except Exception:
+        pass
+    try:
+        import resource
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return (rss / (1024.0 * 1024.0)) if os.uname().sysname == "Darwin" else (rss / 1024.0)
+    except Exception:
+        return None
+
+
+def _fmt_uptime(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    days, rem = divmod(sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    parts = []
+    if days:
+        parts.append(f"{days} 天")
+    if hours:
+        parts.append(f"{hours} 小時")
+    if mins:
+        parts.append(f"{mins} 分")
+    if not parts or secs:
+        parts.append(f"{secs} 秒")
+    return " ".join(parts)
+
+
+def _parse_discord_user_id(raw: str | None) -> int | None:
+    """解析純數字 Discord User ID 或 <@123456789> 提及字串。"""
+    if not raw:
+        return None
+    m = re.fullmatch(r"(?:<@!?)?(\d{15,22})>?", raw.strip())
+    return int(m.group(1)) if m else None
+
+
+def _parse_yes_no_flag(raw: str | None, default: bool = True) -> bool:
+    val = (raw or "").strip().lower()
+    if not val:
+        return default
+    if val in ("n", "no", "false", "0", "否", "不", "不要", "保留"):
+        return False
+    if val in ("y", "yes", "true", "1", "是", "要", "清除"):
+        return True
+    return default
