@@ -6360,6 +6360,34 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         for sym in moved_symbols:
             self.assertIs(getattr(bot_mod, sym), getattr(museum_mod, sym), sym)
 
+    def test_stage3_submodules_runtime_injection_wiring(self) -> None:
+        """確認階段 3 新創與商業季報子模組的執行期注入與 bot.py re-export 皆指向同一物件身分。"""
+        import acgnbot.foundations as foundations_mod
+        import acgnbot.season_report as season_mod
+
+        self.assertIs(foundations_mod.bot, bot_mod.bot)
+        self.assertIs(season_mod.bot, bot_mod.bot)
+
+        foundations_symbols = (
+            "FoundationBrowserView",
+            "_build_foundations_list_embed",
+            "_format_foundation_user_link",
+            "_resolve_foundation_user_names",
+            "build_foundation_detail_embed",
+            "build_foundation_preview_embed",
+            "foundation_autocomplete",
+        )
+        for sym in foundations_symbols:
+            self.assertIs(getattr(bot_mod, sym), getattr(foundations_mod, sym), sym)
+
+        season_symbols = (
+            "SEASON_REPORT_TABS",
+            "SeasonReportView",
+            "build_season_report_embed",
+        )
+        for sym in season_symbols:
+            self.assertIs(getattr(bot_mod, sym), getattr(season_mod, sym), sym)
+
     def test_acgnbot_submodules_forbid_runtime_bot_import(self) -> None:
         """掃描 acgnbot/**/*.py：禁止於 if TYPE_CHECKING 以外執行期靜態或透過動態別名匯入 bot（防範 __main__ 雙重載入）。"""
         root_dir = Path(__file__).resolve().parent.parent
