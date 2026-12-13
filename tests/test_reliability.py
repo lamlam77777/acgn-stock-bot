@@ -375,6 +375,378 @@ from ddp_client import ACGNStockClient, DDPRealtimeWatcher, DDPSubRateLimiter, v
 from storage import SubscriptionStore  # noqa: E402
 
 
+def _collect_bot_and_acgnbot_sources(root_dir: Path) -> list[tuple[str, str]]:
+    """收集 bot.py 與 acgnbot/**/*.py 的 (相對路徑, 原始碼) 清單供跨模組 AST 靜態護欄使用。"""
+    scan_paths: list[Path] = [root_dir / "bot.py"]
+    acgnbot_dir = root_dir / "acgnbot"
+    if acgnbot_dir.exists():
+        scan_paths.extend(sorted(p for p in acgnbot_dir.rglob("*.py") if p.is_file()))
+    return [
+        (p.relative_to(root_dir).as_posix(), p.read_text(encoding="utf-8"))
+        for p in scan_paths
+    ]
+
+
+def _scan_sqlite_offload_violations(
+    file_sources: list[tuple[str, str]],
+) -> tuple[list[tuple[str, int]], list[tuple[str, str, int, str]]]:
+    """合併掃描 bot.py + acgnbot/**/*.py 的 AST 與跨檔 Call-Graph。
+
+    回傳：
+    - bad_connect_offload: [(檔名, 行號), ...] 違規對 store._connect 使用 _run_db / to_thread
+    - direct_hits: [(檔名, async 函式名, 行號, 呼叫目標), ...] async 函式未經 _run_db 直接同步觸碰 SQLite
+    """
+    import ast
+
+    parsed_trees: list[tuple[str, ast.Module]] = [
+        (rel_name, ast.parse(source, filename=rel_name)) for rel_name, source in file_sources
+    ]
+
+    direct_db_sync: set[str] = set()
+    sync_calls: dict[str, set[str]] = {}
+    bad_connect_offload: list[tuple[str, int]] = []
+
+    def _iter_sync_body_calls(fn_node: ast.FunctionDef):
+        stack = list(fn_node.body)
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, ast.AsyncFunctionDef):
+                continue
+            if isinstance(cur, ast.Call):
+                yield cur
+            stack.extend(ast.iter_child_nodes(cur))
+
+    # 1. 跨所有檔案收集同步函式定義與其直接呼叫
+    for rel_name, tree in parsed_trees:
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("_run_db", "to_thread")
+                and node.args
+                and isinstance(node.args[0], ast.Attribute)
+                and node.args[0].attr == "_connect"
+            ):
+                bad_connect_offload.append((rel_name, node.lineno))
+            if isinstance(node, ast.FunctionDef):
+                callees: set[str] = set()
+                for sub in _iter_sync_body_calls(node):
+                    if isinstance(sub.func, ast.Attribute):
+                        val = sub.func.value
+                        if (isinstance(val, ast.Attribute) and val.attr == "store") or (
+                            isinstance(val, ast.Name) and val.id == "store"
+                        ):
+                            direct_db_sync.add(node.name)
+                        elif isinstance(val, ast.Name) and val.id in ("self", "bot"):
+                            callees.add(sub.func.attr)
+                        elif sub.func.attr != "__init__":
+                            callees.add(sub.func.attr)
+                    elif isinstance(sub.func, ast.Name):
+                        callees.add(sub.func.id)
+                sync_calls.setdefault(node.name, set()).update(callees)
+
+    # 2. Fixed-point 傳播：凡直接或間接呼叫到 SQLite 的同步函式（含跨模組）全部納入集合
+    db_touching_sync: set[str] = set(direct_db_sync)
+    changed = True
+    while changed:
+        changed = False
+        for fn_name, callees in sync_calls.items():
+            if fn_name not in db_touching_sync and (callees & db_touching_sync):
+                db_touching_sync.add(fn_name)
+                changed = True
+
+    direct_hits: list[tuple[str, str, int, str]] = []
+
+    def _scan(rel_name: str, node: ast.AST, async_fn: str | None) -> None:
+        if isinstance(node, ast.Call) and async_fn is not None:
+            if isinstance(node.func, ast.Attribute):
+                val = node.func.value
+                if (isinstance(val, ast.Attribute) and val.attr == "store") or (
+                    isinstance(val, ast.Name) and val.id == "store"
+                ):
+                    direct_hits.append((rel_name, async_fn, node.lineno, f"store.{node.func.attr}"))
+                elif isinstance(val, ast.Name) and val.id in ("self", "bot") and node.func.attr in db_touching_sync:
+                    direct_hits.append((rel_name, async_fn, node.lineno, node.func.attr))
+                elif node.func.attr != "__init__" and node.func.attr in db_touching_sync:
+                    direct_hits.append((rel_name, async_fn, node.lineno, node.func.attr))
+            elif isinstance(node.func, ast.Name) and node.func.id in db_touching_sync:
+                direct_hits.append((rel_name, async_fn, node.lineno, node.func.id))
+        if isinstance(node, ast.AsyncFunctionDef):
+            for ch in ast.iter_child_nodes(node):
+                _scan(rel_name, ch, node.name)
+            return
+        if isinstance(node, (ast.FunctionDef, ast.Lambda)):
+            for ch in ast.iter_child_nodes(node):
+                _scan(rel_name, ch, None)
+            return
+        for ch in ast.iter_child_nodes(node):
+            _scan(rel_name, ch, async_fn)
+
+    for rel_name, tree in parsed_trees:
+        _scan(rel_name, tree, None)
+
+    return bad_connect_offload, direct_hits
+
+
+def _find_runtime_bot_imports(source: str, rel_name: str) -> list[tuple[str, int, str]]:
+    """掃描單一子模組 AST，回傳在 `if TYPE_CHECKING:` 以外執行期匯入 `bot` 的違規清單 (檔名, 行號, 敘述)。"""
+    import ast
+
+    tree = ast.parse(source, filename=rel_name)
+    violations: list[tuple[str, int, str]] = []
+
+    def _is_type_checking_guard(test: ast.expr) -> bool:
+        if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+            return True
+        if (
+            isinstance(test, ast.Attribute)
+            and isinstance(test.value, ast.Name)
+            and test.attr == "TYPE_CHECKING"
+        ):
+            return True
+        return False
+
+    def _walk(node: ast.AST, in_type_checking: bool) -> None:
+        if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+            _walk(node.test, in_type_checking)
+            for stmt in node.body:
+                _walk(stmt, True)
+            for stmt in node.orelse:
+                _walk(stmt, in_type_checking)
+            return
+
+        if not in_type_checking:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "bot" or alias.name.startswith("bot."):
+                        violations.append((rel_name, node.lineno, ast.unparse(node)))
+                        break
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if (
+                    mod == "bot"
+                    or mod.startswith("bot.")
+                    or (node.module is None and any(a.name == "bot" for a in node.names))
+                ):
+                    violations.append((rel_name, node.lineno, ast.unparse(node)))
+            elif isinstance(node, ast.Call) and node.args:
+                arg0 = node.args[0]
+                is_dyn_import = (
+                    isinstance(node.func, ast.Name) and node.func.id in ("__import__", "import_module")
+                ) or (isinstance(node.func, ast.Attribute) and node.func.attr == "import_module")
+                if (
+                    is_dyn_import
+                    and isinstance(arg0, ast.Constant)
+                    and isinstance(arg0.value, str)
+                    and (arg0.value == "bot" or arg0.value.startswith("bot."))
+                ):
+                    violations.append((rel_name, node.lineno, ast.unparse(node)))
+
+        for ch in ast.iter_child_nodes(node):
+            _walk(ch, in_type_checking)
+
+    _walk(tree, False)
+    return violations
+
+
+FROZEN_BOT_PUBLIC_SYMBOLS: tuple[str, ...] = (
+    # 測試直接透過 bot_mod.<符號> 存取的外部模組與類別
+    "discord",
+    "logging",
+    "ACGNStockClient",
+    # 日誌、組態常數與通用格式化工具
+    "_LOG_TZ_UTC8",
+    "_UTC8LogFormatter",
+    "_MemoryLogHandler",
+    "MEMORY_LOG_HANDLER",
+    "log",
+    "SCHEDULE_CHECK_SECONDS",
+    "CATALOG_REFRESH_MINUTES",
+    "RANK_SYNC_HOURS",
+    "MUSEUM_PREFETCH_ENABLED",
+    "MUSEUM_PREFETCH_DELAY_SEC",
+    "FOUNDATION_EXPIRE_SECONDS",
+    "PRICE_FIELD_LABEL",
+    "MARKET_EVENT_META",
+    "MARKET_EVENT_ORDER",
+    "MARKET_BEGIN_KEY_TO_EVENT",
+    "MARKET_NOTIFY_MODE_LABEL",
+    "TZ_HKT",
+    "_now_sec_str",
+    "_format_utc8_ts",
+    "_set_timed_footer",
+    "_moegirl_search_link",
+    "_format_discord_markdown",
+    "_var_unix_sec",
+    "DIRECTION_LABEL",
+    "SPECIAL_ACCOUNT_LABELS",
+    "USER_ROLE_BADGES",
+    "is_special_account_id",
+    "format_user_display",
+    "ORDER_WATCH_LABEL",
+    "fmt_num",
+    "truncate_label",
+    "format_mentions",
+    "_build_push_content",
+    "_format_safe_error",
+    # 公司儀表板與 Embed
+    "resolve_company_officers",
+    "build_company_profile_embed",
+    "_resolve_company_thumbnail",
+    "build_company_election_embed",
+    "build_company_embed",
+    "build_company_personal_holding_embed",
+    "build_orders_embed",
+    "build_directors_embed_and_options",
+    "CompanyDashboardView",
+    # VIP 試算與分紅
+    "resolve_lv5_competition",
+    "compute_vip_plan_rows",
+    "_fmt_cost_range",
+    "build_vip_purchases_embed",
+    "compute_vip_ladder_rows",
+    "build_vip_ladder_embed",
+    "build_vip_plan_embed",
+    "VipPlanView",
+    "fetch_vip_plan_context",
+    "build_single_company_vip_embed",
+    "build_portfolio_dividends_embed",
+    # 訂閱清單、取消選單、持股面板、連結預覽與說明
+    "_fmt_interval_label",
+    "build_subscriptions_embed",
+    "build_unsubscribe_options",
+    "_is_discord_moderator",
+    "_fetch_guild_member_checked",
+    "_list_channel_subscriber_ids",
+    "build_mod_non_admin_member_options",
+    "UnsubscribeView",
+    "HoldingsActionView",
+    "_ejson_unix_sec",
+    "_ejson_unix_ms",
+    "CATCHUP_MAX_AGE_SEC",
+    "CATCHUP_MAX_ITEMS_PER_COMPANY",
+    "format_tax_summary",
+    "build_holdings_embed",
+    "_normalize_user_id_input",
+    "_extract_links_from_message",
+    "build_foundation_preview_embed",
+    "build_acgn_link_previews",
+    "build_bot_help_embed",
+    # 核心 Bot、指令樹、全域 View 黑名單攔截與 Autocomplete
+    "BLACKLIST_DENY_MESSAGE",
+    "ACGNCommandTree",
+    "ACGNStockBot",
+    "bot",
+    "_ORIG_VIEW_INTERACTION_CHECK",
+    "_global_view_interaction_check",
+    "_score_saved_user_match",
+    "search_saved_users_fuzzy",
+    "company_autocomplete",
+    "user_autocomplete",
+    "channel_schedule_autocomplete",
+    "channel_price_alert_autocomplete",
+    "channel_target_alert_autocomplete",
+    "channel_order_alert_autocomplete",
+    "_resolve_museum_round",
+    "museum_round_autocomplete",
+    "channel_trade_alert_autocomplete",
+    # Slash 指令、綁定驗證、新創瀏覽、狀態監控與管理員功能
+    "cmd_stock",
+    "BIND_VERIFY_TTL_SEC",
+    "BIND_VERIFY_COOLDOWN_SEC",
+    "_BIND_CODE_ALPHABET",
+    "_generate_bind_verify_code",
+    "_resolve_acgn_account_name",
+    "BindVerifyView",
+    "cmd_bind",
+    "cmd_unbind",
+    "cmd_me",
+    "cmd_dividends",
+    "cmd_vip_plan",
+    "cmd_player",
+    "cmd_user_add",
+    "cmd_user_remove",
+    "SYNC_RANK_GLOBAL_COOLDOWN_SEC",
+    "cmd_sync_rank_users",
+    "cmd_sub_schedule",
+    "cmd_unsub_schedule",
+    "cmd_sub_price",
+    "cmd_unsub_price",
+    "cmd_sub_target",
+    "cmd_unsub_target",
+    "cmd_sub_orders",
+    "cmd_unsub_orders",
+    "_resolve_foundation_user_names",
+    "_format_foundation_user_link",
+    "build_foundation_detail_embed",
+    "_build_foundations_list_embed",
+    "FoundationBrowserView",
+    "foundation_autocomplete",
+    "cmd_foundations",
+    "cmd_sub_foundation",
+    "cmd_unsub_foundation",
+    "cmd_sub_trades",
+    "cmd_unsub_trades",
+    "cmd_market_events",
+    "cmd_sub_market_events",
+    "cmd_unsub_market_events",
+    "cmd_unsubscribe",
+    "cmd_subscriptions",
+    "cmd_set_intervals",
+    "_get_memory_mb",
+    "_fmt_uptime",
+    "_build_round_countdown_text",
+    "build_status_embed",
+    "StatusRefreshView",
+    "build_status_log_embed",
+    "StatusLogView",
+    "cmd_status",
+    "cmd_db_optimize",
+    "_parse_discord_user_id",
+    "blacklist_user_autocomplete",
+    "cmd_blacklist",
+    "bound_account_autocomplete",
+    "cmd_force_bind",
+    "cmd_force_unbind",
+    # 商業季報、歷史博物館、右鍵選單與錯誤處理
+    "SEASON_REPORT_TABS",
+    "build_season_report_embed",
+    "SeasonReportView",
+    "cmd_season_report",
+    "MUSEUM_TOP3_TABS",
+    "_extract_museum_picture_url",
+    "_format_museum_user",
+    "build_museum_top3_embeds",
+    "MuseumTop3View",
+    "cmd_museum_top3",
+    "build_museum_company_embed",
+    "_is_subsequence",
+    "_score_museum_company_match",
+    "search_museum_companies_fuzzy",
+    "build_museum_company_profile_embed",
+    "search_museum_companies_across_rounds",
+    "build_museum_company_directors_embed",
+    "MuseumStockView",
+    "museum_company_autocomplete",
+    "cmd_museum_stock",
+    "_score_museum_player_match",
+    "search_museum_players_fuzzy",
+    "build_museum_player_embed",
+    "search_museum_players_across_rounds",
+    "MuseumPlayerView",
+    "museum_player_autocomplete",
+    "cmd_museum_player",
+    "ctx_parse_acgn_links",
+    "_parse_yes_no_flag",
+    "BlacklistReasonModal",
+    "BlacklistManageView",
+    "ctx_manage_blacklist",
+    "ForceUnbindConfirmView",
+    "ctx_force_unbind",
+    "on_app_command_error",
+)
+
+
 class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
@@ -3144,82 +3516,22 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         import threading
         import time
 
-        # 1. 靜態 AST + Call-Graph 檢查：推導全檔所有直接或間接觸碰 SQLite 的同步函式，確認沒有任何 async def 直接呼叫它們（必須經 _run_db / to_thread），且禁止對 _connect 使用 _run_db / to_thread
-        bot_path = Path(__file__).resolve().parent.parent / "bot.py"
-        tree = ast.parse(bot_path.read_text(encoding="utf-8"))
-
-        sync_defs: dict[str, ast.FunctionDef] = {}
-        direct_db_sync: set[str] = set()
-        sync_calls: dict[str, set[str]] = {}
-        bad_connect_offload: list[int] = []
-
-        # 收集所有同步函式定義與其直接呼叫
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr in ("_run_db", "to_thread")
-                and node.args
-                and isinstance(node.args[0], ast.Attribute)
-                and node.args[0].attr == "_connect"
-            ):
-                bad_connect_offload.append(node.lineno)
-            if isinstance(node, ast.FunctionDef):
-                sync_defs[node.name] = node
-                callees: set[str] = set()
-                for sub in ast.walk(node):
-                    if isinstance(sub, ast.Call):
-                        if isinstance(sub.func, ast.Attribute):
-                            val = sub.func.value
-                            if (isinstance(val, ast.Attribute) and val.attr == "store") or (
-                                isinstance(val, ast.Name) and val.id == "store"
-                            ):
-                                direct_db_sync.add(node.name)
-                            elif isinstance(val, ast.Name) and val.id in ("self", "bot"):
-                                callees.add(sub.func.attr)
-                        elif isinstance(sub.func, ast.Name):
-                            callees.add(sub.func.id)
-                sync_calls[node.name] = callees
-
-        # Fixed-point 傳播：凡直接或間接呼叫到 SQLite 的同步函式全部納入集合
-        db_touching_sync: set[str] = set(direct_db_sync)
-        changed = True
-        while changed:
-            changed = False
-            for fn_name, callees in sync_calls.items():
-                if fn_name not in db_touching_sync and (callees & db_touching_sync):
-                    db_touching_sync.add(fn_name)
-                    changed = True
-
-        direct_hits: list[tuple[str, int, str]] = []
-
-        def _scan(node: ast.AST, async_fn: str | None) -> None:
-            if isinstance(node, ast.Call):
-                if async_fn is not None:
-                    if isinstance(node.func, ast.Attribute):
-                        val = node.func.value
-                        if (isinstance(val, ast.Attribute) and val.attr == "store") or (
-                            isinstance(val, ast.Name) and val.id == "store"
-                        ):
-                            direct_hits.append((async_fn, node.lineno, f"store.{node.func.attr}"))
-                        elif isinstance(val, ast.Name) and val.id in ("self", "bot") and node.func.attr in db_touching_sync:
-                            direct_hits.append((async_fn, node.lineno, node.func.attr))
-                    elif isinstance(node.func, ast.Name) and node.func.id in db_touching_sync:
-                        direct_hits.append((async_fn, node.lineno, node.func.id))
-            if isinstance(node, ast.AsyncFunctionDef):
-                for ch in ast.iter_child_nodes(node):
-                    _scan(ch, node.name)
-                return
-            if isinstance(node, (ast.FunctionDef, ast.Lambda)):
-                for ch in ast.iter_child_nodes(node):
-                    _scan(ch, None)
-                return
-            for ch in ast.iter_child_nodes(node):
-                _scan(ch, async_fn)
-
-        _scan(tree, None)
-        self.assertEqual(bad_connect_offload, [])
-        self.assertEqual(direct_hits, [])
+        # 1. 靜態 AST + Call-Graph 檢查：合併掃描 bot.py + acgnbot/**/*.py 所有直接或間接觸碰 SQLite 的同步函式，
+        #    確認沒有任何 async def 直接呼叫它們（必須經 _run_db / to_thread），且禁止對 _connect 使用 _run_db / to_thread
+        root_dir = Path(__file__).resolve().parent.parent
+        bad_connect_offload, direct_hits = _scan_sqlite_offload_violations(
+            _collect_bot_and_acgnbot_sources(root_dir)
+        )
+        self.assertEqual(
+            bad_connect_offload,
+            [],
+            f"禁止對 store._connect 使用 _run_db / to_thread（含檔名與行號）: {bad_connect_offload}",
+        )
+        self.assertEqual(
+            direct_hits,
+            [],
+            f"發現 async 函式直接同步呼叫 SQLite（含檔名、函式名、行號與目標）: {direct_hits}",
+        )
 
         # 2. 執行期驗證：即時成交通知 _on_realtime_trade_added 的 SQLite 查詢於背景執行緒執行且不阻塞事件迴圈
         main_tid = threading.get_ident()
@@ -4159,6 +4471,118 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(sid2)
         self.assertEqual(users2, [])
         mock_rank_list.assert_not_awaited()
+
+    def test_bot_public_symbol_snapshot(self) -> None:
+        """凍結 bot.py 頂層公開／內部測試相依符號與 discord / logging / ACGNStockClient，確保模組化拆分 100% 向後相容。"""
+        import logging as _logging
+
+        self.assertEqual(
+            len(FROZEN_BOT_PUBLIC_SYMBOLS),
+            len(set(FROZEN_BOT_PUBLIC_SYMBOLS)),
+            "FROZEN_BOT_PUBLIC_SYMBOLS 不得包含重複符號名稱",
+        )
+        self.assertEqual(len(FROZEN_BOT_PUBLIC_SYMBOLS), 186)
+
+        missing = [name for name in FROZEN_BOT_PUBLIC_SYMBOLS if not hasattr(bot_mod, name)]
+        self.assertEqual(
+            missing,
+            [],
+            f"bot.py 缺少必要的向後相容 re-export 或頂層符號: {missing}",
+        )
+
+        self.assertIs(bot_mod.discord, sys.modules["discord"])
+        self.assertIs(bot_mod.logging, _logging)
+        self.assertIs(bot_mod.ACGNStockClient, ACGNStockClient)
+        self.assertIsInstance(bot_mod.bot, bot_mod.ACGNStockBot)
+
+    def test_acgnbot_submodules_forbid_runtime_bot_import(self) -> None:
+        """掃描 acgnbot/**/*.py：禁止於 if TYPE_CHECKING 以外執行期 import bot 或 from bot import（防範 __main__ 雙重載入）。"""
+        root_dir = Path(__file__).resolve().parent.parent
+        acgnbot_dir = root_dir / "acgnbot"
+        violations: list[tuple[str, int, str]] = []
+        if acgnbot_dir.exists():
+            for py_path in sorted(p for p in acgnbot_dir.rglob("*.py") if p.is_file()):
+                rel_name = py_path.relative_to(root_dir).as_posix()
+                violations.extend(
+                    _find_runtime_bot_imports(py_path.read_text(encoding="utf-8"), rel_name)
+                )
+
+        self.assertEqual(
+            violations,
+            [],
+            f"acgnbot 子模組禁止於執行期匯入 bot（僅允許置於 if TYPE_CHECKING: 內）: {violations}",
+        )
+
+        # 自我驗證：確保靜態檢查在 acgnbot/ 尚未建立時亦已驗證放行與攔截規則
+        allowed_src = (
+            "from __future__ import annotations\n"
+            "import typing\n"
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    import bot\n"
+            "    from bot import ACGNStockBot\n"
+            "if typing.TYPE_CHECKING:\n"
+            "    from bot import bot as bot_inst\n"
+        )
+        self.assertEqual(_find_runtime_bot_imports(allowed_src, "acgnbot/sample_ok.py"), [])
+
+        forbidden_src = (
+            "from typing import TYPE_CHECKING\n"
+            "import bot\n"
+            "from bot import ACGNStockBot\n"
+            "def _lazy():\n"
+            "    from bot import bot as _b\n"
+            "if TYPE_CHECKING:\n"
+            "    from bot import StatusLogView\n"
+            "else:\n"
+            "    import bot as runtime_bot\n"
+            "if not TYPE_CHECKING:\n"
+            "    from bot import cmd_status\n"
+            "import importlib\n"
+            "importlib.import_module('bot')\n"
+        )
+        caught = _find_runtime_bot_imports(forbidden_src, "acgnbot/sample_bad.py")
+        self.assertEqual(
+            [(fname, lineno) for fname, lineno, _ in caught],
+            [
+                ("acgnbot/sample_bad.py", 2),
+                ("acgnbot/sample_bad.py", 3),
+                ("acgnbot/sample_bad.py", 5),
+                ("acgnbot/sample_bad.py", 9),
+                ("acgnbot/sample_bad.py", 11),
+                ("acgnbot/sample_bad.py", 13),
+            ],
+        )
+
+    def test_sqlite_offload_ast_guard_merges_acgnbot_submodules(self) -> None:
+        """驗證跨檔案同步 SQLite 靜態掃描可跨 bot.py 與 acgnbot/**/*.py 傳播 Call-Graph 並於違規項目附上檔名。"""
+        fake_sources = [
+            (
+                "acgnbot/panel.py",
+                "def _panel_sync_db():\n"
+                "    return bot.store.get_meta('k')\n"
+                "async def bad_submod_async():\n"
+                "    await bot._run_db(bot.store._connect)\n"
+                "    return bot._core_sync_db()\n",
+            ),
+            (
+                "bot.py",
+                "class ACGNStockBot:\n"
+                "    def _core_sync_db(self):\n"
+                "        return self.store.get_meta('c')\n"
+                "async def bad_bot_cmd():\n"
+                "    return _panel_mod._panel_sync_db()\n",
+            ),
+        ]
+        bad_connect, direct_hits = _scan_sqlite_offload_violations(fake_sources)
+        self.assertEqual(bad_connect, [("acgnbot/panel.py", 4)])
+        self.assertEqual(
+            direct_hits,
+            [
+                ("acgnbot/panel.py", "bad_submod_async", 5, "_core_sync_db"),
+                ("bot.py", "bad_bot_cmd", 5, "_panel_sync_db"),
+            ],
+        )
 
 
 if __name__ == "__main__":
