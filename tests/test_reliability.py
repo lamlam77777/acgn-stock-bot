@@ -4082,6 +4082,79 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(users_mid[0]["userId"], "u_rank1")
         self.assertEqual(users_mid[0]["totalWealth"], 60000)
 
+    async def test_early_season_fallback_paginates_companies_and_stops_at_limit(self) -> None:
+        """季初備援探索上市公司時應依 offset 完整分頁取得後續頁經營者，並於達上限或最後一頁時停止。"""
+        from unittest.mock import AsyncMock
+
+        client = bot_mod.ACGNStockClient.__new__(bot_mod.ACGNStockClient)
+        client._log = bot_mod.logging.getLogger("acgn-ddp-client")
+        client.get_foundation_list = AsyncMock(return_value=[])  # type: ignore[method-assign]
+        client.get_fsc_member_ids = AsyncMock(return_value=set())  # type: ignore[method-assign]
+
+        page0 = [
+            {"_id": f"c_{i}", "chairman": f"u_p0_{i}", "manager": "!none"}
+            for i in range(12)
+        ]
+        page1 = [
+            {"_id": "c_12", "chairman": "u_p1_0", "manager": "u_p1_1"},
+            {"_id": "c_13", "chairman": "u_p1_2", "manager": "!none"},
+        ]
+        seen_offsets: list[int] = []
+
+        async def _fake_search(keyword: str = "", offset: int = 0, use_cache: bool = True):
+            seen_offsets.append(offset)
+            if offset == 0:
+                return page0
+            if offset == 12:
+                return page1
+            return []
+
+        client.search_companies = AsyncMock(side_effect=_fake_search)  # type: ignore[method-assign]
+        client.get_user_info_http = AsyncMock(  # type: ignore[method-assign]
+            side_effect=lambda uid: {"name": f"玩家_{uid}"}
+        )
+
+        # 應分頁抓取 offset=0 與 offset=12，並包含第二頁董事長／經理人
+        users = await client.get_early_season_fallback_users(limit=30, use_cache=False)
+        self.assertEqual(seen_offsets, [0, 12])
+        uids = [u["userId"] for u in users]
+        self.assertEqual(len(uids), 15)
+        self.assertIn("u_p1_0", uids)
+        self.assertIn("u_p1_1", uids)
+        self.assertIn("u_p1_2", uids)
+
+        # 達到 limit=12 時，抓完第一頁即停止，不得多查 offset=12
+        seen_offsets.clear()
+        limited = await client.get_early_season_fallback_users(limit=12, use_cache=False)
+        self.assertEqual(seen_offsets, [0])
+        self.assertEqual(len(limited), 12)
+
+    async def test_wealth_rank_sync_fails_closed_when_current_round_unavailable(self) -> None:
+        """取得當前賽季失敗或缺少開始時間時，必須停止查詢舊排行榜（fail-closed）而非取消過濾。"""
+        from unittest.mock import AsyncMock
+
+        client = bot_mod.ACGNStockClient.__new__(bot_mod.ACGNStockClient)
+        client._log = bot_mod.logging.getLogger("acgn-ddp-client")
+        client.get_recent_seasons = AsyncMock(return_value=[  # type: ignore[method-assign]
+            {"_id": "s_old", "beginDate": {"$date": 1_790_000_000_000}},
+        ])
+        mock_rank_list = AsyncMock(return_value=[{"userId": "u_old", "money": 999, "stocksValue": 0}])
+        client.get_wealth_rank_list = mock_rank_list  # type: ignore[method-assign]
+
+        # 1. get_current_round 拋出例外 -> 回傳 (None, []) 且不查詢排行榜
+        client.get_current_round = AsyncMock(side_effect=RuntimeError("rate limited"))  # type: ignore[method-assign]
+        sid1, users1 = await client.get_latest_wealth_rank_users(limit=10, use_cache=False)
+        self.assertIsNone(sid1)
+        self.assertEqual(users1, [])
+        mock_rank_list.assert_not_awaited()
+
+        # 2. get_current_round 缺少有效 beginDate -> 回傳 (None, []) 且不查詢排行榜
+        client.get_current_round = AsyncMock(return_value={"_id": "round_no_date"})  # type: ignore[method-assign]
+        sid2, users2 = await client.get_latest_wealth_rank_users(limit=10, use_cache=False)
+        self.assertIsNone(sid2)
+        self.assertEqual(users2, [])
+        mock_rank_list.assert_not_awaited()
+
 
 if __name__ == "__main__":
     unittest.main()

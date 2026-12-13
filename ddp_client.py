@@ -1622,15 +1622,24 @@ class ACGNStockClient:
         - 新賽季剛開服且本賽季尚無任何已結算商業季度時，不會誤取上一賽季舊排行榜，
           讓呼叫端能正確觸發季初活躍玩家備援同步。
         """
-        seasons = await self.get_recent_seasons(use_cache=use_cache)
         round_begin_ms = 0
         if current_round_only:
             try:
                 current_round = await self.get_current_round(use_cache=use_cache)
                 round_begin_ms = _ejson_date_ms((current_round or {}).get("beginDate"))
             except Exception as exc:
-                self._log.debug("取得當前賽季資訊以過濾排行榜季度失敗: %s", exc)
+                self._log.warning(
+                    "取得當前賽季資訊失敗，略過排行榜同步以避免誤讀上一賽季資料: %s",
+                    exc,
+                )
+                return None, []
+            if round_begin_ms <= 0:
+                self._log.warning(
+                    "當前賽季缺少有效開始時間，略過排行榜同步以避免誤讀上一賽季資料。"
+                )
+                return None, []
 
+        seasons = await self.get_recent_seasons(use_cache=use_cache)
         target_season_id: str | None = None
         rank_rows: list[dict[str, Any]] = []
 
@@ -1638,9 +1647,9 @@ class ACGNStockClient:
             sid = s.get("_id")
             if not sid:
                 continue
-            if round_begin_ms > 0:
+            if current_round_only:
                 season_begin_ms = _ejson_date_ms(s.get("beginDate"))
-                if season_begin_ms > 0 and season_begin_ms < round_begin_ms - 60_000:
+                if season_begin_ms <= 0 or season_begin_ms < round_begin_ms - 60_000:
                     continue
             rows = await self.get_wealth_rank_list(sid, use_cache=use_cache)
             if rows:
@@ -1709,16 +1718,37 @@ class ACGNStockClient:
         except Exception as exc:
             self._log.debug("季初備援探索新創計畫玩家失敗: %s", exc)
 
-        # 2. 上市公司清單（董事長與經理人，僅於尚未達上限時查詢）
+        # 2. 上市公司清單（董事長與經理人，依每頁 12 家完整分頁直到達上限或無更多公司）
         if len(ordered_uids) < max_users:
             try:
-                companies = await self.search_companies("", offset=0, use_cache=use_cache)
-                for c in companies:
-                    if not isinstance(c, dict):
-                        continue
-                    _add_uid(c.get("chairman"))
-                    _add_uid(c.get("manager"))
+                company_page_size = 12
+                max_company_pages = 25
+                seen_company_ids: set[str] = set()
+                for page_idx in range(max_company_pages):
                     if len(ordered_uids) >= max_users:
+                        break
+                    offset = page_idx * company_page_size
+                    companies = await self.search_companies("", offset=offset, use_cache=use_cache)
+                    if not companies:
+                        break
+                    page_has_any_id = False
+                    page_has_new_id = False
+                    for c in companies:
+                        if not isinstance(c, dict):
+                            continue
+                        cid = str(c.get("_id") or "").strip()
+                        if cid:
+                            page_has_any_id = True
+                            if cid not in seen_company_ids:
+                                seen_company_ids.add(cid)
+                                page_has_new_id = True
+                        _add_uid(c.get("chairman"))
+                        _add_uid(c.get("manager"))
+                        if len(ordered_uids) >= max_users:
+                            break
+                    if len(companies) < company_page_size:
+                        break
+                    if page_has_any_id and not page_has_new_id:
                         break
             except Exception as exc:
                 self._log.debug("季初備援探索上市公司經營團隊失敗: %s", exc)
