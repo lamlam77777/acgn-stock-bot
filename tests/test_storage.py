@@ -297,5 +297,27 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertEqual(counts["blacklisted_users"], 0)
 
 
+    def test_bulk_upsert_discovered_users_preserves_rank(self) -> None:
+        self.store.upsert_user("u_ranked", "OldRanked", rank_pos=3, rank_wealth=50000)
+        inserted = self.store.bulk_upsert_discovered_users([
+            {"userId": "u_ranked", "name": "NewRanked"},
+            {"userId": "u_new", "name": "FreshPlayer"},
+            {"userId": "", "name": "InvalidEmpty"},
+            {"userId": "u_noname", "name": ""},
+        ])
+        self.assertEqual(inserted, 2)
+        self.assertEqual(self.store.get_saved_user_name("u_ranked"), "NewRanked")
+        self.assertEqual(self.store.get_saved_user_name("u_new"), "FreshPlayer")
+        with self._open_db(self.db_path) as conn:
+            row_ranked = conn.execute(
+                "SELECT rank_pos, rank_wealth FROM saved_users WHERE user_id='u_ranked'"
+            ).fetchone()
+            row_new = conn.execute(
+                "SELECT rank_pos, rank_wealth FROM saved_users WHERE user_id='u_new'"
+            ).fetchone()
+        self.assertEqual(row_ranked, (3, 50000))
+        self.assertEqual(row_new, (None, 0))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -831,6 +831,31 @@ class SubscriptionStore:
             )
         return len(rank_users)
 
+    def bulk_upsert_discovered_users(self, users: list[dict]) -> int:
+        """批次匯入非排行榜來源（如季初新創／公司／金管會）探索到的玩家，保留既有排名與財富值不被覆蓋。"""
+        now = time.time()
+        rows: list[tuple[str, str, float]] = []
+        for u in users:
+            uid = str(u.get("userId") or "").strip()
+            name = str(u.get("name") or "").strip()
+            if not uid or not name:
+                continue
+            rows.append((uid, name, now))
+        if not rows:
+            return 0
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO saved_users (user_id, name, rank_pos, rank_wealth, updated_at)
+                VALUES (?, ?, NULL, 0, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    name = excluded.name,
+                    updated_at = excluded.updated_at
+                """,
+                rows,
+            )
+        return len(rows)
+
     def set_user_roster_pref(
         self,
         discord_user_id: int,

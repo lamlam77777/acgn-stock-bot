@@ -4829,11 +4829,24 @@ class ACGNStockBot(discord.Client):
                 limit=100,
                 use_cache=False,
             )
-            count = await self._run_db(self.store.bulk_upsert_rank_users, rank_users)
-            log.info("已從財富排行榜（季度 %s）匯入 %d 位玩家至選單名冊。", season_id, count)
-            await self._preload_fsc_members(force=True)
             if rank_users:
-                await self._sync_roles_for_users(rank_users, max_count=30)
+                count = await self._run_db(self.store.bulk_upsert_rank_users, rank_users)
+                log.info("已從財富排行榜（季度 %s）匯入 %d 位玩家至選單名冊。", season_id, count)
+                synced_users = rank_users
+            else:
+                fallback_users = await self.api.get_early_season_fallback_users(
+                    limit=100,
+                    use_cache=False,
+                )
+                count = await self._run_db(self.store.bulk_upsert_discovered_users, fallback_users)
+                log.info(
+                    "本輪尚無財富排行榜，已自動改從新創／公司／金管會匯入 %d 位活躍玩家至選單名冊。",
+                    count,
+                )
+                synced_users = fallback_users
+            await self._preload_fsc_members(force=True)
+            if synced_users:
+                await self._sync_roles_for_users(synced_users, max_count=30)
         except Exception as exc:
             log.warning("從排行榜匯入玩家失敗: %s", exc)
 
@@ -8122,20 +8135,37 @@ async def cmd_sync_rank_users(
         return
 
     await interaction.response.defer(ephemeral=True)
+    used_fallback = False
     async with bot._rank_sync_lock:
         try:
             season_id, rank_users = await bot.api.get_latest_wealth_rank_users(
                 limit=limit,
                 use_cache=False,
             )
-            count = await bot._run_db(bot.store.bulk_upsert_rank_users, rank_users)
+            if rank_users:
+                count = await bot._run_db(bot.store.bulk_upsert_rank_users, rank_users)
+            else:
+                used_fallback = True
+                fallback_users = await bot.api.get_early_season_fallback_users(
+                    limit=limit,
+                    use_cache=False,
+                )
+                count = await bot._run_db(bot.store.bulk_upsert_discovered_users, fallback_users)
             bot._last_manual_rank_sync_ts = time.time()
         except Exception as exc:
-            await interaction.followup.send(_format_safe_error("匯入財富排行榜", exc), ephemeral=True)
+            await interaction.followup.send(_format_safe_error("匯入玩家名冊", exc), ephemeral=True)
             return
 
     if count == 0:
-        await interaction.followup.send("目前查無可匯入的財富排行榜資料。", ephemeral=True)
+        await interaction.followup.send("目前查無可匯入的財富排行榜或開季活躍玩家資料。", ephemeral=True)
+        return
+
+    if used_fallback:
+        await interaction.followup.send(
+            f"本輪尚無財富排行榜，已自動改從新創／公司／金管會匯入 **{count}** 位活躍玩家至選單名冊，"
+            "現在可直接在 `/bind`、`/player`、`/dividends` 與 `/user_add` 下拉選單中點選。",
+            ephemeral=True,
+        )
         return
 
     await interaction.followup.send(
