@@ -192,6 +192,11 @@ def _now_sec_str() -> str:
     return datetime.now(TZ_HKT).strftime("%Y/%m/%d %H:%M:%S")
 
 
+def _format_utc8_ts(ts: float | int) -> str:
+    """將 Unix 時間戳格式化為可讀的 UTC+8 時間字串（YYYY-MM-DD HH:MM:SS (UTC+8)）。"""
+    return datetime.fromtimestamp(float(ts), tz=TZ_HKT).strftime("%Y-%m-%d %H:%M:%S (UTC+8)")
+
+
 def _set_timed_footer(embed: discord.Embed, text: str = "") -> None:
     """在 Embed 底部 Footer 統一附上精確到秒的時間（取代 Discord 僅顯示到分鐘的原生 timestamp）。"""
     ts = _now_sec_str()
@@ -5041,7 +5046,7 @@ class ACGNStockBot(discord.Client):
 
             self._round_next_wake_ts = wake_ts
             self._round_next_event_label = label
-            log.info("新賽季自動排程已就緒：下次喚醒=%d（%s）", int(wake_ts), label)
+            log.info("新賽季自動排程已就緒：下次喚醒=%s（%s）", _format_utc8_ts(wake_ts), label)
 
             try:
                 while not self.is_closed():

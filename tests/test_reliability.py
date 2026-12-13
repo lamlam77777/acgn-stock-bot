@@ -3859,5 +3859,36 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(order_log, ["defer:False", "build_status_embed", "edit_original_response"])
 
 
+    async def test_round_watch_loop_logs_readable_utc8_wake_time(self) -> None:
+        """新賽季自動排程日誌應輸出可讀的 UTC+8 日期時間而非原始 Unix 時間戳。"""
+        from unittest.mock import AsyncMock
+
+        # 2026-12-13 00:00:00 UTC -> 2026-12-13 08:00:00 (UTC+8)
+        target_ts = 1797120000.0
+        self.assertEqual(bot_mod._format_utc8_ts(target_ts), "2026-12-13 08:00:00 (UTC+8)")
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst._round_next_wake_ts = None
+        bot_inst._round_next_event_label = ""
+        closed_calls = 0
+
+        def _is_closed() -> bool:
+            nonlocal closed_calls
+            closed_calls += 1
+            return closed_calls > 1
+
+        bot_inst.is_closed = _is_closed  # type: ignore[method-assign]
+        bot_inst.wait_until_ready = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        bot_inst._sync_round_state_once = AsyncMock(return_value=(1797000000.0, target_ts))  # type: ignore[method-assign]
+        bot_inst._run_db = AsyncMock(return_value=(target_ts, "本輪結束換季"))  # type: ignore[method-assign]
+
+        with self.assertLogs(bot_mod.log, level="INFO") as cm:
+            await bot_inst._run_round_scheduler()
+
+        joined = "\n".join(cm.output)
+        self.assertIn("新賽季自動排程已就緒：下次喚醒=2026-12-13 08:00:00 (UTC+8)（本輪結束換季）", joined)
+        self.assertNotIn("下次喚醒=1797120000", joined)
+
+
 if __name__ == "__main__":
     unittest.main()
