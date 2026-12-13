@@ -3861,7 +3861,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
 
     async def test_round_watch_loop_logs_readable_utc8_wake_time(self) -> None:
         """新賽季自動排程日誌應輸出可讀的 UTC+8 日期時間而非原始 Unix 時間戳。"""
-        from unittest.mock import AsyncMock, patch
+        from unittest.mock import AsyncMock
 
         # 2026-12-13 00:00:00 UTC -> 2026-12-13 08:00:00 (UTC+8)
         target_ts = 1797120000.0
