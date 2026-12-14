@@ -6388,6 +6388,31 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         for sym in season_symbols:
             self.assertIs(getattr(bot_mod, sym), getattr(season_mod, sym), sym)
 
+    def test_stage4_status_panel_wiring_and_t1_namespace(self) -> None:
+        """確認階段 4 狀態面板子模組注入、MEMORY_LOG_HANDLER 單例共用、re-export 與 T1 命名空間約束。"""
+        import acgnbot.status_panel as status_mod
+
+        self.assertIs(status_mod.bot, bot_mod.bot)
+        self.assertIs(status_mod.MEMORY_LOG_HANDLER, bot_mod.MEMORY_LOG_HANDLER)
+
+        moved_symbols = (
+            "StatusLogView",
+            "_build_round_countdown_text",
+            "build_status_embed",
+            "build_status_log_embed",
+        )
+        for sym in moved_symbols:
+            self.assertIs(getattr(bot_mod, sym), getattr(status_mod, sym), sym)
+
+        # 陷阱 T1：StatusRefreshView 與 cmd_status 必須留在 bot.py 命名空間，確保 patch.object(bot_mod, "build_status_embed") 生效
+        self.assertEqual(bot_mod.StatusRefreshView.__module__, bot_mod.__name__)
+        cmd_status_cb = getattr(
+            bot_mod.cmd_status,
+            "callback",
+            getattr(bot_mod.cmd_status, "fn", bot_mod.cmd_status),
+        )
+        self.assertIs(cmd_status_cb.__globals__, bot_mod.__dict__)
+
     def test_acgnbot_submodules_forbid_runtime_bot_import(self) -> None:
         """掃描 acgnbot/**/*.py：禁止於 if TYPE_CHECKING 以外執行期靜態或透過動態別名匯入 bot（防範 __main__ 雙重載入）。"""
         root_dir = Path(__file__).resolve().parent.parent
