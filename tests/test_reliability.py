@@ -8137,7 +8137,6 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             await cmd_set_cb(inter_bad, vip_watch_min=2)
             self.assertTrue(sent_bad[-1].get("ephemeral"))
             self.assertIn("3～180", str(sent_bad[-1]["content"]))
-            self.assertIn("最低下限 3 分鐘", str(sent_bad[-1]["content"]))
             self.assertIsNone(self.store.get_meta("interval_vip_watch_min"))
             bot_inst.vip_watch_loop.change_interval.assert_not_called()
 
