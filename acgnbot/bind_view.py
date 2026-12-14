@@ -1,0 +1,220 @@
+from __future__ import annotations
+
+import math
+import secrets
+import time
+from typing import TYPE_CHECKING, cast
+
+import discord
+
+from acgnbot.formatting import _format_safe_error, _set_timed_footer
+from acgnbot.logsetup import log
+from ddp_client import BASE_URL
+
+if TYPE_CHECKING:
+    from bot import ACGNStockBot
+
+bot: ACGNStockBot = cast("ACGNStockBot", None)
+
+
+def install(*, bot: ACGNStockBot) -> None:
+    globals().update(bot=bot)
+
+
+BIND_VERIFY_TTL_SEC = 600.0
+BIND_VERIFY_COOLDOWN_SEC = 10.0
+_BIND_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def _generate_bind_verify_code() -> str:
+    """產生 6 碼高可讀性隨機驗證碼（排除 0/O/1/I）。"""
+    token = "".join(secrets.choice(_BIND_CODE_ALPHABET) for _ in range(6))
+    return f"ACGN-{token}"
+
+
+async def _resolve_acgn_account_name(candidate_id: str) -> str | None:
+    """透過 HTTP /userInfo 與 DDP accountInfo 雙軌驗證 ACGN User ID 並取得玩家名稱。"""
+    try:
+        http_info = await bot.api.get_user_info_http(candidate_id)
+        if http_info and http_info.get("name"):
+            return str(http_info["name"]).strip()
+    except Exception as exc:
+        log.debug("get_user_info_http(%s) 失敗，改以 DDP 補查: %s", candidate_id, exc)
+    try:
+        ddp_acct = await bot.api.get_account_info(candidate_id, use_cache=True)
+        if ddp_acct:
+            prof = ddp_acct.get("profile") or {}
+            nm = str(prof.get("name") or ddp_acct.get("username") or "").strip()
+            if nm:
+                return nm
+    except Exception as exc:
+        log.debug("get_account_info(%s) 失敗: %s", candidate_id, exc)
+    return None
+
+
+class BindVerifyView(discord.ui.View):
+    """個人簡介驗證碼（Bio Challenge-Response）互動按鈕：點擊後即時抓取 accountInfo 驗證並完成綁定。"""
+
+    def __init__(
+        self,
+        *,
+        discord_user_id: int,
+        acgn_user_id: str,
+        acgn_name: str,
+        code: str,
+        expires_at: float,
+    ) -> None:
+        super().__init__(timeout=BIND_VERIFY_TTL_SEC + 30.0)
+        self.discord_user_id = int(discord_user_id)
+        self.acgn_user_id = acgn_user_id
+        self.acgn_name = acgn_name
+        self.code = code
+        self.expires_at = expires_at
+        self._last_check_ts: float = 0.0
+
+    def _disable_all(self) -> None:
+        for child in self.children:
+            if hasattr(child, "disabled"):
+                child.disabled = True
+
+    @discord.ui.button(label="✅ 我已貼上，立即驗證", style=discord.ButtonStyle.success)
+    async def verify_btn(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if interaction.user.id != self.discord_user_id:
+            await interaction.response.send_message(
+                "⛔ 此驗證按鈕僅限發起 `/bind` 的本人使用。",
+                ephemeral=True,
+            )
+            return
+
+        now = time.time()
+        pending = bot._pending_binds.get(self.discord_user_id)
+        if not pending or pending.get("code") != self.code or now > self.expires_at:
+            bot._pending_binds.pop(self.discord_user_id, None)
+            self._disable_all()
+            await interaction.response.edit_message(
+                content="⌛ 此驗證碼已過期或已被新的 `/bind` 請求取代，請重新執行 `/bind` 取得新驗證碼。",
+                embed=None,
+                view=self,
+            )
+            return
+
+        elapsed = now - self._last_check_ts
+        if elapsed < BIND_VERIFY_COOLDOWN_SEC:
+            remain = max(1, math.ceil(BIND_VERIFY_COOLDOWN_SEC - elapsed))
+            await interaction.response.send_message(
+                f"⏳ 請稍候 `{remain}` 秒後再點擊驗證（避免觸發 ACGN 伺服器查詢限流）。",
+                ephemeral=True,
+            )
+            return
+
+        self._last_check_ts = now
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            acct = await bot.api.get_account_info(self.acgn_user_id, use_cache=False)
+        except Exception as exc:
+            await interaction.followup.send(
+                f"⚠️ {_format_safe_error('讀取 ACGN 個人資訊', exc, f'uid={self.acgn_user_id}')}",
+                ephemeral=True,
+            )
+            return
+
+        about_desc = str(((acct or {}).get("about") or {}).get("description") or "")
+        if self.code not in about_desc:
+            await interaction.followup.send(
+                f"❌ 尚未在 **{self.acgn_name}** 的「個人簡介」中偵測到驗證碼 `{self.code}`。\n"
+                f"請確認已在 [ACGN 個人資訊頁]({BASE_URL}/accountInfo/{self.acgn_user_id}) 貼上驗證碼並按下儲存，約 2～3 秒後再點擊上方按鈕（驗證碼於 <t:{int(self.expires_at)}:R> 到期）。",
+                ephemeral=True,
+            )
+            return
+
+        # 驗證通過 → 寫入資料庫（維持嚴格 1 對 1 唯一檢查防搶綁）
+        bot._pending_binds.pop(self.discord_user_id, None)
+        self._disable_all()
+        status, conflict = await bot._run_db(bot.store.bind_account, 
+            discord_user_id=self.discord_user_id,
+            acgn_user_id=self.acgn_user_id,
+            acgn_user_name=self.acgn_name,
+        )
+        if status == "already_bound_same" and conflict is not None:
+            await interaction.edit_original_response(
+                content=f"ℹ️ 你目前已經綁定 ACGN 帳號 **{conflict.acgn_user_name}**（`{conflict.acgn_user_id}`）。",
+                embed=None,
+                view=self,
+            )
+            return
+        if status == "already_bound_other" and conflict is not None:
+            await interaction.edit_original_response(
+                content=(
+                    f"⛔ 你目前已綁定 ACGN 帳號 **{conflict.acgn_user_name}**（`{conflict.acgn_user_id}`），禁止重複綁定。\n"
+                    "若要更換綁定帳號，請先執行 `/unbind` 後再重新 `/bind`。"
+                ),
+                embed=None,
+                view=self,
+            )
+            return
+        if status == "acgn_taken":
+            await interaction.edit_original_response(
+                content=f"⛔ ACGN 帳號 **{self.acgn_name}**（`{self.acgn_user_id}`）剛被其他 Discord 帳號綁定，無法重複綁定。",
+                embed=None,
+                view=self,
+            )
+            return
+
+        await bot._run_db(bot.store.upsert_user, user_id=self.acgn_user_id, name=self.acgn_name)
+        ok_embed = discord.Embed(
+            title="✅ 驗證通過，已完成帳號綁定",
+            description=(
+                f"已成功綁定 ACGN 帳號 **{self.acgn_name}**（`{self.acgn_user_id}`）。\n\n"
+                "• 現在可以回到 ACGN 個人資訊頁將簡介裡的驗證碼刪除了。\n"
+                "• 之後執行 `/stock` 會自動帶入持股與 VIP 試算分紅，也可用 `/me`、`/dividends` 或 `/vip_plan` 查看總資產與分紅規劃。"
+            ),
+            color=discord.Color.green(),
+        )
+        _set_timed_footer(ok_embed)
+        await interaction.edit_original_response(content=None, embed=ok_embed, view=self)
+        await interaction.followup.send(
+            f"✅ 驗證通過！已成功綁定 ACGN 帳號 **{self.acgn_name}**（`{self.acgn_user_id}`），現在可以回 ACGN 個人簡介把驗證碼刪除了。",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="📋 單獨顯示驗證碼", style=discord.ButtonStyle.primary)
+    async def copy_code_btn(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if interaction.user.id != self.discord_user_id:
+            await interaction.response.send_message(
+                "⛔ 此按鈕僅限發起 `/bind` 的本人使用。",
+                ephemeral=True,
+            )
+            return
+        # 僅發送純文字驗證碼（無多餘字元與 Markdown），方便手機版長按直接「複製文字」
+        await interaction.response.send_message(self.code, ephemeral=True)
+
+    @discord.ui.button(label="❌ 取消驗證", style=discord.ButtonStyle.secondary)
+    async def cancel_btn(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if interaction.user.id != self.discord_user_id:
+            await interaction.response.send_message(
+                "⛔ 此按鈕僅限發起 `/bind` 的本人使用。",
+                ephemeral=True,
+            )
+            return
+        pending = bot._pending_binds.get(self.discord_user_id)
+        if pending and pending.get("code") == self.code:
+            bot._pending_binds.pop(self.discord_user_id, None)
+        self._disable_all()
+        await interaction.response.edit_message(
+            content="已取消本次帳號綁定驗證。",
+            embed=None,
+            view=self,
+        )
