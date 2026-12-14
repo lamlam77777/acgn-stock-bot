@@ -6413,6 +6413,33 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIs(cmd_status_cb.__globals__, bot_mod.__dict__)
 
+    def test_stage5a_company_views_runtime_injection_wiring(self) -> None:
+        """確認階段 5a 公司與持股面板子模組注入、博物館跨模組注入與 bot.py re-export 皆指向同一物件身分。"""
+        import acgnbot.company_views as company_views_mod
+        import acgnbot.museum as museum_mod
+
+        self.assertIs(company_views_mod.bot, bot_mod.bot)
+        self.assertIs(museum_mod.HoldingsActionView, company_views_mod.HoldingsActionView)
+        self.assertIs(museum_mod.build_holdings_embed, company_views_mod.build_holdings_embed)
+
+        moved_symbols = (
+            "CompanyDashboardView",
+            "HoldingsActionView",
+            "_resolve_company_thumbnail",
+            "build_company_election_embed",
+            "build_company_embed",
+            "build_company_personal_holding_embed",
+            "build_company_profile_embed",
+            "build_directors_embed_and_options",
+            "build_holdings_embed",
+            "build_orders_embed",
+            "build_portfolio_dividends_embed",
+            "format_tax_summary",
+            "resolve_company_officers",
+        )
+        for sym in moved_symbols:
+            self.assertIs(getattr(bot_mod, sym), getattr(company_views_mod, sym), sym)
+
     def test_acgnbot_submodules_forbid_runtime_bot_import(self) -> None:
         """掃描 acgnbot/**/*.py：禁止於 if TYPE_CHECKING 以外執行期靜態或透過動態別名匯入 bot（防範 __main__ 雙重載入）。"""
         root_dir = Path(__file__).resolve().parent.parent
