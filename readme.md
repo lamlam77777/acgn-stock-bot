@@ -81,22 +81,41 @@
 
 ```
 .
-├── bot.py                      # Discord Bot 主程式、斜線指令、互動視圖與背景排程
-├── ddp_client.py               # Meteor DDP 客戶端、WebSocket 即時監聽與博物館資料抓取
-├── storage.py                  # SQLite 持久化儲存層（訂閱、綁定、玩家名冊、全域黑名單與系統狀態）
-├── requirements.txt            # Python 相依套件清單
-├── .env_example                # 環境變數設定範本
-├── license.md                  # MIT 開源授權條款
-├── SECURITY.md                 # 安全回報政策
-├── terms.md                    # 服務條款
-├── privacy.md                  # 隱私權政策
-├── tests/test_storage.py       # 核心資料庫單元測試（綁定、個人名冊、黑名單、換季與優化）
-├── tests/test_reliability.py   # 通知可靠性、DDP 背壓、價格鎖、跨來源配對與 SSRF 防護測試
-├── .github/workflows/ci.yml     # Pull Request 多版本 Python（3.11–3.13）自動測試工作流程
-├── .github/dependabot.yml      # Dependabot 每週相依套件與 Actions 自動更新檢查
-└── .github/workflows/deploy.yml # GitHub Actions 自動語法檢查與 SSH 部署工作流程
-
+├── bot.py                          # Discord Bot 主入口、斜線指令／右鍵選單、ACGNStockBot 核心排程、相依注入與向後相容 re-export
+├── acgnbot/                        # 領域模組套件（嚴格單向相依，執行期禁止反向 import bot）
+│   ├── __init__.py                 # 套件標記（零執行期副作用）
+│   ├── logsetup.py                 # UTC+8 日誌格式器與記憶體環狀日誌緩衝（MEMORY_LOG_HANDLER）
+│   ├── config.py                   # 環境變數組態常數、市場事件與身分徽章標籤對照表
+│   ├── formatting.py               # 時間戳、數值、Discord Markdown、身分顯示與錯誤遮罩格式化工具
+│   ├── fuzzy.py                    # 玩家名冊與歷史博物館公司／玩家多權重模糊搜尋引擎
+│   ├── vip.py                      # VIP 分紅加權、Lv.0→Lv.5 逐階升級試算、Lv.5 競爭線與 VipPlanView
+│   ├── museum.py                   # 歷史博物館 Top 3、公司／玩家跨賽季查詢、自動補全與互動分頁 Views
+│   ├── foundations.py              # 新創計畫清單／詳情／連結預覽 Embed、FoundationBrowserView 與自動補全
+│   ├── season_report.py            # 商業季度五大排行榜 Embed 與 SeasonReportView 分頁面板
+│   ├── status_panel.py             # /status 運行狀態、賽季倒數與即時日誌檢視／下載面板（StatusLogView）
+│   ├── company_views.py            # /stock 五頁公司儀表板（CompanyDashboardView）、分紅統計與玩家持股面板（HoldingsActionView）
+│   ├── subscriptions_view.py       # 頻道訂閱總覽、多選退訂面板（UnsubscribeView）與 channel_* 自動補全
+│   ├── link_preview.py             # 主站與歷史博物館網址批次解析與互動預覽卡片組裝
+│   └── bind_view.py                # 個人簡介驗證碼產生、雙軌帳號查驗與 BindVerifyView 綁定互動面板
+├── ddp_client.py                   # Meteor DDP 客戶端、WebSocket 即時監聽與博物館資料抓取
+├── storage.py                      # SQLite 持久化儲存層（訂閱、綁定、玩家名冊、全域黑名單與系統狀態）
+├── requirements.txt                # Python 相依套件清單
+├── .env_example                    # 環境變數設定範本
+├── license.md                      # MIT 開源授權條款
+├── SECURITY.md                     # 安全回報政策
+├── terms.md                        # 服務條款
+├── privacy.md                      # 隱私權政策
+├── tests/
+│   ├── test_storage.py             # 核心資料庫單元測試（綁定、個人名冊、黑名單、換季與優化）
+│   └── test_reliability.py         # 通知可靠性、DDP 背壓、價格鎖、跨來源配對、SSRF 防護與跨模組 AST 架構護欄測試
+└── .github/
+    ├── dependabot.yml              # Dependabot 每週相依套件與 Actions 自動更新檢查
+    └── workflows/
+        ├── ci.yml                  # Pull Request 多版本 Python（3.11–3.13）自動編譯與單元測試工作流程
+        └── deploy.yml              # GitHub Actions 自動測試、SSH 部署、健康檢查與失敗自動回滾工作流程
 ```
+
+**模組分層與單向依賴設計**：本專案維持 `bot.py -> acgnbot/ -> ddp_client.py / storage.py` 的嚴格單向依賴。`acgnbot/` 內所有子模組均禁止在執行期反向 `import bot`（僅允許於 `if TYPE_CHECKING:` 進行型別標註），需要存取執行期 `bot` 實例或跨層視圖時，統一由 `bot.py` 啟動階段透過顯式 `install(...)` 注入，避免循環相依與 `python bot.py` 入口雙重載入，同時在 `bot.py` 保留完整符號 re-export 以維持向後相容。
 
 ## 快速安裝與啟動
 
@@ -149,8 +168,16 @@ RANK_SYNC_HOURS=6
 
 ```
 python bot.py
+```
+
+### 5. 語法檢查與單元測試
 
 ```
+python -m compileall -q bot.py ddp_client.py storage.py acgnbot tests
+python -W error::ResourceWarning -m unittest discover -s tests -v
+```
+
+> 單元測試同時支援完整相依環境與零依賴離線 stub 環境（不需安裝第三方套件即可執行核心與 AST 護欄驗證）。
 
 ## 相關開源專案
 
