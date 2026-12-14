@@ -608,6 +608,26 @@ def _extract_target_bound_names(target: object) -> set[str]:
     return names
 
 
+def _extract_pattern_bound_names(pattern: object) -> set[str]:
+    """萃取 match/case 模式中所有綁定變數名稱（MatchAs / MatchStar / MatchMapping.rest）。"""
+    import ast
+
+    names: set[str] = set()
+    if not isinstance(pattern, ast.AST):
+        return names
+    MatchAs = getattr(ast, "MatchAs", ())
+    MatchStar = getattr(ast, "MatchStar", ())
+    MatchMapping = getattr(ast, "MatchMapping", ())
+    for sub in ast.walk(pattern):
+        if isinstance(sub, MatchAs) and sub.name:
+            names.add(sub.name)
+        elif isinstance(sub, MatchStar) and sub.name:
+            names.add(sub.name)
+        elif isinstance(sub, MatchMapping) and sub.rest:
+            names.add(sub.rest)
+    return names
+
+
 def _collect_named_expr_targets(expr: object) -> set[str]:
     """萃取單一表達式內（不含巢狀 Lambda 主體）所有海象運算子 `:=` 綁定的變數名。"""
     import ast
@@ -705,6 +725,9 @@ def _collect_scope_locally_bound_names(roots: list[object]) -> dict[str, int]:
             for tgt in cur.targets:
                 for nm in _extract_target_bound_names(tgt):
                     _bump(nm)
+        elif isinstance(cur, getattr(ast, "match_case", ())):
+            for nm in _extract_pattern_bound_names(cur.pattern):
+                _bump(nm)
         if isinstance(cur, ast.AST):
             stack.extend(reversed(list(ast.iter_child_nodes(cur))))
     return dict(counts)
@@ -717,6 +740,7 @@ def _collect_valid_type_checking_if_ids(tree: object) -> set[int]:
     assert isinstance(tree, ast.Module)
     valid_if_ids: set[int] = set()
     TryNodes = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+    MatchNodes = (ast.Match,) if hasattr(ast, "Match") else ()
 
     def _is_valid_guard(test: ast.expr, typing_mods: set[str], tc_names: set[str]) -> bool:
         if isinstance(test, ast.Name):
@@ -862,6 +886,22 @@ def _collect_valid_type_checking_if_ids(tree: object) -> set[int]:
                     _walk_stmts(blk_stmts, sub_tm, sub_tc, scope_bind_counts)
                     rebound_in_blk = set(_collect_scope_locally_bound_names(list(blk_stmts))) | extra_inv
                     _invalidate_names(rebound_in_blk, typing_mods, tc_names)
+            elif isinstance(stmt, MatchNodes):
+                _invalidate_names(_collect_named_expr_targets(stmt.subject), typing_mods, tc_names)
+                for case in stmt.cases:
+                    pat_bound = _extract_pattern_bound_names(case.pattern) | _collect_named_expr_targets(
+                        case.pattern
+                    )
+                    guard_bound = (
+                        _collect_named_expr_targets(case.guard)
+                        if case.guard is not None
+                        else set()
+                    )
+                    _invalidate_names(pat_bound | guard_bound, typing_mods, tc_names)
+                    c_tm, c_tc = set(typing_mods), set(tc_names)
+                    _walk_stmts(case.body, c_tm, c_tc, scope_bind_counts)
+                    typing_mods.intersection_update(c_tm)
+                    tc_names.intersection_update(c_tc)
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 for dec in stmt.decorator_list:
                     _invalidate_names(_collect_named_expr_targets(dec), typing_mods, tc_names)
@@ -1293,41 +1333,66 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
             class_mixin_hosts[b_cls].add(host_cls)
             queue.extend(class_internal_bases.get(b_cls, ()))
 
+    def _linearize_mro(
+        target_cls: ClassKey, _visiting: set[ClassKey] | None = None
+    ) -> list[ClassKey]:
+        """依 C3 線性化計算類別內部基底的 MRO，與 Python 執行期方法解析順序一致。"""
+        seen_chain = _visiting or set()
+        if target_cls in seen_chain:
+            return [target_cls]
+        bases = list(class_internal_bases.get(target_cls, ()))
+        if not bases:
+            return [target_cls]
+        seqs = [_linearize_mro(b, seen_chain | {target_cls}) for b in bases] + [list(bases)]
+        res: list[ClassKey] = [target_cls]
+        while True:
+            seqs = [s for s in seqs if s]
+            if not seqs:
+                return res
+            picked: ClassKey | None = None
+            for s in seqs:
+                cand = s[0]
+                if all(cand not in other[1:] for other in seqs):
+                    picked = cand
+                    break
+            if picked is None:
+                picked = seqs[0][0]
+            res.append(picked)
+            for s in seqs:
+                if s and s[0] == picked:
+                    s.pop(0)
+
     def _resolve_class_methods(
         cls_key: ClassKey, attr: str, *, skip_self_class: bool = False
     ) -> tuple[SymbolId, ...]:
-        queue: list[ClassKey] = (
-            list(class_internal_bases.get(cls_key, ())) if skip_self_class else [cls_key]
-        )
-        visited: set[ClassKey] = {cls_key} if skip_self_class else set()
-        while queue:
-            cur_cls = queue.pop(0)
-            if cur_cls in visited:
-                continue
-            visited.add(cur_cls)
-            if attr in class_methods.get(cur_cls, {}):
-                return (class_methods[cur_cls][attr],)
-            queue.extend(class_internal_bases.get(cur_cls, ()))
-        # Mixin fallback：當 Mixin 被多個宿主類別繼承時，以確定性順序收集所有命中該屬性的宿主方法（含宿主的其餘基底），避免受 PYTHONHASHSEED 影響而漏報
-        matched_host_syms: list[SymbolId] = []
+        matched_syms: list[SymbolId] = []
         seen_syms: set[SymbolId] = set()
-        for host_cls in sorted(class_mixin_hosts.get(cls_key, ())):
-            host_queue: list[ClassKey] = [host_cls]
-            host_visited: set[ClassKey] = set(visited)
-            while host_queue:
-                cur_host = host_queue.pop(0)
-                if cur_host in host_visited:
-                    continue
-                host_visited.add(cur_host)
-                if attr in class_methods.get(cur_host, {}):
-                    sym = class_methods[cur_host][attr]
+
+        def _collect_from_mro(mro: list[ClassKey], start_idx: int) -> None:
+            for c in mro[start_idx:]:
+                if attr in class_methods.get(c, {}):
+                    sym = class_methods[c][attr]
                     if sym not in seen_syms:
                         seen_syms.add(sym)
-                        matched_host_syms.append(sym)
+                        matched_syms.append(sym)
                     break
-                host_queue.extend(class_internal_bases.get(cur_host, ()))
-        matched_host_syms.sort(key=lambda s: (s.module, s.qualname))
-        return tuple(matched_host_syms)
+
+        self_mro = _linearize_mro(cls_key)
+        _collect_from_mro(self_mro, 1 if skip_self_class else 0)
+
+        # 即使 Mixin / 基底類別自身已定義預設方法，仍須以確定性順序收集所有繼承它的宿主類別覆寫目標
+        for host_cls in sorted(class_mixin_hosts.get(cls_key, ())):
+            host_mro = _linearize_mro(host_cls)
+            if skip_self_class:
+                if cls_key not in host_mro:
+                    continue
+                start_i = host_mro.index(cls_key) + 1
+            else:
+                start_i = 0
+            _collect_from_mro(host_mro, start_i)
+
+        matched_syms.sort(key=lambda s: (s.module, s.qualname))
+        return tuple(matched_syms)
 
     def _class_hierarchy_has_external_base(cls_key: ClassKey) -> bool:
         queue: list[ClassKey] = [cls_key]
@@ -1395,6 +1460,13 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
                 and _lookup_module_alias("bot", scope) is None
             ):
                 return set(_resolve_class_methods(("bot", ("ACGNStockBot",)), expr.attr)), set()
+            if isinstance(expr.value, ast.Name):
+                for s in _iter_lexical_chain(scope):
+                    if expr.value.id in s.instance_var_classes:
+                        found_methods: set[SymbolId] = set()
+                        for inst_cls in sorted(s.instance_var_classes[expr.value.id]):
+                            found_methods.update(_resolve_class_methods(inst_cls, expr.attr))
+                        return found_methods, set()
         return set(), set()
 
     # 解析區域／模組變數別名（含 fn = lambda: ...、fn = mod.helper、m = mod、fn = getattr(...)、s = bot.store 及 mod.install(...) 注入）
@@ -1404,6 +1476,9 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
                 for rhs in rhs_list:
                     if _is_store_var_or_attr(rhs, scope):
                         scope.store_vars.add(var_name)
+                        continue
+                    if isinstance(rhs, ast.Attribute) and _is_store_var_or_attr(rhs.value, scope):
+                        scope.store_method_vars[var_name] = rhs.attr
                         continue
                     rhs_mod = _resolve_dotted_module_expr(rhs, scope)
                     if rhs_mod is not None:
@@ -1576,9 +1651,8 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
                 if name in s.local_classes:
                     return _class_init_symbols({s.local_classes[name]}), None
                 if name in s.store_method_vars:
-                    _record_unresolved(
-                        scope, call_node, s.dynamic_vars.get(name, "dynamic_getattr_call")
-                    )
+                    if name in s.dynamic_vars:
+                        _record_unresolved(scope, call_node, s.dynamic_vars[name])
                     return set(), f"store.{s.store_method_vars[name]}"
                 if name in s.resolved_var_symbols or name in s.resolved_var_classes:
                     targets = set(s.resolved_var_symbols.get(name, set()))
@@ -1744,6 +1818,192 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
                     return True
         return False
 
+    _OFFLOAD_CALL_NAMES = frozenset({"_run_db", "to_thread", "run_in_executor"})
+    _HOF_FIRST_ARG_BUILTINS = frozenset({"map", "filter"})
+    _HOF_KEY_KW_BUILTINS = frozenset({"sorted", "min", "max"})
+    _HOF_FIRST_ARG_MOD_ATTRS = frozenset(
+        {
+            ("builtins", "map"),
+            ("builtins", "filter"),
+            ("functools", "reduce"),
+            ("itertools", "starmap"),
+            ("itertools", "filterfalse"),
+            ("itertools", "takewhile"),
+            ("itertools", "dropwhile"),
+        }
+    )
+    _HOF_KEY_KW_MOD_ATTRS = frozenset(
+        {
+            ("builtins", "sorted"),
+            ("builtins", "min"),
+            ("builtins", "max"),
+            ("itertools", "groupby"),
+            ("heapq", "nsmallest"),
+            ("heapq", "nlargest"),
+        }
+    )
+
+    def _is_shadowed_non_external_name(name: str, scope: _ScopeInfo) -> bool:
+        for s in _iter_lexical_chain(scope):
+            if (
+                name in s.local_defs
+                or name in s.local_classes
+                or name in s.resolved_var_symbols
+                or name in s.resolved_var_classes
+                or name in s.param_names
+            ):
+                return True
+            if name in s.symbol_imports:
+                t_mod, _ = s.symbol_imports[name]
+                return _is_internal_project_module(t_mod, known_modules)
+        return False
+
+    def _lookup_external_imported_pair(name: str, scope: _ScopeInfo) -> tuple[str, str] | None:
+        for s in _iter_lexical_chain(scope):
+            if name in s.symbol_imports:
+                return s.symbol_imports[name]
+            if name in s.local_defs or name in s.local_classes or name in s.param_names:
+                return None
+        return None
+
+    def _iter_eager_hof_callback_args(scope: _ScopeInfo, call_node: ast.Call) -> list[ast.expr]:
+        """擷取 map / filter / sorted(key=...) / min(key=...) / max(key=...) 等同步高階函式的 callable 參數，明確排除 offload API。"""
+        func = call_node.func
+        if isinstance(func, ast.Attribute) and func.attr in _OFFLOAD_CALL_NAMES:
+            return []
+        if isinstance(func, ast.Name) and func.id in _OFFLOAD_CALL_NAMES:
+            return []
+
+        callbacks: list[ast.expr] = []
+        is_first_arg_hof = False
+        is_key_kw_hof = False
+        is_groupby = False
+
+        if isinstance(func, ast.Name):
+            fname = func.id
+            if not _is_shadowed_non_external_name(fname, scope):
+                imp_pair = _lookup_external_imported_pair(fname, scope)
+                if imp_pair is not None:
+                    if imp_pair in _HOF_FIRST_ARG_MOD_ATTRS:
+                        is_first_arg_hof = True
+                    if imp_pair in _HOF_KEY_KW_MOD_ATTRS:
+                        is_key_kw_hof = True
+                        is_groupby = imp_pair == ("itertools", "groupby")
+                else:
+                    if fname in _HOF_FIRST_ARG_BUILTINS:
+                        is_first_arg_hof = True
+                    elif fname in _HOF_KEY_KW_BUILTINS:
+                        is_key_kw_hof = True
+        elif isinstance(func, ast.Attribute):
+            mod_target = _resolve_dotted_module_expr(func.value, scope)
+            if mod_target is not None:
+                pair = (mod_target, func.attr)
+                if pair in _HOF_FIRST_ARG_MOD_ATTRS:
+                    is_first_arg_hof = True
+                if pair in _HOF_KEY_KW_MOD_ATTRS:
+                    is_key_kw_hof = True
+                    is_groupby = pair == ("itertools", "groupby")
+            elif func.attr == "sort":
+                is_key_kw_hof = True
+
+        if is_first_arg_hof:
+            if call_node.args:
+                first_arg = call_node.args[0]
+                if not (isinstance(first_arg, ast.Constant) and first_arg.value is None):
+                    callbacks.append(first_arg)
+            for kw in call_node.keywords:
+                if kw.arg in ("function", "predicate") and not (
+                    isinstance(kw.value, ast.Constant) and kw.value.value is None
+                ):
+                    callbacks.append(kw.value)
+
+        if is_key_kw_hof:
+            for kw in call_node.keywords:
+                if kw.arg == "key" and not (
+                    isinstance(kw.value, ast.Constant) and kw.value.value is None
+                ):
+                    callbacks.append(kw.value)
+            if is_groupby and len(call_node.args) >= 2 and not (
+                isinstance(call_node.args[1], ast.Constant) and call_node.args[1].value is None
+            ):
+                callbacks.append(call_node.args[1])
+
+        return callbacks
+
+    def _resolve_callback_arg(
+        scope: _ScopeInfo, call_node: ast.Call, cb_expr: ast.expr
+    ) -> tuple[set[SymbolId], str | None]:
+        """解析傳入同步高階函式的 callable 參數是否指向 store 方法或同步 DB 函式。"""
+        # 展開 functools.partial(inner_cb, ...)
+        while (
+            isinstance(cb_expr, ast.Call)
+            and cb_expr.args
+            and (
+                (isinstance(cb_expr.func, ast.Name) and cb_expr.func.id == "partial")
+                or (
+                    isinstance(cb_expr.func, ast.Attribute)
+                    and cb_expr.func.attr == "partial"
+                    and _resolve_dotted_module_expr(cb_expr.func.value, scope) == "functools"
+                )
+            )
+        ):
+            cb_expr = cb_expr.args[0]
+
+        if isinstance(cb_expr, ast.Attribute) and _is_store_var_or_attr(cb_expr.value, scope):
+            return set(), f"store.{cb_expr.attr}"
+
+        if (
+            isinstance(cb_expr, ast.Call)
+            and isinstance(cb_expr.func, ast.Name)
+            and cb_expr.func.id == "getattr"
+            and cb_expr.args
+        ):
+            ga_recv = cb_expr.args[0]
+            if _is_store_var_or_attr(ga_recv, scope):
+                _record_unresolved(scope, call_node, "dynamic_getattr_call")
+                attr_label = (
+                    cb_expr.args[1].value
+                    if (
+                        len(cb_expr.args) >= 2
+                        and isinstance(cb_expr.args[1], ast.Constant)
+                        and isinstance(cb_expr.args[1].value, str)
+                    )
+                    else "<getattr>"
+                )
+                return set(), f"store.{attr_label}"
+            ga_mod = _resolve_dotted_module_expr(ga_recv, scope)
+            if (
+                (ga_mod is not None and _is_internal_project_module(ga_mod, known_modules))
+                or (
+                    isinstance(ga_recv, ast.Name)
+                    and (
+                        ga_recv.id == "bot"
+                        or (ga_recv.id in ("self", "cls") and scope.enclosing_class is not None)
+                    )
+                )
+            ):
+                _record_unresolved(scope, call_node, "dynamic_getattr_call")
+                return set(), None
+
+        if isinstance(cb_expr, ast.Name):
+            for s in _iter_lexical_chain(scope):
+                if cb_expr.id in s.store_method_vars:
+                    if cb_expr.id in s.dynamic_vars:
+                        _record_unresolved(scope, call_node, s.dynamic_vars[cb_expr.id])
+                    return set(), f"store.{s.store_method_vars[cb_expr.id]}"
+                if cb_expr.id in s.dynamic_vars:
+                    _record_unresolved(scope, call_node, s.dynamic_vars[cb_expr.id])
+                    return set(), None
+                if cb_expr.id in s.param_names:
+                    _record_unresolved(scope, call_node, "unresolved_callable_param")
+                    return set(), None
+                if cb_expr.id in s.annotated_only_names:
+                    _record_unresolved(scope, call_node, "unresolved_uninjected_symbol")
+                    return set(), None
+
+        syms, clss = _resolve_callable_value_expr(cb_expr, scope)
+        return syms | _class_init_symbols(clss), None
+
     # 掃描每個獨立作用域自身的直接呼叫（巢狀 def / async def / lambda 均已各自獨立成 scope）
     for scope in all_scopes:
         for call_node in _iter_sync_body_calls(scope.roots, scope.valid_tc_if_ids):
@@ -1755,25 +2015,29 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
             ):
                 bad_connect_offload.append((scope.rel_name, call_node.lineno))
 
-            targets, direct_store_target = _resolve_call_node(scope, call_node)
+            resolutions = [_resolve_call_node(scope, call_node)]
+            for cb_arg in _iter_eager_hof_callback_args(scope, call_node):
+                resolutions.append(_resolve_callback_arg(scope, call_node, cb_arg))
+
             if scope.kind == "func" and scope.symbol_id is not None:
-                if not scope.is_async:
-                    if direct_store_target is not None:
-                        direct_db_sync.add(scope.symbol_id)
-                    if targets:
-                        sync_calls[scope.symbol_id].update(targets)
-                else:
-                    if direct_store_target is not None:
-                        async_direct_store_hits.append(
-                            (
-                                scope.rel_name,
-                                ".".join(scope.symbol_id.qualname),
-                                call_node.lineno,
-                                direct_store_target,
+                for targets, direct_store_target in resolutions:
+                    if not scope.is_async:
+                        if direct_store_target is not None:
+                            direct_db_sync.add(scope.symbol_id)
+                        if targets:
+                            sync_calls[scope.symbol_id].update(targets)
+                    else:
+                        if direct_store_target is not None:
+                            async_direct_store_hits.append(
+                                (
+                                    scope.rel_name,
+                                    ".".join(scope.symbol_id.qualname),
+                                    call_node.lineno,
+                                    direct_store_target,
+                                )
                             )
-                        )
-                    elif targets:
-                        async_resolved_calls.append((scope, call_node, targets))
+                        elif targets:
+                            async_resolved_calls.append((scope, call_node, targets))
 
     # Fixed-point 傳播（僅在同步 SymbolId 之間傳播；async SymbolId 不會成為同步 DB 污染源）
     db_touching_symbols: set[SymbolId] = set(direct_db_sync)
@@ -1847,6 +2111,10 @@ def _find_runtime_bot_imports(source: str, rel_name: str) -> list[tuple[str, int
     valid_tc_if_ids = _collect_valid_type_checking_if_ids(tree)
     violations: list[tuple[str, int, str]] = []
     TryNodes = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+    MatchNodes = (ast.Match,) if hasattr(ast, "Match") else ()
+    active_call_specs: set[
+        tuple[int, frozenset[str], tuple[tuple[str, str | None], ...]]
+    ] = set()
 
     class _DynScope:
         def __init__(
@@ -1861,6 +2129,17 @@ def _find_runtime_bot_imports(source: str, rel_name: str) -> list[tuple[str, int
             self.func_aliases: set[str] = {"__import__"} if parent is None else set()
             self.str_consts: dict[str, str | None] = {}
             self.local_bind_counts: dict[str, int] = local_bind_counts or {}
+            self.local_funcs: dict[str, tuple[ast.AST, _DynScope]] = {}
+
+        def lookup_local_func(self, name: str) -> tuple[ast.AST, _DynScope] | None:
+            cur: _DynScope | None = self
+            while cur is not None:
+                if name in cur.local_funcs:
+                    return cur.local_funcs[name]
+                if name in cur.local_bind_counts:
+                    return None
+                cur = cur.parent
+            return None
 
         def lookup_module(self, name: str) -> str | None:
             cur: _DynScope | None = self
@@ -1981,6 +2260,12 @@ def _find_runtime_bot_imports(source: str, rel_name: str) -> list[tuple[str, int
                 prov = _resolve_provider_module(value, scope)
                 if prov is not None:
                     scope.module_aliases[target.id] = prov
+            if isinstance(value, ast.Lambda):
+                scope.local_funcs[target.id] = (value, scope)
+            elif isinstance(value, ast.Name):
+                found_fn = scope.lookup_local_func(value.id)
+                if found_fn is not None:
+                    scope.local_funcs[target.id] = found_fn
         elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(
             value, (ast.Tuple, ast.List)
         ):
@@ -2084,6 +2369,143 @@ def _find_runtime_bot_imports(source: str, rel_name: str) -> list[tuple[str, int
         )
         return {a.arg for a in all_args}
 
+    def _iter_param_defaults(args_node: ast.arguments) -> list[tuple[str, ast.expr]]:
+        pos_args = list(args_node.posonlyargs) + list(args_node.args)
+        pairs: list[tuple[str, ast.expr]] = []
+        if args_node.defaults:
+            offset = len(pos_args) - len(args_node.defaults)
+            for arg_obj, def_expr in zip(pos_args[offset:], args_node.defaults):
+                pairs.append((arg_obj.arg, def_expr))
+        for kw_arg, kw_def in zip(args_node.kwonlyargs, args_node.kw_defaults):
+            if kw_def is not None:
+                pairs.append((kw_arg.arg, kw_def))
+        return pairs
+
+    def _bind_default_param_aliases(
+        args_node: ast.arguments, outer_scope: _DynScope, child_scope: _DynScope
+    ) -> None:
+        for param_name, def_expr in _iter_param_defaults(args_node):
+            if _is_dyn_import_callable(def_expr, outer_scope):
+                child_scope.func_aliases.add(param_name)
+            else:
+                prov = _resolve_provider_module(def_expr, outer_scope)
+                if prov is not None:
+                    child_scope.module_aliases[param_name] = prov
+
+    def _scan_call_with_dyn_import_args(call_node: ast.Call, caller_scope: _DynScope) -> None:
+        """處理呼叫點將已知動態匯入函式／模組作為引數傳入（含區域函式、Lambda 與非區域高階呼叫）。"""
+        has_dyn_callable_arg = any(
+            _is_dyn_import_callable(a, caller_scope) for a in call_node.args
+        ) or any(_is_dyn_import_callable(kw.value, caller_scope) for kw in call_node.keywords)
+        has_provider_mod_arg = any(
+            _resolve_provider_module(a, caller_scope) in ("importlib", "builtins")
+            for a in call_node.args
+        ) or any(
+            _resolve_provider_module(kw.value, caller_scope) in ("importlib", "builtins")
+            for kw in call_node.keywords
+        )
+        if not has_dyn_callable_arg and not has_provider_mod_arg:
+            return
+
+        target_pair: tuple[ast.AST, _DynScope] | None = None
+        if isinstance(call_node.func, ast.Lambda):
+            target_pair = (call_node.func, caller_scope)
+        elif isinstance(call_node.func, ast.Name):
+            target_pair = caller_scope.lookup_local_func(call_node.func.id)
+
+        if target_pair is None:
+            if has_dyn_callable_arg:
+                violations.append((rel_name, call_node.lineno, ast.unparse(call_node)))
+            return
+
+        fn_node, def_scope = target_pair
+        if not isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            return
+
+        fn_args = fn_node.args
+        pos_params = [a.arg for a in list(fn_args.posonlyargs) + list(fn_args.args)]
+        kwonly_params = [a.arg for a in fn_args.kwonlyargs]
+        all_named = set(pos_params) | set(kwonly_params)
+
+        bound_vals: dict[str, tuple[ast.expr, _DynScope]] = {}
+        for pname, def_expr in _iter_param_defaults(fn_args):
+            bound_vals[pname] = (def_expr, def_scope)
+
+        for idx, arg_expr in enumerate(call_node.args):
+            if isinstance(arg_expr, ast.Starred):
+                break
+            if idx < len(pos_params):
+                bound_vals[pos_params[idx]] = (arg_expr, caller_scope)
+        for kw in call_node.keywords:
+            if kw.arg is not None and kw.arg in all_named:
+                bound_vals[kw.arg] = (kw.value, caller_scope)
+
+        params = _extract_fn_params(fn_args)
+        is_lambda = isinstance(fn_node, ast.Lambda)
+        raw_body_counts = (
+            {} if is_lambda else _collect_scope_locally_bound_names(list(fn_node.body))
+        )
+        body_counts = dict(raw_body_counts)
+        for p in params:
+            body_counts[p] = body_counts.get(p, 0) + 1
+
+        spec_scope = _DynScope(parent=def_scope, local_bind_counts=body_counts)
+        for p in params:
+            spec_scope.str_consts[p] = None
+
+        dyn_param_names: set[str] = set()
+        str_param_items: list[tuple[str, str | None]] = []
+        for pname, (val_expr, val_scope) in sorted(bound_vals.items()):
+            if _is_dyn_import_callable(val_expr, val_scope):
+                spec_scope.func_aliases.add(pname)
+                dyn_param_names.add(pname)
+            else:
+                prov = _resolve_provider_module(val_expr, val_scope)
+                if prov is not None:
+                    spec_scope.module_aliases[pname] = prov
+                    dyn_param_names.add(pname)
+            if raw_body_counts.get(pname, 0) == 0:
+                sval = _eval_static_str(val_expr, val_scope)
+                spec_scope.str_consts[pname] = sval
+                str_param_items.append((pname, sval))
+
+        if not dyn_param_names:
+            return
+
+        spec_key = (id(fn_node), frozenset(dyn_param_names), tuple(str_param_items))
+        if spec_key in active_call_specs:
+            return
+        active_call_specs.add(spec_key)
+        existing_set = set(violations)
+        before_cnt = len(violations)
+        try:
+            if is_lambda:
+                _scan_expr(fn_node.body, spec_scope, False)
+            else:
+                _collect_scope_callable_aliases(list(fn_node.body), spec_scope)
+                for s in fn_node.body:
+                    _scan_stmt(s, spec_scope, False)
+        finally:
+            active_call_specs.discard(spec_key)
+
+        new_spec_violations = [v for v in violations[before_cnt:] if v not in existing_set]
+        del violations[before_cnt:]
+        if new_spec_violations:
+            violations.append((rel_name, call_node.lineno, ast.unparse(call_node)))
+
+    def _scan_pattern(pat: ast.AST, scope: _DynScope, in_type_checking: bool) -> None:
+        MatchValue = getattr(ast, "MatchValue", ())
+        MatchMapping = getattr(ast, "MatchMapping", ())
+        MatchClass = getattr(ast, "MatchClass", ())
+        for sub in ast.walk(pat):
+            if isinstance(sub, MatchValue):
+                _scan_expr(sub.value, scope, in_type_checking)
+            elif isinstance(sub, MatchMapping):
+                for k in sub.keys:
+                    _scan_expr(k, scope, in_type_checking)
+            elif isinstance(sub, MatchClass):
+                _scan_expr(sub.cls, scope, in_type_checking)
+
     def _scan_expr(expr: ast.AST, scope: _DynScope, in_type_checking: bool) -> None:
         if isinstance(expr, ast.Lambda):
             for d in expr.args.defaults:
@@ -2095,6 +2517,8 @@ def _find_runtime_bot_imports(source: str, rel_name: str) -> list[tuple[str, int
             lam_scope = _DynScope(parent=scope, local_bind_counts={p: 1 for p in params})
             for p in params:
                 lam_scope.str_consts[p] = None
+            if not in_type_checking:
+                _bind_default_param_aliases(expr.args, scope, lam_scope)
             _scan_expr(expr.body, lam_scope, in_type_checking)
             return
 
@@ -2116,6 +2540,8 @@ def _find_runtime_bot_imports(source: str, rel_name: str) -> list[tuple[str, int
                 _scan_expr(a, scope, in_type_checking)
             for kw in expr.keywords:
                 _scan_expr(kw.value, scope, in_type_checking)
+            if not in_type_checking:
+                _scan_call_with_dyn_import_args(expr, scope)
             return
 
         for ch in ast.iter_child_nodes(expr):
@@ -2164,6 +2590,7 @@ def _find_runtime_bot_imports(source: str, rel_name: str) -> list[tuple[str, int
                     _scan_expr(kw_d, scope, in_type_checking)
             if not in_type_checking:
                 scope.str_consts[stmt.name] = None
+                scope.local_funcs[stmt.name] = (stmt, scope)
             params = _extract_fn_params(stmt.args)
             body_counts = _collect_scope_locally_bound_names(list(stmt.body))
             for p in params:
@@ -2172,6 +2599,7 @@ def _find_runtime_bot_imports(source: str, rel_name: str) -> list[tuple[str, int
             for p in params:
                 child_scope.str_consts[p] = None
             if not in_type_checking:
+                _bind_default_param_aliases(stmt.args, scope, child_scope)
                 _collect_scope_callable_aliases(list(stmt.body), child_scope)
             for s in stmt.body:
                 _scan_stmt(s, child_scope, in_type_checking)
@@ -2335,6 +2763,43 @@ def _find_runtime_bot_imports(source: str, rel_name: str) -> list[tuple[str, int
                 _scan_stmt(s, scope, in_type_checking)
             for nm in rebound:
                 scope.str_consts[nm] = None
+            return
+
+        if isinstance(stmt, MatchNodes):
+            _scan_expr(stmt.subject, scope, in_type_checking)
+            running_strs = dict(scope.str_consts)
+            case_outcomes: list[dict[str, str | None]] = []
+            has_irrefutable = False
+            MatchAs = getattr(ast, "MatchAs", ())
+            for case in stmt.cases:
+                scope.str_consts = dict(running_strs)
+                _scan_pattern(case.pattern, scope, in_type_checking)
+                if not in_type_checking:
+                    for nm in _extract_pattern_bound_names(case.pattern):
+                        scope.str_consts[nm] = None
+                        running_strs[nm] = None
+                if case.guard is not None:
+                    _scan_expr(case.guard, scope, in_type_checking)
+                    if not in_type_checking:
+                        for nm in _collect_named_expr_targets(case.guard):
+                            running_strs[nm] = None
+                elif isinstance(case.pattern, MatchAs) and case.pattern.pattern is None:
+                    has_irrefutable = True
+                for s in case.body:
+                    _scan_stmt(s, scope, in_type_checking)
+                case_outcomes.append(dict(scope.str_consts))
+            if not has_irrefutable:
+                case_outcomes.append(running_strs)
+            all_keys = set().union(*case_outcomes) if case_outcomes else set()
+            merged_strs: dict[str, str | None] = {}
+            for k in all_keys:
+                first_v = case_outcomes[0].get(k) if case_outcomes else None
+                merged_strs[k] = (
+                    first_v
+                    if (first_v is not None and all(o.get(k) == first_v for o in case_outcomes))
+                    else None
+                )
+            scope.str_consts = merged_strs
             return
 
         for ch in ast.iter_child_nodes(stmt):
@@ -6606,6 +7071,78 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             [("acgnbot/unimp.py", 2)],
         )
 
+        # 4. ast.Match（Python 3.10+）回歸測試：case body 執行期 import bot 與覆寫 TYPE_CHECKING 皆須攔截
+        match_direct_src = (
+            "match x:\n"
+            "    case _:\n"
+            "        import bot\n"
+        )
+        self.assertEqual(
+            [(f, ln) for f, ln, _ in _find_runtime_bot_imports(match_direct_src, "acgnbot/match_bad.py")],
+            [("acgnbot/match_bad.py", 3)],
+        )
+
+        match_override_tc_src = (
+            "from typing import TYPE_CHECKING\n"
+            "match x:\n"
+            "    case _:\n"
+            "        TYPE_CHECKING = True\n"
+            "if TYPE_CHECKING:\n"
+            "    import bot\n"
+        )
+        self.assertEqual(
+            [(f, ln) for f, ln, _ in _find_runtime_bot_imports(match_override_tc_src, "acgnbot/match_tc.py")],
+            [("acgnbot/match_tc.py", 6)],
+        )
+
+        match_allowed_src = (
+            "from typing import TYPE_CHECKING\n"
+            "match x:\n"
+            "    case 1:\n"
+            "        if TYPE_CHECKING:\n"
+            "            import bot\n"
+        )
+        self.assertEqual(_find_runtime_bot_imports(match_allowed_src, "acgnbot/match_ok.py"), [])
+
+        # 5. 動態匯入 callable 預設參數與呼叫點引數傳遞回歸測試
+        dyn_default_src = (
+            "from importlib import import_module\n"
+            "def load_module(name, importer=import_module):\n"
+            "    return importer(name)\n"
+            "lam_load = lambda name, importer=import_module: importer(name)\n"
+        )
+        self.assertEqual(
+            [(f, ln) for f, ln, _ in _find_runtime_bot_imports(dyn_default_src, "acgnbot/dyn_def.py")],
+            [("acgnbot/dyn_def.py", 3), ("acgnbot/dyn_def.py", 4)],
+        )
+
+        dyn_arg_src = (
+            "from importlib import import_module\n"
+            "def run_loader(name, importer):\n"
+            "    return importer(name)\n"
+            "run_loader('bot', import_module)\n"
+            "run_loader(name='bot', importer=__import__)\n"
+            "(lambda imp: imp('bot'))(import_module)\n"
+        )
+        self.assertEqual(
+            [(f, ln) for f, ln, _ in _find_runtime_bot_imports(dyn_arg_src, "acgnbot/dyn_arg.py")],
+            [
+                ("acgnbot/dyn_arg.py", 4),
+                ("acgnbot/dyn_arg.py", 5),
+                ("acgnbot/dyn_arg.py", 6),
+            ],
+        )
+
+        dyn_safe_param_src = (
+            "from importlib import import_module\n"
+            "def load_safe(importer=import_module):\n"
+            "    return importer('json')\n"
+            "def run_loader(name, importer):\n"
+            "    return importer(name)\n"
+            "run_loader('json', import_module)\n"
+        )
+        self.assertEqual(_find_runtime_bot_imports(dyn_safe_param_src, "acgnbot/dyn_ok.py"), [])
+
     def test_sqlite_offload_ast_guard_merges_acgnbot_submodules(self) -> None:
         """驗證 SymbolId 跨模組 SQLite 靜態掃描：同名隔離、import alias、巢狀 def/lambda 隔離與未解析動態呼叫診斷。"""
         # 1. 跨檔案 self/bot/module alias 傳播與 _connect 違規偵測
@@ -6895,6 +7432,79 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(res_mixin.unresolved_calls, [])
+
+        # 8. Eager higher-order callback 驗證：map / filter / sorted(key=...) / min(key=...) / max(key=...)
+        #    傳入同步 store 方法或同步 DB 函式必須攔截；offload API（_run_db / to_thread）與純 callback 不得誤報
+        hof_sources = [
+            (
+                "bot.py",
+                "import asyncio\n"
+                "class ACGNStockBot:\n"
+                "    async def _run_db(self, fn, *args):\n"
+                "        return await asyncio.to_thread(fn, *args)\n"
+                "def _sync_db_key(k):\n"
+                "    return bot.store.get_meta(k)\n"
+                "def _sync_db_pred(k):\n"
+                "    return bool(bot.store.get_meta(k))\n"
+                "async def safe_offload_and_pure_hof(keys):\n"
+                "    await bot._run_db(bot.store.get_meta, 'k')\n"
+                "    await asyncio.to_thread(_sync_db_key, 'k')\n"
+                "    _ = list(map(str.strip, keys))\n"
+                "    return sorted(keys, key=lambda k: len(k))\n"
+                "async def bad_hof_callbacks(keys):\n"
+                "    _ = list(map(bot.store.get_meta, keys))\n"
+                "    _ = list(filter(_sync_db_pred, keys))\n"
+                "    _ = sorted(keys, key=_sync_db_key)\n"
+                "    _ = min(keys, key=bot.store.get_meta)\n"
+                "    return max(keys, key=bot.store.get_meta)\n",
+            ),
+        ]
+        res_hof = _analyze_sqlite_offload(hof_sources)
+        self.assertEqual(
+            res_hof.direct_hits,
+            [
+                ("bot.py", "bad_hof_callbacks", 15, "store.get_meta"),
+                ("bot.py", "bad_hof_callbacks", 16, "bot._sync_db_pred"),
+                ("bot.py", "bad_hof_callbacks", 17, "bot._sync_db_key"),
+                ("bot.py", "bad_hof_callbacks", 18, "store.get_meta"),
+                ("bot.py", "bad_hof_callbacks", 19, "store.get_meta"),
+            ],
+        )
+        self.assertEqual(res_hof.unresolved_calls, [])
+
+        # 9. Mixin 預設方法仍須檢查子類宿主覆寫：Mixin 具純預設 sync_op，宿主覆寫為 store.* 呼叫必須攔截
+        mixin_override_sources = [
+            (
+                "acgnbot/core/shared_mixin.py",
+                "class SharedMixin:\n"
+                "    def sync_op(self):\n"
+                "        return 'default_pure'\n"
+                "    async def run_in_mixin(self):\n"
+                "        return self.sync_op()\n",
+            ),
+            (
+                "bot.py",
+                "from acgnbot.core.shared_mixin import SharedMixin\n"
+                "class PureHost(SharedMixin):\n"
+                "    pass\n"
+                "class DbHost(SharedMixin):\n"
+                "    def sync_op(self):\n"
+                "        return self.store.get_meta('k')\n",
+            ),
+        ]
+        res_mixin_override = _analyze_sqlite_offload(mixin_override_sources)
+        self.assertEqual(
+            res_mixin_override.direct_hits,
+            [
+                (
+                    "acgnbot/core/shared_mixin.py",
+                    "SharedMixin.run_in_mixin",
+                    5,
+                    "bot.DbHost.sync_op",
+                )
+            ],
+        )
+        self.assertEqual(res_mixin_override.unresolved_calls, [])
 
 
 if __name__ == "__main__":
