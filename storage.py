@@ -4,7 +4,10 @@ SQLite 持久化儲存模組（SubscriptionStore）。
 管理以下資料表、換賽季自動清理邏輯與 `/db_optimize` 壓縮維運：
 - 推播與追蹤訂閱：scheduled_subs（定時推播）、price_alerts（股價變動）、target_price_alerts（指定價位）、
                   order_alerts（新掛單）、trade_alerts（即時成交）、foundation_alerts（新創計畫）、
-                  market_event_alerts（系統市場事件，跨賽季保留，含提早預警分鐘數 lead_minutes）
+                  market_event_alerts（系統市場事件，跨賽季保留，含提早預警分鐘數 lead_minutes）、
+                  vip_alerts（VIP 升級／Lv.5 名單異動／第 7 名專屬 Lv.4 威脅監察）
+- VIP 監察快照  ：vip_user_monitors（玩家基線就緒紀錄）、vip_user_snapshots（個人 VIP 等級與分數快照）、
+                  vip_company_snapshots（公司 Lv.5 名單與第 7 名專屬全數 Lv.4 分數快照）
 - 使用者與名冊  ：user_bindings（Discord ↔ ACGN 帳號綁定）、saved_users（全域公開玩家名冊與身分徽章快取）、user_roster_prefs（每位 Discord 使用者獨立玩家釘選與別稱）
 - 系統運作狀態  ：bot_meta（賽季 ID 與起訖時間、待結算新創排程、排程週期設定、公司選單與博物館快取）、
                   blacklisted_users（Bot 全域黑名單，跨伺服器封鎖）
@@ -19,6 +22,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
 @dataclass
@@ -88,6 +92,24 @@ class MarketEventAlertSub:
     event_type: str       # 'price_update' | 'high_release' | 'low_release'
     notify_mode: str      # 'both' | 'triggered' | 'window_start'
     lead_minutes: int = 0 # 進入區間前提前提醒分鐘數（0 = 準時進入區間時提醒）
+
+
+@dataclass
+class VipAlertSub:
+    channel_id: int
+    user_id: int
+    scope: str            # 'all_vip' | 'all_holdings' | 'company'
+    company_id: str
+    company_name: str
+    created_at: float
+
+
+@dataclass
+class VipCompanySnapshot:
+    company_id: str
+    lv5_entries: list[dict[str, Any]]
+    lv4_scores: dict[str, float] | None
+    updated_at: float
 
 
 @dataclass
@@ -324,6 +346,50 @@ class SubscriptionStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS vip_alerts (
+                    channel_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    scope TEXT NOT NULL,
+                    company_id TEXT NOT NULL DEFAULT '',
+                    company_name TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (channel_id, user_id, scope, company_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS vip_user_monitors (
+                    acgn_user_id TEXT PRIMARY KEY,
+                    initialized_at REAL NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS vip_user_snapshots (
+                    acgn_user_id TEXT NOT NULL,
+                    company_id TEXT NOT NULL,
+                    vip_level INTEGER NOT NULL DEFAULT 0,
+                    score REAL NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (acgn_user_id, company_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS vip_company_snapshots (
+                    company_id TEXT PRIMARY KEY,
+                    lv5_json TEXT NOT NULL DEFAULT '[]',
+                    lv4_json TEXT,
+                    updated_at REAL NOT NULL DEFAULT 0
+                )
+                """
+            )
 
             if "lead_minutes" not in self._table_columns(conn, "market_event_alerts"):
                 conn.execute(
@@ -469,6 +535,10 @@ class SubscriptionStore:
             del_target = conn.execute("DELETE FROM target_price_alerts").rowcount
             del_orders = conn.execute("DELETE FROM order_alerts").rowcount
             del_trades = conn.execute("DELETE FROM trade_alerts").rowcount
+            del_vip = conn.execute("DELETE FROM vip_alerts").rowcount
+            conn.execute("DELETE FROM vip_user_monitors")
+            conn.execute("DELETE FROM vip_user_snapshots")
+            conn.execute("DELETE FROM vip_company_snapshots")
             del_users = conn.execute(
                 """
                 DELETE FROM saved_users
@@ -493,6 +563,7 @@ class SubscriptionStore:
             "deleted_target_alerts": del_target,
             "deleted_order_alerts": del_orders,
             "deleted_trade_alerts": del_trades,
+            "deleted_vip_alerts": del_vip,
             "deleted_users": del_users,
             "kept_bindings": int(kept_bindings),
             "kept_users": int(kept_users),
@@ -696,6 +767,7 @@ class SubscriptionStore:
             "foundation_alerts",
             "trade_alerts",
             "market_event_alerts",
+            "vip_alerts",
             "blacklisted_users",
         )
         def _safe_file_size(p: Path) -> int:
@@ -1649,6 +1721,326 @@ class SubscriptionStore:
             for r in rows
         ]
 
+    # ---------- VIP 升級與 Lv.5／第 7 名專屬 Lv.4 監察通知與快照 ----------
+    def upsert_vip_alert(
+        self,
+        channel_id: int,
+        user_id: int,
+        scope: str,
+        company_id: str = "",
+        company_name: str = "",
+    ) -> None:
+        """新增或更新頻道內使用者的 VIP 監察訂閱（all_vip / all_holdings / company）。"""
+        sc = str(scope or "").strip()
+        if sc not in ("all_vip", "all_holdings", "company"):
+            raise ValueError(f"Unsupported VIP alert scope: {scope!r}")
+        cid = str(company_id or "").strip() if sc == "company" else ""
+        if sc == "company" and not cid:
+            raise ValueError("company_id is required when scope == 'company'")
+        cname = (str(company_name or "").strip() or cid) if sc == "company" else ""
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO vip_alerts (channel_id, user_id, scope, company_id, company_name, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(channel_id, user_id, scope, company_id) DO UPDATE SET
+                    company_name = excluded.company_name
+                """,
+                (int(channel_id), int(user_id), sc, cid, cname, now),
+            )
+
+    def remove_vip_alert(
+        self,
+        channel_id: int,
+        user_id: int,
+        scope: str,
+        company_id: str = "",
+    ) -> bool:
+        """取消頻道內使用者的指定 VIP 監察訂閱，並同步修剪不再適用的 pending 補發通知。"""
+        ch_id = int(channel_id)
+        uid = int(user_id)
+        sc = str(scope or "").strip()
+        cid = str(company_id or "").strip() if sc == "company" else ""
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM vip_alerts
+                WHERE channel_id = ? AND user_id = ? AND scope = ? AND company_id = ?
+                """,
+                (ch_id, uid, sc, cid),
+            )
+            removed = cur.rowcount > 0
+            if removed:
+                rem_rows = conn.execute(
+                    """
+                    SELECT scope, company_id FROM vip_alerts
+                    WHERE channel_id = ? AND user_id = ?
+                    """,
+                    (ch_id, uid),
+                ).fetchall()
+                if not rem_rows:
+                    self._prune_user_from_pending_deliveries_conn(
+                        conn,
+                        uid,
+                        channel_id=ch_id,
+                        event_prefixes=("vip:",),
+                    )
+                elif sc == "company" and not any(
+                    str(r["scope"]) in ("all_vip", "all_holdings") for r in rem_rows
+                ):
+                    self._prune_user_from_pending_deliveries_conn(
+                        conn,
+                        uid,
+                        channel_id=ch_id,
+                        event_prefixes=(
+                            f"vip:level:{cid}:",
+                            f"vip:lv5:{cid}:",
+                            f"vip:rank7:{cid}:",
+                        ),
+                    )
+            return removed
+
+    def list_channel_vip_alerts(
+        self,
+        channel_id: int,
+        user_id: int | None = None,
+    ) -> list[VipAlertSub]:
+        """列出指定頻道（或頻道內指定使用者）的 VIP 監察訂閱。"""
+        with self._connect() as conn:
+            if user_id is None:
+                rows = conn.execute(
+                    """
+                    SELECT channel_id, user_id, scope, company_id, company_name, created_at
+                    FROM vip_alerts
+                    WHERE channel_id = ?
+                    ORDER BY scope, company_name, user_id
+                    """,
+                    (int(channel_id),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT channel_id, user_id, scope, company_id, company_name, created_at
+                    FROM vip_alerts
+                    WHERE channel_id = ? AND user_id = ?
+                    ORDER BY scope, company_name
+                    """,
+                    (int(channel_id), int(user_id)),
+                ).fetchall()
+        return [
+            VipAlertSub(
+                channel_id=int(r["channel_id"]),
+                user_id=int(r["user_id"]),
+                scope=str(r["scope"]),
+                company_id=str(r["company_id"] or ""),
+                company_name=str(r["company_name"] or ""),
+                created_at=float(r["created_at"] or 0.0),
+            )
+            for r in rows
+        ]
+
+    def list_all_vip_alerts(self) -> list[VipAlertSub]:
+        """列出跨所有頻道的全部 VIP 監察訂閱。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT channel_id, user_id, scope, company_id, company_name, created_at
+                FROM vip_alerts
+                ORDER BY channel_id, user_id, scope, company_id
+                """
+            ).fetchall()
+        return [
+            VipAlertSub(
+                channel_id=int(r["channel_id"]),
+                user_id=int(r["user_id"]),
+                scope=str(r["scope"]),
+                company_id=str(r["company_id"] or ""),
+                company_name=str(r["company_name"] or ""),
+                created_at=float(r["created_at"] or 0.0),
+            )
+            for r in rows
+        ]
+
+    def get_vip_poll_context(self) -> dict[str, Any]:
+        """單次連線讀取 VIP 輪詢所需的全部訂閱、帳號綁定與黑名單集合。"""
+        with self._connect() as conn:
+            sub_rows = conn.execute(
+                """
+                SELECT channel_id, user_id, scope, company_id, company_name, created_at
+                FROM vip_alerts
+                ORDER BY channel_id, user_id, scope, company_id
+                """
+            ).fetchall()
+            bind_rows = conn.execute(
+                """
+                SELECT discord_user_id, acgn_user_id, acgn_user_name, updated_at
+                FROM user_bindings
+                """
+            ).fetchall()
+            bl_rows = conn.execute("SELECT user_id FROM blacklisted_users").fetchall()
+        subs = [
+            VipAlertSub(
+                channel_id=int(r["channel_id"]),
+                user_id=int(r["user_id"]),
+                scope=str(r["scope"]),
+                company_id=str(r["company_id"] or ""),
+                company_name=str(r["company_name"] or ""),
+                created_at=float(r["created_at"] or 0.0),
+            )
+            for r in sub_rows
+        ]
+        bindings = {
+            int(r["discord_user_id"]): BoundAccount(
+                discord_user_id=int(r["discord_user_id"]),
+                acgn_user_id=str(r["acgn_user_id"]),
+                acgn_user_name=str(r["acgn_user_name"]),
+                updated_at=float(r["updated_at"] or 0.0),
+            )
+            for r in bind_rows
+        }
+        blacklisted_ids = {int(r["user_id"]) for r in bl_rows}
+        return {
+            "subs": subs,
+            "bindings": bindings,
+            "blacklisted_ids": blacklisted_ids,
+        }
+
+    def get_vip_user_snapshot(
+        self,
+        acgn_user_id: str,
+    ) -> tuple[bool, dict[str, tuple[int, float]]]:
+        """讀取指定 ACGN 玩家的個人 VIP 基線旗標與各公司 (level, score) 快照。"""
+        aid = str(acgn_user_id or "").strip()
+        if not aid:
+            return (False, {})
+        with self._connect() as conn:
+            mon = conn.execute(
+                "SELECT 1 FROM vip_user_monitors WHERE acgn_user_id = ? LIMIT 1",
+                (aid,),
+            ).fetchone()
+            rows = conn.execute(
+                """
+                SELECT company_id, vip_level, score
+                FROM vip_user_snapshots
+                WHERE acgn_user_id = ?
+                """,
+                (aid,),
+            ).fetchall()
+        snap = {
+            str(r["company_id"]): (int(r["vip_level"] or 0), float(r["score"] or 0.0))
+            for r in rows
+            if r["company_id"]
+        }
+        return (mon is not None, snap)
+
+    def replace_vip_user_snapshot(
+        self,
+        acgn_user_id: str,
+        levels_by_company: dict[str, tuple[int, float]],
+        *,
+        updated_at: float | None = None,
+    ) -> None:
+        """原子更新指定 ACGN 玩家的個人 VIP 快照並標記已完成基線初始化。"""
+        aid = str(acgn_user_id or "").strip()
+        if not aid:
+            return
+        now = time.time() if updated_at is None else float(updated_at)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO vip_user_monitors (acgn_user_id, initialized_at, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(acgn_user_id) DO UPDATE SET
+                    updated_at = excluded.updated_at
+                """,
+                (aid, now, now),
+            )
+            conn.execute(
+                "DELETE FROM vip_user_snapshots WHERE acgn_user_id = ?",
+                (aid,),
+            )
+            if levels_by_company:
+                conn.executemany(
+                    """
+                    INSERT INTO vip_user_snapshots (acgn_user_id, company_id, vip_level, score, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (aid, str(cid), int(lvl), float(score), now)
+                        for cid, (lvl, score) in levels_by_company.items()
+                        if cid
+                    ],
+                )
+
+    def get_vip_company_snapshot(self, company_id: str) -> VipCompanySnapshot | None:
+        """讀取指定公司的 Lv.5 名單與可選的全數 Lv.4 分數快照。"""
+        cid = str(company_id or "").strip()
+        if not cid:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT company_id, lv5_json, lv4_json, updated_at
+                FROM vip_company_snapshots
+                WHERE company_id = ?
+                """,
+                (cid,),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            raw_lv5 = json.loads(str(row["lv5_json"] or "[]"))
+            lv5_entries = [x for x in raw_lv5 if isinstance(x, dict)] if isinstance(raw_lv5, list) else []
+        except Exception:
+            lv5_entries = []
+        lv4_scores: dict[str, float] | None = None
+        if row["lv4_json"] is not None and str(row["lv4_json"]).strip() != "":
+            try:
+                raw_lv4 = json.loads(str(row["lv4_json"]))
+                if isinstance(raw_lv4, dict):
+                    lv4_scores = {str(k): float(v) for k, v in raw_lv4.items()}
+            except Exception:
+                lv4_scores = None
+        return VipCompanySnapshot(
+            company_id=str(row["company_id"]),
+            lv5_entries=lv5_entries,
+            lv4_scores=lv4_scores,
+            updated_at=float(row["updated_at"] or 0.0),
+        )
+
+    def upsert_vip_company_snapshot(
+        self,
+        company_id: str,
+        lv5_entries: list[dict[str, Any]],
+        lv4_scores: dict[str, float] | None,
+        *,
+        updated_at: float | None = None,
+    ) -> None:
+        """寫入或更新指定公司的 Lv.5 名單與可選 Lv.4 分數快照（lv4_scores 為 None 時清空 Lv.4 基線）。"""
+        cid = str(company_id or "").strip()
+        if not cid:
+            return
+        now = time.time() if updated_at is None else float(updated_at)
+        lv5_json = json.dumps(lv5_entries, ensure_ascii=False, separators=(",", ":"))
+        lv4_json = (
+            None
+            if lv4_scores is None
+            else json.dumps(lv4_scores, ensure_ascii=False, separators=(",", ":"))
+        )
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO vip_company_snapshots (company_id, lv5_json, lv4_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(company_id) DO UPDATE SET
+                    lv5_json = excluded.lv5_json,
+                    lv4_json = excluded.lv4_json,
+                    updated_at = excluded.updated_at
+                """,
+                (cid, lv5_json, lv4_json, now),
+            )
+
     # ---------- 通知送達紀錄（每筆事件 × 每個頻道獨立追蹤） ----------
     def get_delivered_channel_ids(self, event_key: str) -> set[int]:
         """取得指定事件已完成（delivered）或永久失效（permanent）的頻道 ID 集合。"""
@@ -1982,6 +2374,17 @@ class SubscriptionStore:
                     (ch_id, ev_type),
                 ).fetchall()
                 active_set = {int(r["user_id"]) for r in rows}
+            elif event_key.startswith("vip:") and len(parts) >= 3:
+                cid = parts[2]
+                rows = conn.execute(
+                    """
+                    SELECT user_id FROM vip_alerts
+                    WHERE channel_id = ?
+                      AND (scope IN ('all_vip', 'all_holdings') OR (scope = 'company' AND company_id = ?))
+                    """,
+                    (ch_id, cid),
+                ).fetchall()
+                active_set = {int(r["user_id"]) for r in rows}
         bl_ids = self.list_blacklisted_user_ids()
         if active_set is None:
             return [u for u in uniq if u not in bl_ids]
@@ -2290,6 +2693,7 @@ class SubscriptionStore:
             "trade_alerts",
             "foundation_alerts",
             "market_event_alerts",
+            "vip_alerts",
         )
         ch_ids: set[int] = set()
         with self._connect() as conn:
@@ -2327,6 +2731,7 @@ class SubscriptionStore:
             "trade_alerts",
             "foundation_alerts",
             "market_event_alerts",
+            "vip_alerts",
         )
         dead_chs = sorted(dead_channel_ids or set())
 
@@ -2595,9 +3000,10 @@ class SubscriptionStore:
             "price_alerts",
             "target_price_alerts",
             "order_alerts",
-            "foundation_alerts",
             "trade_alerts",
+            "foundation_alerts",
             "market_event_alerts",
+            "vip_alerts",
         )
         total = 0
         with self._connect() as conn:

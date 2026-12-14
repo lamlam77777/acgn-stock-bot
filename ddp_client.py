@@ -1253,6 +1253,64 @@ class ACGNStockClient:
         self._set_cached(cache_key, vips, ttl=900.0)
         return vips
 
+    async def get_all_company_vips_by_level(
+        self,
+        company_id: str,
+        level: int,
+        max_pages: int = 50,
+        use_cache: bool = False,
+    ) -> list[dict[str, Any]]:
+        """分頁抓取指定公司在特定 VIP 等級的全數玩家名單（每頁 10 筆，內建頁數上限與重複 _id 防呆）。"""
+        lvl = int(level)
+        limit_pages = max(1, int(max_pages))
+        seen_doc_ids: set[str] = set()
+        seen_user_ids: set[str] = set()
+        results: list[dict[str, Any]] = []
+
+        for page in range(limit_pages):
+            offset = page * 10
+            batch = await self.get_company_vips(
+                company_id,
+                level=lvl,
+                offset=offset,
+                use_cache=use_cache,
+            )
+            if not batch:
+                break
+
+            new_in_page = 0
+            for row in batch:
+                if not isinstance(row, dict):
+                    continue
+                if row.get("level") is not None and int(row.get("level") or 0) != lvl:
+                    continue
+                doc_id = str(row.get("_id") or "").strip()
+                uid = str(row.get("userId") or "").strip()
+                if doc_id:
+                    if doc_id in seen_doc_ids:
+                        continue
+                    seen_doc_ids.add(doc_id)
+                if uid:
+                    if uid in seen_user_ids:
+                        continue
+                    seen_user_ids.add(uid)
+                if not doc_id and not uid:
+                    continue
+                results.append(row)
+                new_in_page += 1
+
+            if len(batch) < 10 or new_in_page == 0:
+                break
+
+        results.sort(
+            key=lambda v: (
+                -round_vip_score(float(v.get("score") or 0.0)),
+                _ejson_date_ms(v.get("createdAt")) or 0,
+                str(v.get("userId") or ""),
+            )
+        )
+        return results
+
     async def get_company_vip_extra_shares(
         self,
         company_id: str,

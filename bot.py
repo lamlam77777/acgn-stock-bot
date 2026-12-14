@@ -32,6 +32,7 @@ VIP 加權分紅試算、VIP 產品消費規劃與本季購買明細（含超額
 - /sub_trades / /unsub_trades         : 實際成交紀錄即時追蹤（支援最低成交額門檻）
 - /sub_foundation / /unsub_foundation : 新創發起與 12 小時到期結算結果通知（成功上市自動補查新股快取）
 - /sub_market_events / /unsub_market_events : 股價更新／高價釋股／低量釋股通知（支援剛觸發＋提早 0～60 分鐘進區間預警）
+- /sub_vip / /unsub_vip               : VIP 升級／Lv.5 降級、公司 Lv.5 名單異動與第 7 名專屬全數 Lv.4 威脅提醒（支援全部 VIP／全部持股／單一公司）
 - /subscriptions / /unsubscribe       : 查看本頻道所有訂閱並透過互動多選選單一鍵取消
 
 [玩家名冊與系統維運]
@@ -100,6 +101,12 @@ from acgnbot.config import (  # noqa: E402
     SPECIAL_ACCOUNT_LABELS,
     TZ_HKT,
     USER_ROLE_BADGES,
+    VIP_ALERT_SCOPES,
+    VIP_ALERT_SCOPE_LABEL,
+    VIP_LV5_MAX_SLOTS,
+    VIP_PAGINATION_MAX_PAGES,
+    VIP_POLL_CONCURRENCY,
+    VIP_WATCH_MINUTES,
 )
 from acgnbot.formatting import (  # noqa: E402
     _build_push_content,
@@ -220,6 +227,17 @@ from acgnbot.subscriptions_view import (  # noqa: E402
     channel_schedule_autocomplete,
     channel_target_alert_autocomplete,
     channel_trade_alert_autocomplete,
+    channel_vip_alert_autocomplete,
+)
+import acgnbot.vip_alerts as _vip_alerts_mod  # noqa: E402
+from acgnbot.vip_alerts import (  # noqa: E402
+    build_lv5_roster_change_embed,
+    build_personal_vip_change_embed,
+    build_rank7_lv4_threat_embed,
+    compute_lv5_roster_diff,
+    compute_personal_vip_changes,
+    compute_rank7_lv4_threats,
+    run_vip_watch_cycle,
 )
 import acgnbot.link_preview as _link_preview_mod  # noqa: E402
 from acgnbot.link_preview import (  # noqa: E402
@@ -528,6 +546,7 @@ class ACGNStockBot(discord.Client):
             "schedule_check_sec": _read_int("interval_schedule_check_sec", SCHEDULE_CHECK_SECONDS, 15, 300),
             "catalog_refresh_min": _read_int("interval_catalog_refresh_min", CATALOG_REFRESH_MINUTES, 5, 120),
             "rank_sync_hours": _read_int("interval_rank_sync_hours", RANK_SYNC_HOURS, 1, 48),
+            "vip_watch_min": _read_int("interval_vip_watch_min", VIP_WATCH_MINUTES, 5, 180),
         }
 
     def apply_intervals(
@@ -535,6 +554,7 @@ class ACGNStockBot(discord.Client):
         schedule_check_sec: int | None = None,
         catalog_refresh_min: int | None = None,
         rank_sync_hours: int | None = None,
+        vip_watch_min: int | None = None,
     ) -> dict[str, int]:
         if schedule_check_sec is not None:
             self.store.set_meta("interval_schedule_check_sec", str(schedule_check_sec))
@@ -542,11 +562,14 @@ class ACGNStockBot(discord.Client):
             self.store.set_meta("interval_catalog_refresh_min", str(catalog_refresh_min))
         if rank_sync_hours is not None:
             self.store.set_meta("interval_rank_sync_hours", str(rank_sync_hours))
+        if vip_watch_min is not None:
+            self.store.set_meta("interval_vip_watch_min", str(vip_watch_min))
 
         cfg = self.get_current_intervals()
         self.scheduled_push_loop.change_interval(seconds=cfg["schedule_check_sec"])
         self.refresh_company_catalog_loop.change_interval(minutes=cfg["catalog_refresh_min"])
         self.refresh_rank_users_loop.change_interval(hours=cfg["rank_sync_hours"])
+        self.vip_watch_loop.change_interval(minutes=cfg["vip_watch_min"])
         return cfg
 
     async def sync_realtime_watchers(self) -> None:
@@ -587,6 +610,7 @@ class ACGNStockBot(discord.Client):
         self._round_scheduler_task = asyncio.create_task(self._run_round_scheduler())
         self.scheduled_push_loop.start()
         self.ddp_sync_watchdog_loop.start()
+        self.vip_watch_loop.start()
         asyncio.create_task(self._preload_museum_rounds())
         asyncio.create_task(self._preload_fsc_members())
         asyncio.create_task(self._bootstrap_foundation_schedules())
@@ -1164,6 +1188,7 @@ class ACGNStockBot(discord.Client):
         self._market_window_tasks.clear()
         self.scheduled_push_loop.cancel()
         self.ddp_sync_watchdog_loop.cancel()
+        self.vip_watch_loop.cancel()
         await self.api.close()
         await super().close()
 
@@ -1476,6 +1501,7 @@ class ACGNStockBot(discord.Client):
                 f"• 指定價位通知：`{stats['deleted_target_alerts']}` 筆\n"
                 f"• 新買賣單追蹤：`{stats.get('deleted_order_alerts', 0)}` 筆\n"
                 f"• 即時成交追蹤：`{stats.get('deleted_trade_alerts', 0)}` 筆\n"
+                f"• VIP 監察通知：`{stats.get('deleted_vip_alerts', 0)}` 筆（並清空舊賽季 VIP 快照）\n"
                 f"• 一般玩家名冊：`{stats['deleted_users']}` 筆（並重置舊排行榜名次）"
             ),
             inline=False,
@@ -1746,6 +1772,20 @@ class ACGNStockBot(discord.Client):
     @ddp_sync_watchdog_loop.before_loop
     async def before_ddp_sync_watchdog(self) -> None:
         await self.wait_until_ready()
+
+    @tasks.loop(minutes=VIP_WATCH_MINUTES)
+    async def vip_watch_loop(self) -> None:
+        """定期輪詢 VIP 實際升級／Lv.5 降級、公司 Lv.5 名單異動與第 7 名專屬全數 Lv.4 威脅提醒。"""
+        try:
+            await run_vip_watch_cycle()
+        except Exception as exc:
+            log.exception("vip_watch_loop 發生未預期例外: %s", exc)
+
+    @vip_watch_loop.before_loop
+    async def before_vip_watch(self) -> None:
+        await self.wait_until_ready()
+        # 啟動後稍候 30 秒再啟動首次 VIP 輪詢，避免與啟動階段 DDP 訂閱與排行榜同步競爭配額
+        await asyncio.sleep(30.0)
 
     # ---------- 即時長連線回呼 1：股價更新 + 指定價位達標（毫秒級推播，0 重複訂閱） ----------
     async def _on_realtime_company_changed(
@@ -3487,6 +3527,7 @@ _company_views_mod.install(bot=bot)
 _subscriptions_view_mod.install(bot=bot)
 _link_preview_mod.install(bot=bot)
 _bind_view_mod.install(bot=bot)
+_vip_alerts_mod.install(bot=bot)
 
 # 全域攔截所有互動元件（按鈕、下拉選單）：黑名單成員即使點擊他人觸發的訊息亦完全無法互動
 _ORIG_VIEW_INTERACTION_CHECK = discord.ui.View.interaction_check
@@ -4784,6 +4825,153 @@ async def cmd_unsub_market_events(
         await interaction.response.send_message("你在這個頻道沒有對應的系統市場事件訂閱。", ephemeral=True)
 
 
+@bot.tree.command(
+    name="sub_vip",
+    description="訂閱 VIP 升級／Lv.5 降級通知、公司 Lv.5 名單異動與第 7 名專屬全數 Lv.4 威脅提醒",
+)
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+@app_commands.describe(
+    scope="選擇監察範圍：全部 VIP 公司（需先 /bind）、全部持股公司（需先 /bind）或指定單一公司",
+    company="當 scope 為「指定單一公司」時必填：從下拉選單選取公司（支援關鍵字模糊搜尋）",
+)
+@app_commands.choices(
+    scope=[
+        app_commands.Choice(name="全部 VIP 公司（需先 /bind，動態追蹤）", value="all_vip"),
+        app_commands.Choice(name="全部持股公司（需先 /bind，動態追蹤）", value="all_holdings"),
+        app_commands.Choice(name="指定單一公司（未 /bind 僅監察 Lv.5 名單）", value="company"),
+    ]
+)
+@app_commands.autocomplete(company=company_autocomplete)
+async def cmd_sub_vip(
+    interaction: discord.Interaction,
+    scope: app_commands.Choice[str],
+    company: str | None = None,
+) -> None:
+    sc = scope.value
+    cfg = await bot._run_db(bot.get_current_intervals)
+    poll_min = cfg["vip_watch_min"]
+
+    if sc in ("all_vip", "all_holdings"):
+        bound = await bot._run_db(bot.store.get_bound_account, interaction.user.id)
+        if not bound:
+            scope_lbl = VIP_ALERT_SCOPE_LABEL.get(sc, sc)
+            await interaction.response.send_message(
+                f"⛔ 訂閱「**{scope_lbl}**」需要先綁定你的 ACGN 帳號，請先使用 `/bind` 完成驗證後再訂閱。\n"
+                "（若只想監察特定公司的整體 Lv.5 名單異動，可改選 `指定單一公司` 並填入 `company`。）",
+                ephemeral=True,
+            )
+            return
+        await bot._run_db(
+            bot.store.upsert_vip_alert,
+            channel_id=interaction.channel_id,
+            user_id=interaction.user.id,
+            scope=sc,
+        )
+        scope_lbl = VIP_ALERT_SCOPE_LABEL.get(sc, sc)
+        await interaction.response.send_message(
+            f"已為 {interaction.user.mention} 開啟本頻道的 **VIP 監察通知（{scope_lbl}）**（綁定帳號：**{bound.acgn_user_name}**）。\n"
+            f"• 輪詢週期：每 `{poll_min}` 分鐘背景檢查一次（首次將靜默建立基線，不補發歷史通知）\n"
+            "• 通知規則：個人實際升級與 **Lv.5 降級**（忽略一般換季降級）、公司整體 Lv.5 名單進出，以及僅當你排在該公司 Lv.5 **第 7 名**時啟用全數 Lv.4 威脅提醒。"
+        )
+        return
+
+    if not company or not company.strip():
+        await interaction.response.send_message(
+            "❌ 選擇「**指定單一公司**」時必須指定 `company` 參數，請從下拉選單挑選公司。",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer()
+    comp = await bot.api.resolve_company(company)
+    if not comp:
+        await interaction.followup.send(f"找不到符合「{company}」的公司。")
+        return
+
+    cid = str(comp["_id"])
+    cname = str(comp.get("companyName") or cid)
+    bound = await bot._run_db(bot.store.get_bound_account, interaction.user.id)
+    await bot._run_db(
+        bot.store.upsert_vip_alert,
+        channel_id=interaction.channel_id,
+        user_id=interaction.user.id,
+        scope="company",
+        company_id=cid,
+        company_name=cname,
+    )
+    if bound:
+        mode_note = (
+            f"已綁定 **{bound.acgn_user_name}**：同步追蹤個人實際升級／Lv.5 降級、整體 Lv.5 名單進出，"
+            "以及當你排在第 7 名時的專屬全數 Lv.4 威脅提醒。"
+        )
+    else:
+        mode_note = (
+            "目前尚未 `/bind`：將監察該公司整體 Lv.5 名單進出異動；"
+            "日後完成 `/bind` 即自動啟用個人 VIP 升級／Lv.5 降級與第 7 名專屬 Lv.4 威脅提醒。"
+        )
+    await interaction.followup.send(
+        f"已為 {interaction.user.mention} 開啟 **{cname}** 的 **VIP 監察通知**（每 `{poll_min}` 分鐘檢查，首次靜默建立基線）。\n"
+        f"• {mode_note}"
+    )
+
+
+@bot.tree.command(
+    name="unsub_vip",
+    description="取消你的 VIP 監察通知（留空將彈出互動多選選單）",
+)
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+@app_commands.describe(target="選填：從下拉選單選取要取消的 VIP 訂閱；留空則彈出互動多選選單")
+@app_commands.autocomplete(target=channel_vip_alert_autocomplete)
+async def cmd_unsub_vip(interaction: discord.Interaction, target: str | None = None) -> None:
+    if not target or not target.strip():
+        options = await asyncio.to_thread(
+            build_unsubscribe_options,
+            bot.store,
+            interaction.channel_id,
+            interaction.user.id,
+            category="vip",
+        )
+        if not options:
+            await interaction.response.send_message("你在本頻道目前沒有任何 VIP 監察訂閱。", ephemeral=True)
+            return
+        view = UnsubscribeView(interaction.channel_id, interaction.user.id, options, category="vip")
+        await interaction.response.send_message("請從下方選單勾選要取消的 VIP 監察通知：", view=view, ephemeral=True)
+        return
+
+    raw = target.strip()
+    if raw in ("all_vip", "all_vip:"):
+        removed = await bot._run_db(bot.store.remove_vip_alert, interaction.channel_id, interaction.user.id, "all_vip", "")
+        if removed:
+            await interaction.response.send_message("已取消你在本頻道的 **VIP 監察通知（全部 VIP 公司）**。")
+        else:
+            await interaction.response.send_message("你在本頻道尚未訂閱「全部 VIP 公司」VIP 監察。", ephemeral=True)
+        return
+
+    if raw in ("all_holdings", "all_holdings:"):
+        removed = await bot._run_db(bot.store.remove_vip_alert, interaction.channel_id, interaction.user.id, "all_holdings", "")
+        if removed:
+            await interaction.response.send_message("已取消你在本頻道的 **VIP 監察通知（全部持股公司）**。")
+        else:
+            await interaction.response.send_message("你在本頻道尚未訂閱「全部持股公司」VIP 監察。", ephemeral=True)
+        return
+
+    await interaction.response.defer()
+    if raw.startswith("company:"):
+        cid = raw.split(":", 1)[1].strip()
+        comp = await bot.api.get_company_detail(cid, use_cache=True) if cid else None
+    else:
+        comp = await bot.api.resolve_company(raw)
+        cid = str(comp["_id"]) if comp else raw
+    removed = await bot._run_db(bot.store.remove_vip_alert, interaction.channel_id, interaction.user.id, "company", cid)
+    if removed:
+        cname = str(comp.get("companyName")) if (comp and comp.get("companyName")) else cid
+        await interaction.followup.send(f"已取消你的 **{cname}** VIP 監察通知。")
+    else:
+        await interaction.followup.send("你在本頻道未訂閱該公司的 VIP 監察通知。")
+
+
 @bot.tree.command(name="unsubscribe", description="開啟私密多選選單取消本頻道訂閱（管理人員可管理非管理成員的訂閱）")
 @app_commands.allowed_installs(guilds=True, users=False)
 @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
@@ -4912,12 +5100,14 @@ async def cmd_subscriptions(interaction: discord.Interaction) -> None:
     schedule_check_sec="定時推播檢查間隔（秒，15~300，預設 30）",
     catalog_refresh_min="公司下拉選單快取更新間隔（分鐘，5~120，預設 15）",
     rank_sync_hours="財富排行榜玩家名冊同步間隔（小時，1~48，預設 6）",
+    vip_watch_min="VIP 升級與 Lv.5／第 7 名威脅輪詢間隔（分鐘，5~180，預設 15）",
 )
 async def cmd_set_intervals(
     interaction: discord.Interaction,
     schedule_check_sec: app_commands.Range[int, 15, 300] | None = None,
     catalog_refresh_min: app_commands.Range[int, 5, 120] | None = None,
     rank_sync_hours: app_commands.Range[int, 1, 48] | None = None,
+    vip_watch_min: app_commands.Range[int, 5, 180] | None = None,
 ) -> None:
     if not await bot.is_bot_owner(interaction.user.id):
         await interaction.response.send_message(
@@ -4926,13 +5116,14 @@ async def cmd_set_intervals(
         return
     changed = any(
         v is not None
-        for v in (schedule_check_sec, catalog_refresh_min, rank_sync_hours)
+        for v in (schedule_check_sec, catalog_refresh_min, rank_sync_hours, vip_watch_min)
     )
     if changed:
         cfg = await bot._run_db(bot.apply_intervals, 
             schedule_check_sec=schedule_check_sec,
             catalog_refresh_min=catalog_refresh_min,
             rank_sync_hours=rank_sync_hours,
+            vip_watch_min=vip_watch_min,
         )
         title = "✅ 已即時更新背景排程週期"
         color = discord.Color.green()
@@ -4952,6 +5143,7 @@ async def cmd_set_intervals(
     embed.add_field(name="定時推播檢查", value=f"每 `{cfg['schedule_check_sec']}` 秒", inline=True)
     embed.add_field(name="公司選單快取更新", value=f"每 `{cfg['catalog_refresh_min']}` 分鐘", inline=True)
     embed.add_field(name="排行榜玩家同步", value=f"每 `{cfg['rank_sync_hours']}` 小時", inline=True)
+    embed.add_field(name="VIP 監察輪詢", value=f"每 `{cfg['vip_watch_min']}` 分鐘", inline=True)
     _set_timed_footer(embed, "設定已保存至資料庫，重啟 Bot 仍會自動套用。")
     await interaction.response.send_message(embed=embed, ephemeral=True)
 

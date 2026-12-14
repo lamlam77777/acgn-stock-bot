@@ -300,6 +300,9 @@ def _install_minimal_stubs() -> None:
             def cancel(self):
                 pass
 
+            def change_interval(self, *args, **kwargs):
+                pass
+
         discord_mod = types.ModuleType("discord")
         discord_mod.Client = _DummyClient
         discord_mod.Embed = _DummyEmbed
@@ -2830,6 +2833,10 @@ FROZEN_BOT_PUBLIC_SYMBOLS: tuple[str, ...] = (
     "SCHEDULE_CHECK_SECONDS",
     "CATALOG_REFRESH_MINUTES",
     "RANK_SYNC_HOURS",
+    "VIP_WATCH_MINUTES",
+    "VIP_POLL_CONCURRENCY",
+    "VIP_LV5_MAX_SLOTS",
+    "VIP_PAGINATION_MAX_PAGES",
     "MUSEUM_PREFETCH_ENABLED",
     "MUSEUM_PREFETCH_DELAY_SEC",
     "FOUNDATION_EXPIRE_SECONDS",
@@ -2851,6 +2858,8 @@ FROZEN_BOT_PUBLIC_SYMBOLS: tuple[str, ...] = (
     "is_special_account_id",
     "format_user_display",
     "ORDER_WATCH_LABEL",
+    "VIP_ALERT_SCOPES",
+    "VIP_ALERT_SCOPE_LABEL",
     "fmt_num",
     "truncate_label",
     "format_mentions",
@@ -2878,6 +2887,13 @@ FROZEN_BOT_PUBLIC_SYMBOLS: tuple[str, ...] = (
     "fetch_vip_plan_context",
     "build_single_company_vip_embed",
     "build_portfolio_dividends_embed",
+    "compute_personal_vip_changes",
+    "compute_lv5_roster_diff",
+    "compute_rank7_lv4_threats",
+    "build_personal_vip_change_embed",
+    "build_lv5_roster_change_embed",
+    "build_rank7_lv4_threat_embed",
+    "run_vip_watch_cycle",
     # 訂閱清單、取消選單、持股面板、連結預覽與說明
     "_fmt_interval_label",
     "build_subscriptions_embed",
@@ -2917,6 +2933,7 @@ FROZEN_BOT_PUBLIC_SYMBOLS: tuple[str, ...] = (
     "_resolve_museum_round",
     "museum_round_autocomplete",
     "channel_trade_alert_autocomplete",
+    "channel_vip_alert_autocomplete",
     # Slash 指令、綁定驗證、新創瀏覽、狀態監控與管理員功能
     "cmd_stock",
     "BIND_VERIFY_TTL_SEC",
@@ -2957,6 +2974,8 @@ FROZEN_BOT_PUBLIC_SYMBOLS: tuple[str, ...] = (
     "cmd_market_events",
     "cmd_sub_market_events",
     "cmd_unsub_market_events",
+    "cmd_sub_vip",
+    "cmd_unsub_vip",
     "cmd_unsubscribe",
     "cmd_subscriptions",
     "cmd_set_intervals",
@@ -6749,14 +6768,13 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         import ast
         import logging as _logging
 
-        # 183 個 bot.py 頂層定義符號（含 L150 AnnAssign 之 MARKET_EVENT_META；藍圖初估 182 未計入 AnnAssign）
-        # 加上 3 個測試透過 bot_mod 直接存取的外部模組／類別（discord, logging, ACGNStockClient）= 186 個唯一符號
+        # 原 186 個凍結符號 + VIP 監察通知新增 16 個頂層符號（常數／補全／比對與 Embed／排程／Slash 指令）= 202 個唯一符號
         self.assertEqual(
             len(FROZEN_BOT_PUBLIC_SYMBOLS),
             len(set(FROZEN_BOT_PUBLIC_SYMBOLS)),
             "FROZEN_BOT_PUBLIC_SYMBOLS 不得包含重複符號名稱",
         )
-        self.assertEqual(len(FROZEN_BOT_PUBLIC_SYMBOLS), 186)
+        self.assertEqual(len(FROZEN_BOT_PUBLIC_SYMBOLS), 202)
 
         missing = [name for name in FROZEN_BOT_PUBLIC_SYMBOLS if not hasattr(bot_mod, name)]
         self.assertEqual(
@@ -6947,6 +6965,25 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         )
         for sym in bind_symbols:
             self.assertIs(getattr(bot_mod, sym), getattr(bv_mod, sym), sym)
+
+    def test_vip_alerts_submodule_runtime_injection_wiring(self) -> None:
+        """確認 acgnbot.vip_alerts 的執行期注入與 bot.py re-export 皆指向同一物件身分。"""
+        import acgnbot.subscriptions_view as subs_mod
+        import acgnbot.vip_alerts as va_mod
+
+        self.assertIs(va_mod.bot, bot_mod.bot)
+        self.assertIs(bot_mod.channel_vip_alert_autocomplete, subs_mod.channel_vip_alert_autocomplete)
+        vip_alert_symbols = (
+            "compute_personal_vip_changes",
+            "compute_lv5_roster_diff",
+            "compute_rank7_lv4_threats",
+            "build_personal_vip_change_embed",
+            "build_lv5_roster_change_embed",
+            "build_rank7_lv4_threat_embed",
+            "run_vip_watch_cycle",
+        )
+        for sym in vip_alert_symbols:
+            self.assertIs(getattr(bot_mod, sym), getattr(va_mod, sym), sym)
 
     def test_acgnbot_submodules_forbid_runtime_bot_import(self) -> None:
         """掃描 acgnbot/**/*.py：禁止於 if TYPE_CHECKING 以外執行期靜態或透過動態別名匯入 bot（防範 __main__ 雙重載入）。"""
@@ -7505,6 +7542,492 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(res_mixin_override.unresolved_calls, [])
+
+    async def test_vip_alerts_three_scopes_subscribe_list_and_unsubscribe(self) -> None:
+        """驗證三種 VIP 訂閱範圍（all_vip / all_holdings / company）的綁定檢查、清單顯示、自行退訂與管理員移除。"""
+        from unittest.mock import AsyncMock, patch
+
+        import acgnbot.subscriptions_view as subs_mod
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.api = types.SimpleNamespace(
+            resolve_company=AsyncMock(return_value={"_id": "comp_1", "companyName": "星辰科技"}),
+            get_company_detail=AsyncMock(return_value={"_id": "comp_1", "companyName": "星辰科技"}),
+        )
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst.sync_realtime_watchers = AsyncMock()
+        bot_inst.get_current_intervals = lambda: {
+            "schedule_check_sec": 30,
+            "catalog_refresh_min": 15,
+            "rank_sync_hours": 6,
+            "vip_watch_min": 15,
+        }
+
+        def _make_interaction(uid: int, ch_id: int = 2001):
+            sent: list[dict] = []
+
+            class _Resp:
+                async def defer(self, **kw):
+                    sent.append({"kind": "defer", **kw})
+
+                async def send_message(self, content=None, **kw):
+                    sent.append({"kind": "send", "content": content, **kw})
+
+                async def edit_message(self, **kw):
+                    sent.append({"kind": "edit", **kw})
+
+            class _Followup:
+                async def send(self, content=None, **kw):
+                    sent.append({"kind": "followup", "content": content, **kw})
+
+            inter = types.SimpleNamespace(
+                channel_id=ch_id,
+                user=types.SimpleNamespace(id=uid, mention=f"<@{uid}>", display_name=f"User{uid}"),
+                guild=None,
+                data={},
+                response=_Resp(),
+                followup=_Followup(),
+            )
+            return inter, sent
+
+        cmd_sub_cb = getattr(bot_mod.cmd_sub_vip, "callback", getattr(bot_mod.cmd_sub_vip, "fn", bot_mod.cmd_sub_vip))
+        cmd_unsub_cb = getattr(bot_mod.cmd_unsub_vip, "callback", getattr(bot_mod.cmd_unsub_vip, "fn", bot_mod.cmd_unsub_vip))
+        choice_cls = bot_mod.app_commands.Choice
+
+        with patch.object(bot_mod, "bot", bot_inst), patch.object(subs_mod, "bot", bot_inst):
+            # 1. 未綁定者不可訂閱 all_vip / all_holdings，但可訂閱單一公司
+            inter_unbound, sent_unbound = _make_interaction(101)
+            await cmd_sub_cb(inter_unbound, choice_cls(name="全部 VIP", value="all_vip"), None)
+            self.assertIn("需要先綁定", str(sent_unbound[-1]["content"]))
+            self.assertEqual(self.store.list_channel_vip_alerts(2001, user_id=101), [])
+
+            inter_u_hold, sent_u_hold = _make_interaction(101)
+            await cmd_sub_cb(inter_u_hold, choice_cls(name="全部持股", value="all_holdings"), None)
+            self.assertIn("需要先綁定", str(sent_u_hold[-1]["content"]))
+
+            inter_u_comp, sent_u_comp = _make_interaction(101)
+            await cmd_sub_cb(inter_u_comp, choice_cls(name="單一公司", value="company"), "comp_1")
+            self.assertIn("尚未 `/bind`", str(sent_u_comp[-1]["content"]))
+
+            # 2. 已綁定者可訂閱 all_vip / all_holdings / company
+            self.store.bind_account(202, "acgn_202", "綁定玩家")
+            inter_b1, sent_b1 = _make_interaction(202)
+            await cmd_sub_cb(inter_b1, choice_cls(name="全部 VIP", value="all_vip"), None)
+            self.assertIn("全部 VIP 公司", str(sent_b1[-1]["content"]))
+
+            inter_b2, sent_b2 = _make_interaction(202)
+            await cmd_sub_cb(inter_b2, choice_cls(name="全部持股", value="all_holdings"), None)
+            self.assertIn("全部持股公司", str(sent_b2[-1]["content"]))
+
+            inter_b3, sent_b3 = _make_interaction(202)
+            await cmd_sub_cb(inter_b3, choice_cls(name="單一公司", value="company"), "comp_1")
+            self.assertIn("已綁定 **綁定玩家**", str(sent_b3[-1]["content"]))
+
+            # 3. /subscriptions 與 build_unsubscribe_options 皆正確呈現
+            embed = bot_mod.build_subscriptions_embed(self.store, 2001)
+            field_names = [f["name"] if isinstance(f, dict) else f.name for f in embed.fields]
+            self.assertTrue(any("VIP 監察通知（4）" in fn for fn in field_names))
+            self.assertEqual(sorted(bot_mod._list_channel_subscriber_ids(self.store, 2001)), [101, 202])
+
+            opts_202 = bot_mod.build_unsubscribe_options(self.store, 2001, 202, category="vip")
+            self.assertEqual(
+                [o.value for o in opts_202],
+                ["vip:all_vip:", "vip:all_holdings:", "vip:company:comp_1"],
+            )
+
+            # 4. /unsub_vip 個人取消指定項目
+            inter_rm1, sent_rm1 = _make_interaction(202)
+            await cmd_unsub_cb(inter_rm1, "all_holdings:")
+            self.assertIn("全部持股公司", str(sent_rm1[-1]["content"]))
+            self.assertEqual(
+                [s.scope for s in self.store.list_channel_vip_alerts(2001, user_id=202)],
+                ["all_vip", "company"],
+            )
+
+            # 5. UnsubscribeView 支援個人取消與管理員取消非管理成員的 VIP 訂閱
+            view_self = subs_mod.UnsubscribeView(2001, 202, opts_202[:1], category="all")
+            inter_sel, sent_sel = _make_interaction(202)
+            inter_sel.data = {"values": ["vip:all_vip:"]}
+            await view_self._on_select(inter_sel)
+            self.assertIn("已取消 **1** 筆訂閱", str(sent_sel[-1]["content"]))
+            self.assertEqual(
+                [s.scope for s in self.store.list_channel_vip_alerts(2001, user_id=202)],
+                ["company"],
+            )
+
+            opts_101 = bot_mod.build_unsubscribe_options(self.store, 2001, 101, category="all")
+            view_mod = subs_mod.UnsubscribeView(
+                2001,
+                999,
+                opts_101,
+                category="all",
+                target_user_id=101,
+                target_label="User101",
+            )
+            inter_mod, sent_mod = _make_interaction(999)
+            inter_mod.data = {"values": ["vip:company:comp_1"]}
+            with (
+                patch.object(subs_mod, "_is_discord_moderator", side_effect=lambda m: getattr(m, "id", 0) == 999),
+                patch.object(subs_mod, "_fetch_guild_member_checked", new=AsyncMock(return_value=(None, True))),
+            ):
+                await view_mod._on_select(inter_mod)
+            self.assertIn("管理人員已取消", str(sent_mod[-1]["content"]))
+            self.assertEqual(self.store.list_channel_vip_alerts(2001, user_id=101), [])
+
+    async def test_vip_watch_cycle_cold_start_level_rules_and_global_dedup(self) -> None:
+        """驗證冷啟動靜默基線、實際升級與僅 Lv.5 降級通知、一般降級靜默、Lv.5 名單進出與全域 DDP 去重。"""
+        from unittest.mock import AsyncMock, patch
+
+        import acgnbot.vip_alerts as va_mod
+
+        # 綁定兩位玩家，並於多個頻道重疊訂閱同一公司以驗證全域去重
+        self.store.bind_account(1001, "u_alice", "愛麗絲")
+        self.store.bind_account(1002, "u_bob", "鮑伯")
+        self.store.upsert_vip_alert(3001, 1001, "all_vip")
+        self.store.upsert_vip_alert(3001, 1001, "all_holdings")
+        self.store.upsert_vip_alert(3002, 1001, "company", "c1", "星辰")
+        self.store.upsert_vip_alert(3001, 1002, "company", "c1", "星辰")
+
+        state: dict[str, object] = {
+            "vip_titles": {
+                "u_alice": [
+                    {"companyId": "c1", "level": 2, "score": 200.0},
+                    {"companyId": "c2", "level": 3, "score": 300.0},
+                    {"companyId": "c3", "level": 5, "score": 900.0},
+                ],
+                "u_bob": [
+                    {"companyId": "c1", "level": 4, "score": 600.0},
+                ],
+            },
+            "holdings": {
+                "u_alice": [
+                    {"companyId": "c1", "stocks": 10},
+                    {"companyId": "c4", "stocks": 5},
+                ],
+            },
+            "lv5": {
+                "c1": [
+                    {"_id": "v1", "userId": "u_top1", "level": 5, "score": 1200.0, "createdAt": {"$date": 100}},
+                    {"_id": "v2", "userId": "u_top2", "level": 5, "score": 1100.0, "createdAt": {"$date": 200}},
+                ],
+                "c2": [{"_id": "v20", "userId": "u_top1", "level": 5, "score": 1000.0, "createdAt": {"$date": 100}}],
+                "c3": [{"_id": "v30", "userId": "u_alice", "level": 5, "score": 900.0, "createdAt": {"$date": 100}}],
+                "c4": [],
+            },
+        }
+
+        calls: dict[str, list[object]] = {"titles": [], "holdings": [], "vips": []}
+
+        async def _fake_get_user_vip_titles(uid: str, max_pages: int = 5, use_cache: bool = True):
+            calls["titles"].append(uid)
+            return list(state["vip_titles"].get(uid, []))  # type: ignore[union-attr]
+
+        async def _fake_get_own_stocks(uid: str, offset: int = 0, limit: int = 10, include_seal: bool = False, use_cache: bool = True):
+            calls["holdings"].append((uid, offset))
+            return list(state["holdings"].get(uid, [])) if offset == 0 else []  # type: ignore[union-attr]
+
+        async def _fake_get_company_vips(cid: str, level: int | None = None, offset: int = 0, use_cache: bool = True):
+            calls["vips"].append((cid, level, offset))
+            if level == 5 and offset == 0:
+                return list(state["lv5"].get(cid, []))  # type: ignore[union-attr]
+            return []
+
+        api = bot_mod.ACGNStockClient.__new__(bot_mod.ACGNStockClient)
+        api.get_user_vip_titles = _fake_get_user_vip_titles  # type: ignore[method-assign]
+        api.get_account_own_stocks = _fake_get_own_stocks  # type: ignore[method-assign]
+        api.get_company_vips = _fake_get_company_vips  # type: ignore[method-assign]
+        api.get_company_detail = AsyncMock(  # type: ignore[method-assign]
+            side_effect=lambda cid, use_cache=True: {"_id": cid, "companyName": f"公司_{cid}", "capital": 1_000_000}
+        )
+        api.get_user_info_http = AsyncMock(  # type: ignore[method-assign]
+            side_effect=lambda uid: {"name": f"玩家_{uid}"}
+        )
+
+        delivered: list[dict] = []
+
+        async def _fake_deliver(event_key: str, ch_id: int, **kwargs):
+            delivered.append({"event_key": event_key, "channel_id": ch_id, **kwargs})
+            return (object(), "ok")
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.api = api
+        bot_inst.realtime = None
+        bot_inst.company_catalog = []
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[method-assign]
+
+        with patch.object(va_mod, "bot", bot_inst):
+            # 第 1 輪（冷啟動）：靜默建立所有玩家與公司基線，不可發出任何通知，且每人每公司僅查一次 DDP
+            stats1 = await va_mod.run_vip_watch_cycle()
+            self.assertEqual(delivered, [])
+            self.assertEqual(stats1["personal_alerts_sent"], 0)
+            self.assertEqual(stats1["lv5_alerts_sent"], 0)
+            self.assertEqual(sorted(calls["titles"]), ["u_alice", "u_bob"])
+            self.assertEqual(calls["holdings"], [("u_alice", 0)])
+            self.assertEqual(sorted(calls["vips"]), [("c1", 5, 0), ("c2", 5, 0), ("c3", 5, 0), ("c4", 5, 0)])
+
+            # 第 2 輪：
+            # - u_alice：c1 升級 (Lv.2->Lv.3)、c4 升級 (Lv.0->Lv.1)、c2 一般降級 (Lv.3->Lv.2，不得通知)、c3 Lv.5 降級 (Lv.5->Lv.4，必須通知)
+            # - u_bob：c1 升級 (Lv.4->Lv.5)
+            # - c1 Lv.5 名單異動：u_bob 新進榜、u_top2 掉出名單
+            calls["titles"].clear()
+            calls["holdings"].clear()
+            calls["vips"].clear()
+            state["vip_titles"] = {
+                "u_alice": [
+                    {"companyId": "c1", "level": 3, "score": 410.0},
+                    {"companyId": "c2", "level": 2, "score": 210.0},
+                    {"companyId": "c3", "level": 4, "score": 780.0},
+                    {"companyId": "c4", "level": 1, "score": 120.0},
+                ],
+                "u_bob": [
+                    {"companyId": "c1", "level": 5, "score": 1150.0},
+                ],
+            }
+            state["lv5"] = {
+                "c1": [
+                    {"_id": "v1", "userId": "u_top1", "level": 5, "score": 1200.0, "createdAt": {"$date": 100}},
+                    {"_id": "v3", "userId": "u_bob", "level": 5, "score": 1150.0, "createdAt": {"$date": 300}},
+                ],
+                "c2": [{"_id": "v20", "userId": "u_top1", "level": 5, "score": 1000.0, "createdAt": {"$date": 100}}],
+                "c3": [],
+                "c4": [],
+            }
+
+            await va_mod.run_vip_watch_cycle()
+
+        # 驗證 c2 的 Lv.3->Lv.2 一般降級絕未觸發通知
+        self.assertFalse(any("vip:level:c2:" in d["event_key"] for d in delivered))
+
+        # 驗證 u_alice 的實際升級 (c1 Lv.2->3, c4 Lv.0->1) 與 Lv.5 降級 (c3 Lv.5->4) 皆觸發，且頻道 3001 不因雙 scope 重複發送
+        alice_c1_3001 = [d for d in delivered if d["event_key"].startswith("vip:level:c1:u_alice:2:3:") and d["channel_id"] == 3001]
+        alice_c1_3002 = [d for d in delivered if d["event_key"].startswith("vip:level:c1:u_alice:2:3:") and d["channel_id"] == 3002]
+        self.assertEqual(len(alice_c1_3001), 1)
+        self.assertEqual(len(alice_c1_3002), 1)
+        self.assertTrue(any(d["event_key"].startswith("vip:level:c4:u_alice:0:1:") for d in delivered))
+        self.assertTrue(any(d["event_key"].startswith("vip:level:c3:u_alice:5:4:") and "Lv.5 降級" in d["embed"].title for d in delivered))
+        self.assertTrue(any(d["event_key"].startswith("vip:level:c1:u_bob:4:5:") for d in delivered))
+
+        # 驗證 c1 Lv.5 名單異動：頻道 3001 合併提及 1001 與 1002，且包含新進榜、掉出名單與門檻資訊
+        c1_lv5_3001 = [d for d in delivered if d["event_key"].startswith("vip:lv5:c1:") and d["channel_id"] == 3001]
+        self.assertEqual(len(c1_lv5_3001), 1)
+        self.assertEqual(c1_lv5_3001[0]["recipient_user_ids"], [1001, 1002])
+        c1_embed_txt = "\n".join(
+            f"{f['name'] if isinstance(f, dict) else f.name}: {f['value'] if isinstance(f, dict) else f.value}"
+            for f in c1_lv5_3001[0]["embed"].fields
+        )
+        self.assertIn("新進榜", c1_embed_txt)
+        self.assertIn("掉出名單", c1_embed_txt)
+        self.assertIn("2 / 7", c1_embed_txt)
+        self.assertIn("基礎 Lv.5 門檻", c1_embed_txt)
+
+        # 驗證 c2 快照已更新至 Lv.2（靜默降級仍應更新狀態）
+        _, alice_snap = self.store.get_vip_user_snapshot("u_alice")
+        self.assertEqual(alice_snap["c2"][0], 2)
+
+    async def test_vip_rank7_exclusive_multipage_lv4_threats_and_non_rank7_no_spam(self) -> None:
+        """驗證第 7 名專屬全數 Lv.4 多頁分頁追蹤與威脅提醒（含重複 _id 防呆），以及非第 7 名不查 Lv.4、不洗版。"""
+        from unittest.mock import AsyncMock, patch
+
+        import acgnbot.vip_alerts as va_mod
+
+        self.store.bind_account(2001, "u_rank7", "守門員")
+        self.store.bind_account(2002, "u_rank3", "前段班")
+        self.store.upsert_vip_alert(4001, 2001, "company", "comp_r7", "七席公司")
+        self.store.upsert_vip_alert(4002, 2002, "company", "comp_other", "非七席公司")
+
+        def _make_lv5_list(r7_uid: str, r3_uid: str = "u_x3") -> list[dict]:
+            return [
+                {"_id": f"l5_{i}", "userId": (r3_uid if i == 3 else (r7_uid if i == 7 else f"u_top_{i}")), "level": 5, "score": 1000.0 - i * 10.0, "createdAt": {"$date": i * 100}}
+                for i in range(1, 8)
+            ]
+
+        # 23 位 Lv.4 玩家分 3 頁（10 + 10 + 3），第 2 頁刻意夾帶 1 筆重複 _id 驗證去重
+        lv4_pages: dict[int, list[dict]] = {
+            0: [{"_id": f"l4_{i}", "userId": f"u_lv4_{i}", "level": 4, "score": 800.0 - i, "createdAt": {"$date": i}} for i in range(10)],
+            10: (
+                [{"_id": "l4_0", "userId": "u_lv4_0", "level": 4, "score": 800.0, "createdAt": {"$date": 0}}]
+                + [{"_id": f"l4_{i}", "userId": f"u_lv4_{i}", "level": 4, "score": 800.0 - i, "createdAt": {"$date": i}} for i in range(10, 19)]
+            ),
+            20: [{"_id": f"l4_{i}", "userId": f"u_lv4_{i}", "level": 4, "score": 800.0 - i, "createdAt": {"$date": i}} for i in range(19, 23)],
+        }
+        lv4_fetch_log: list[tuple[str, int]] = []
+
+        async def _fake_get_company_vips(cid: str, level: int | None = None, offset: int = 0, use_cache: bool = True):
+            if level == 5:
+                if offset > 0:
+                    return []
+                if cid == "comp_r7":
+                    return _make_lv5_list("u_rank7")
+                return _make_lv5_list("u_someone_else", r3_uid="u_rank3")
+            if level == 4:
+                lv4_fetch_log.append((cid, offset))
+                return list(lv4_pages.get(offset, []))
+            return []
+
+        api = bot_mod.ACGNStockClient.__new__(bot_mod.ACGNStockClient)
+        api.get_user_vip_titles = AsyncMock(  # type: ignore[method-assign]
+            side_effect=lambda uid, max_pages=5, use_cache=True: (
+                [{"companyId": "comp_r7", "level": 5, "score": 930.0}]
+                if uid == "u_rank7"
+                else [{"companyId": "comp_other", "level": 5, "score": 970.0}]
+            )
+        )
+        api.get_company_vips = _fake_get_company_vips  # type: ignore[method-assign]
+        api.get_company_detail = AsyncMock(  # type: ignore[method-assign]
+            side_effect=lambda cid, use_cache=True: {"_id": cid, "companyName": f"公司_{cid}", "capital": 500_000}
+        )
+        api.get_user_info_http = AsyncMock(  # type: ignore[method-assign]
+            side_effect=lambda uid: {"name": f"名稱_{uid}"}
+        )
+
+        # 直接驗證 get_all_company_vips_by_level 分頁與 _id 去重
+        all_lv4_direct = await api.get_all_company_vips_by_level("comp_r7", level=4, max_pages=10, use_cache=False)
+        self.assertEqual(len(all_lv4_direct), 23)
+        self.assertEqual(lv4_fetch_log, [("comp_r7", 0), ("comp_r7", 10), ("comp_r7", 20)])
+
+        delivered: list[dict] = []
+
+        async def _fake_deliver(event_key: str, ch_id: int, **kwargs):
+            delivered.append({"event_key": event_key, "channel_id": ch_id, **kwargs})
+            return (object(), "ok")
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.api = api
+        bot_inst.realtime = None
+        bot_inst.company_catalog = []
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[method-assign]
+
+        with patch.object(va_mod, "bot", bot_inst):
+            # 第 1 輪（冷啟動）：comp_r7（第 7 名）應分 3 頁抓取全數 Lv.4 並靜默存基線；comp_other（第 3 名）絕不可查 Lv.4
+            lv4_fetch_log.clear()
+            await va_mod.run_vip_watch_cycle()
+            self.assertEqual(delivered, [])
+            self.assertEqual(lv4_fetch_log, [("comp_r7", 0), ("comp_r7", 10), ("comp_r7", 20)])
+            self.assertFalse(any(cid == "comp_other" for cid, _ in lv4_fetch_log))
+
+            # 第 2 輪：第 2 頁的 u_lv4_15 分數上升 +125.5（785 -> 910.5，距第 7 名 930 差 19.5），
+            #          且第 3 頁新進一名 Lv.4 玩家 u_lv4_new（分數 850.0）
+            lv4_fetch_log.clear()
+            for row in lv4_pages[10]:
+                if row["userId"] == "u_lv4_15":
+                    row["score"] = 910.5
+            lv4_pages[20].append({"_id": "l4_new", "userId": "u_lv4_new", "level": 4, "score": 850.0, "createdAt": {"$date": 999}})
+
+            await va_mod.run_vip_watch_cycle()
+            # 僅 comp_r7 查詢 Lv.4，且僅發出 1 則第 7 名威脅提醒給 2001；comp_other 零通知（零洗版）
+            self.assertEqual(lv4_fetch_log, [("comp_r7", 0), ("comp_r7", 10), ("comp_r7", 20)])
+            self.assertEqual(len(delivered), 1)
+            alert = delivered[0]
+            self.assertTrue(alert["event_key"].startswith("vip:rank7:comp_r7:u_rank7:"))
+            self.assertEqual(alert["channel_id"], 4001)
+            self.assertEqual(alert["recipient_user_ids"], [2001])
+            field_val = alert["embed"].fields[0]["value"] if isinstance(alert["embed"].fields[0], dict) else alert["embed"].fields[0].value
+            self.assertIn("名稱_u_lv4_15", field_val)
+            self.assertIn("+125.5", field_val)
+            self.assertIn("910.5", field_val)
+            self.assertIn("19.5", field_val)
+            self.assertIn("名稱_u_lv4_new", field_val)
+            self.assertIn("新進 Lv.4", field_val)
+
+            # 第 3 輪：無變動時零通知
+            delivered.clear()
+            await va_mod.run_vip_watch_cycle()
+            self.assertEqual(delivered, [])
+
+    async def test_vip_watch_cycle_ddp_failure_failsafe_preserves_snapshots(self) -> None:
+        """DDP 查詢失敗／逾時時必須 fail-safe 略過比對，不可覆蓋舊快照亦不可誤報全員掉出或降級。"""
+        from unittest.mock import AsyncMock, patch
+
+        import acgnbot.vip_alerts as va_mod
+
+        self.store.bind_account(3001, "u_safe", "守門玩家")
+        self.store.upsert_vip_alert(5001, 3001, "company", "comp_fs", "穩定公司")
+
+        lv5_rows = [
+            {"_id": f"f5_{i}", "userId": ("u_safe" if i == 7 else f"u_p{i}"), "level": 5, "score": 1000.0 - i * 5.0, "createdAt": {"$date": i}}
+            for i in range(1, 8)
+        ]
+        lv4_rows = [{"_id": "f4_1", "userId": "u_chal", "level": 4, "score": 880.0, "createdAt": {"$date": 10}}]
+
+        fail_mode = {"user_vip": False, "lv5": False, "lv4": False}
+
+        async def _fake_titles(uid: str, max_pages: int = 5, use_cache: bool = True):
+            if fail_mode["user_vip"]:
+                raise asyncio.TimeoutError("user vip timeout")
+            return [{"companyId": "comp_fs", "level": 5, "score": 965.0}]
+
+        async def _fake_vips(cid: str, level: int | None = None, offset: int = 0, use_cache: bool = True):
+            if offset > 0:
+                return []
+            if level == 5:
+                if fail_mode["lv5"]:
+                    raise RuntimeError("ddp lv5 error")
+                return list(lv5_rows)
+            if level == 4:
+                if fail_mode["lv4"]:
+                    raise asyncio.TimeoutError("ddp lv4 timeout")
+                return list(lv4_rows)
+            return []
+
+        api = bot_mod.ACGNStockClient.__new__(bot_mod.ACGNStockClient)
+        api.get_user_vip_titles = _fake_titles  # type: ignore[method-assign]
+        api.get_company_vips = _fake_vips  # type: ignore[method-assign]
+        api.get_company_detail = AsyncMock(return_value={"_id": "comp_fs", "companyName": "穩定公司", "capital": 500_000})  # type: ignore[method-assign]
+        api.get_user_info_http = AsyncMock(return_value={"name": "挑戰者"})  # type: ignore[method-assign]
+
+        delivered: list[dict] = []
+
+        async def _fake_deliver(event_key: str, ch_id: int, **kwargs):
+            delivered.append({"event_key": event_key, "channel_id": ch_id, **kwargs})
+            return (object(), "ok")
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.api = api
+        bot_inst.realtime = None
+        bot_inst.company_catalog = []
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[method-assign]
+
+        with patch.object(va_mod, "bot", bot_inst):
+            # 第 1 輪正常建立基線
+            await va_mod.run_vip_watch_cycle()
+            self.assertEqual(delivered, [])
+            orig_user_snap = self.store.get_vip_user_snapshot("u_safe")
+            orig_comp_snap = self.store.get_vip_company_snapshot("comp_fs")
+            self.assertIsNotNone(orig_comp_snap)
+            self.assertEqual(orig_comp_snap.lv4_scores, {"u_chal": 880.0})
+
+            # 第 2 輪：玩家 VIP 與公司 Lv.5 皆查詢失敗 -> 不發誤報、不覆蓋快照
+            fail_mode["user_vip"] = True
+            fail_mode["lv5"] = True
+            stats_err = await va_mod.run_vip_watch_cycle()
+            self.assertGreaterEqual(stats_err["errors"], 2)
+            self.assertEqual(delivered, [])
+            self.assertEqual(self.store.get_vip_user_snapshot("u_safe"), orig_user_snap)
+            after_lv5_fail = self.store.get_vip_company_snapshot("comp_fs")
+            self.assertEqual(after_lv5_fail.lv5_entries, orig_comp_snap.lv5_entries)
+            self.assertEqual(after_lv5_fail.lv4_scores, {"u_chal": 880.0})
+
+            # 第 3 輪：Lv.5 正常但 Lv.4 查詢失敗 -> 保留舊 Lv.4 快照、不發誤報
+            fail_mode["user_vip"] = False
+            fail_mode["lv5"] = False
+            fail_mode["lv4"] = True
+            stats_lv4_err = await va_mod.run_vip_watch_cycle()
+            self.assertEqual(stats_lv4_err["errors"], 1)
+            self.assertEqual(delivered, [])
+            after_lv4_fail = self.store.get_vip_company_snapshot("comp_fs")
+            self.assertEqual(after_lv4_fail.lv4_scores, {"u_chal": 880.0})
+
+            # 第 4 輪：全面恢復且資料未變 -> 依然零誤報
+            fail_mode["lv4"] = False
+            await va_mod.run_vip_watch_cycle()
+            self.assertEqual(delivered, [])
 
 
 if __name__ == "__main__":
