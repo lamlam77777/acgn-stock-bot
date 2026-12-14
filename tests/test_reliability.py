@@ -8088,8 +8088,8 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             param = bot_mod.cmd_set_intervals._params["vip_watch_min"]
             self.assertEqual(param.min_value, 3)
             self.assertEqual(param.max_value, 180)
-            self.assertIn("3~180", param.description)
-            self.assertIn("預設 15", param.description)
+            self.assertIn("3~180", str(param.description))
+            self.assertIn("預設 15", str(param.description))
 
         # 3. /set_intervals 檢核錯誤訊息、預設值顯示與排程套用下限保護
         bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
