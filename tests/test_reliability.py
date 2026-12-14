@@ -6440,6 +6440,29 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         for sym in moved_symbols:
             self.assertIs(getattr(bot_mod, sym), getattr(company_views_mod, sym), sym)
 
+    def test_stage5b_subscriptions_view_runtime_injection_wiring(self) -> None:
+        """確認階段 5b 訂閱面板與頻道自動補全子模組的執行期注入與 bot.py re-export 皆指向同一物件身分。"""
+        import acgnbot.subscriptions_view as subs_mod
+
+        self.assertIs(subs_mod.bot, bot_mod.bot)
+
+        moved_symbols = (
+            "UnsubscribeView",
+            "_fetch_guild_member_checked",
+            "_is_discord_moderator",
+            "_list_channel_subscriber_ids",
+            "build_mod_non_admin_member_options",
+            "build_subscriptions_embed",
+            "build_unsubscribe_options",
+            "channel_order_alert_autocomplete",
+            "channel_price_alert_autocomplete",
+            "channel_schedule_autocomplete",
+            "channel_target_alert_autocomplete",
+            "channel_trade_alert_autocomplete",
+        )
+        for sym in moved_symbols:
+            self.assertIs(getattr(bot_mod, sym), getattr(subs_mod, sym), sym)
+
     def test_acgnbot_submodules_forbid_runtime_bot_import(self) -> None:
         """掃描 acgnbot/**/*.py：禁止於 if TYPE_CHECKING 以外執行期靜態或透過動態別名匯入 bot（防範 __main__ 雙重載入）。"""
         root_dir = Path(__file__).resolve().parent.parent
