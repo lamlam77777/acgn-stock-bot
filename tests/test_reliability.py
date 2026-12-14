@@ -6463,6 +6463,26 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         for sym in moved_symbols:
             self.assertIs(getattr(bot_mod, sym), getattr(subs_mod, sym), sym)
 
+    def test_stage5c_link_preview_and_bind_view_runtime_injection_wiring(self) -> None:
+        """確認階段 5c 連結預覽與綁定驗證子模組的執行期注入與 bot.py re-export 皆指向同一物件身分。"""
+        import acgnbot.bind_view as bv_mod
+        import acgnbot.link_preview as lp_mod
+
+        self.assertIs(lp_mod.bot, bot_mod.bot)
+        self.assertIs(bv_mod.bot, bot_mod.bot)
+        self.assertIs(bot_mod.build_acgn_link_previews, lp_mod.build_acgn_link_previews)
+
+        bind_symbols = (
+            "BIND_VERIFY_COOLDOWN_SEC",
+            "BIND_VERIFY_TTL_SEC",
+            "BindVerifyView",
+            "_BIND_CODE_ALPHABET",
+            "_generate_bind_verify_code",
+            "_resolve_acgn_account_name",
+        )
+        for sym in bind_symbols:
+            self.assertIs(getattr(bot_mod, sym), getattr(bv_mod, sym), sym)
+
     def test_acgnbot_submodules_forbid_runtime_bot_import(self) -> None:
         """掃描 acgnbot/**/*.py：禁止於 if TYPE_CHECKING 以外執行期靜態或透過動態別名匯入 bot（防範 __main__ 雙重載入）。"""
         root_dir = Path(__file__).resolve().parent.parent
