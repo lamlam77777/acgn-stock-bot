@@ -6,7 +6,7 @@ from datetime import timedelta, timezone
 SCHEDULE_CHECK_SECONDS = max(15, int(os.getenv("SCHEDULE_CHECK_SECONDS", "30")))
 CATALOG_REFRESH_MINUTES = max(5, int(os.getenv("CATALOG_REFRESH_MINUTES", "15")))
 RANK_SYNC_HOURS = max(1, int(os.getenv("RANK_SYNC_HOURS", "6")))
-VIP_WATCH_MINUTES = max(5, int(os.getenv("VIP_WATCH_MINUTES", "15")))
+VIP_WATCH_MINUTES = max(3, int(os.getenv("VIP_WATCH_MINUTES", "15")))
 VIP_POLL_CONCURRENCY = max(1, int(os.getenv("VIP_POLL_CONCURRENCY", "2")))
 VIP_LV5_MAX_SLOTS = 7
 VIP_PAGINATION_MAX_PAGES = 50
