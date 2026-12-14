@@ -534,19 +534,20 @@ class ACGNStockBot(discord.Client):
 
     def get_current_intervals(self) -> dict[str, int]:
         def _read_int(key: str, default: int, lo: int, hi: int) -> int:
+            clamped_default = max(lo, min(hi, int(default)))
             raw = self.store.get_meta(key)
             if raw is None:
-                return default
+                return clamped_default
             try:
                 return max(lo, min(hi, int(raw)))
             except ValueError:
-                return default
+                return clamped_default
 
         return {
             "schedule_check_sec": _read_int("interval_schedule_check_sec", SCHEDULE_CHECK_SECONDS, 15, 300),
             "catalog_refresh_min": _read_int("interval_catalog_refresh_min", CATALOG_REFRESH_MINUTES, 5, 120),
             "rank_sync_hours": _read_int("interval_rank_sync_hours", RANK_SYNC_HOURS, 1, 48),
-            "vip_watch_min": _read_int("interval_vip_watch_min", VIP_WATCH_MINUTES, 5, 180),
+            "vip_watch_min": _read_int("interval_vip_watch_min", VIP_WATCH_MINUTES, 3, 180),
         }
 
     def apply_intervals(
@@ -557,19 +558,27 @@ class ACGNStockBot(discord.Client):
         vip_watch_min: int | None = None,
     ) -> dict[str, int]:
         if schedule_check_sec is not None:
-            self.store.set_meta("interval_schedule_check_sec", str(schedule_check_sec))
+            self.store.set_meta(
+                "interval_schedule_check_sec", str(max(15, min(300, int(schedule_check_sec))))
+            )
         if catalog_refresh_min is not None:
-            self.store.set_meta("interval_catalog_refresh_min", str(catalog_refresh_min))
+            self.store.set_meta(
+                "interval_catalog_refresh_min", str(max(5, min(120, int(catalog_refresh_min))))
+            )
         if rank_sync_hours is not None:
-            self.store.set_meta("interval_rank_sync_hours", str(rank_sync_hours))
+            self.store.set_meta(
+                "interval_rank_sync_hours", str(max(1, min(48, int(rank_sync_hours))))
+            )
         if vip_watch_min is not None:
-            self.store.set_meta("interval_vip_watch_min", str(vip_watch_min))
+            self.store.set_meta(
+                "interval_vip_watch_min", str(max(3, min(180, int(vip_watch_min))))
+            )
 
         cfg = self.get_current_intervals()
         self.scheduled_push_loop.change_interval(seconds=cfg["schedule_check_sec"])
         self.refresh_company_catalog_loop.change_interval(minutes=cfg["catalog_refresh_min"])
         self.refresh_rank_users_loop.change_interval(hours=cfg["rank_sync_hours"])
-        self.vip_watch_loop.change_interval(minutes=cfg["vip_watch_min"])
+        self.vip_watch_loop.change_interval(minutes=max(3, cfg["vip_watch_min"]))
         return cfg
 
     async def sync_realtime_watchers(self) -> None:
@@ -5100,18 +5109,39 @@ async def cmd_subscriptions(interaction: discord.Interaction) -> None:
     schedule_check_sec="定時推播檢查間隔（秒，15~300，預設 30）",
     catalog_refresh_min="公司下拉選單快取更新間隔（分鐘，5~120，預設 15）",
     rank_sync_hours="財富排行榜玩家名冊同步間隔（小時，1~48，預設 6）",
-    vip_watch_min="VIP 升級與 Lv.5／第 7 名威脅輪詢間隔（分鐘，5~180，預設 15）",
+    vip_watch_min="VIP 升級與 Lv.5／第 7 名威脅輪詢間隔（分鐘，3~180，預設 15）",
 )
 async def cmd_set_intervals(
     interaction: discord.Interaction,
     schedule_check_sec: app_commands.Range[int, 15, 300] | None = None,
     catalog_refresh_min: app_commands.Range[int, 5, 120] | None = None,
     rank_sync_hours: app_commands.Range[int, 1, 48] | None = None,
-    vip_watch_min: app_commands.Range[int, 5, 180] | None = None,
+    vip_watch_min: app_commands.Range[int, 3, 180] | None = None,
 ) -> None:
     if not await bot.is_bot_owner(interaction.user.id):
         await interaction.response.send_message(
             "⛔ 此指令僅限 Bot 擁有者使用。", ephemeral=True
+        )
+        return
+    if schedule_check_sec is not None and not (15 <= schedule_check_sec <= 300):
+        await interaction.response.send_message(
+            "❌ `schedule_check_sec` 必須介於 **15～300** 秒之間。", ephemeral=True
+        )
+        return
+    if catalog_refresh_min is not None and not (5 <= catalog_refresh_min <= 120):
+        await interaction.response.send_message(
+            "❌ `catalog_refresh_min` 必須介於 **5～120** 分鐘之間。", ephemeral=True
+        )
+        return
+    if rank_sync_hours is not None and not (1 <= rank_sync_hours <= 48):
+        await interaction.response.send_message(
+            "❌ `rank_sync_hours` 必須介於 **1～48** 小時之間。", ephemeral=True
+        )
+        return
+    if vip_watch_min is not None and not (3 <= vip_watch_min <= 180):
+        await interaction.response.send_message(
+            "❌ `vip_watch_min` 必須介於 **3～180** 分鐘之間。",
+            ephemeral=True,
         )
         return
     changed = any(

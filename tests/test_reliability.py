@@ -8029,6 +8029,146 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             await va_mod.run_vip_watch_cycle()
             self.assertEqual(delivered, [])
 
+    async def test_vip_watch_minutes_default_15_and_lower_bound_3(self) -> None:
+        """驗證 VIP_WATCH_MINUTES 預設維持 15 分鐘，且 config、/set_intervals 與排程套用下限皆為 3 分鐘。"""
+        import ast
+        import importlib.util
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        config_path = ROOT_DIR / "acgnbot" / "config.py"
+
+        def _load_isolated_config(env_val: str | None) -> int:
+            clean_env = dict(os.environ)
+            if env_val is None:
+                clean_env.pop("VIP_WATCH_MINUTES", None)
+            else:
+                clean_env["VIP_WATCH_MINUTES"] = env_val
+            with patch.dict(os.environ, clean_env, clear=True):
+                spec = importlib.util.spec_from_file_location("_isolated_acgnbot_config", config_path)
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return int(mod.VIP_WATCH_MINUTES)
+
+        # 1. acgnbot/config.py：未設定時預設維持 15，低於 3 時夾限為 3
+        self.assertEqual(_load_isolated_config(None), 15)
+        self.assertEqual(_load_isolated_config("1"), 3)
+        self.assertEqual(_load_isolated_config("2"), 3)
+        self.assertEqual(_load_isolated_config("3"), 3)
+        self.assertEqual(_load_isolated_config("15"), 15)
+
+        # 2. bot.py AST 與 slash 參數宣告：Range 下限為 3、參數說明標示 3~180 與預設 15
+        bot_tree = ast.parse((ROOT_DIR / "bot.py").read_text(encoding="utf-8"), filename="bot.py")
+        set_intervals_fn = next(
+            (
+                node
+                for node in bot_tree.body
+                if isinstance(node, ast.AsyncFunctionDef) and node.name == "cmd_set_intervals"
+            ),
+            None,
+        )
+        self.assertIsNotNone(set_intervals_fn)
+        assert set_intervals_fn is not None
+        vip_arg = next(a for a in set_intervals_fn.args.args if a.arg == "vip_watch_min")
+        self.assertIsNotNone(vip_arg.annotation)
+        self.assertIn("Range[int, 3, 180]", ast.unparse(vip_arg.annotation))
+
+        describe_vip_val: str | None = None
+        for dec in set_intervals_fn.decorator_list:
+            if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr == "describe":
+                for kw in dec.keywords:
+                    if kw.arg == "vip_watch_min" and isinstance(kw.value, ast.Constant):
+                        describe_vip_val = str(kw.value.value)
+        self.assertIsNotNone(describe_vip_val)
+        assert describe_vip_val is not None
+        self.assertIn("3~180", describe_vip_val)
+        self.assertIn("預設 15", describe_vip_val)
+
+        if hasattr(bot_mod.cmd_set_intervals, "_params"):
+            param = bot_mod.cmd_set_intervals._params["vip_watch_min"]
+            self.assertEqual(param.min_value, 3)
+            self.assertEqual(param.max_value, 180)
+            self.assertIn("3~180", param.description)
+            self.assertIn("預設 15", param.description)
+
+        # 3. /set_intervals 檢核錯誤訊息、預設值顯示與排程套用下限保護
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._round_next_wake_ts = None
+        bot_inst.is_bot_owner = AsyncMock(return_value=True)
+        bot_inst.scheduled_push_loop = MagicMock()
+        bot_inst.refresh_company_catalog_loop = MagicMock()
+        bot_inst.refresh_rank_users_loop = MagicMock()
+        bot_inst.vip_watch_loop = MagicMock()
+
+        def _make_interaction(uid: int = 1):
+            sent: list[dict] = []
+
+            class _Resp:
+                async def send_message(self, content=None, **kw):
+                    sent.append({"content": content, **kw})
+
+            inter = types.SimpleNamespace(
+                user=types.SimpleNamespace(id=uid),
+                response=_Resp(),
+            )
+            return inter, sent
+
+        cmd_set_cb = getattr(
+            bot_mod.cmd_set_intervals,
+            "callback",
+            getattr(bot_mod.cmd_set_intervals, "fn", bot_mod.cmd_set_intervals),
+        )
+
+        with patch.object(bot_mod, "bot", bot_inst), patch.object(bot_mod, "VIP_WATCH_MINUTES", 15):
+            # 3A. 未自訂時預設值維持 15 分鐘
+            self.assertEqual(bot_inst.get_current_intervals()["vip_watch_min"], 15)
+            inter_view, sent_view = _make_interaction()
+            await cmd_set_cb(inter_view)
+            embed_view = sent_view[-1]["embed"]
+            fields_view = {
+                (f["name"] if isinstance(f, dict) else f.name): (f["value"] if isinstance(f, dict) else f.value)
+                for f in embed_view.fields
+            }
+            self.assertEqual(fields_view["VIP 監察輪詢"], "每 `15` 分鐘")
+
+            # 3B. 低於下限（2 分鐘）應回傳檢核錯誤訊息且不寫入資料庫或變更排程
+            inter_bad, sent_bad = _make_interaction()
+            await cmd_set_cb(inter_bad, vip_watch_min=2)
+            self.assertTrue(sent_bad[-1].get("ephemeral"))
+            self.assertIn("3～180", str(sent_bad[-1]["content"]))
+            self.assertIn("最低下限 3 分鐘", str(sent_bad[-1]["content"]))
+            self.assertIsNone(self.store.get_meta("interval_vip_watch_min"))
+            bot_inst.vip_watch_loop.change_interval.assert_not_called()
+
+            # 3C. 下限邊界值 3 分鐘應成功套用並寫入資料庫
+            inter_ok, sent_ok = _make_interaction()
+            await cmd_set_cb(inter_ok, vip_watch_min=3)
+            self.assertEqual(self.store.get_meta("interval_vip_watch_min"), "3")
+            bot_inst.vip_watch_loop.change_interval.assert_called_with(minutes=3)
+            embed_ok = sent_ok[-1]["embed"]
+            fields_ok = {
+                (f["name"] if isinstance(f, dict) else f.name): (f["value"] if isinstance(f, dict) else f.value)
+                for f in embed_ok.fields
+            }
+            self.assertEqual(fields_ok["VIP 監察輪詢"], "每 `3` 分鐘")
+
+            # 3D. 資料庫舊值或直接呼叫 apply_intervals 低於 3 分鐘時仍夾限保護為 3 分鐘
+            self.store.set_meta("interval_vip_watch_min", "2")
+            self.assertEqual(bot_inst.get_current_intervals()["vip_watch_min"], 3)
+
+            bot_inst.vip_watch_loop.change_interval.reset_mock()
+            cfg_clamped = bot_inst.apply_intervals(vip_watch_min=1)
+            self.assertEqual(cfg_clamped["vip_watch_min"], 3)
+            self.assertEqual(self.store.get_meta("interval_vip_watch_min"), "3")
+            bot_inst.vip_watch_loop.change_interval.assert_called_with(minutes=3)
+
+            bot_inst.vip_watch_loop.change_interval.reset_mock()
+            cfg_default = bot_inst.apply_intervals(vip_watch_min=15)
+            self.assertEqual(cfg_default["vip_watch_min"], 15)
+            self.assertEqual(self.store.get_meta("interval_vip_watch_min"), "15")
+            bot_inst.vip_watch_loop.change_interval.assert_called_with(minutes=15)
+
 
 if __name__ == "__main__":
     unittest.main()
