@@ -605,7 +605,15 @@ class FoundationInvestSetupView(discord.ui.View):
             self.company_name = cname_final
             self.foundation = dict(fdoc)
             invest_snap = [dict(i) for i in (fdoc.get("invest") or []) if isinstance(i, dict)]
-            initial_sub_baseline = None if self.is_existing else invest_snap
+            # 在新創專屬鎖內重新確認資料庫是否已有該訂閱，避免過時設定面板誤判為新訂閱並覆寫起始基準
+            already_subscribed = await bot._run_db(
+                bot.store.get_foundation_invest_alert,
+                self.channel_id,
+                self.owner_id,
+                self.foundation_id,
+            ) is not None
+            self.is_existing = already_subscribed
+            initial_sub_baseline = None if already_subscribed else invest_snap
             try:
                 if hasattr(bot, "_upsert_foundation_invest_alert_with_baseline"):
                     await bot._run_db(

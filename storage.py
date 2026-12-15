@@ -1621,10 +1621,11 @@ class SubscriptionStore:
         auto_follow_types: Iterable[str] | None = None,
         *,
         initial_sub_baseline: list[dict] | None = None,
-    ) -> None:
+    ) -> bool:
+        """寫入或更新新創投資追蹤訂閱；僅在首次建立訂閱時寫入 initial_sub_baseline，並回傳是否為新建。"""
         fid = str(foundation_id or "").strip()
         if not fid:
-            return
+            return False
         cname = str(company_name or fid).strip() or fid
         norm_types = normalize_foundation_auto_follow_types(auto_follow_types)
         types_json = json.dumps(list(norm_types), ensure_ascii=False)
@@ -1637,6 +1638,14 @@ class SubscriptionStore:
                 if isinstance(i, dict) and str(i.get("userId") or "").strip()
             ]
         with self._connect() as conn:
+            existing_row = conn.execute(
+                """
+                SELECT 1 FROM foundation_invest_alerts
+                WHERE channel_id = ? AND user_id = ? AND foundation_id = ?
+                """,
+                (int(channel_id), int(user_id), fid),
+            ).fetchone()
+            is_new = existing_row is None
             conn.execute(
                 """
                 INSERT INTO foundation_invest_alerts
@@ -1648,7 +1657,7 @@ class SubscriptionStore:
                 """,
                 (int(channel_id), int(user_id), fid, cname, types_json, now_ts),
             )
-            if clean_base is not None:
+            if is_new and clean_base is not None:
                 row = conn.execute(
                     "SELECT value FROM bot_meta WHERE key = ?",
                     ("foundation_invest_sub_baselines",),
@@ -1676,6 +1685,7 @@ class SubscriptionStore:
                         json.dumps(baselines, ensure_ascii=False, separators=(",", ":")),
                     ),
                 )
+            return is_new
 
     def remove_foundation_invest_alert(
         self,

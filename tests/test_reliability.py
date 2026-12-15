@@ -11525,5 +11525,155 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.list_foundation_invest_alerts_by_foundation("fid_atomic_fail"), [])
         self.assertEqual(bot_inst._get_foundation_invest_sub_baselines("fid_atomic_fail"), {})
 
+    async def test_stale_setup_panel_confirm_does_not_overwrite_existing_subscriber_baseline(self):
+        """P2 回歸：同時開啟兩個尚未訂閱的設定面板，第一個確認後發生新投資，第二個舊面板再確認時不得覆寫既有起始基準。"""
+        from unittest.mock import AsyncMock
+        import acgnbot.foundations as f_mod
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._meta_json_lock = threading.Lock()
+        bot_inst.is_blacklisted = lambda _uid: False
+        bot_inst._foundation_invest_lock_stripes = [asyncio.Lock() for _ in range(4)]
+        bot_inst._settled_foundation_ids = set()
+        bot_inst._in_flight_events = set()
+        bot_inst.fsc_member_ids = set()
+        bot_inst.user_roles_map = {}
+        bot_inst._run_db = AsyncMock(side_effect=lambda fn, *a, **kw: fn(*a, **kw))
+        bot_inst.schedule_foundation_end_check_async = AsyncMock(return_value=1_900_000_000)
+
+        delivered: list[dict] = []
+
+        async def _fake_deliver(event_key, ch_id, *, content=None, embed=None, allowed_mentions=None, recipient_user_ids=None):
+            fields = [
+                (
+                    f["name"] if isinstance(f, dict) else f.name,
+                    f["value"] if isinstance(f, dict) else f.value,
+                )
+                for f in getattr(embed, "fields", [])
+            ]
+            delivered.append(
+                {
+                    "event_key": event_key,
+                    "ch_id": ch_id,
+                    "desc": str(getattr(embed, "description", "") or ""),
+                    "fields": fields,
+                }
+            )
+            return types.SimpleNamespace(id=1), "ok"
+
+        bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[method-assign]
+
+        fdoc_t1 = {
+            "_id": "fid_stale_panel",
+            "companyName": "舊面板測試新創",
+            "invest": [{"userId": "u1", "amount": 1000}],
+        }
+        fdoc_t2 = {
+            "_id": "fid_stale_panel",
+            "companyName": "舊面板測試新創",
+            "invest": [{"userId": "u1", "amount": 1000}, {"userId": "u2", "amount": 2000}],
+        }
+
+        # 兩個面板同時在「尚未訂閱」狀態下建立（is_existing 皆為 False）
+        panel_1 = f_mod.FoundationInvestSetupView(
+            channel_id=9701,
+            owner_id=701,
+            foundation_id="fid_stale_panel",
+            company_name="舊面板測試新創",
+            foundation=fdoc_t1,
+            current_auto_follow=("price",),
+            is_existing=False,
+        )
+        panel_2 = f_mod.FoundationInvestSetupView(
+            channel_id=9701,
+            owner_id=701,
+            foundation_id="fid_stale_panel",
+            company_name="舊面板測試新創",
+            foundation=fdoc_t1,
+            current_auto_follow=("price", "trade"),
+            is_existing=False,
+        )
+
+        ix_1 = types.SimpleNamespace(
+            user=types.SimpleNamespace(id=701),
+            response=types.SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock(), send_message=AsyncMock()),
+            edit_original_response=AsyncMock(),
+        )
+        ix_2 = types.SimpleNamespace(
+            user=types.SimpleNamespace(id=701),
+            response=types.SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock(), send_message=AsyncMock()),
+            edit_original_response=AsyncMock(),
+        )
+
+        orig_bot = f_mod.bot
+        orig_cached = f_mod._get_cached_active_foundation
+        orig_resolve = f_mod._resolve_active_foundation
+        orig_names = f_mod._resolve_foundation_user_names
+        orig_bot_names = bot_mod._resolve_foundation_user_names
+
+        async def _fake_names(uids):
+            return {u: f"玩家_{u}" for u in uids}
+
+        current_fdoc = {"doc": fdoc_t1}
+        f_mod.bot = bot_inst  # type: ignore[assignment]
+        f_mod._get_cached_active_foundation = lambda _fid: None  # type: ignore[assignment]
+        f_mod._resolve_active_foundation = AsyncMock(side_effect=lambda _fid: current_fdoc["doc"])  # type: ignore[assignment]
+        f_mod._resolve_foundation_user_names = _fake_names  # type: ignore[assignment]
+        bot_mod._resolve_foundation_user_names = _fake_names  # type: ignore[assignment]
+        try:
+            # 1) 第一個面板確認成功，建立訂閱與起始基準 (u1=1000)
+            await panel_1._on_confirm(ix_1)
+            expected_base = [{"userId": "u1", "amount": 1000}]
+            self.assertEqual(
+                bot_inst._get_foundation_invest_sub_baselines("fid_stale_panel").get("9701:701"),
+                expected_base,
+            )
+
+            # 2) 在 DDP 回呼尚未執行前發生新投資 u2=2000，此時使用者再按第二個舊面板確認
+            current_fdoc["doc"] = fdoc_t2
+            await panel_2._on_confirm(ix_2)
+
+            # 驗證第二個舊面板確認後，仍保留最初建立的基準 (u1=1000)，且 auto_follow 已更新為最新選項
+            self.assertEqual(
+                bot_inst._get_foundation_invest_sub_baselines("fid_stale_panel").get("9701:701"),
+                expected_base,
+            )
+            self.assertEqual(
+                bot_inst._load_foundation_invest_sub_baselines_from_db().get("fid_stale_panel", {}).get("9701:701"),
+                expected_base,
+            )
+            sub_after = self.store.get_foundation_invest_alert(9701, 701, "fid_stale_panel")
+            self.assertIsNotNone(sub_after)
+            self.assertEqual(sub_after.auto_follow_types, ("price", "trade"))
+            # 驗證資料庫層直接呼叫也不得無條件覆寫既有訂閱基準
+            created_again = self.store.upsert_foundation_invest_alert(
+                9701,
+                701,
+                "fid_stale_panel",
+                "舊面板測試新創",
+                ("price", "trade"),
+                initial_sub_baseline=fdoc_t2["invest"],
+            )
+            self.assertFalse(created_again)
+            self.assertEqual(
+                bot_inst._load_foundation_invest_sub_baselines_from_db().get("fid_stale_panel", {}).get("9701:701"),
+                expected_base,
+            )
+
+            # 3) 隨後 DDP 異動回呼執行（old_invest=[] -> fdoc_t2）：應正常通知 u2=2000，不得跳過
+            await bot_inst._on_realtime_foundation_changed(fdoc_t2, [])
+            self.assertEqual(len(delivered), 1)
+            self.assertEqual(delivered[0]["ch_id"], 9701)
+            txt = delivered[0]["desc"] + " ".join(v for _, v in delivered[0]["fields"])
+            self.assertIn("玩家_u2", txt)
+            self.assertNotIn("玩家_u1", txt)
+        finally:
+            f_mod.bot = orig_bot  # type: ignore[assignment]
+            f_mod._get_cached_active_foundation = orig_cached  # type: ignore[assignment]
+            f_mod._resolve_active_foundation = orig_resolve  # type: ignore[assignment]
+            f_mod._resolve_foundation_user_names = orig_names  # type: ignore[assignment]
+            bot_mod._resolve_foundation_user_names = orig_bot_names  # type: ignore[assignment]
+
 if __name__ == "__main__":
     unittest.main()

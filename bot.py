@@ -3792,11 +3792,11 @@ class ACGNStockBot(discord.Client):
         company_name: str,
         auto_follow_types: tuple[str, ...] | list[str] | None = None,
         initial_sub_baseline: list[dict] | None = None,
-    ) -> None:
-        """在 _meta_json_lock 協調下，於單一 SQLite 交易原子寫入投資追蹤訂閱與個別起始基準快照。"""
+    ) -> bool:
+        """在 _meta_json_lock 協調下，於單一 SQLite 交易原子寫入投資追蹤訂閱；僅新建訂閱時記錄起始基準，避免舊面板覆寫。"""
         fid_str = str(foundation_id or "").strip()
         if not fid_str:
-            return
+            return False
         self._ensure_foundation_snapshot_state()
         clean_base = (
             self._clean_foundation_invest_list(initial_sub_baseline)
@@ -3804,7 +3804,7 @@ class ACGNStockBot(discord.Client):
             else None
         )
         with self._get_meta_json_lock():
-            self.store.upsert_foundation_invest_alert(
+            created = self.store.upsert_foundation_invest_alert(
                 channel_id=channel_id,
                 user_id=user_id,
                 foundation_id=fid_str,
@@ -3812,10 +3812,11 @@ class ACGNStockBot(discord.Client):
                 auto_follow_types=auto_follow_types,
                 initial_sub_baseline=clean_base,
             )
-            if clean_base is not None:
+            if created and clean_base is not None:
                 self._foundation_sub_baselines.setdefault(fid_str, {})[
                     f"{int(channel_id)}:{int(user_id)}"
                 ] = clean_base
+            return bool(created)
 
     def _record_foundation_invest_sub_baseline(
         self,
