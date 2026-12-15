@@ -9513,6 +9513,88 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         await bot_inst._on_realtime_connection_state("reconnected", None, 3.0)
         self.assertEqual(sent_titles[-1], "✅ [系統恢復] DDP 即時長連線已恢復")
 
+    async def test_ddp_direct_recovery_notice_cancelled_when_redisconnected_during_config_read(self) -> None:
+        """已成功發送斷線警報後重連，若於恢復通知讀取設定期間再次斷線，不得送出舊恢復通知。"""
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        self.store.set_meta("interval_ddp_disconnect_grace_sec", "0")
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._last_ddp_disconnect_notice_ts = 0.0
+        bot_inst._last_ddp_disconnect_retry_ts = 0.0
+        bot_inst._ddp_disconnect_generation = 0
+        bot_inst._ddp_disconnect_in_flight_gen = None
+        bot_inst._ddp_disconnect_in_flight_future = None
+        bot_inst._ddp_disconnect_grace_task = None
+        bot_inst._ddp_disconnect_grace_gen = None
+        bot_inst._ddp_disconnect_started_mono = 0.0
+        bot_inst._ddp_disconnect_latest_reason = ""
+        bot_inst._ddp_disconnect_latest_retry_sec = 0.0
+        bot_inst._ddp_recovery_tasks = set()
+        bot_inst._ddp_disconnect_grace_config_version = 0
+        bot_inst._ddp_disconnect_grace_latest_sec = None
+        bot_inst._last_ddp_partial_failure_notice_ts = 0.0
+        bot_inst._ddp_sync_stalled_alerted = False
+        bot_inst._ddp_sync_pending_since_mono = 0.0
+        bot_inst._write_health_status = lambda **kwargs: None  # type: ignore[method-assign]
+        bot_inst.get_system_notify_config = lambda: {"channel_id": 9001, "user_id": 0, "enabled": True}  # type: ignore[method-assign]
+        bot_inst.realtime = SimpleNamespace(_desired_subs={"c1": ("companyDetail", ["c1"])})
+
+        sent_titles: list[str] = []
+        fake_channel = MagicMock(spec=bot_mod.discord.abc.Messageable)
+
+        async def _fake_channel_send(*, content=None, embed=None, allowed_mentions=None):
+            if embed is not None:
+                sent_titles.append(str(embed.title))
+
+        fake_channel.send = _fake_channel_send
+        bot_inst.get_channel = lambda ch_id: fake_channel  # type: ignore[method-assign]
+
+        # 1. 第一輪斷線警報成功送出
+        await bot_inst._on_realtime_connection_state("disconnected", "outage 1", 1.0)
+        self.assertEqual(sent_titles, ["⚠️ [系統警報] DDP 即時長連線中斷"])
+        self.assertGreater(bot_inst._last_ddp_disconnect_notice_ts, 0.0)
+
+        # 2. 開始重連恢復：在 _send_system_status_notice() 內部第二次讀取通知設定時暫停
+        pause_on_send_cfg = asyncio.Event()
+        release_send_cfg = asyncio.Event()
+        cfg_reads_during_recovery = 0
+        orig_run_db = bot_inst._run_db
+
+        async def _gated_run_db(fn, *args, **kwargs):
+            nonlocal cfg_reads_during_recovery
+            res = await orig_run_db(fn, *args, **kwargs)
+            if fn == bot_inst.get_system_notify_config:
+                cfg_reads_during_recovery += 1
+                if cfg_reads_during_recovery == 2:
+                    pause_on_send_cfg.set()
+                    await release_send_cfg.wait()
+            return res
+
+        bot_inst._run_db = _gated_run_db  # type: ignore[method-assign]
+
+        rec_task = asyncio.create_task(
+            bot_inst._on_realtime_connection_state("reconnected", None, 2.0)
+        )
+        await pause_on_send_cfg.wait()
+
+        # 3. 暫停期間 DDP 再次斷線 -> 取消進行中的恢復通知並發送第二輪斷線警報
+        await bot_inst._on_realtime_connection_state("disconnected", "outage 2", 1.0)
+        release_send_cfg.set()
+        await rec_task
+        await asyncio.sleep(0)
+
+        self.assertEqual(
+            sent_titles,
+            [
+                "⚠️ [系統警報] DDP 即時長連線中斷",
+                "⚠️ [系統警報] DDP 即時長連線中斷",
+            ],
+        )
+        self.assertNotIn("✅ [系統恢復] DDP 即時長連線已恢復", sent_titles)
+
 
     async def test_ddp_foundation_changed_triggers_invest_diff_and_alert(self) -> None:
         """DDP foundations changed 事件應比對 invest 陣列並發送新投資／加碼即時通知（含達標人數進度）。"""

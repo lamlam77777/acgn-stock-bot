@@ -917,10 +917,20 @@ class ACGNStockBot(discord.Client):
                 ),
             )
 
-    async def _send_system_status_notice(self, embed: discord.Embed, timeout: float = 8.0) -> bool:
+    async def _send_system_status_notice(
+        self,
+        embed: discord.Embed,
+        timeout: float = 8.0,
+        *,
+        ddp_recovery_expected_gen: int | None = None,
+    ) -> bool:
         """發送系統監控狀態通知，成功送出時回傳 True，未設定、頻道無效或發送失敗時回傳 False。"""
         cfg = await self._run_db(self.get_system_notify_config)
         if not cfg:
+            return False
+        if ddp_recovery_expected_gen is not None and not self._is_ddp_recovery_valid(
+            ddp_recovery_expected_gen
+        ):
             return False
         ch_id = cfg["channel_id"]
         uid = cfg.get("user_id") or 0
@@ -929,6 +939,10 @@ class ACGNStockBot(discord.Client):
             channel = self.get_channel(ch_id) or await asyncio.wait_for(
                 self.fetch_channel(ch_id), timeout=timeout
             )
+            if ddp_recovery_expected_gen is not None and not self._is_ddp_recovery_valid(
+                ddp_recovery_expected_gen
+            ):
+                return False
             if not isinstance(channel, discord.abc.Messageable):
                 log.warning("發送系統狀態通知至頻道 %s 失敗: 頻道不可發送訊息", ch_id)
                 return False
@@ -1058,7 +1072,18 @@ class ACGNStockBot(discord.Client):
             self._last_ddp_disconnect_retry_ts = 0.0
             self._ddp_disconnect_started_mono = 0.0
             if already_alerted:
-                await self._send_ddp_recovery_notice(metric_sec, expected_gen=new_gen)
+                # 納入 _ddp_recovery_tasks 管理，確保非同步查詢設定或頻道期間若再次斷線可立即取消
+                task = asyncio.create_task(
+                    self._send_ddp_recovery_notice(metric_sec, expected_gen=new_gen)
+                )
+                if self._ddp_recovery_tasks is None:
+                    self._ddp_recovery_tasks = set()
+                self._ddp_recovery_tasks.add(task)
+                task.add_done_callback(self._ddp_recovery_tasks.discard)
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
             elif in_flight_fut is not None:
                 # 斷線警報尚在發送中：待該次發送確認成功後再決定是否補發恢復通知，避免警報失敗卻誤發恢復
                 task = asyncio.create_task(
@@ -1180,6 +1205,12 @@ class ACGNStockBot(discord.Client):
         )
         return True
 
+    def _is_ddp_recovery_valid(self, expected_gen: int) -> bool:
+        return (
+            int(getattr(self, "_ddp_disconnect_generation", 0)) == expected_gen
+            and float(getattr(self, "_ddp_disconnect_started_mono", 0.0)) <= 0.0
+        )
+
     async def _send_ddp_recovery_notice(
         self,
         metric_sec: float,
@@ -1188,10 +1219,7 @@ class ACGNStockBot(discord.Client):
     ) -> None:
         if not (await self._run_db(self.get_system_notify_config)):
             return
-        if expected_gen is not None and (
-            int(getattr(self, "_ddp_disconnect_generation", 0)) != expected_gen
-            or float(getattr(self, "_ddp_disconnect_started_mono", 0.0)) > 0.0
-        ):
+        if expected_gen is not None and not self._is_ddp_recovery_valid(expected_gen):
             return
         embed = discord.Embed(
             title="✅ [系統恢復] DDP 即時長連線已恢復",
@@ -1201,7 +1229,17 @@ class ACGNStockBot(discord.Client):
         embed.add_field(name="斷線持續時間", value=f"`{_fmt_uptime(metric_sec)}`", inline=True)
         embed.add_field(name="目標訂閱數", value=f"`{len(self.realtime._desired_subs)}` 項", inline=True)
         _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
-        await self._send_system_status_notice(embed)
+        if (
+            expected_gen is not None
+            and getattr(self._send_system_status_notice, "__func__", None)
+            is ACGNStockBot._send_system_status_notice
+        ):
+            await self._send_system_status_notice(
+                embed,
+                ddp_recovery_expected_gen=expected_gen,
+            )
+        else:
+            await self._send_system_status_notice(embed)
 
     async def _send_deferred_ddp_recovery_notice(
         self,
