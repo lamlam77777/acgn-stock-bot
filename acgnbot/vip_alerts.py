@@ -56,11 +56,19 @@ def _fmt_vip_score(score: float) -> str:
     return txt if txt and txt != "-0" else "0"
 
 
+_empty_confirm_streak: dict[str, int] = {}
+
+
+def _escape_md_link_text(text: str) -> str:
+    """跳脫文字中的 Markdown 連結括號與反斜線，避免 Embed 內遭注入可點擊連結。"""
+    return text.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+
+
 def _format_player_link(user_id: str, display_name: str) -> str:
     """產生玩家名稱與主站個人頁 Markdown 連結（跳脫名稱中的連結括號字元）。"""
     uid = str(user_id or "").strip()
     raw_name = (display_name or uid[:8] or "未知玩家").strip()
-    safe_name = raw_name.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    safe_name = _escape_md_link_text(raw_name)
     if not uid or is_special_account_id(uid):
         return safe_name
     return f"[{safe_name}]({BASE_URL}/accountInfo/{uid})"
@@ -71,7 +79,7 @@ def _join_embed_lines_within_limit(
     *,
     total_count: int,
     overflow_fmt: str = "…另有 `{rem}` 位",
-    max_chars: int = 1024,
+    max_chars: int = 1000,
 ) -> str:
     """依 Discord Embed 欄位 1024 字元上限組裝多行內容，超出時自動收斂並附註剩餘人數。"""
     kept: list[str] = []
@@ -324,11 +332,11 @@ def build_personal_vip_change_embed(
     if kind == "lv5_downgrade":
         title = f"⚠️ [VIP Lv.5 降級] {cname}"
         color = discord.Color.red()
-        desc = f"{player_link} 在 **{cname}** 的 VIP 等級已從 **Lv.5** 降至 **Lv.{new_lvl}**。"
+        desc = f"{player_link} 在 **{_escape_md_link_text(cname)}** 的 VIP 等級已從 **Lv.5** 降至 **Lv.{new_lvl}**。"
     else:
         title = f"🎉 [VIP 升級] {cname}"
         color = discord.Color.gold() if new_lvl == 5 else discord.Color.green()
-        desc = f"{player_link} 在 **{cname}** 的 VIP 等級已提升至 **Lv.{new_lvl}**！"
+        desc = f"{player_link} 在 **{_escape_md_link_text(cname)}** 的 VIP 等級已提升至 **Lv.{new_lvl}**！"
 
     embed = discord.Embed(
         title=title,
@@ -438,7 +446,7 @@ def build_rank7_lv4_threat_embed(
     embed = discord.Embed(
         title=f"🚨 [VIP Lv.5 第 7 名威脅提醒] {cname}",
         description=(
-            f"{r7_link} 目前位居 **{cname}** Lv.5 **第 7 名**（分數 `{r7_score_txt}`），"
+            f"{r7_link} 目前位居 **{_escape_md_link_text(cname)}** Lv.5 **第 7 名**（分數 `{r7_score_txt}`），"
             f"偵測到 `{len(threats)}` 位 Lv.4 玩家分數上升或新進入 Lv.4："
         ),
         url=f"{BASE_URL}/company/detail/{company_id}",
@@ -849,6 +857,22 @@ async def run_vip_watch_cycle() -> dict[str, int]:
                 )
                 return
 
+            # 空回應防呆：舊 Lv.5 名單非空而本輪回傳空清單時，須連續兩輪為空才採信，避免伺服器短暫異常造成全員掉出洪水
+            comp_empty_key = f"company_lv5:{cid}"
+            if old_snap.lv5_entries and not new_lv5:
+                streak = _empty_confirm_streak.get(comp_empty_key, 0) + 1
+                _empty_confirm_streak[comp_empty_key] = streak
+                if streak < 2:
+                    stats["errors"] += 1
+                    log.warning(
+                        "VIP 輪詢取得空 Lv.5 名單（舊快照非空），先保留舊快照待下輪二次確認 (%s)",
+                        cid,
+                    )
+                    return
+                _empty_confirm_streak.pop(comp_empty_key, None)
+            else:
+                _empty_confirm_streak.pop(comp_empty_key, None)
+
             # 3A) 整體 Lv.5 名單進出異動通知
             roster_diff = compute_lv5_roster_diff(old_snap.lv5_entries, new_lv5)
             if roster_diff is not None:
@@ -977,6 +1001,22 @@ async def run_vip_watch_cycle() -> dict[str, int]:
                     holdings_cids=user_held_cids.get(acgn_uid),
                 )
                 continue
+
+            # 空回應防呆：舊個人快照非空而本輪回傳空清單時，須連續兩輪為空才採信，避免短暫異常觸發大量假降級
+            user_empty_key = f"user_vip:{acgn_uid}"
+            if old_map and not new_map:
+                streak = _empty_confirm_streak.get(user_empty_key, 0) + 1
+                _empty_confirm_streak[user_empty_key] = streak
+                if streak < 2:
+                    stats["errors"] += 1
+                    log.warning(
+                        "VIP 輪詢取得空玩家 VIP 頭銜（舊快照非空），先保留舊快照待下輪二次確認 (%s)",
+                        acgn_uid,
+                    )
+                    continue
+                _empty_confirm_streak.pop(user_empty_key, None)
+            else:
+                _empty_confirm_streak.pop(user_empty_key, None)
 
             changes = compute_personal_vip_changes(old_map, new_map)
             player_name = bound_acgn_names.get(acgn_uid) or acgn_uid[:8]

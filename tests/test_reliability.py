@@ -8620,5 +8620,84 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("u_t14", fetched_name_uids)
 
 
+    async def test_vip_empty_response_requires_two_consecutive_cycles_and_cname_escaped(self) -> None:
+        """舊快照非空而回傳空回應時，第 1 輪應保留舊快照不發誤報，連續第 2 輪仍為空才採信；公司名稱亦應跳脫連結括號。"""
+        from unittest.mock import AsyncMock, patch
+
+        import acgnbot.vip_alerts as va_mod
+
+        # 1. 公司名稱 Markdown 連結括號跳脫
+        p_embed = va_mod.build_personal_vip_change_embed(
+            company_id="comp_md",
+            company_name="[點擊](https://evil.example)",
+            acgn_user_id="u_md",
+            player_name="玩家A",
+            change={"kind": "upgrade", "old_level": 4, "new_level": 5, "old_score": 800.0, "new_score": 950.0},
+        )
+        self.assertIn("\\[點擊\\]", p_embed.description or "")
+
+        # 2. 單次空回應防呆 + 連續第二次空回應才採信
+        va_mod._empty_confirm_streak.clear()
+        self.store.bind_account(4701, "u_empty_guard", "防呆玩家")
+        self.store.upsert_vip_alert(6701, 4701, "company", "comp_eg", "防呆公司")
+
+        state = {
+            "titles": [{"companyId": "comp_eg", "level": 5, "score": 950.0}],
+            "lv5": [{"_id": "eg1", "userId": "u_empty_guard", "level": 5, "score": 950.0, "createdAt": {"$date": 1}}],
+        }
+
+        async def _fake_titles(uid: str, max_pages: int = 5, use_cache: bool = True):
+            return list(state["titles"])
+
+        async def _fake_vips(cid: str, level: int | None = None, offset: int = 0, use_cache: bool = True):
+            if offset > 0:
+                return []
+            if level == 5:
+                return list(state["lv5"])
+            return []
+
+        api = bot_mod.ACGNStockClient.__new__(bot_mod.ACGNStockClient)
+        api.get_user_vip_titles = _fake_titles  # type: ignore[method-assign]
+        api.get_company_vips = _fake_vips  # type: ignore[method-assign]
+        api.get_company_detail = AsyncMock(return_value={"_id": "comp_eg", "companyName": "防呆公司", "capital": 500_000})  # type: ignore[method-assign]
+        api.get_user_info_http = AsyncMock(return_value={"name": "防呆玩家"})  # type: ignore[method-assign]
+
+        delivered: list[dict] = []
+
+        async def _fake_deliver(event_key: str, ch_id: int, **kwargs):
+            delivered.append({"event_key": event_key, "channel_id": ch_id, **kwargs})
+            return (object(), "ok")
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.api = api
+        bot_inst.realtime = None
+        bot_inst.company_catalog = []
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[method-assign]
+
+        with patch.object(va_mod, "bot", bot_inst):
+            # 第 1 輪：建立非空基線
+            await va_mod.run_vip_watch_cycle()
+            self.assertEqual(delivered, [])
+
+            # 第 2 輪：模擬單次空回應 -> 必須略過且保留舊快照，零誤報
+            state["titles"] = []
+            state["lv5"] = []
+            stats_e1 = await va_mod.run_vip_watch_cycle()
+            self.assertEqual(delivered, [])
+            self.assertGreaterEqual(stats_e1["errors"], 2)
+            self.assertEqual(self.store.get_vip_user_snapshot("u_empty_guard")[1], {"comp_eg": (5, 950.0)})
+            self.assertEqual(len(self.store.get_vip_company_snapshot("comp_eg").lv5_entries), 1)
+
+            # 第 3 輪：連續第二次仍為空 -> 確認為真實變動，正常通知並更新快照
+            await va_mod.run_vip_watch_cycle()
+            ev_keys = [d["event_key"] for d in delivered]
+            self.assertTrue(any(k.startswith("vip:lv5:comp_eg:") for k in ev_keys))
+            self.assertTrue(any(k.startswith("vip:level:comp_eg:u_empty_guard:5:0:") for k in ev_keys))
+            self.assertEqual(self.store.get_vip_user_snapshot("u_empty_guard")[1], {})
+            self.assertEqual(self.store.get_vip_company_snapshot("comp_eg").lv5_entries, [])
+
+
 if __name__ == "__main__":
     unittest.main()
