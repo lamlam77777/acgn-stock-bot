@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, cast
 
 import discord
 
+from acgnbot.charts import CHART_TIMEFRAME_PRESETS, build_company_chart_message
 from acgnbot.config import SPECIAL_ACCOUNT_LABELS, USER_ROLE_BADGES
 from acgnbot.formatting import (
     _ejson_unix_sec,
@@ -730,6 +731,44 @@ class CompanyDashboardView(discord.ui.View):
         btn_my_holding.callback = self._on_my_holding
         self.add_item(btn_my_holding)
 
+        btn_chart = discord.ui.Button(
+            label="📈 走勢與K線",
+            style=discord.ButtonStyle.primary,
+            row=4,
+        )
+        btn_chart.callback = self._on_chart
+        self.add_item(btn_chart)
+
+    async def _on_chart(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        try:
+            comp = await bot.api.get_company_detail(self.company_id)
+            if not comp:
+                await interaction.followup.send("查無該公司資料。", ephemeral=True)
+                return
+            embed, file = await build_company_chart_message(
+                bot.api,
+                comp,
+                chart_type="line",
+                timeframe="24h",
+            )
+            chart_view = CompanyChartView(
+                company_id=self.company_id,
+                requester_id=interaction.user.id,
+                chart_type="line",
+                timeframe="24h",
+            )
+            await interaction.followup.send(embed=embed, file=file, view=chart_view)
+        except ValueError as val_exc:
+            await interaction.followup.send(str(val_exc), ephemeral=True)
+        except Exception as exc:
+            err_id = f"ERR-{secrets.token_hex(3).upper()}"
+            log.exception("產生公司走勢圖失敗 (%s, cid=%s): %s", err_id, self.company_id, exc)
+            await interaction.followup.send(
+                f"產生走勢圖失敗，請稍後再試（錯誤代碼：`{err_id}`）。",
+                ephemeral=True,
+            )
+
     async def _on_my_holding(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
         try:
@@ -1323,3 +1362,103 @@ async def build_holdings_embed(
     embed.add_field(name=f"持股清單（前 {len(stocks)} 筆）", value=holdings_text, inline=False)
     _set_timed_footer(embed, f"User ID: {user_id}")
     return embed, ""
+
+
+class CompanyChartView(discord.ui.View):
+    """互動切換公司股價走勢圖／K 線圖與時間區間的按鈕面板。"""
+
+    def __init__(
+        self,
+        *,
+        company_id: str,
+        requester_id: int,
+        chart_type: str = "line",
+        timeframe: str = "24h",
+    ) -> None:
+        super().__init__(timeout=300)
+        self.company_id = str(company_id)
+        self.requester_id = int(requester_id)
+        self.chart_type = chart_type if chart_type in ("line", "candlestick") else "line"
+        self.timeframe = timeframe if timeframe in CHART_TIMEFRAME_PRESETS else "24h"
+
+        btn_line = discord.ui.Button(
+            label="📈 走勢圖",
+            style=discord.ButtonStyle.primary if self.chart_type == "line" else discord.ButtonStyle.secondary,
+            row=0,
+        )
+        btn_line.callback = self._make_switch_cb(chart_type="line", timeframe=self.timeframe)
+        self.add_item(btn_line)
+
+        btn_candle = discord.ui.Button(
+            label="🕯️ K 線圖",
+            style=discord.ButtonStyle.primary if self.chart_type == "candlestick" else discord.ButtonStyle.secondary,
+            row=0,
+        )
+        btn_candle.callback = self._make_switch_cb(chart_type="candlestick", timeframe=self.timeframe)
+        self.add_item(btn_candle)
+
+        for tf_key, preset in CHART_TIMEFRAME_PRESETS.items():
+            tf_btn = discord.ui.Button(
+                label=str(preset["label"]),
+                style=discord.ButtonStyle.primary if self.timeframe == tf_key else discord.ButtonStyle.secondary,
+                row=1,
+            )
+            tf_btn.callback = self._make_switch_cb(chart_type=self.chart_type, timeframe=tf_key)
+            self.add_item(tf_btn)
+
+        btn_refresh = discord.ui.Button(
+            label="🔄 重新整理",
+            style=discord.ButtonStyle.success,
+            row=2,
+        )
+        btn_refresh.callback = self._make_switch_cb(
+            chart_type=self.chart_type,
+            timeframe=self.timeframe,
+            force_refresh=True,
+        )
+        self.add_item(btn_refresh)
+
+    def _make_switch_cb(self, *, chart_type: str, timeframe: str, force_refresh: bool = False):
+        async def _callback(interaction: discord.Interaction) -> None:
+            if interaction.user.id != self.requester_id:
+                await interaction.response.send_message(
+                    "僅限發起查詢的使用者可切換此圖表，請使用 `/chart` 自行查詢。",
+                    ephemeral=True,
+                )
+                return
+            await interaction.response.defer()
+            try:
+                use_cache = not force_refresh
+                comp = await bot.api.get_company_detail(self.company_id, use_cache=use_cache)
+                if not comp:
+                    await interaction.followup.send("查無該公司資料。", ephemeral=True)
+                    return
+                embed, file = await build_company_chart_message(
+                    bot.api,
+                    comp,
+                    chart_type=chart_type,
+                    timeframe=timeframe,
+                    use_cache=use_cache,
+                )
+                new_view = CompanyChartView(
+                    company_id=self.company_id,
+                    requester_id=self.requester_id,
+                    chart_type=chart_type,
+                    timeframe=timeframe,
+                )
+                await interaction.edit_original_response(
+                    embed=embed,
+                    attachments=[file],
+                    view=new_view,
+                )
+            except ValueError as val_exc:
+                await interaction.followup.send(str(val_exc), ephemeral=True)
+            except Exception as exc:
+                err_id = f"ERR-{secrets.token_hex(3).upper()}"
+                log.exception("切換公司圖表失敗 (%s, cid=%s): %s", err_id, self.company_id, exc)
+                await interaction.followup.send(
+                    f"更新圖表失敗，請稍後再試（錯誤代碼：`{err_id}`）。",
+                    ephemeral=True,
+                )
+
+        return _callback

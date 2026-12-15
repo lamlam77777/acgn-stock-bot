@@ -1052,6 +1052,192 @@ class ACGNStockClient:
 
         raise RuntimeError(f"DDP 訂閱重試失敗 ({pub_name})")
 
+    async def _run_ddp_call_once(
+        self,
+        method_name: str,
+        params: list[Any],
+        method_id: str,
+    ) -> Any:
+        """在已取得並發名額與限流配額後，執行單次短連線 DDP method RPC 並回傳結果。"""
+        async with websockets.connect(DDP_URL, open_timeout=self.timeout) as ws:
+            await ws.send(json.dumps({"msg": "connect", "version": "1", "support": ["1"]}))
+
+            while True:
+                raw = await asyncio.wait_for(ws.recv(), timeout=self.timeout)
+                msg = json.loads(raw)
+                mtype = msg.get("msg")
+                if mtype == "connected":
+                    break
+                if mtype == "ping":
+                    await ws.send(json.dumps({"msg": "pong", "id": msg.get("id")}))
+
+            await ws.send(
+                json.dumps(
+                    {
+                        "msg": "method",
+                        "id": method_id,
+                        "method": method_name,
+                        "params": params,
+                    }
+                )
+            )
+
+            while True:
+                raw = await asyncio.wait_for(ws.recv(), timeout=self.timeout)
+                msg = json.loads(raw)
+                mtype = msg.get("msg")
+
+                if mtype == "ping":
+                    await ws.send(json.dumps({"msg": "pong", "id": msg.get("id")}))
+                elif mtype == "result" and msg.get("id") == method_id:
+                    err = msg.get("error")
+                    if err:
+                        err_dict = err if isinstance(err, dict) else {"reason": str(err)}
+                        reason_txt = str(err_dict.get("reason") or err_dict.get("error") or err)
+                        if _is_rate_limit_error(err_dict) and self.on_rate_limited:
+                            asyncio.create_task(
+                                self.on_rate_limited("ddp_call", method_name, reason_txt, 0.0)
+                            )
+                        raise RuntimeError(f"DDP 方法呼叫失敗 ({method_name}): {reason_txt}")
+                    return msg.get("result")
+
+    async def _ddp_call(
+        self,
+        method_name: str,
+        params: list[Any],
+    ) -> Any:
+        """建立短連線 DDP 並呼叫遠端 Meteor method，沿用並發與限流配額控制。"""
+        max_attempts = 2
+        retry_delay = max(0.0, float(getattr(self, "_ddp_retry_delay", 3.0)))
+
+        for attempt in range(max_attempts):
+            method_id = str(uuid.uuid4())
+            try:
+                try_acquire = getattr(self._sub_rate_limiter, "try_acquire", None)
+                if callable(try_acquire):
+                    while True:
+                        async with self._ddp_sem:
+                            wait_sec = await try_acquire()
+                            if wait_sec <= 0.0:
+                                return await self._run_ddp_call_once(
+                                    method_name, params, method_id
+                                )
+                        await asyncio.sleep(wait_sec)
+                else:
+                    await self._sub_rate_limiter.acquire()
+                    async with self._ddp_sem:
+                        return await self._run_ddp_call_once(
+                            method_name, params, method_id
+                        )
+            except ConnectionClosed as exc:
+                if attempt + 1 >= max_attempts:
+                    raise
+                self._log.debug(
+                    "DDP 短連線呼叫中斷 (%s)，%.1f 秒後重試一次: %s",
+                    method_name,
+                    retry_delay,
+                    exc,
+                )
+                if retry_delay > 0:
+                    await asyncio.sleep(retry_delay)
+
+        raise RuntimeError(f"DDP 方法呼叫重試失敗 ({method_name})")
+
+    async def get_company_price_history(
+        self,
+        company_id: str,
+        *,
+        begin_ms: int | None = None,
+        hours: int = 24,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        """透過 DDP queryStocksPrice 取得指定區間的股價走勢序列。"""
+        cid = str(company_id or "").strip()
+        if not cid:
+            return []
+        norm_hours = max(1, min(24 * 30, int(hours)))
+        cache_key = f"stocksPrice:{cid}:{norm_hours}"
+        if use_cache and begin_ms is None:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return list(cached)
+
+        start_ms = int(begin_ms) if begin_ms is not None else int(time.time() * 1000) - norm_hours * 3600_000
+        raw = await self._ddp_call("queryStocksPrice", [cid, {"begin": start_ms}])
+        points: list[dict[str, Any]] = []
+        if isinstance(raw, list):
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                t_val = item.get("time") if item.get("time") is not None else item.get("createdAt")
+                t_ms = _ejson_date_ms(t_val)
+                if t_ms <= 0 and isinstance(t_val, (int, float)):
+                    t_ms = int(t_val)
+                if 0 < t_ms < 10_000_000_000:
+                    t_ms *= 1000
+                p_val = item.get("price")
+                if t_ms > 0 and p_val is not None:
+                    points.append({"time_ms": t_ms, "price": float(p_val)})
+        points.sort(key=lambda x: x["time_ms"])
+        if use_cache and begin_ms is None:
+            self._set_cached(cache_key, points, ttl=60.0)
+        return points
+
+    async def get_company_candlesticks(
+        self,
+        company_id: str,
+        *,
+        unit_time_sec: int = 3600,
+        last_time_ms: int | None = None,
+        count: int = 48,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        """透過 DDP queryStocksCandlestick 取得指定時間粒度的 K 線資料。"""
+        cid = str(company_id or "").strip()
+        if not cid:
+            return []
+        unit_sec = max(60, int(unit_time_sec))
+        bar_count = max(1, min(240, int(count)))
+        cache_key = f"stocksCandle:{cid}:{unit_sec}:{bar_count}"
+        if use_cache and last_time_ms is None:
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return list(cached)
+
+        end_ms = int(last_time_ms) if last_time_ms is not None else int(time.time() * 1000)
+        raw = await self._ddp_call("queryStocksCandlestick", [cid, {"lastTime": end_ms, "unitTime": unit_sec}])
+        bars: list[dict[str, Any]] = []
+        if isinstance(raw, list):
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                t_val = item.get("time") if item.get("time") is not None else item.get("createdAt")
+                t_ms = _ejson_date_ms(t_val)
+                if t_ms <= 0 and isinstance(t_val, (int, float)):
+                    t_ms = int(t_val)
+                if 0 < t_ms < 10_000_000_000:
+                    t_ms *= 1000
+                o = item.get("open")
+                h = item.get("high")
+                l = item.get("low")
+                c = item.get("close")
+                if t_ms > 0 and None not in (o, h, l, c):
+                    bars.append(
+                        {
+                            "time_ms": t_ms,
+                            "open": float(o),
+                            "high": float(h),
+                            "low": float(l),
+                            "close": float(c),
+                        }
+                    )
+        bars.sort(key=lambda x: x["time_ms"])
+        if len(bars) > bar_count:
+            bars = bars[-bar_count:]
+        if use_cache and last_time_ms is None:
+            self._set_cached(cache_key, bars, ttl=60.0)
+        return bars
+
     async def search_companies(
         self,
         keyword: str,

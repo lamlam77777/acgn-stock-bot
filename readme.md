@@ -28,7 +28,8 @@
 
 | 指令 | 說明 | 
 | ----- | ----- | 
-| `/stock` | 整合查詢公司股價、董事長／經理、本益比、即時買賣單、股東持股排行、角色簡介與經理人競選狀況（公開卡片，支援模糊搜尋、按鈕切換、翻頁與「🔒 我的持股」私密按鈕） | 
+| `/stock` | 整合查詢公司股價、董事長／經理、本益比、即時買賣單、股東持股排行、角色簡介與經理人競選狀況（公開卡片，支援模糊搜尋、按鈕切換、翻頁、「🔒 我的持股」與「📈 走勢與K線」快速按鈕） |
+| `/chart` | 原生繪製公司股價走勢圖（折線）與 OHLC K 線圖（含 MA5／MA10 均線與掛牌價參考線），支援 1 小時／6 小時／24 小時／7 天／30 天互動按鈕即時切換 | 
 | `/bind` | 透過「個人簡介驗證碼」先驗證帳號所有權再綁定你的 ACGN 帳號（支援直接輸入 ACGN User ID、貼上帳號網址或從選單挑選；採 1 對 1 唯一綁定，驗證後可刪除簡介驗證碼），綁定後即可在 `/stock` 點擊「🔒 我的持股」或使用 `/me`、`/dividends`、`/vip_plan` 查詢個人數據 | 
 | `/unbind` | 解除目前 Discord 帳號與 ACGN 帳號的綁定 | 
 | `/me` | 快速查看自己已綁定 ACGN 帳號的財富、餘額、消費券、渡假狀態與持股（含董事長／經理標註） | 
@@ -96,7 +97,8 @@
 │   ├── foundations.py              # 新創計畫清單／詳情／連結預覽／即時投資異動 Embed、FoundationBrowserView、FoundationInvestSetupView 與自動補全
 │   ├── season_report.py            # 商業季度五大排行榜 Embed 與 SeasonReportView 分頁面板
 │   ├── status_panel.py             # /status 運行狀態、賽季倒數與即時日誌檢視／下載面板（StatusLogView）
-│   ├── company_views.py            # /stock 五頁公司儀表板（CompanyDashboardView）、分紅統計與玩家持股面板（HoldingsActionView）
+│   ├── charts.py                   # 原生股價走勢圖與 OHLC K 線圖（MA5／MA10）Discord 深色主題 PNG 繪圖引擎
+│   ├── company_views.py            # /stock 五頁公司儀表板（CompanyDashboardView）、圖表切換面板（CompanyChartView）、分紅統計與玩家持股面板（HoldingsActionView）
 │   ├── subscriptions_view.py       # 頻道訂閱總覽、多選退訂面板（UnsubscribeView）與 channel_* 自動補全
 │   ├── link_preview.py             # 主站與歷史博物館網址批次解析與互動預覽卡片組裝
 │   └── bind_view.py                # 個人簡介驗證碼產生、雙軌帳號查驗與 BindVerifyView 綁定互動面板
@@ -110,7 +112,8 @@
 ├── privacy.md                      # 隱私權政策
 ├── tests/
 │   ├── test_storage.py             # 核心資料庫單元測試（綁定、個人名冊、黑名單、換季與優化）
-│   └── test_reliability.py         # 通知可靠性、DDP 背壓、價格鎖、跨來源配對、SSRF 防護與跨模組 AST 架構護欄測試
+│   ├── test_reliability.py         # 通知可靠性、DDP 背壓、價格鎖、跨來源配對、SSRF 防護與跨模組 AST 架構護欄測試
+│   └── test_charts.py              # 原生股價走勢圖／K 線圖渲染、DDP RPC 查詢與互動切換面板單元測試
 └── .github/
     ├── dependabot.yml              # Dependabot 每週相依套件與 Actions 自動更新檢查
     └── workflows/
