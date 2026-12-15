@@ -727,19 +727,15 @@ class SubscriptionStore:
                     (company_id, day_ms, open_price, high_price, low_price, close_price, last_ts_ms)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(company_id, day_ms) DO UPDATE SET
-                    high_price = MAX(company_daily_prices.high_price, excluded.high_price),
-                    low_price = MIN(company_daily_prices.low_price, excluded.low_price),
-                    close_price = CASE
-                        WHEN excluded.last_ts_ms >= company_daily_prices.last_ts_ms THEN excluded.close_price
-                        ELSE company_daily_prices.close_price
-                    END,
+                    open_price = excluded.open_price,
+                    high_price = excluded.high_price,
+                    low_price = excluded.low_price,
+                    close_price = excluded.close_price,
                     last_ts_ms = MAX(company_daily_prices.last_ts_ms, excluded.last_ts_ms)
-                WHERE excluded.high_price > company_daily_prices.high_price
-                   OR excluded.low_price < company_daily_prices.low_price
-                   OR (
-                       excluded.last_ts_ms >= company_daily_prices.last_ts_ms
-                       AND excluded.close_price != company_daily_prices.close_price
-                   )
+                WHERE excluded.open_price != company_daily_prices.open_price
+                   OR excluded.high_price != company_daily_prices.high_price
+                   OR excluded.low_price != company_daily_prices.low_price
+                   OR excluded.close_price != company_daily_prices.close_price
                 """,
                 rows,
             )

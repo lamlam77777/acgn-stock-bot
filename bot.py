@@ -1325,8 +1325,6 @@ class ACGNStockBot(discord.Client):
             price_batch: list[tuple[str, float]] = []
             for cid, item in merged.items():
                 p_raw = item.get("lastPrice")
-                if p_raw is None:
-                    p_raw = item.get("listPrice")
                 if p_raw is not None:
                     try:
                         p_val = float(p_raw)

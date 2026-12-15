@@ -387,6 +387,16 @@ def render_candlestick_chart(
                 va="bottom",
                 ha="left",
             )
+            ax.text(
+                1.0,
+                1.02,
+                "僅顯示有成交區間（等距排列）",
+                transform=ax.transAxes,
+                color=_TEXT_MUTED,
+                fontsize=8.2,
+                va="bottom",
+                ha="right",
+            )
 
             fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.97))
             buf = io.BytesIO()

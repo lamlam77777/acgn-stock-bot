@@ -1403,5 +1403,37 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([len(mpw_rows[r]) for r in sorted(mpw_rows)], [2, 2, 1, 3, 2])
         self.assertEqual([b.label for b in mpw_rows[max(mpw_rows)]], ["◀️ 上一頁", "下一頁 ▶️"])
 
+    async def test_catalog_price_snapshot_ignores_list_price_when_last_price_missing(self):
+        import bot as bot_mod
+
+        recorded: list[list[tuple[str, float]]] = []
+
+        fake_self = SimpleNamespace(
+            api=SimpleNamespace(
+                search_companies=AsyncMock(
+                    return_value=[
+                        {"_id": "c_traded", "companyName": "已成交公司", "lastPrice": 88, "listPrice": 64, "totalValue": 1000},
+                        {"_id": "c_untraded", "companyName": "未成交公司", "lastPrice": None, "listPrice": 64, "totalValue": 500},
+                    ]
+                )
+            ),
+            store=SimpleNamespace(
+                record_company_prices_batch=lambda batch: recorded.append(list(batch)) or len(batch),
+            ),
+            company_catalog=[],
+            _persisted_company_catalog=None,
+            _save_json_meta=lambda key, val: True,
+        )
+
+        async def _run_db(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        fake_self._run_db = _run_db
+
+        count = await type(bot_mod.bot)._refresh_company_catalog_once(fake_self)
+        self.assertEqual(count, 2)
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0], [("c_traded", 88.0)])
+
 if __name__ == "__main__":
     unittest.main()
