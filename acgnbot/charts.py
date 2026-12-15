@@ -402,7 +402,7 @@ def render_candlestick_chart(
                 ha="left",
             )
             right_note = (
-                "虛線半透明=本機採樣估算 ｜ 僅顯示有成交區間（等距排列）"
+                "虛線半透明=本機採樣估算（未驗證當日成交） ｜ 等距排列"
                 if has_estimated
                 else "僅顯示有成交區間（等距排列）"
             )
@@ -448,6 +448,34 @@ def _tw_day_start_ms(ts_ms: int) -> int:
     return ((int(ts_ms) + offset_ms) // day_ms) * day_ms - offset_ms
 
 
+def _extract_last_trade_ms(company: dict[str, Any]) -> int | None:
+    """嘗試自公司資料擷取最後成交時間（毫秒）；若 API 未提供則回傳 None。"""
+    for key in ("lastTradeTime", "lastDealTime", "lastPriceUpdatedAt", "lastDealAt", "tradedAt"):
+        raw = company.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, dict) and "$date" in raw:
+            raw = raw["$date"]
+        try:
+            val = int(float(raw))
+        except (TypeError, ValueError):
+            continue
+        if 0 < val < 10_000_000_000:
+            val *= 1000
+        if val > 0:
+            return val
+    return None
+
+
+def is_company_snapshot_stale_for_today(company: dict[str, Any], *, now_ms: int | None = None) -> bool:
+    """若公司資料附帶最後成交時間且早於今日（UTC+8），視為無當日成交的沿用價格。"""
+    trade_ms = _extract_last_trade_ms(company)
+    if trade_ms is None:
+        return False
+    ref_ms = int(now_ms) if now_ms is not None else int(datetime.now(timezone.utc).timestamp() * 1000)
+    return _tw_day_start_ms(trade_ms) < _tw_day_start_ms(ref_ms)
+
+
 async def build_company_chart_message(
     api: Any,
     company: dict[str, Any],
@@ -484,7 +512,14 @@ async def build_company_chart_message(
     merged_estimated_count = 0
     local_only = False
 
-    if use_local_history and cid and last_price is not None and store is not None and hasattr(store, "record_company_prices_batch"):
+    if (
+        use_local_history
+        and cid
+        and last_price is not None
+        and store is not None
+        and hasattr(store, "record_company_prices_batch")
+        and not is_company_snapshot_stale_for_today(company)
+    ):
         try:
             lp_val = float(last_price)
             if lp_val > 0:
@@ -652,7 +687,7 @@ async def build_company_chart_message(
     footer_parts = [f"最後價格 {_fmt_price(last_price or 0)}", f"掛牌參考價 {_fmt_price(list_price or 0)}"]
     if use_local_history:
         est_suffix = (
-            f"（含 {merged_estimated_count} 天採樣估算，非官方完整 OHLC）"
+            f"（含 {merged_estimated_count} 天採樣估算，未必代表當日有成交，非官方完整 OHLC）"
             if merged_estimated_count > 0
             else ""
         )

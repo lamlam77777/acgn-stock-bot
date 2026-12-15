@@ -1296,6 +1296,7 @@ class ACGNStockBot(discord.Client):
     async def _refresh_company_catalog_once(self) -> int:
         """重新抓取上市公司清單並更新記憶體與 SQLite 選單快取。"""
         merged: dict[str, dict] = {}
+        raw_by_cid: dict[str, dict] = {}
         offset = 0
         while True:
             batch = await self.api.search_companies(
@@ -1311,6 +1312,7 @@ class ACGNStockBot(discord.Client):
                 if cid:
                     if cid not in merged:
                         added_in_page += 1
+                    raw_by_cid[cid] = c
                     merged[cid] = {
                         "_id": cid,
                         "companyName": c.get("companyName") or cid,
@@ -1327,8 +1329,13 @@ class ACGNStockBot(discord.Client):
             await asyncio.sleep(1.5)
 
         if merged:
+            from acgnbot.charts import is_company_snapshot_stale_for_today
+
+            now_ms = int(time.time() * 1000)
             price_batch: list[tuple[str, float]] = []
             for cid, item in merged.items():
+                if is_company_snapshot_stale_for_today(raw_by_cid.get(cid, item), now_ms=now_ms):
+                    continue
                 p_raw = item.get("lastPrice")
                 if p_raw is not None:
                     try:

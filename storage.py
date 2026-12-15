@@ -437,6 +437,7 @@ class SubscriptionStore:
                     low_price REAL NOT NULL,
                     close_price REAL NOT NULL,
                     last_ts_ms INTEGER NOT NULL,
+                    observed_ts_ms INTEGER NOT NULL DEFAULT 0,
                     source TEXT NOT NULL DEFAULT 'snapshot',
                     PRIMARY KEY (company_id, day_ms)
                 )
@@ -456,6 +457,14 @@ class SubscriptionStore:
             if "source" not in self._table_columns(conn, "company_daily_prices"):
                 conn.execute(
                     "ALTER TABLE company_daily_prices ADD COLUMN source TEXT NOT NULL DEFAULT 'snapshot'"
+                )
+
+            if "observed_ts_ms" not in self._table_columns(conn, "company_daily_prices"):
+                conn.execute(
+                    "ALTER TABLE company_daily_prices ADD COLUMN observed_ts_ms INTEGER NOT NULL DEFAULT 0"
+                )
+                conn.execute(
+                    "UPDATE company_daily_prices SET observed_ts_ms = last_ts_ms WHERE observed_ts_ms = 0"
                 )
 
             if "lead_minutes" not in self._table_columns(conn, "market_event_alerts"):
@@ -658,7 +667,7 @@ class SubscriptionStore:
         """批次寫入或更新當日（UTC+8）公司股價 OHLC；同日價格未變動時零寫入。"""
         now_ms = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
         day_ms = self._tw_day_start_ms(now_ms)
-        rows: list[tuple[str, int, float, float, float, float, int]] = []
+        rows: list[tuple[str, int, float, float, float, float, int, int]] = []
         for raw_cid, raw_price in items or []:
             cid = str(raw_cid or "").strip()
             if not cid:
@@ -669,33 +678,40 @@ class SubscriptionStore:
                 continue
             if price <= 0:
                 continue
-            rows.append((cid, day_ms, price, price, price, price, now_ms))
+            rows.append((cid, day_ms, price, price, price, price, now_ms, now_ms))
         if not rows:
             return 0
         with self._connect() as conn:
             cur = conn.executemany(
                 """
                 INSERT INTO company_daily_prices
-                    (company_id, day_ms, open_price, high_price, low_price, close_price, last_ts_ms, source)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'snapshot')
+                    (company_id, day_ms, open_price, high_price, low_price, close_price, last_ts_ms, observed_ts_ms, source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'snapshot')
                 ON CONFLICT(company_id, day_ms) DO UPDATE SET
                     high_price = MAX(company_daily_prices.high_price, excluded.high_price),
                     low_price = MIN(company_daily_prices.low_price, excluded.low_price),
                     close_price = CASE
-                        WHEN excluded.last_ts_ms >= company_daily_prices.last_ts_ms THEN excluded.close_price
+                        WHEN excluded.observed_ts_ms >= company_daily_prices.observed_ts_ms THEN excluded.close_price
                         ELSE company_daily_prices.close_price
                     END,
                     last_ts_ms = MAX(company_daily_prices.last_ts_ms, excluded.last_ts_ms),
+                    observed_ts_ms = MAX(company_daily_prices.observed_ts_ms, excluded.observed_ts_ms),
                     source = CASE
                         WHEN company_daily_prices.source IN ('official', 'mixed') THEN 'mixed'
                         ELSE 'snapshot'
                     END
-                WHERE excluded.high_price > company_daily_prices.high_price
-                   OR excluded.low_price < company_daily_prices.low_price
-                   OR (
-                       excluded.last_ts_ms >= company_daily_prices.last_ts_ms
-                       AND excluded.close_price != company_daily_prices.close_price
-                   )
+                WHERE (
+                    company_daily_prices.source != 'official'
+                    OR excluded.observed_ts_ms >= company_daily_prices.observed_ts_ms
+                )
+                  AND (
+                    excluded.high_price > company_daily_prices.high_price
+                    OR excluded.low_price < company_daily_prices.low_price
+                    OR (
+                        excluded.observed_ts_ms >= company_daily_prices.observed_ts_ms
+                        AND excluded.close_price != company_daily_prices.close_price
+                    )
+                )
                 """,
                 rows,
             )
@@ -705,12 +721,15 @@ class SubscriptionStore:
         self,
         company_id: str,
         bars: list[dict[str, Any]],
+        *,
+        fetched_ts_ms: int | None = None,
     ) -> int:
-        """將官方日 K 資料回填至本機每日股價表，避免官方 7 天清理後流失。"""
+        """將官方日 K 資料回填至本機每日股價表，並以實際抓取時間 observed_ts_ms 區分新舊。"""
         cid = str(company_id or "").strip()
         if not cid or not bars:
             return 0
-        rows: list[tuple[str, int, float, float, float, float, int]] = []
+        default_obs_ms = int(fetched_ts_ms) if fetched_ts_ms is not None and int(fetched_ts_ms) > 0 else int(time.time() * 1000)
+        rows: list[tuple[str, int, float, float, float, float, int, int]] = []
         for b in bars:
             if not isinstance(b, dict):
                 continue
@@ -724,37 +743,43 @@ class SubscriptionStore:
                 continue
             if t_ms <= 0 or min(o, h, l, c) <= 0:
                 continue
+            raw_obs = b.get("fetched_ts_ms")
+            try:
+                obs_ms = int(raw_obs) if raw_obs is not None and int(raw_obs) > 0 else default_obs_ms
+            except (TypeError, ValueError):
+                obs_ms = default_obs_ms
             hi = max(o, h, l, c)
             lo = min(o, h, l, c)
             day_ms = self._tw_day_start_ms(t_ms)
-            rows.append((cid, day_ms, o, hi, lo, c, t_ms))
+            rows.append((cid, day_ms, o, hi, lo, c, t_ms, obs_ms))
         if not rows:
             return 0
         with self._connect() as conn:
             cur = conn.executemany(
                 """
                 INSERT INTO company_daily_prices
-                    (company_id, day_ms, open_price, high_price, low_price, close_price, last_ts_ms, source)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'official')
+                    (company_id, day_ms, open_price, high_price, low_price, close_price, last_ts_ms, observed_ts_ms, source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'official')
                 ON CONFLICT(company_id, day_ms) DO UPDATE SET
                     open_price = excluded.open_price,
                     high_price = CASE
-                        WHEN company_daily_prices.last_ts_ms > excluded.last_ts_ms
+                        WHEN company_daily_prices.observed_ts_ms > excluded.observed_ts_ms
                             THEN MAX(company_daily_prices.high_price, excluded.high_price)
                         ELSE excluded.high_price
                     END,
                     low_price = CASE
-                        WHEN company_daily_prices.last_ts_ms > excluded.last_ts_ms
+                        WHEN company_daily_prices.observed_ts_ms > excluded.observed_ts_ms
                             THEN MIN(company_daily_prices.low_price, excluded.low_price)
                         ELSE excluded.low_price
                     END,
                     close_price = CASE
-                        WHEN excluded.last_ts_ms >= company_daily_prices.last_ts_ms THEN excluded.close_price
+                        WHEN excluded.observed_ts_ms >= company_daily_prices.observed_ts_ms THEN excluded.close_price
                         ELSE company_daily_prices.close_price
                     END,
                     last_ts_ms = MAX(company_daily_prices.last_ts_ms, excluded.last_ts_ms),
+                    observed_ts_ms = MAX(company_daily_prices.observed_ts_ms, excluded.observed_ts_ms),
                     source = CASE
-                        WHEN company_daily_prices.last_ts_ms > excluded.last_ts_ms
+                        WHEN company_daily_prices.observed_ts_ms > excluded.observed_ts_ms
                          AND (
                              company_daily_prices.high_price > excluded.high_price
                              OR company_daily_prices.low_price < excluded.low_price
@@ -763,7 +788,7 @@ class SubscriptionStore:
                         ELSE 'official'
                     END
                 WHERE company_daily_prices.source != CASE
-                        WHEN company_daily_prices.last_ts_ms > excluded.last_ts_ms
+                        WHEN company_daily_prices.observed_ts_ms > excluded.observed_ts_ms
                          AND (
                              company_daily_prices.high_price > excluded.high_price
                              OR company_daily_prices.low_price < excluded.low_price
@@ -773,7 +798,7 @@ class SubscriptionStore:
                     END
                    OR excluded.open_price != company_daily_prices.open_price
                    OR (
-                       excluded.last_ts_ms >= company_daily_prices.last_ts_ms
+                       excluded.observed_ts_ms >= company_daily_prices.observed_ts_ms
                        AND (
                            excluded.high_price != company_daily_prices.high_price
                            OR excluded.low_price != company_daily_prices.low_price
@@ -781,7 +806,7 @@ class SubscriptionStore:
                        )
                    )
                    OR (
-                       company_daily_prices.last_ts_ms > excluded.last_ts_ms
+                       company_daily_prices.observed_ts_ms > excluded.observed_ts_ms
                        AND (
                            excluded.high_price > company_daily_prices.high_price
                            OR excluded.low_price < company_daily_prices.low_price
@@ -816,7 +841,7 @@ class SubscriptionStore:
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT day_ms, open_price, high_price, low_price, close_price, last_ts_ms, source
+                SELECT day_ms, open_price, high_price, low_price, close_price, last_ts_ms, observed_ts_ms, source
                 FROM company_daily_prices
                 WHERE {where_sql}
                 ORDER BY day_ms ASC
@@ -827,6 +852,7 @@ class SubscriptionStore:
             {
                 "day_ms": int(r["day_ms"]),
                 "time_ms": int(r["last_ts_ms"]),
+                "observed_ts_ms": int(r["observed_ts_ms"] or r["last_ts_ms"]),
                 "open": float(r["open_price"]),
                 "high": float(r["high_price"]),
                 "low": float(r["low_price"]),

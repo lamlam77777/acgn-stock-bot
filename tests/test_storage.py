@@ -707,12 +707,16 @@ class TestSubscriptionStore(unittest.TestCase):
         )
         self.assertEqual(noop_backfill, 0)
 
-        # 較舊的官方快取（day2_t1）回填時，不得覆蓋較新的本機快照高低價與收盤價
-        day2_t2 = day2_t1 + 4 * 3600_000
+        # 真實 API 日 K 區間時間戳語義：time_ms 為當日區間起點（00:00:00+08:00），
+        # 新舊判斷必須依據實際抓取時間 fetched_ts_ms（observed_ts_ms），而非 bar 區間起點 time_ms
+        day2_start = self.store._tw_day_start_ms(day2_t1)
+        day2_t2 = day2_t1 + 4 * 3600_000  # 13:00:00+08:00 盤中快照
         self.assertEqual(self.store.record_company_prices_batch([("c1", 130)], ts_ms=day2_t2), 1)
+
+        # 較舊的 60 秒官方快取（fetched_ts_ms 早於快照 30 秒）回填時，不得覆蓋較新的本機快照高低價與收盤價
         stale_official = self.store.record_company_daily_bars(
             "c1",
-            [{"time_ms": day2_t1, "open": 105, "high": 120, "low": 102, "close": 118}],
+            [{"time_ms": day2_start, "fetched_ts_ms": day2_t2 - 30_000, "open": 105, "high": 120, "low": 102, "close": 118}],
         )
         self.assertEqual(stale_official, 1)
         rows3 = self.store.get_company_daily_prices("c1")
@@ -727,25 +731,35 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertEqual(
             self.store.record_company_daily_bars(
                 "c1",
-                [{"time_ms": day2_t1, "open": 105, "high": 120, "low": 102, "close": 118}],
+                [{"time_ms": day2_start, "fetched_ts_ms": day2_t2 - 30_000, "open": 105, "high": 120, "low": 102, "close": 118}],
             ),
             0,
         )
 
-        # 較新的官方日 K（day2_t2）完整覆蓋後應升級回純 official
+        # 較新的官方日 K（即使 time_ms 仍為當日 00:00 區間起點，但 fetched_ts_ms 晚於快照）應完整覆蓋並升級回純 official
+        fresh_official_ts = day2_t2 + 60_000
         self.assertEqual(
             self.store.record_company_daily_bars(
                 "c1",
-                [{"time_ms": day2_t2, "open": 105, "high": 130, "low": 102, "close": 128}],
+                [{"time_ms": day2_start, "fetched_ts_ms": fresh_official_ts, "open": 105, "high": 130, "low": 102, "close": 128}],
             ),
             1,
         )
         rows4 = self.store.get_company_daily_prices("c1")
+        self.assertEqual(rows4[2]["close"], 128.0)
+        self.assertEqual(rows4[2]["observed_ts_ms"], fresh_official_ts)
         self.assertEqual(rows4[2]["source"], "official")
+
+        # 延遲抵達的較舊快照（ts_ms 早於 official observed_ts_ms）不應破壞或降級純 official 列
+        self.assertEqual(
+            self.store.record_company_prices_batch([("c1", 140)], ts_ms=day2_t2),
+            0,
+        )
+        self.assertEqual(self.store.get_company_daily_prices("c1")[2]["source"], "official")
 
         # 純 official 列若後續被較新快照改寫極值，應自動降級標記為 mixed
         self.assertEqual(
-            self.store.record_company_prices_batch([("c1", 135)], ts_ms=day2_t2 + 60_000),
+            self.store.record_company_prices_batch([("c1", 135)], ts_ms=fresh_official_ts + 60_000),
             1,
         )
         rows5 = self.store.get_company_daily_prices("c1")

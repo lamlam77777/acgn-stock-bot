@@ -1491,9 +1491,10 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
             )
             f.close()
             ft = emb.footer["text"] if isinstance(emb.footer, dict) else (getattr(emb.footer, "text", None) or "")
-            self.assertIn("採樣估算，非官方完整 OHLC", ft)
+            self.assertIn("採樣估算，未必代表當日有成交，非官方完整 OHLC", ft)
 
-            # 3) 驗證 render_candlestick_chart 實際將 is_estimated=True 繪製為虛線半透明矩形並顯示圖內估算標註
+            # 3) 驗證 render_candlestick_chart 實際將 is_estimated=True 繪製為虛線半透明矩形，
+            #    且含估算採樣時不再宣稱「僅顯示有成交區間」；純官方 K 線則維持「僅顯示有成交區間」
             captured_rects: list[tuple[float | None, str | None]] = []
             captured_texts: list[str] = []
             orig_rect = charts_mod.Rectangle
@@ -1528,14 +1529,27 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
                     unit_time_sec=86400,
                 )
             self.assertEqual(captured_rects, [(0.38, "--"), (1.0, "-")])
-            self.assertTrue(any("虛線半透明=本機採樣估算" in t for t in captured_texts))
+            self.assertTrue(any("虛線半透明=本機採樣估算（未驗證當日成交）" in t for t in captured_texts))
+            self.assertFalse(any("僅顯示有成交區間" in t for t in captured_texts))
 
-            # 4) 混合來源（official 回填＋較新快照極值 → source='mixed'）於圖表合併時仍須標示為採樣估算
+            captured_texts.clear()
+            with patch.object(charts_mod.plt, "subplots", side_effect=_spy_subplots):
+                render_candlestick_chart(
+                    "純官方驗證",
+                    [
+                        {"time_ms": now_ms - day_ms, "open": 85, "high": 95, "low": 82, "close": 92, "is_estimated": False},
+                    ],
+                    candle_label="日K",
+                    unit_time_sec=86400,
+                )
+            self.assertTrue(any("僅顯示有成交區間（等距排列）" in t for t in captured_texts))
+
+            # 4) 混合來源（較舊快取 official 回填＋較新快照極值 → source='mixed'）於圖表合併時仍須標示為採樣估算
             day_mix = now_ms - 12 * day_ms
             store.record_company_prices_batch([("cid_mix", 130)], ts_ms=day_mix + 4 * 3600_000)
             store.record_company_daily_bars(
                 "cid_mix",
-                [{"time_ms": day_mix, "open": 100, "high": 120, "low": 98, "close": 115}],
+                [{"time_ms": day_mix, "fetched_ts_ms": day_mix + 3 * 3600_000, "open": 100, "high": 120, "low": 98, "close": 115}],
             )
             emb_mix, f_mix = await build_company_chart_message(
                 api_empty,
@@ -1546,7 +1560,64 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
             )
             f_mix.close()
             ft_mix = emb_mix.footer["text"] if isinstance(emb_mix.footer, dict) else (getattr(emb_mix.footer, "text", None) or "")
-            self.assertIn("採樣估算，非官方完整 OHLC", ft_mix)
+            self.assertIn("採樣估算，未必代表當日有成交，非官方完整 OHLC", ft_mix)
+
+            # 5) 帶有前一日 lastTradeTime 的沿用 lastPrice 不應寫入今日採樣快照；今日有成交者則正常寫入
+            import time as _time
+            recorded_stale: list[list[tuple[str, float]]] = []
+            now_real_ms = int(_time.time() * 1000)
+            yesterday_ms = now_real_ms - 86_400_000
+
+            async def _fake_search_trade_ts(*, offset: int = 0, **kwargs):
+                if offset > 0:
+                    return []
+                return [
+                    {
+                        "_id": "c_stale_carryover",
+                        "companyName": "無當日成交沿用價",
+                        "lastPrice": 120,
+                        "listPrice": 100,
+                        "totalValue": 500,
+                        "lastTradeTime": {"$date": yesterday_ms},
+                    },
+                    {
+                        "_id": "c_traded_today",
+                        "companyName": "當日有成交",
+                        "lastPrice": 125,
+                        "listPrice": 100,
+                        "totalValue": 600,
+                        "lastTradeTime": {"$date": now_real_ms},
+                    },
+                ]
+
+            fake_self2 = SimpleNamespace(
+                api=SimpleNamespace(search_companies=_fake_search_trade_ts),
+                store=SimpleNamespace(
+                    record_company_prices_batch=lambda batch: recorded_stale.append(list(batch)) or len(batch),
+                ),
+                company_catalog=[],
+                _persisted_company_catalog=None,
+                _save_json_meta=lambda key, val: True,
+                _run_db=_run_db,
+            )
+            await type(bot_mod.bot)._refresh_company_catalog_once(fake_self2)
+            self.assertEqual(recorded_stale, [[("c_traded_today", 125.0)]])
+
+    async def test_get_company_candlesticks_preserves_original_fetched_ts_ms_in_cache(self):
+        from ddp_client import ACGNStockClient
+
+        client = ACGNStockClient()
+        day_start_ms = 1_796_832_000_000
+        client._ddp_call = AsyncMock(
+            return_value=[{"time": {"$date": day_start_ms}, "open": 100, "high": 120, "low": 98, "close": 115}]
+        )
+        with patch("ddp_client.time.time", side_effect=[1_796_860_000.0, 1_796_860_000.0, 1_796_860_030.0]):
+            bars1 = await client.get_company_candlesticks("cid_1", unit_time_sec=86400, count=10, use_cache=True)
+            bars2 = await client.get_company_candlesticks("cid_1", unit_time_sec=86400, count=10, use_cache=True)
+        self.assertEqual(client._ddp_call.await_count, 1)
+        self.assertEqual(bars1[0]["time_ms"], day_start_ms)
+        self.assertEqual(bars1[0]["fetched_ts_ms"], 1_796_860_000_000)
+        self.assertEqual(bars2[0]["fetched_ts_ms"], 1_796_860_000_000)
 
 if __name__ == "__main__":
     unittest.main()

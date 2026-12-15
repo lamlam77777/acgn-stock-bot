@@ -1206,13 +1206,14 @@ class ACGNStockClient:
         if use_cache and last_time_ms is None:
             cached = self._get_cached(cache_key)
             if cached is not None:
-                return list(cached)
+                return [dict(b) for b in cached]
 
         end_ms = int(last_time_ms) if last_time_ms is not None else int(time.time() * 1000)
         raw = await self._ddp_call(
             "queryStocksCandlestick",
             [cid, {"lastTime": end_ms, "unitTime": unit_sec * 1000, "count": bar_count}],
         )
+        fetched_ts_ms = int(time.time() * 1000)
         bars: list[dict[str, Any]] = []
         if isinstance(raw, list):
             for item in raw:
@@ -1232,6 +1233,7 @@ class ACGNStockClient:
                     bars.append(
                         {
                             "time_ms": t_ms,
+                            "fetched_ts_ms": fetched_ts_ms,
                             "open": float(o),
                             "high": float(h),
                             "low": float(l),
