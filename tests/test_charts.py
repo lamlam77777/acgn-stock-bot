@@ -133,6 +133,63 @@ class TestChartRendering(unittest.TestCase):
         with self.assertRaises(ValueError):
             render_price_line_chart("空資料公司", [])
 
+    def test_render_price_line_chart_uses_steps_post_and_sparse_markers(self):
+        from matplotlib.axes import Axes
+
+        base_ms = 1_765_000_000_000
+        sparse_pts = [
+            {"time_ms": base_ms + i * 86_400_000, "price": 50 + i * 5}
+            for i in range(6)
+        ]
+        dense_pts = [
+            {"time_ms": base_ms + i * 3600_000, "price": 100 + (i % 7)}
+            for i in range(30)
+        ]
+
+        recorded_plot_kwargs: list[dict] = []
+        recorded_fill_kwargs: list[dict] = []
+        scatter_counts: list[int] = []
+
+        orig_plot = Axes.plot
+        orig_fill = Axes.fill_between
+        orig_scatter = Axes.scatter
+
+        def _spy_plot(ax_self, *args, **kwargs):
+            recorded_plot_kwargs.append(dict(kwargs))
+            return orig_plot(ax_self, *args, **kwargs)
+
+        def _spy_fill(ax_self, *args, **kwargs):
+            recorded_fill_kwargs.append(dict(kwargs))
+            return orig_fill(ax_self, *args, **kwargs)
+
+        def _spy_scatter(ax_self, *args, **kwargs):
+            scatter_counts.append(len(args[0]) if args else 0)
+            return orig_scatter(ax_self, *args, **kwargs)
+
+        with (
+            patch.object(Axes, "plot", _spy_plot),
+            patch.object(Axes, "fill_between", _spy_fill),
+            patch.object(Axes, "scatter", _spy_scatter),
+        ):
+            # 1) 稀疏資料（6 筆 <= 25）：steps-post + 填色 step='post' + 5 個歷史小圓點與 1 個最新圓點
+            png_sparse = render_price_line_chart(
+                "冷門股", sparse_pts, last_price=75, list_price=60, timeframe_label="7 天", hours=168
+            )
+            self.assertTrue(png_sparse.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertEqual(recorded_plot_kwargs[-1].get("drawstyle"), "steps-post")
+            self.assertEqual(recorded_fill_kwargs[-1].get("step"), "post")
+            self.assertEqual(scatter_counts, [5, 1])
+
+            # 2) 密集資料（30 筆 > 25）：維持 steps-post，僅保留最新 1 個圓點
+            scatter_counts.clear()
+            png_dense = render_price_line_chart(
+                "熱門股", dense_pts, last_price=105, list_price=100, timeframe_label="24 小時", hours=24
+            )
+            self.assertTrue(png_dense.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertEqual(recorded_plot_kwargs[-1].get("drawstyle"), "steps-post")
+            self.assertEqual(recorded_fill_kwargs[-1].get("step"), "post")
+            self.assertEqual(scatter_counts, [1])
+
     def test_render_candlestick_chart_with_ma_and_list_price(self):
         base_ms = 1_765_000_000_000
         bars = []

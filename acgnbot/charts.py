@@ -187,10 +187,34 @@ def render_price_line_chart(
                 ax.set_xticks([x_nums[0]])
                 ax.set_xticklabels([_fmt_dt(times[0], multi_day=multi_day)])
             else:
-                ax.plot(x_nums, prices, color=line_col, linewidth=2.2, zorder=3)
+                ax.plot(
+                    x_nums,
+                    prices,
+                    color=line_col,
+                    linewidth=2.2,
+                    drawstyle="steps-post",
+                    zorder=3,
+                )
                 y_floor = min(prices) - max(1.0, (hi_p - lo_p) * 0.08)
-                ax.fill_between(x_nums, prices, y_floor, color=line_col, alpha=0.14, zorder=2)
-                ax.scatter([x_nums[-1]], [prices[-1]], color=line_col, s=36, zorder=4)
+                ax.fill_between(
+                    x_nums,
+                    prices,
+                    y_floor,
+                    step="post",
+                    color=line_col,
+                    alpha=0.14,
+                    zorder=2,
+                )
+                if len(x_nums) <= 25:
+                    ax.scatter(
+                        x_nums[:-1],
+                        prices[:-1],
+                        color=line_col,
+                        s=16,
+                        alpha=0.85,
+                        zorder=4,
+                    )
+                ax.scatter([x_nums[-1]], [prices[-1]], color=line_col, s=36, zorder=5)
                 x_pad = max((x_nums[-1] - x_nums[0]) * 0.03, 1.0 / 1440.0)
                 ax.set_xlim(x_nums[0] - x_pad, x_nums[-1] + x_pad)
                 ax.xaxis.set_major_locator(mdates.AutoDateLocator(tz=_TW_TZ, minticks=3, maxticks=8))
