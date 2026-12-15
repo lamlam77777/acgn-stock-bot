@@ -372,3 +372,1425 @@ async def build_company_chart_message(
     embed.set_image(url=f"attachment://{filename}")
     embed.set_footer(text=f"最後價格 {_fmt_price(last_price or 0)} ｜ 掛牌參考價 {_fmt_price(list_price or 0)}")
     return embed, file
+
+
+_MEDAL_BAR_COLORS = ("#F1C40F", "#C0C5CE", "#CD7F32")
+
+_SEASON_CHART_META: dict[str, tuple[str, str]] = {
+    "profit": ("公司營利排行 Top 10", "#F1C40F"),
+    "price": ("熱門交易排行 Top 10", "#5865F2"),
+    "value": ("公司市值排行 Top 10", "#1ABC9C"),
+    "capital": ("公司資本額排行 Top 10", "#9B59B6"),
+    "wealth": ("玩家財富排行 Top 10", "#E67E22"),
+}
+
+
+def _fmt_compact_money(val: float | int) -> str:
+    """將大額金額轉為圖表易讀格式（例如 $1.25B / $48.5M / $12.3K）。"""
+    v = float(val)
+    sign = "-" if v < 0 else ""
+    av = abs(v)
+    if av >= 1_000_000_000:
+        return f"{sign}${av / 1_000_000_000:.2f}B"
+    if av >= 1_000_000:
+        return f"{sign}${av / 1_000_000:.2f}M"
+    if av >= 10_000:
+        return f"{sign}${av / 1_000:.1f}K"
+    return f"{sign}${int(round(av)):,}"
+
+
+def _truncate_chart_label(text: str, max_len: int = 14) -> str:
+    s = str(text or "").strip()
+    if len(s) <= max_len:
+        return s
+    return s[: max(1, max_len - 1)] + "…"
+
+
+def render_season_report_bar_chart(
+    board_title: str,
+    entries: list[tuple[str, float]],
+    *,
+    subtitle: str = "",
+    bar_color: str = _LINE_COLOR,
+) -> bytes:
+    """將商業季報 Top 10 資料渲染為 Discord 深色主題橫向長條圖 PNG。"""
+    clean = [
+        (str(name or "未知"), float(val))
+        for name, val in (entries or [])[:10]
+        if val is not None
+    ]
+    if not clean:
+        raise ValueError("本排行榜暫無可繪製的資料。")
+
+    _configure_cjk_font()
+    labels = [f"#{i + 1} {_truncate_chart_label(name, 14)}" for i, (name, _) in enumerate(clean)]
+    values = [val for _, val in clean]
+    colors = [
+        _MEDAL_BAR_COLORS[i] if i < len(_MEDAL_BAR_COLORS) else bar_color
+        for i in range(len(clean))
+    ]
+
+    fig_h = max(4.2, 1.3 + 0.44 * len(clean))
+    fig, ax = plt.subplots(figsize=(9.6, fig_h), dpi=140)
+    try:
+        fig.patch.set_facecolor(_BG_OUTER)
+        _apply_dark_style(ax)
+        ax.grid(True, axis="x", color=_GRID_COLOR, linestyle="--", linewidth=0.7, alpha=0.8)
+        ax.grid(False, axis="y")
+
+        ys = list(range(len(clean)))
+        bars = ax.barh(ys, values, color=colors, height=0.62, edgecolor="none", zorder=3)
+        ax.invert_yaxis()
+        ax.set_yticks(ys)
+        ax.set_yticklabels(labels, color=_TEXT_PRIMARY, fontsize=9.5)
+
+        max_v = max(values) if values else 1.0
+        max_v = max(max_v, 1.0)
+        ax.set_xlim(0.0, max_v * 1.24)
+        ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
+
+        offset = max_v * 0.015
+        for bar, val in zip(bars, values):
+            ax.text(
+                bar.get_width() + offset,
+                bar.get_y() + bar.get_height() / 2.0,
+                _fmt_compact_money(val),
+                va="center",
+                ha="left",
+                color=_TEXT_PRIMARY,
+                fontsize=9.0,
+                fontweight="bold",
+            )
+
+        ax.set_title(
+            f"商業季度報告｜{board_title}",
+            color=_TEXT_PRIMARY,
+            fontsize=13,
+            fontweight="bold",
+            loc="left",
+            pad=22,
+        )
+        if subtitle:
+            fig.text(0.095, 0.905, subtitle, color=_TEXT_MUTED, fontsize=9.0)
+
+        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+        return buf.getvalue()
+    finally:
+        plt.close(fig)
+
+
+async def build_season_report_chart_message(
+    season_doc: dict[str, Any],
+    report: dict[str, list[dict[str, Any]]],
+    company_names: dict[str, str],
+    user_names: dict[str, str],
+    *,
+    tab: str = "profit",
+) -> tuple[discord.Embed, discord.File]:
+    """組裝商業季報 Top 10 橫向長條圖的 Discord (Embed, File)。"""
+    sid = str(season_doc.get("_id") or "")
+    tab_key = tab if tab in _SEASON_CHART_META else "profit"
+    board_title, bar_color = _SEASON_CHART_META[tab_key]
+    rows = (report.get(tab_key) or [])[:10]
+    if not rows:
+        raise ValueError(f"本季度「{board_title}」尚無資料可繪製。")
+
+    entries: list[tuple[str, float]] = []
+    if tab_key == "wealth":
+        for r in rows:
+            uid = str(r.get("userId") or "")
+            name = user_names.get(uid) or uid[:8] or "未知玩家"
+            total = int(r.get("money") or 0) + int(r.get("stocksValue") or 0)
+            entries.append((name, float(total)))
+    elif tab_key == "profit":
+        for r in rows:
+            cid = str(r.get("companyId") or "")
+            name = company_names.get(cid) or cid[:8]
+            entries.append((name, float(r.get("profit") or 0)))
+    elif tab_key == "price":
+        for r in rows:
+            cid = str(r.get("companyId") or "")
+            name = company_names.get(cid) or cid[:8]
+            total_m = int(r.get("totalDealMoney") or 0) + int(r.get("productProfit") or 0)
+            entries.append((name, float(total_m)))
+    elif tab_key == "value":
+        for r in rows:
+            cid = str(r.get("companyId") or "")
+            name = company_names.get(cid) or cid[:8]
+            last_p = int(r.get("lastPrice") or 0)
+            rel = int(r.get("totalRelease") or 0)
+            total_v = int(r.get("totalValue") or 0) or (last_p * rel)
+            entries.append((name, float(total_v)))
+    elif tab_key == "capital":
+        for r in rows:
+            cid = str(r.get("companyId") or "")
+            name = company_names.get(cid) or cid[:8]
+            entries.append((name, float(r.get("capital") or 0)))
+
+    top_name, top_val = entries[0]
+    subtitle = f"第 1 名：{top_name}（{_fmt_compact_money(top_val)}）  |  顯示前 {len(entries)} 名"
+    png_bytes = await asyncio.to_thread(
+        render_season_report_bar_chart,
+        board_title,
+        entries,
+        subtitle=subtitle,
+        bar_color=bar_color,
+    )
+    filename = f"season_report_{sid or 'latest'}_{tab_key}_top10.png"
+    file = discord.File(io.BytesIO(png_bytes), filename=filename)
+    embed = discord.Embed(
+        title=f"📊 商業季度報告 — {board_title}",
+        url=f"https://acgn-stock.com/seasonalReport/{sid}" if sid else "https://acgn-stock.com",
+        color=discord.Color.blurple(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_image(url=f"attachment://{filename}")
+    embed.set_footer(text=f"Season ID: {sid or 'latest'}｜點擊下方按鈕即時切換五榜圖表")
+    return embed, file
+
+
+async def collect_museum_company_history(
+    api: Any,
+    rounds: list[dict[str, Any]],
+    company_name: str,
+) -> list[dict[str, Any]]:
+    """跨歷史賽季彙整同名角色的結算股價與總市值紀錄（由舊到新排序）。"""
+    target_norm = str(company_name or "").strip().casefold()
+    if not target_norm or not rounds:
+        return []
+
+    sem = asyncio.Semaphore(4)
+
+    async def _fetch_round(rinfo: dict[str, Any]) -> dict[str, Any] | None:
+        rkey = str(rinfo.get("round") or "")
+        if not rkey:
+            return None
+        async with sem:
+            try:
+                comps = await api.get_museum_round_companies(rkey, use_cache=True)
+            except Exception:
+                return None
+        matched = [
+            c
+            for c in (comps or [])
+            if isinstance(c, dict)
+            and str(c.get("companyName") or "").strip().casefold() == target_norm
+        ]
+        if not matched:
+            return None
+        # 若同賽季出現多筆同名公司，優先取未查封且市值最高者
+        matched.sort(
+            key=lambda c: (not bool(c.get("isSeal")), float(c.get("totalValue") or 0)),
+            reverse=True,
+        )
+        best = matched[0]
+        price_raw = best.get("lastPrice") if best.get("lastPrice") is not None else best.get("listPrice")
+        price = float(price_raw or 0)
+        rel = float(best.get("totalRelease") or 0)
+        total_val = float(best.get("totalValue") or 0) or (price * rel)
+        num = int(rinfo.get("num") or 0)
+        return {
+            "round": rkey,
+            "num": num,
+            "label": f"R{num}" if num > 0 else rkey,
+            "title": str(rinfo.get("title") or rkey),
+            "price": price,
+            "total_value": total_val,
+            "is_seal": bool(best.get("isSeal")),
+        }
+
+    results = await asyncio.gather(*(_fetch_round(r) for r in rounds))
+    history = [item for item in results if item is not None]
+    history.sort(key=lambda x: (int(x["num"]), str(x["round"])))
+    return history
+
+
+def render_museum_company_trend_chart(
+    company_name: str,
+    history: list[dict[str, Any]],
+) -> bytes:
+    """將角色跨賽季股價與總市值資料渲染為雙面板 Discord 深色主題 PNG 曲線圖。"""
+    valid = [h for h in (history or []) if isinstance(h, dict)]
+    if not valid:
+        raise ValueError(f"歷史博物館中找不到「{company_name}」的跨賽季股價資料。")
+
+    _configure_cjk_font()
+    xs = list(range(len(valid)))
+    labels = [str(h.get("label") or h.get("round") or f"#{i + 1}") for i, h in enumerate(valid)]
+    prices = [float(h.get("price") or 0) for h in valid]
+    values = [float(h.get("total_value") or 0) for h in valid]
+
+    best_p_idx = max(range(len(prices)), key=lambda i: prices[i])
+    best_v_idx = max(range(len(values)), key=lambda i: values[i])
+
+    fig, (ax_p, ax_v) = plt.subplots(
+        2,
+        1,
+        figsize=(9.6, 6.0),
+        dpi=140,
+        sharex=True,
+        gridspec_kw={"height_ratios": [1.05, 1.0]},
+    )
+    try:
+        fig.patch.set_facecolor(_BG_OUTER)
+        _apply_dark_style(ax_p)
+        _apply_dark_style(ax_v)
+
+        # 上圖：結算股價曲線
+        ax_p.plot(xs, prices, color=_UP_COLOR, marker="o", linewidth=2.2, markersize=5.5, zorder=3)
+        if len(xs) > 1:
+            ax_p.fill_between(xs, prices, min(prices) * 0.9, color=_UP_COLOR, alpha=0.14, zorder=2)
+        p_hi = max(prices) if prices else 1.0
+        p_lo = min(prices) if prices else 0.0
+        p_pad = max(1.0, (p_hi - p_lo) * 0.22)
+        ax_p.set_ylim(max(0.0, p_lo - p_pad * 0.5), p_hi + p_pad)
+        ax_p.set_ylabel("結算股價", color=_TEXT_MUTED, fontsize=9.5)
+        ax_p.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
+        if len(xs) <= 14:
+            for x, p in zip(xs, prices):
+                ax_p.annotate(
+                    _fmt_compact_money(p),
+                    (x, p),
+                    textcoords="offset points",
+                    xytext=(0, 7),
+                    ha="center",
+                    color=_TEXT_PRIMARY,
+                    fontsize=8.2,
+                )
+
+        # 下圖：結算總市值長條 + 趨勢線
+        ax_v.bar(xs, values, width=0.52, color=_MA10_COLOR, alpha=0.45, zorder=2)
+        ax_v.plot(xs, values, color=_MA10_COLOR, marker="s", linewidth=1.8, markersize=4.5, zorder=3)
+        v_hi = max(values) if values else 1.0
+        ax_v.set_ylim(0.0, max(1.0, v_hi * 1.24))
+        ax_v.set_ylabel("結算總市值", color=_TEXT_MUTED, fontsize=9.5)
+        ax_v.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
+        if len(xs) <= 14:
+            for x, v in zip(xs, values):
+                ax_v.annotate(
+                    _fmt_compact_money(v),
+                    (x, v),
+                    textcoords="offset points",
+                    xytext=(0, 6),
+                    ha="center",
+                    color=_TEXT_MUTED,
+                    fontsize=8.0,
+                )
+
+        ax_v.set_xticks(xs)
+        ax_v.set_xticklabels(labels, rotation=0 if len(xs) <= 12 else 30, ha="center")
+
+        fig.suptitle(
+            f"{company_name}｜跨賽季股價與總市值趨勢",
+            x=0.075,
+            y=0.965,
+            ha="left",
+            color=_TEXT_PRIMARY,
+            fontsize=13,
+            fontweight="bold",
+        )
+        fig.text(
+            0.075,
+            0.915,
+            (
+                f"登場 {len(valid)} 屆  |  最高股價 {_fmt_compact_money(prices[best_p_idx])} ({labels[best_p_idx]})  |  "
+                f"最高市值 {_fmt_compact_money(values[best_v_idx])} ({labels[best_v_idx]})"
+            ),
+            color=_TEXT_MUTED,
+            fontsize=9.0,
+        )
+
+        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+        return buf.getvalue()
+    finally:
+        plt.close(fig)
+
+
+async def build_museum_company_trend_message(
+    api: Any,
+    rounds: list[dict[str, Any]],
+    company_name: str,
+) -> tuple[discord.Embed, discord.File]:
+    """抓取角色跨賽季股價／市值並渲染 PNG，回傳 Discord (Embed, File)。"""
+    history = await collect_museum_company_history(api, rounds, company_name)
+    if not history:
+        raise ValueError(f"歷史博物館中找不到「{company_name}」的跨賽季紀錄。")
+
+    png_bytes = await asyncio.to_thread(
+        render_museum_company_trend_chart,
+        company_name,
+        history,
+    )
+    filename = "museum_company_trend.png"
+    file = discord.File(io.BytesIO(png_bytes), filename=filename)
+    embed = discord.Embed(
+        title=f"🏛️ {company_name} — 跨賽季股價／市值曲線",
+        url="https://museum.acgn-stock.com/",
+        color=discord.Color.blue(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_image(url=f"attachment://{filename}")
+    embed.set_footer(text=f"橫跨 {len(history)} 屆歷史賽季（{history[0]['label']} ～ {history[-1]['label']}）")
+    return embed, file
+
+
+async def collect_museum_player_history(
+    api: Any,
+    rounds: list[dict[str, Any]],
+    user_id: str,
+    player_name: str = "",
+) -> list[dict[str, Any]]:
+    """跨歷史賽季彙整玩家最終季報總財富與大富翁排名紀錄（由舊到新排序）。"""
+    uid_target = str(user_id or "").strip()
+    name_norm = str(player_name or "").strip().casefold()
+    if (not uid_target and not name_norm) or not rounds:
+        return []
+
+    sem = asyncio.Semaphore(4)
+
+    async def _fetch_round(rinfo: dict[str, Any]) -> dict[str, Any] | None:
+        rkey = str(rinfo.get("round") or "")
+        if not rkey:
+            return None
+        async with sem:
+            try:
+                wealth_data = await api.get_museum_round_wealth_rank(rkey, use_cache=True)
+            except Exception:
+                return None
+        rows = (wealth_data or {}).get("rows") or []
+        hit_idx: int | None = None
+        hit_row: dict[str, Any] | None = None
+        for idx, row in enumerate(rows, start=1):
+            if not isinstance(row, dict):
+                continue
+            if uid_target and str(row.get("userId") or "") == uid_target:
+                hit_idx = idx
+                hit_row = row
+                break
+        if hit_row is None and name_norm:
+            for idx, row in enumerate(rows, start=1):
+                if not isinstance(row, dict):
+                    continue
+                if str(row.get("name") or "").strip().casefold() == name_norm:
+                    hit_idx = idx
+                    hit_row = row
+                    break
+        if hit_row is None or hit_idx is None:
+            return None
+
+        total_w = float(
+            hit_row.get("totalWealth")
+            if hit_row.get("totalWealth") is not None
+            else (float(hit_row.get("money") or 0) + float(hit_row.get("stocksValue") or 0))
+        )
+        num = int(rinfo.get("num") or 0)
+        return {
+            "round": rkey,
+            "num": num,
+            "label": f"R{num}" if num > 0 else rkey,
+            "title": str(rinfo.get("title") or rkey),
+            "total_wealth": total_w,
+            "rank": hit_idx,
+            "total_ranked": len(rows),
+        }
+
+    results = await asyncio.gather(*(_fetch_round(r) for r in rounds))
+    history = [item for item in results if item is not None]
+    history.sort(key=lambda x: (int(x["num"]), str(x["round"])))
+    return history
+
+
+def render_museum_player_trend_chart(
+    player_name: str,
+    history: list[dict[str, Any]],
+) -> bytes:
+    """將玩家跨賽季最終季報總財富與大富翁排名渲染為雙面板 Discord 深色主題 PNG。"""
+    valid = [h for h in (history or []) if isinstance(h, dict)]
+    if not valid:
+        raise ValueError(f"歷史博物館季報中找不到「{player_name}」的入榜財富紀錄。")
+
+    _configure_cjk_font()
+    xs = list(range(len(valid)))
+    labels = [str(h.get("label") or h.get("round") or f"#{i + 1}") for i, h in enumerate(valid)]
+    wealths = [float(h.get("total_wealth") or 0) for h in valid]
+    ranks = [int(h.get("rank") or 1) for h in valid]
+
+    best_w_idx = max(range(len(wealths)), key=lambda i: wealths[i])
+    best_r_idx = min(range(len(ranks)), key=lambda i: ranks[i])
+
+    fig, (ax_w, ax_r) = plt.subplots(
+        2,
+        1,
+        figsize=(9.6, 6.0),
+        dpi=140,
+        sharex=True,
+        gridspec_kw={"height_ratios": [1.05, 1.0]},
+    )
+    try:
+        fig.patch.set_facecolor(_BG_OUTER)
+        _apply_dark_style(ax_w)
+        _apply_dark_style(ax_r)
+
+        # 上圖：最終季報總財富
+        ax_w.plot(xs, wealths, color=_MA5_COLOR, marker="o", linewidth=2.2, markersize=5.5, zorder=3)
+        if len(xs) > 1:
+            ax_w.fill_between(xs, wealths, 0.0, color=_MA5_COLOR, alpha=0.14, zorder=2)
+        w_hi = max(wealths) if wealths else 1.0
+        ax_w.set_ylim(0.0, max(1.0, w_hi * 1.24))
+        ax_w.set_ylabel("總財富", color=_TEXT_MUTED, fontsize=9.5)
+        ax_w.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
+        if len(xs) <= 14:
+            for x, w in zip(xs, wealths):
+                ax_w.annotate(
+                    _fmt_compact_money(w),
+                    (x, w),
+                    textcoords="offset points",
+                    xytext=(0, 7),
+                    ha="center",
+                    color=_TEXT_PRIMARY,
+                    fontsize=8.2,
+                )
+
+        # 下圖：大富翁排名（第 1 名在最上方）
+        ax_r.plot(xs, ranks, color=_MA10_COLOR, marker="D", linewidth=2.2, markersize=5.5, zorder=3)
+        r_max = max(ranks) if ranks else 10
+        r_min = min(ranks) if ranks else 1
+        r_pad = max(1.0, (r_max - r_min) * 0.22)
+        ax_r.set_ylim(r_max + r_pad, max(0.3, r_min - r_pad * 0.7))
+        ax_r.set_ylabel("大富翁排名", color=_TEXT_MUTED, fontsize=9.5)
+        ax_r.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"#{int(round(v))}" if v >= 1 else ""))
+        if len(xs) <= 14:
+            for x, r in zip(xs, ranks):
+                ax_r.annotate(
+                    f"#{r}",
+                    (x, r),
+                    textcoords="offset points",
+                    xytext=(0, 7),
+                    ha="center",
+                    color=_TEXT_PRIMARY,
+                    fontsize=8.4,
+                    fontweight="bold",
+                )
+
+        ax_r.set_xticks(xs)
+        ax_r.set_xticklabels(labels, rotation=0 if len(xs) <= 12 else 30, ha="center")
+
+        fig.suptitle(
+            f"{player_name}｜跨賽季財富與大富翁排名走勢",
+            x=0.075,
+            y=0.965,
+            ha="left",
+            color=_TEXT_PRIMARY,
+            fontsize=13,
+            fontweight="bold",
+        )
+        fig.text(
+            0.075,
+            0.915,
+            (
+                f"入榜 {len(valid)} 屆  |  最高總財富 {_fmt_compact_money(wealths[best_w_idx])} ({labels[best_w_idx]})  |  "
+                f"最佳名次 #{ranks[best_r_idx]} ({labels[best_r_idx]})"
+            ),
+            color=_TEXT_MUTED,
+            fontsize=9.0,
+        )
+
+        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+        return buf.getvalue()
+    finally:
+        plt.close(fig)
+
+
+async def build_museum_player_trend_message(
+    api: Any,
+    rounds: list[dict[str, Any]],
+    user_id: str,
+    player_name: str = "",
+) -> tuple[discord.Embed, discord.File]:
+    """抓取玩家跨賽季財富／排名並渲染 PNG，回傳 Discord (Embed, File)。"""
+    display_name = str(player_name or user_id or "未知玩家").strip()
+    history = await collect_museum_player_history(api, rounds, user_id, player_name=player_name)
+    if not history:
+        raise ValueError(f"歷史博物館最終季報中找不到「{display_name}」的入榜財富紀錄。")
+
+    png_bytes = await asyncio.to_thread(
+        render_museum_player_trend_chart,
+        display_name,
+        history,
+    )
+    filename = "museum_player_trend.png"
+    file = discord.File(io.BytesIO(png_bytes), filename=filename)
+    embed = discord.Embed(
+        title=f"👑 {display_name} — 跨賽季財富／排名走勢",
+        url="https://museum.acgn-stock.com/",
+        color=discord.Color.gold(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_image(url=f"attachment://{filename}")
+    embed.set_footer(text=f"共入榜 {len(history)} 屆歷史賽季（{history[0]['label']} ～ {history[-1]['label']}）")
+    return embed, file
+
+
+_DONUT_PALETTE = (
+    "#5865F2",
+    "#F1C40F",
+    "#00A8FC",
+    "#F23F43",
+    "#23A55A",
+    "#9B59B6",
+    "#E67E22",
+    "#1ABC9C",
+    "#EB459E",
+    "#949BA4",
+)
+
+
+def render_orderbook_depth_chart(
+    company_name: str,
+    buy_orders: list[dict[str, Any]],
+    sell_orders: list[dict[str, Any]],
+    *,
+    last_price: int | float | None = None,
+) -> bytes:
+    """將公司即時委買／委賣掛單渲染為累積買賣盤深度階梯圖 PNG。"""
+    buy_by_price: dict[float, int] = {}
+    for o in (buy_orders or []):
+        if not isinstance(o, dict):
+            continue
+        p = o.get("unitPrice")
+        rem = max(0, int(o.get("amount") or 0) - int(o.get("done") or 0))
+        if p is not None and rem > 0:
+            pf = float(p)
+            buy_by_price[pf] = buy_by_price.get(pf, 0) + rem
+
+    sell_by_price: dict[float, int] = {}
+    for o in (sell_orders or []):
+        if not isinstance(o, dict):
+            continue
+        p = o.get("unitPrice")
+        rem = max(0, int(o.get("amount") or 0) - int(o.get("done") or 0))
+        if p is not None and rem > 0:
+            pf = float(p)
+            sell_by_price[pf] = sell_by_price.get(pf, 0) + rem
+
+    if not buy_by_price and not sell_by_price:
+        raise ValueError(f"**{company_name}** 目前盤面無任何有效買單或賣單。")
+
+    _configure_cjk_font()
+
+    # 買單由最高買價往低價累積（畫圖時由低到高排列）
+    buy_desc = sorted(buy_by_price.items(), key=lambda x: x[0], reverse=True)
+    buy_cum_desc: list[tuple[float, int]] = []
+    acc = 0
+    for p, qty in buy_desc:
+        acc += qty
+        buy_cum_desc.append((p, acc))
+    buy_pts = list(reversed(buy_cum_desc))
+    total_buy = acc
+
+    # 賣單由最低賣價往高價累積
+    sell_asc = sorted(sell_by_price.items(), key=lambda x: x[0])
+    sell_pts: list[tuple[float, int]] = []
+    acc = 0
+    for p, qty in sell_asc:
+        acc += qty
+        sell_pts.append((p, acc))
+    total_sell = acc
+
+    fig, ax = plt.subplots(figsize=(9.4, 4.9), dpi=140)
+    try:
+        fig.patch.set_facecolor(_BG_OUTER)
+        _apply_dark_style(ax)
+
+        if buy_pts:
+            bx = [p for p, _ in buy_pts]
+            by = [q for _, q in buy_pts]
+            if len(bx) == 1:
+                ax.bar(bx, by, width=max(1.0, bx[0] * 0.02), color=_DOWN_COLOR, alpha=0.55, label=f"買盤累積（{total_buy:,} 股）", zorder=3)
+            else:
+                ax.step(bx, by, where="post", color=_DOWN_COLOR, linewidth=2.2, label=f"買盤累積（{total_buy:,} 股）", zorder=3)
+                ax.fill_between(bx, by, 0, step="post", color=_DOWN_COLOR, alpha=0.22, zorder=2)
+
+        if sell_pts:
+            sx = [p for p, _ in sell_pts]
+            sy = [q for _, q in sell_pts]
+            if len(sx) == 1:
+                ax.bar(sx, sy, width=max(1.0, sx[0] * 0.02), color=_UP_COLOR, alpha=0.55, label=f"賣盤累積（{total_sell:,} 股）", zorder=3)
+            else:
+                ax.step(sx, sy, where="post", color=_UP_COLOR, linewidth=2.2, label=f"賣盤累積（{total_sell:,} 股）", zorder=3)
+                ax.fill_between(sx, sy, 0, step="post", color=_UP_COLOR, alpha=0.22, zorder=2)
+
+        if last_price is not None and float(last_price) > 0:
+            lp = float(last_price)
+            ax.axvline(lp, color=_MA5_COLOR, linestyle="--", linewidth=1.4, alpha=0.9, label=f"最後價 {_fmt_price(lp)}", zorder=4)
+
+        max_y = max(total_buy, total_sell, 1)
+        ax.set_ylim(0, max_y * 1.18)
+        ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"${v:,.0f}"))
+        ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{int(round(v)):,}"))
+        ax.set_xlabel("掛單價位", color=_TEXT_MUTED, fontsize=9.2)
+        ax.set_ylabel("累積股數", color=_TEXT_MUTED, fontsize=9.2)
+        ax.legend(loc="upper center", ncol=3, frameon=False, labelcolor=_TEXT_PRIMARY, fontsize=8.8)
+
+        best_bid = f"{_fmt_price(buy_desc[0][0])}" if buy_desc else "無"
+        best_ask = f"{_fmt_price(sell_asc[0][0])}" if sell_asc else "無"
+        ax.set_title(
+            f"{company_name}｜即時買賣盤深度圖",
+            color=_TEXT_PRIMARY,
+            fontsize=13,
+            fontweight="bold",
+            loc="left",
+            pad=22,
+        )
+        fig.text(
+            0.095,
+            0.905,
+            f"最高買價 {best_bid}  |  最低賣價 {best_ask}  |  買單總量 {total_buy:,} 股  |  賣單總量 {total_sell:,} 股",
+            color=_TEXT_MUTED,
+            fontsize=9.0,
+        )
+
+        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+        return buf.getvalue()
+    finally:
+        plt.close(fig)
+
+
+async def build_orderbook_depth_message(
+    api: Any,
+    company: dict[str, Any],
+) -> tuple[discord.Embed, discord.File]:
+    """抓取公司即時買賣單並繪製買賣盤深度圖，回傳 (Embed, File)。"""
+    cid = str(company.get("_id") or "")
+    cname = str(company.get("companyName") or cid)
+    buy_orders, sell_orders = await asyncio.gather(
+        api.get_company_orders(cid, "buy", offset=0),
+        api.get_company_orders(cid, "sell", offset=0),
+    )
+    png_bytes = await asyncio.to_thread(
+        render_orderbook_depth_chart,
+        cname,
+        buy_orders,
+        sell_orders,
+        last_price=company.get("lastPrice"),
+    )
+    filename = f"depth_{cid}.png"
+    file = discord.File(io.BytesIO(png_bytes), filename=filename)
+    embed = discord.Embed(
+        title=f"📊 {cname} — 即時買賣盤深度圖",
+        url=f"https://acgn-stock.com/company/detail/{cid}",
+        color=discord.Color.teal(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_image(url=f"attachment://{filename}")
+    embed.set_footer(text=f"最後價格 {_fmt_price(company.get('lastPrice') or 0)} ｜ 掛牌參考價 {_fmt_price(company.get('listPrice') or 0)}")
+    return embed, file
+
+
+def _render_donut_chart(
+    title: str,
+    subtitle: str,
+    slices: list[tuple[str, float, str | None]],
+    center_label: str,
+    center_value: str,
+    *,
+    value_fmt: str = "money",
+) -> bytes:
+    """共用 Discord 深色主題甜甜圈圖繪製器（右側附精確百分比與數值圖例）。"""
+    valid = [(str(name), float(val), col) for name, val, col in slices if float(val) > 0]
+    if not valid:
+        raise ValueError("查無可繪製的配置資料。")
+
+    _configure_cjk_font()
+    total = sum(v for _, v, _ in valid)
+    vals = [v for _, v, _ in valid]
+    colors = [
+        col if col else _DONUT_PALETTE[i % len(_DONUT_PALETTE)]
+        for i, (_, _, col) in enumerate(valid)
+    ]
+
+    fig, (ax_pie, ax_leg) = plt.subplots(
+        1,
+        2,
+        figsize=(9.6, 5.0),
+        dpi=140,
+        gridspec_kw={"width_ratios": [1.15, 1.0]},
+    )
+    try:
+        fig.patch.set_facecolor(_BG_OUTER)
+        ax_pie.set_facecolor(_BG_OUTER)
+        ax_leg.set_facecolor(_BG_OUTER)
+        ax_leg.axis("off")
+
+        wedges, _ = ax_pie.pie(
+            vals,
+            colors=colors,
+            startangle=90,
+            counterclock=False,
+            wedgeprops={"width": 0.42, "edgecolor": _BG_OUTER, "linewidth": 2.0},
+        )
+        ax_pie.text(0, 0.09, center_label, ha="center", va="center", color=_TEXT_MUTED, fontsize=9.5)
+        ax_pie.text(0, -0.10, center_value, ha="center", va="center", color=_TEXT_PRIMARY, fontsize=12.5, fontweight="bold")
+
+        legend_labels = []
+        for name, val, _ in valid:
+            pct = (val / total * 100.0) if total > 0 else 0.0
+            val_txt = _fmt_compact_money(val) if value_fmt == "money" else f"{int(round(val)):,} 股"
+            legend_labels.append(f"{_truncate_chart_label(name, 13)}  {pct:5.1f}%  ({val_txt})")
+
+        ax_leg.legend(
+            wedges,
+            legend_labels,
+            loc="center left",
+            frameon=False,
+            labelcolor=_TEXT_PRIMARY,
+            fontsize=9.2,
+            handlelength=1.2,
+            labelspacing=0.72,
+        )
+
+        fig.suptitle(
+            title,
+            x=0.055,
+            y=0.96,
+            ha="left",
+            color=_TEXT_PRIMARY,
+            fontsize=13,
+            fontweight="bold",
+        )
+        if subtitle:
+            fig.text(0.055, 0.90, subtitle, color=_TEXT_MUTED, fontsize=9.0)
+
+        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.89))
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+        return buf.getvalue()
+    finally:
+        plt.close(fig)
+
+
+def render_ownership_donut_chart(
+    company_name: str,
+    holders: list[tuple[str, int]],
+    *,
+    total_release: int,
+) -> bytes:
+    """將公司前幾大股東與其餘散戶持股渲染為股權集中度甜甜圈圖 PNG。"""
+    clean = [(str(n), int(q)) for n, q in (holders or []) if int(q) > 0]
+    if not clean:
+        raise ValueError(f"**{company_name}** 查無股東持股資料。")
+    clean.sort(key=lambda x: x[1], reverse=True)
+    top = clean[:8]
+    top_sum = sum(q for _, q in top)
+    total_shares = max(int(total_release or 0), top_sum)
+    others = max(0, total_shares - top_sum)
+
+    slices: list[tuple[str, float, str | None]] = [(n, float(q), None) for n, q in top]
+    if others > 0:
+        slices.append(("其他股東", float(others), "#6D727E"))
+
+    top3_pct = (sum(q for _, q in top[:3]) / total_shares * 100.0) if total_shares > 0 else 0.0
+    top1_name, top1_q = top[0]
+    top1_pct = (top1_q / total_shares * 100.0) if total_shares > 0 else 0.0
+    subtitle = f"最大股東：{top1_name}（{top1_pct:.1f}%）  |  前 3 大合計：{top3_pct:.1f}%  |  總釋股：{total_shares:,} 股"
+    return _render_donut_chart(
+        f"{company_name}｜股權集中度分佈",
+        subtitle,
+        slices,
+        "總釋股數",
+        f"{total_shares:,} 股",
+        value_fmt="shares",
+    )
+
+
+async def build_ownership_donut_message(
+    api: Any,
+    company: dict[str, Any],
+    *,
+    user_names: dict[str, str] | None = None,
+) -> tuple[discord.Embed, discord.File]:
+    """抓取公司大股東清單並繪製股權集中度甜甜圈圖，回傳 (Embed, File)。"""
+    cid = str(company.get("_id") or "")
+    cname = str(company.get("companyName") or cid)
+    directors = await api.get_company_directors(cid, offset=0)
+    if not directors:
+        raise ValueError(f"**{cname}** 查無股東持股名單。")
+
+    name_map = dict(user_names or {})
+    missing_uids = [
+        str(d.get("userId") or "")
+        for d in directors[:8]
+        if d.get("userId") and str(d.get("userId")) not in name_map and not str(d.get("userId")).startswith("!")
+    ]
+    if missing_uids:
+        infos = await asyncio.gather(*(api.get_user_info_http(u) for u in missing_uids), return_exceptions=True)
+        for u, info in zip(missing_uids, infos):
+            if isinstance(info, dict) and info.get("name"):
+                name_map[u] = str(info["name"])
+
+    holders: list[tuple[str, int]] = []
+    for d in directors[:8]:
+        uid = str(d.get("userId") or "")
+        qty = int(d.get("stocks") or 0)
+        if qty > 0:
+            label = "系統帳號" if uid.startswith("!") else (name_map.get(uid) or uid[:8] or "未知股東")
+            holders.append((label, qty))
+
+    total_release = int(company.get("totalRelease") or 0)
+    png_bytes = await asyncio.to_thread(
+        render_ownership_donut_chart,
+        cname,
+        holders,
+        total_release=total_release,
+    )
+    filename = f"ownership_{cid}.png"
+    file = discord.File(io.BytesIO(png_bytes), filename=filename)
+    embed = discord.Embed(
+        title=f"🍩 {cname} — 股權集中度分佈",
+        url=f"https://acgn-stock.com/company/detail/{cid}",
+        color=discord.Color.purple(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_image(url=f"attachment://{filename}")
+    embed.set_footer(text=f"總釋股 {total_release:,} 股 ｜ 顯示前 {len(holders)} 大股東與其餘持股比例")
+    return embed, file
+
+
+def render_vip_lv5_competition_chart(
+    company_name: str,
+    lv5_entries: list[tuple[str, float]],
+    lv4_entries: list[tuple[str, float]],
+    *,
+    base_lv5_threshold: float | None = None,
+) -> bytes:
+    """將公司 VIP Lv.5 名單與 Lv.4 追兵分數渲染為橫向競爭線長條圖 PNG。"""
+    lv5_sorted = sorted(
+        [(str(n), float(s)) for n, s in (lv5_entries or []) if float(s) > 0],
+        key=lambda x: x[1],
+        reverse=True,
+    )[:7]
+    lv4_sorted = sorted(
+        [(str(n), float(s)) for n, s in (lv4_entries or []) if float(s) > 0],
+        key=lambda x: x[1],
+        reverse=True,
+    )[:5]
+
+    combined: list[tuple[str, float, int]] = []
+    for idx, (n, s) in enumerate(lv5_sorted, start=1):
+        combined.append((f"[Lv.5 #{idx}] {_truncate_chart_label(n, 11)}", s, 5))
+    for idx, (n, s) in enumerate(lv4_sorted, start=1):
+        combined.append((f"[Lv.4 #{idx}] {_truncate_chart_label(n, 11)}", s, 4))
+
+    if not combined:
+        raise ValueError(f"**{company_name}** 目前尚無 Lv.5 或 Lv.4 VIP 資料。")
+
+    _configure_cjk_font()
+    labels = [x[0] for x in combined]
+    scores = [x[1] for x in combined]
+    colors = [_MA5_COLOR if x[2] == 5 else _LINE_COLOR for x in combined]
+
+    fig_h = max(4.2, 1.35 + 0.42 * len(combined))
+    fig, ax = plt.subplots(figsize=(9.6, fig_h), dpi=140)
+    try:
+        fig.patch.set_facecolor(_BG_OUTER)
+        _apply_dark_style(ax)
+        ax.grid(True, axis="x", color=_GRID_COLOR, linestyle="--", linewidth=0.7, alpha=0.8)
+        ax.grid(False, axis="y")
+
+        ys = list(range(len(combined)))
+        bars = ax.barh(ys, scores, color=colors, height=0.60, zorder=3)
+        ax.invert_yaxis()
+        ax.set_yticks(ys)
+        ax.set_yticklabels(labels, color=_TEXT_PRIMARY, fontsize=9.2)
+
+        cut_line: float | None = None
+        cut_label = ""
+        if len(lv5_sorted) >= 7:
+            cut_line = lv5_sorted[6][1]
+            cut_label = f"Lv.5 第 7 名競爭線 ({cut_line:,.1f})"
+        elif base_lv5_threshold is not None and base_lv5_threshold > 0:
+            cut_line = float(base_lv5_threshold)
+            cut_label = f"Lv.5 基礎門檻 ({cut_line:,.1f})"
+
+        max_x = max(scores + ([cut_line] if cut_line else [1.0]))
+        ax.set_xlim(0.0, max_x * 1.24)
+
+        if cut_line is not None:
+            ax.axvline(cut_line, color=_UP_COLOR, linestyle="--", linewidth=1.6, label=cut_label, zorder=4)
+            ax.legend(loc="lower right", frameon=False, labelcolor=_UP_COLOR, fontsize=9.0)
+
+        offset = max_x * 0.015
+        for bar, sc in zip(bars, scores):
+            ax.text(
+                bar.get_width() + offset,
+                bar.get_y() + bar.get_height() / 2.0,
+                f"{sc:,.1f}",
+                va="center",
+                ha="left",
+                color=_TEXT_PRIMARY,
+                fontsize=8.8,
+                fontweight="bold",
+            )
+
+        ax.set_xlabel("VIP 分數", color=_TEXT_MUTED, fontsize=9.2)
+        ax.set_title(
+            f"{company_name}｜VIP Lv.5 競爭線（含 Lv.4 追兵）",
+            color=_TEXT_PRIMARY,
+            fontsize=13,
+            fontweight="bold",
+            loc="left",
+            pad=22,
+        )
+        fig.text(
+            0.095,
+            0.905,
+            f"Lv.5 人數 {len(lv5_sorted)}/7  |  顯示前 {len(lv4_sorted)} 名 Lv.4 追兵  |  黃色=Lv.5、藍色=Lv.4",
+            color=_TEXT_MUTED,
+            fontsize=9.0,
+        )
+
+        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+        return buf.getvalue()
+    finally:
+        plt.close(fig)
+
+
+async def build_vip_lv5_competition_message(
+    api: Any,
+    company: dict[str, Any],
+    *,
+    user_names: dict[str, str] | None = None,
+) -> tuple[discord.Embed, discord.File]:
+    """抓取公司 Lv.5 與 Lv.4 VIP 名單並繪製競爭線長條圖，回傳 (Embed, File)。"""
+    cid = str(company.get("_id") or "")
+    cname = str(company.get("companyName") or cid)
+    lv5_rows, lv4_rows = await asyncio.gather(
+        api.get_all_company_vips_by_level(cid, 5),
+        api.get_all_company_vips_by_level(cid, 4),
+    )
+    lv5_top = sorted(lv5_rows or [], key=lambda r: float(r.get("score") or 0), reverse=True)[:7]
+    lv4_top = sorted(lv4_rows or [], key=lambda r: float(r.get("score") or 0), reverse=True)[:5]
+    if not lv5_top and not lv4_top:
+        raise ValueError(f"**{cname}** 目前尚無 Lv.5 或 Lv.4 VIP 名單。")
+
+    name_map = dict(user_names or {})
+    missing_uids = list({
+        str(r.get("userId") or "")
+        for r in (lv5_top + lv4_top)
+        if r.get("userId") and str(r.get("userId")) not in name_map and not str(r.get("userId")).startswith("!")
+    })
+    if missing_uids:
+        infos = await asyncio.gather(*(api.get_user_info_http(u) for u in missing_uids), return_exceptions=True)
+        for u, info in zip(missing_uids, infos):
+            if isinstance(info, dict) and info.get("name"):
+                name_map[u] = str(info["name"])
+
+    def _to_pairs(rows: list[dict[str, Any]]) -> list[tuple[str, float]]:
+        out = []
+        for r in rows:
+            uid = str(r.get("userId") or "")
+            sc = float(r.get("score") or 0)
+            if sc > 0:
+                out.append((name_map.get(uid) or uid[:8] or "未知玩家", sc))
+        return out
+
+    capital = float(company.get("capital") or 0)
+    base_lv5 = (capital * 0.05) if capital > 0 else None
+
+    png_bytes = await asyncio.to_thread(
+        render_vip_lv5_competition_chart,
+        cname,
+        _to_pairs(lv5_top),
+        _to_pairs(lv4_top),
+        base_lv5_threshold=base_lv5,
+    )
+    filename = f"vip_lv5_{cid}.png"
+    file = discord.File(io.BytesIO(png_bytes), filename=filename)
+    embed = discord.Embed(
+        title=f"👑 {cname} — VIP Lv.5 競爭線",
+        url=f"https://acgn-stock.com/company/detail/{cid}",
+        color=discord.Color.gold(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_image(url=f"attachment://{filename}")
+    embed.set_footer(text=f"目前 Lv.5 共 {len(lv5_rows or [])} 人 ｜ Lv.4 共 {len(lv4_rows or [])} 人")
+    return embed, file
+
+
+def render_portfolio_allocation_chart(
+    player_name: str,
+    cash: float,
+    holdings: list[tuple[str, float]],
+) -> bytes:
+    """將玩家現金與各公司持股參考市值渲染為資產配置甜甜圈圖 PNG。"""
+    clean_h = sorted(
+        [(str(n), float(v)) for n, v in (holdings or []) if float(v) > 0],
+        key=lambda x: x[1],
+        reverse=True,
+    )
+    cash_v = max(0.0, float(cash or 0))
+    if cash_v <= 0 and not clean_h:
+        raise ValueError(f"玩家「{player_name}」查無可繪製的現金或持股資產。")
+
+    slices: list[tuple[str, float, str | None]] = []
+    if cash_v > 0:
+        slices.append(("現金餘額", cash_v, _DOWN_COLOR))
+
+    top_h = clean_h[:7]
+    for n, v in top_h:
+        slices.append((n, v, None))
+    others_v = sum(v for _, v in clean_h[7:])
+    if others_v > 0:
+        slices.append((f"其他 {len(clean_h) - 7} 檔持股", others_v, "#6D727E"))
+
+    stock_total = sum(v for _, v in clean_h)
+    grand_total = cash_v + stock_total
+    cash_pct = (cash_v / grand_total * 100.0) if grand_total > 0 else 0.0
+    subtitle = f"現金 {_fmt_compact_money(cash_v)}（{cash_pct:.1f}%）  |  持股 {_fmt_compact_money(stock_total)}（{len(clean_h)} 檔）"
+    return _render_donut_chart(
+        f"{player_name}｜資產與持股配置",
+        subtitle,
+        slices,
+        "估算總資產",
+        _fmt_compact_money(grand_total),
+        value_fmt="money",
+    )
+
+
+async def build_portfolio_allocation_message(
+    api: Any,
+    user_id: str,
+    *,
+    max_companies: int = 20,
+) -> tuple[discord.Embed, discord.File]:
+    """抓取玩家現金餘額與持股參考市值並繪製資產配置圖，回傳 (Embed, File)。"""
+    account_doc, user_http, est = await asyncio.gather(
+        api.get_account_info(user_id),
+        api.get_user_info_http(user_id),
+        api.estimate_portfolio_dividends(user_id, max_companies=max_companies, include_vip_dilution=False),
+    )
+    profile = (account_doc or {}).get("profile") or {}
+    player_name = str(profile.get("name") or (user_http or {}).get("name") or user_id[:8] or "未知玩家")
+    cash = float(profile.get("money") or 0)
+    holdings = [
+        (str(it.get("companyName") or it.get("companyId") or "未知"), float(it.get("stockValue") or 0))
+        for it in (est.get("items") or [])
+        if float(it.get("stockValue") or 0) > 0
+    ]
+
+    png_bytes = await asyncio.to_thread(
+        render_portfolio_allocation_chart,
+        player_name,
+        cash,
+        holdings,
+    )
+    filename = f"portfolio_alloc_{user_id}.png"
+    file = discord.File(io.BytesIO(png_bytes), filename=filename)
+    embed = discord.Embed(
+        title=f"🍩 {player_name} — 資產與持股配置圖",
+        url=f"https://acgn-stock.com/accountInfo/{user_id}",
+        color=discord.Color.green(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_image(url=f"attachment://{filename}")
+    embed.set_footer(text=f"統計前 {len(holdings)} 檔持股參考市值與現金餘額（不含未結算掛單）")
+    return embed, file
+
+
+def render_dividend_contribution_chart(
+    player_name: str,
+    items: list[dict[str, Any]],
+) -> bytes:
+    """將玩家本季各公司預估分紅（基礎分紅 + VIP 加權）渲染為堆疊橫向長條圖 PNG。"""
+    clean = [
+        it for it in (items or [])
+        if isinstance(it, dict) and float(it.get("estDividend") or 0) > 0
+    ]
+    clean.sort(key=lambda x: float(x.get("estDividend") or 0), reverse=True)
+    top = clean[:10]
+    if not top:
+        raise ValueError(f"玩家「{player_name}」目前尚無正數預估分紅可繪製。")
+
+    _configure_cjk_font()
+    labels: list[str] = []
+    base_vals: list[float] = []
+    vip_vals: list[float] = []
+    totals: list[float] = []
+
+    for it in top:
+        cname = _truncate_chart_label(str(it.get("companyName") or it.get("companyId") or "未知"), 12)
+        lv = int(it.get("vipLevel") or 0)
+        lv_tag = f" [Lv.{lv}]" if lv > 0 else ""
+        est = float(it.get("estDividend") or 0)
+        factor = max(1.0, float(it.get("vipFactor") or 1.0))
+        base = est / factor
+        bonus = max(0.0, est - base)
+        labels.append(f"{cname}{lv_tag}")
+        base_vals.append(base)
+        vip_vals.append(bonus)
+        totals.append(est)
+
+    sum_total = sum(float(it.get("estDividend") or 0) for it in clean)
+    sum_bonus = sum(vip_vals)
+
+    fig_h = max(4.2, 1.35 + 0.44 * len(top))
+    fig, ax = plt.subplots(figsize=(9.6, fig_h), dpi=140)
+    try:
+        fig.patch.set_facecolor(_BG_OUTER)
+        _apply_dark_style(ax)
+        ax.grid(True, axis="x", color=_GRID_COLOR, linestyle="--", linewidth=0.7, alpha=0.8)
+        ax.grid(False, axis="y")
+
+        ys = list(range(len(top)))
+        ax.barh(ys, base_vals, color=_LINE_COLOR, height=0.60, label="基礎分紅", zorder=3)
+        ax.barh(ys, vip_vals, left=base_vals, color=_MA5_COLOR, height=0.60, label="VIP 加權紅利", zorder=3)
+        ax.invert_yaxis()
+        ax.set_yticks(ys)
+        ax.set_yticklabels(labels, color=_TEXT_PRIMARY, fontsize=9.2)
+
+        max_v = max(totals) if totals else 1.0
+        ax.set_xlim(0.0, max_v * 1.24)
+        ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
+        ax.legend(loc="lower right", frameon=False, labelcolor=_TEXT_PRIMARY, fontsize=9.0)
+
+        offset = max_v * 0.015
+        for y, tot in zip(ys, totals):
+            ax.text(
+                tot + offset,
+                y,
+                _fmt_compact_money(tot),
+                va="center",
+                ha="left",
+                color=_TEXT_PRIMARY,
+                fontsize=8.8,
+                fontweight="bold",
+            )
+
+        ax.set_title(
+            f"{player_name}｜本季預估分紅貢獻排行（Top {len(top)}）",
+            color=_TEXT_PRIMARY,
+            fontsize=13,
+            fontweight="bold",
+            loc="left",
+            pad=22,
+        )
+        fig.text(
+            0.095,
+            0.905,
+            f"預估總分紅 {_fmt_compact_money(sum_total)}  |  前 {len(top)} 檔 VIP 加權貢獻 {_fmt_compact_money(sum_bonus)}",
+            color=_TEXT_MUTED,
+            fontsize=9.0,
+        )
+
+        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+        return buf.getvalue()
+    finally:
+        plt.close(fig)
+
+
+async def build_dividend_contribution_message(
+    api: Any,
+    user_id: str,
+    *,
+    max_companies: int = 15,
+    include_vip_dilution: bool = True,
+) -> tuple[discord.Embed, discord.File]:
+    """抓取玩家本季預估分紅明細並繪製堆疊排行圖，回傳 (Embed, File)。"""
+    account_doc, user_http, est = await asyncio.gather(
+        api.get_account_info(user_id),
+        api.get_user_info_http(user_id),
+        api.estimate_portfolio_dividends(
+            user_id,
+            max_companies=max_companies,
+            include_vip_dilution=include_vip_dilution,
+        ),
+    )
+    profile = (account_doc or {}).get("profile") or {}
+    player_name = str(profile.get("name") or (user_http or {}).get("name") or user_id[:8] or "未知玩家")
+
+    png_bytes = await asyncio.to_thread(
+        render_dividend_contribution_chart,
+        player_name,
+        est.get("items") or [],
+    )
+    filename = f"dividends_rank_{user_id}.png"
+    file = discord.File(io.BytesIO(png_bytes), filename=filename)
+    embed = discord.Embed(
+        title=f"💰 {player_name} — 本季預估分紅貢獻排行",
+        url=f"https://acgn-stock.com/accountInfo/{user_id}",
+        color=discord.Color.gold(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_image(url=f"attachment://{filename}")
+    embed.set_footer(
+        text=f"估算總分紅 {_fmt_compact_money(est.get('totalDividend') or 0)} ｜ 藍色=基礎分紅、黃色=VIP 加權"
+    )
+    return embed, file
+
+
+def render_season_quota_chart(
+    player_name: str,
+    companies: list[dict[str, Any]],
+    *,
+    total_spent: int = 0,
+    total_voucher: int = 0,
+    total_money: int = 0,
+) -> bytes:
+    """將本商業季度各公司 10% 購買額度使用進度與消費券／現金分拆渲染為 PNG。"""
+    clean = [
+        c for c in (companies or [])
+        if isinstance(c, dict) and (int(c.get("spent") or 0) > 0 or int(c.get("quota") or 0) > 0)
+    ]
+    clean.sort(key=lambda c: int(c.get("spent") or 0), reverse=True)
+    top = clean[:10]
+    if not top:
+        raise ValueError(f"玩家「{player_name}」本商業季度尚無產品購買或額度紀錄。")
+
+    _configure_cjk_font()
+    labels: list[str] = []
+    voucher_vals: list[float] = []
+    money_vals: list[float] = []
+    rem_vals: list[float] = []
+    annots: list[tuple[float, str]] = []
+
+    for c in top:
+        cname = _truncate_chart_label(str(c.get("companyName") or c.get("companyId") or "未知"), 12)
+        spent = max(0, int(c.get("spent") or 0))
+        v_sp = max(0, int(c.get("voucherSpent") or 0))
+        m_sp = max(0, int(c.get("moneySpent") or 0))
+        # 若紀錄未分拆消費券／現金，整筆歸入現金色塊以保總額正確
+        if v_sp + m_sp == 0 and spent > 0:
+            m_sp = spent
+        quota = int(c.get("quota") or 0)
+        rem = max(0, quota - spent) if quota > 0 else 0
+        pct_txt = f"{(spent / quota * 100.0):.0f}%" if quota > 0 else "—"
+
+        labels.append(cname)
+        voucher_vals.append(float(v_sp))
+        money_vals.append(float(m_sp))
+        rem_vals.append(float(rem))
+        bar_end = float(max(v_sp + m_sp + rem, spent))
+        q_part = f" / {_fmt_compact_money(quota)} ({pct_txt})" if quota > 0 else ""
+        annots.append((bar_end, f"{_fmt_compact_money(spent)}{q_part}"))
+
+    fig_h = max(4.2, 1.4 + 0.44 * len(top))
+    fig, ax = plt.subplots(figsize=(9.8, fig_h), dpi=140)
+    try:
+        fig.patch.set_facecolor(_BG_OUTER)
+        _apply_dark_style(ax)
+        ax.grid(True, axis="x", color=_GRID_COLOR, linestyle="--", linewidth=0.7, alpha=0.8)
+        ax.grid(False, axis="y")
+
+        ys = list(range(len(top)))
+        left_m = voucher_vals
+        left_r = [v + m for v, m in zip(voucher_vals, money_vals)]
+
+        ax.barh(ys, voucher_vals, color=_MA5_COLOR, height=0.58, label="消費券已購", zorder=3)
+        ax.barh(ys, money_vals, left=left_m, color=_MA10_COLOR, height=0.58, label="現金已購", zorder=3)
+        ax.barh(ys, rem_vals, left=left_r, color="#3E4149", height=0.58, label="剩餘 10% 額度", zorder=2)
+        ax.invert_yaxis()
+        ax.set_yticks(ys)
+        ax.set_yticklabels(labels, color=_TEXT_PRIMARY, fontsize=9.2)
+
+        max_x = max([x for x, _ in annots] + [1.0])
+        ax.set_xlim(0.0, max_x * 1.34)
+        ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
+        ax.legend(loc="lower right", ncol=3, frameon=False, labelcolor=_TEXT_PRIMARY, fontsize=8.8)
+
+        offset = max_x * 0.015
+        for y, (bar_end, txt) in zip(ys, annots):
+            ax.text(
+                bar_end + offset,
+                y,
+                txt,
+                va="center",
+                ha="left",
+                color=_TEXT_PRIMARY,
+                fontsize=8.5,
+            )
+
+        ax.set_title(
+            f"{player_name}｜本季消費與 10% 額度分佈",
+            color=_TEXT_PRIMARY,
+            fontsize=13,
+            fontweight="bold",
+            loc="left",
+            pad=22,
+        )
+        fig.text(
+            0.095,
+            0.905,
+            (
+                f"本季累計消費 {_fmt_compact_money(total_spent)}  |  "
+                f"消費券 {_fmt_compact_money(total_voucher)}  |  現金 {_fmt_compact_money(total_money)}"
+            ),
+            color=_TEXT_MUTED,
+            fontsize=9.0,
+        )
+
+        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+        return buf.getvalue()
+    finally:
+        plt.close(fig)
+
+
+async def build_season_quota_message(
+    plan_context: dict[str, Any],
+) -> tuple[discord.Embed, discord.File]:
+    """直接由 /vip_plan 的 plan_context 繪製單季消費與 10% 額度分佈圖，回傳 (Embed, File)。"""
+    uid = str(plan_context.get("userId") or "")
+    player_name = str(plan_context.get("playerName") or uid[:8] or "未知玩家")
+    sp = plan_context.get("seasonPurchases") or {}
+    companies = list(sp.get("companies") or [])
+    if not companies:
+        # 若本季尚未購買，退而顯示 VIP／持股公司的 10% 剩餘額度
+        for e in (plan_context.get("entries") or [])[:10]:
+            cap = int(e.get("capital") or 0)
+            quota = int((cap * 0.1) + 0.999999) if cap > 0 else 0
+            spent = int(e.get("curSpent") or 0)
+            if quota > 0 or spent > 0:
+                companies.append(
+                    {
+                        "companyId": e.get("companyId"),
+                        "companyName": e.get("companyName"),
+                        "spent": spent,
+                        "voucherSpent": int(e.get("voucherSpent") or 0),
+                        "moneySpent": int(e.get("moneySpent") or 0),
+                        "quota": quota,
+                        "remQuota": max(0, quota - spent),
+                    }
+                )
+
+    png_bytes = await asyncio.to_thread(
+        render_season_quota_chart,
+        player_name,
+        companies,
+        total_spent=int(sp.get("totalSpent") or 0),
+        total_voucher=int(sp.get("totalVoucherCost") or 0),
+        total_money=int(sp.get("totalMoneyCost") or 0),
+    )
+    filename = f"season_quota_{uid or 'me'}.png"
+    file = discord.File(io.BytesIO(png_bytes), filename=filename)
+    embed = discord.Embed(
+        title=f"🧾 {player_name} — 單季消費與 10% 額度分佈",
+        url=f"https://acgn-stock.com/accountInfo/{uid}" if uid else "https://acgn-stock.com",
+        color=discord.Color.orange(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_image(url=f"attachment://{filename}")
+    embed.set_footer(text="黃色=消費券、藍色=現金、深灰=剩餘 10% 單季購買額度")
+    return embed, file

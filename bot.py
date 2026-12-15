@@ -218,6 +218,7 @@ from acgnbot.charts import CHART_TIMEFRAME_PRESETS, build_company_chart_message 
 from acgnbot.company_views import (  # noqa: E402
     CompanyChartView,
     CompanyDashboardView,
+    DividendsChartView,
     HoldingsActionView,
     _resolve_company_thumbnail,
     build_company_election_embed,
@@ -5049,7 +5050,16 @@ async def cmd_dividends(
     if not embed:
         await interaction.followup.send(err, ephemeral=ephemeral)
         return
-    await interaction.followup.send(embed=embed, ephemeral=ephemeral)
+    await interaction.followup.send(
+        embed=embed,
+        view=DividendsChartView(
+            target_uid,
+            max_companies=max_companies,
+            include_vip_dilution=include_vip_dilution,
+            ephemeral=ephemeral,
+        ),
+        ephemeral=ephemeral,
+    )
 
 @bot.tree.command(
     name="vip_plan",

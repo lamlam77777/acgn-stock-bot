@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 from typing import TYPE_CHECKING, cast
 
 import discord
 
+from acgnbot.charts import build_season_report_chart_message
+from acgnbot.logsetup import log
 from acgnbot.formatting import (
     _ejson_unix_sec,
     _set_timed_footer,
@@ -212,6 +215,14 @@ class SeasonReportView(discord.ui.View):
         btn_next.callback = self._make_page_callback(self.page + 1)
         self.add_item(btn_next)
 
+        btn_chart = discord.ui.Button(
+            label="📊 Top 10 圖表",
+            style=discord.ButtonStyle.primary,
+            row=1,
+        )
+        btn_chart.callback = self._on_top10_chart
+        self.add_item(btn_chart)
+
     async def _ensure_page_names(self, tab: str, page: int) -> None:
         """翻到後面頁面時自動補查尚未解析的公司或玩家名稱。"""
         start = page * self.page_size
@@ -291,5 +302,140 @@ class SeasonReportView(discord.ui.View):
                 page_size=self.page_size,
             )
             await interaction.edit_original_response(embed=embed, view=view)
+
+        return _callback
+
+
+    async def _on_top10_chart(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        try:
+            await self._ensure_page_names(self.active_tab, 0)
+            embed, file = await build_season_report_chart_message(
+                self.season_doc,
+                self.report,
+                self.company_names,
+                self.user_names,
+                tab=self.active_tab,
+            )
+            chart_view = SeasonReportChartView(
+                self.season_doc,
+                self.report,
+                self.company_names,
+                self.user_names,
+                active_tab=self.active_tab,
+                requester_id=interaction.user.id,
+            )
+            await interaction.followup.send(embed=embed, file=file, view=chart_view)
+        except ValueError as val_exc:
+            await interaction.followup.send(str(val_exc), ephemeral=True)
+        except Exception as exc:
+            err_id = f"ERR-{secrets.token_hex(3).upper()}"
+            log.exception("產生商業季報 Top 10 圖表失敗 (%s): %s", err_id, exc)
+            await interaction.followup.send(
+                f"產生季報圖表失敗，請稍後再試（錯誤代碼：`{err_id}`）。",
+                ephemeral=True,
+            )
+
+
+class SeasonReportChartView(discord.ui.View):
+    """商業季度報告 Top 10 圖表五榜即時切換面板。"""
+
+    def __init__(
+        self,
+        season_doc: dict,
+        report: dict[str, list[dict]],
+        company_names: dict[str, str],
+        user_names: dict[str, str],
+        active_tab: str = "profit",
+        requester_id: int | None = None,
+    ) -> None:
+        super().__init__(timeout=300)
+        self.season_doc = season_doc
+        self.report = report
+        self.company_names = company_names
+        self.user_names = user_names
+        self.active_tab = active_tab
+        self.requester_id = requester_id
+
+        btn_specs = [
+            ("profit", "營利 Top 10"),
+            ("price", "熱門 Top 10"),
+            ("value", "市值 Top 10"),
+            ("capital", "資本額 Top 10"),
+            ("wealth", "大富翁 Top 10"),
+        ]
+        for key, label in btn_specs:
+            btn = discord.ui.Button(
+                label=label,
+                style=discord.ButtonStyle.primary if key == active_tab else discord.ButtonStyle.secondary,
+                row=0,
+            )
+            btn.callback = self._make_switch_callback(key)
+            self.add_item(btn)
+
+    async def _ensure_top10_names(self, tab: str) -> None:
+        slice_rows = (self.report.get(tab) or [])[:10]
+        if tab == "wealth":
+            missing_uids = [
+                r["userId"]
+                for r in slice_rows
+                if r.get("userId")
+                and r["userId"] not in self.user_names
+                and not is_special_account_id(r["userId"])
+            ]
+            if missing_uids:
+                infos = await asyncio.gather(*(bot.api.get_user_info_http(u) for u in missing_uids))
+                for u, info in zip(missing_uids, infos):
+                    uname = (info or {}).get("name")
+                    self.user_names[u] = uname or u[:8]
+                    if uname:
+                        await bot._run_db(bot.store.upsert_user, user_id=u, name=uname)
+        else:
+            missing_cids = [
+                r["companyId"]
+                for r in slice_rows
+                if r.get("companyId") and r["companyId"] not in self.company_names
+            ]
+            if missing_cids:
+                infos = await asyncio.gather(*(bot.api.get_company_info_http(c) for c in missing_cids))
+                for c, info in zip(missing_cids, infos):
+                    self.company_names[c] = (info or {}).get("companyName") or c[:8]
+
+    def _make_switch_callback(self, target_tab: str):
+        async def _callback(interaction: discord.Interaction) -> None:
+            if self.requester_id is not None and interaction.user.id != self.requester_id:
+                await interaction.response.send_message(
+                    "僅限發起查詢的使用者可切換此圖表。",
+                    ephemeral=True,
+                )
+                return
+            await interaction.response.defer()
+            try:
+                await self._ensure_top10_names(target_tab)
+                embed, file = await build_season_report_chart_message(
+                    self.season_doc,
+                    self.report,
+                    self.company_names,
+                    self.user_names,
+                    tab=target_tab,
+                )
+                new_view = SeasonReportChartView(
+                    self.season_doc,
+                    self.report,
+                    self.company_names,
+                    self.user_names,
+                    active_tab=target_tab,
+                    requester_id=self.requester_id,
+                )
+                await interaction.edit_original_response(embed=embed, attachments=[file], view=new_view)
+            except ValueError as val_exc:
+                await interaction.followup.send(str(val_exc), ephemeral=True)
+            except Exception as exc:
+                err_id = f"ERR-{secrets.token_hex(3).upper()}"
+                log.exception("切換商業季報 Top 10 圖表失敗 (%s): %s", err_id, exc)
+                await interaction.followup.send(
+                    f"切換季報圖表失敗，請稍後再試（錯誤代碼：`{err_id}`）。",
+                    ephemeral=True,
+                )
 
         return _callback

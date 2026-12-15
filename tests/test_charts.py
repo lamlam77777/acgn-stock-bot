@@ -25,8 +25,26 @@ import acgnbot.company_views as company_views_mod  # noqa: E402
 from acgnbot.charts import (
     CHART_TIMEFRAME_PRESETS,
     build_company_chart_message,
+    build_dividend_contribution_message,
+    build_museum_company_trend_message,
+    build_museum_player_trend_message,
+    build_orderbook_depth_message,
+    build_ownership_donut_message,
+    build_portfolio_allocation_message,
+    build_season_quota_message,
+    build_season_report_chart_message,
+    build_vip_lv5_competition_message,
     render_candlestick_chart,
+    render_dividend_contribution_chart,
+    render_museum_company_trend_chart,
+    render_museum_player_trend_chart,
+    render_orderbook_depth_chart,
+    render_ownership_donut_chart,
+    render_portfolio_allocation_chart,
     render_price_line_chart,
+    render_season_quota_chart,
+    render_season_report_bar_chart,
+    render_vip_lv5_competition_chart,
 )
 from acgnbot.company_views import CompanyChartView
 from ddp_client import ACGNStockClient
@@ -347,6 +365,150 @@ class TestCompanyChartViewAndMessage(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(attachments), 1)
             self.assertIsInstance(attachments[0], discord.File)
             attachments[0].close()
+
+
+class TestAnalyticsCharts(unittest.IsolatedAsyncioTestCase):
+    """驗證季報 Top 10、跨賽季曲線、盤口深度、股權、VIP、資產、分紅與消費額度圖表。"""
+
+    def test_render_season_report_bar_chart(self):
+        entries = [(f"測試公司{i}", 1_000_000.0 * (11 - i)) for i in range(1, 11)]
+        png = render_season_report_bar_chart("公司營利排行 Top 10", entries, subtitle="第 1 名：測試公司1")
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(len(png), 5_000)
+        with self.assertRaises(ValueError):
+            render_season_report_bar_chart("空榜", [])
+
+    async def test_build_season_report_chart_message(self):
+        season_doc = {"_id": "s_01"}
+        report = {
+            "profit": [{"companyId": "c1", "profit": 500_000}, {"companyId": "c2", "profit": 250_000}],
+            "wealth": [{"userId": "u1", "money": 100_000, "stocksValue": 900_000}],
+        }
+        emb, f = await build_season_report_chart_message(
+            season_doc, report, {"c1": "幻夢科技", "c2": "星辰演藝"}, {"u1": "大富翁A"}, tab="profit"
+        )
+        self.assertIn("公司營利排行", emb.title)
+        self.assertEqual(f.filename, "season_report_s_01_profit_top10.png")
+        f.close()
+
+        emb_w, fw = await build_season_report_chart_message(
+            season_doc, report, {}, {"u1": "大富翁A"}, tab="wealth"
+        )
+        self.assertIn("玩家財富排行", emb_w.title)
+        fw.close()
+
+    async def test_museum_company_and_player_trend_messages(self):
+        rounds = [
+            {"round": "round2", "num": 2, "title": "第 2 期"},
+            {"round": "round1", "num": 1, "title": "第 1 期"},
+        ]
+        api = SimpleNamespace(
+            get_museum_round_companies=AsyncMock(
+                side_effect=lambda rkey, use_cache=True: (
+                    [{"companyName": "星辰演藝", "lastPrice": 120, "totalValue": 120_000}]
+                    if rkey == "round1"
+                    else [{"companyName": "星辰演藝", "lastPrice": 280, "totalValue": 350_000}]
+                )
+            ),
+            get_museum_round_wealth_rank=AsyncMock(
+                side_effect=lambda rkey, use_cache=True: {
+                    "rows": (
+                        [{"userId": "u_a", "name": "玩家A", "totalWealth": 500_000}]
+                        if rkey == "round1"
+                        else [
+                            {"userId": "u_other", "name": "玩家B", "totalWealth": 1_200_000},
+                            {"userId": "u_a", "name": "玩家A", "totalWealth": 950_000},
+                        ]
+                    )
+                }
+            ),
+        )
+
+        emb_c, fc = await build_museum_company_trend_message(api, rounds, "星辰演藝")
+        self.assertIn("跨賽季股價／市值曲線", emb_c.title)
+        self.assertEqual(fc.filename, "museum_company_trend.png")
+        fc.close()
+
+        emb_p, fp = await build_museum_player_trend_message(api, rounds, "u_a", player_name="玩家A")
+        self.assertIn("跨賽季財富／排名走勢", emb_p.title)
+        self.assertEqual(fp.filename, "museum_player_trend.png")
+        fp.close()
+
+    async def test_orderbook_ownership_and_vip_lv5_charts(self):
+        comp = {"_id": "c_demo", "companyName": "演示公司", "lastPrice": 150, "listPrice": 140, "totalRelease": 1000, "capital": 500_000}
+        api = SimpleNamespace(
+            get_company_orders=AsyncMock(
+                side_effect=lambda cid, side, offset=0: (
+                    [{"unitPrice": 145, "amount": 50, "done": 10}, {"unitPrice": 140, "amount": 80, "done": 0}]
+                    if side == "buy"
+                    else [{"unitPrice": 155, "amount": 60, "done": 0}, {"unitPrice": 160, "amount": 90, "done": 20}]
+                )
+            ),
+            get_company_directors=AsyncMock(
+                return_value=[{"userId": "u1", "stocks": 400}, {"userId": "u2", "stocks": 250}]
+            ),
+            get_all_company_vips_by_level=AsyncMock(
+                side_effect=lambda cid, lv: (
+                    [{"userId": f"v5_{i}", "score": 10000 - i * 500} for i in range(7)]
+                    if lv == 5
+                    else [{"userId": "v4_1", "score": 6800}, {"userId": "v4_2", "score": 6200}]
+                )
+            ),
+            get_user_info_http=AsyncMock(side_effect=lambda u: {"name": f"名稱_{u}"}),
+        )
+
+        emb_d, fd = await build_orderbook_depth_message(api, comp)
+        self.assertIn("買賣盤深度圖", emb_d.title)
+        fd.close()
+
+        emb_o, fo = await build_ownership_donut_message(api, comp)
+        self.assertIn("股權集中度分佈", emb_o.title)
+        fo.close()
+
+        emb_v, fv = await build_vip_lv5_competition_message(api, comp)
+        self.assertIn("VIP Lv.5 競爭線", emb_v.title)
+        fv.close()
+
+    async def test_portfolio_dividend_and_season_quota_charts(self):
+        api = SimpleNamespace(
+            get_account_info=AsyncMock(return_value={"profile": {"name": "投資人甲", "money": 300_000}}),
+            get_user_info_http=AsyncMock(return_value={"name": "投資人甲"}),
+            estimate_portfolio_dividends=AsyncMock(
+                return_value={
+                    "totalDividend": 85_000,
+                    "items": [
+                        {"companyId": "c1", "companyName": "公司甲", "stockValue": 500_000, "vipLevel": 5, "vipFactor": 2.0, "estDividend": 60_000},
+                        {"companyId": "c2", "companyName": "公司乙", "stockValue": 200_000, "vipLevel": 2, "vipFactor": 1.25, "estDividend": 25_000},
+                    ],
+                }
+            ),
+        )
+
+        emb_a, fa = await build_portfolio_allocation_message(api, "u_inv")
+        self.assertIn("資產與持股配置圖", emb_a.title)
+        fa.close()
+
+        emb_div, fdiv = await build_dividend_contribution_message(api, "u_inv")
+        self.assertIn("預估分紅貢獻排行", emb_div.title)
+        fdiv.close()
+
+        plan_ctx = {
+            "userId": "u_inv",
+            "playerName": "投資人甲",
+            "seasonPurchases": {
+                "totalSpent": 120_000,
+                "totalVoucherCost": 70_000,
+                "totalMoneyCost": 50_000,
+                "companies": [
+                    {"companyId": "c1", "companyName": "公司甲", "spent": 80_000, "voucherSpent": 50_000, "moneySpent": 30_000, "quota": 100_000, "remQuota": 20_000},
+                    {"companyId": "c2", "companyName": "公司乙", "spent": 40_000, "voucherSpent": 20_000, "moneySpent": 20_000, "quota": 60_000, "remQuota": 20_000},
+                ],
+            },
+            "entries": [],
+        }
+        emb_q, fq = await build_season_quota_message(plan_ctx)
+        self.assertIn("單季消費與 10% 額度分佈", emb_q.title)
+        fq.close()
 
 
 if __name__ == "__main__":

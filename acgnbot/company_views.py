@@ -6,7 +6,15 @@ from typing import TYPE_CHECKING, cast
 
 import discord
 
-from acgnbot.charts import CHART_TIMEFRAME_PRESETS, build_company_chart_message
+from acgnbot.charts import (
+    CHART_TIMEFRAME_PRESETS,
+    build_company_chart_message,
+    build_dividend_contribution_message,
+    build_orderbook_depth_message,
+    build_ownership_donut_message,
+    build_portfolio_allocation_message,
+    build_vip_lv5_competition_message,
+)
 from acgnbot.config import SPECIAL_ACCOUNT_LABELS, USER_ROLE_BADGES
 from acgnbot.formatting import (
     _ejson_unix_sec,
@@ -739,6 +747,30 @@ class CompanyDashboardView(discord.ui.View):
         btn_chart.callback = self._on_chart
         self.add_item(btn_chart)
 
+        btn_depth = discord.ui.Button(
+            label="📊 買賣盤深度",
+            style=discord.ButtonStyle.secondary,
+            row=4,
+        )
+        btn_depth.callback = self._on_depth_chart
+        self.add_item(btn_depth)
+
+        btn_ownership = discord.ui.Button(
+            label="🍩 股權分佈",
+            style=discord.ButtonStyle.secondary,
+            row=4,
+        )
+        btn_ownership.callback = self._on_ownership_chart
+        self.add_item(btn_ownership)
+
+        btn_vip_lv5 = discord.ui.Button(
+            label="👑 VIP 競爭線",
+            style=discord.ButtonStyle.secondary,
+            row=4,
+        )
+        btn_vip_lv5.callback = self._on_vip_lv5_chart
+        self.add_item(btn_vip_lv5)
+
     async def _on_chart(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         try:
@@ -766,6 +798,63 @@ class CompanyDashboardView(discord.ui.View):
             log.exception("產生公司走勢圖失敗 (%s, cid=%s): %s", err_id, self.company_id, exc)
             await interaction.followup.send(
                 f"產生走勢圖失敗，請稍後再試（錯誤代碼：`{err_id}`）。",
+                ephemeral=True,
+            )
+
+    async def _on_depth_chart(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        try:
+            comp = await bot.api.get_company_detail(self.company_id)
+            if not comp:
+                await interaction.followup.send("查無該公司資料。", ephemeral=True)
+                return
+            embed, file = await build_orderbook_depth_message(bot.api, comp)
+            await interaction.followup.send(embed=embed, file=file)
+        except ValueError as val_exc:
+            await interaction.followup.send(str(val_exc), ephemeral=True)
+        except Exception as exc:
+            err_id = f"ERR-{secrets.token_hex(3).upper()}"
+            log.exception("產生買賣盤深度圖失敗 (%s, cid=%s): %s", err_id, self.company_id, exc)
+            await interaction.followup.send(
+                f"產生買賣盤深度圖失敗，請稍後再試（錯誤代碼：`{err_id}`）。",
+                ephemeral=True,
+            )
+
+    async def _on_ownership_chart(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        try:
+            comp = await bot.api.get_company_detail(self.company_id)
+            if not comp:
+                await interaction.followup.send("查無該公司資料。", ephemeral=True)
+                return
+            embed, file = await build_ownership_donut_message(bot.api, comp)
+            await interaction.followup.send(embed=embed, file=file)
+        except ValueError as val_exc:
+            await interaction.followup.send(str(val_exc), ephemeral=True)
+        except Exception as exc:
+            err_id = f"ERR-{secrets.token_hex(3).upper()}"
+            log.exception("產生股權分佈圖失敗 (%s, cid=%s): %s", err_id, self.company_id, exc)
+            await interaction.followup.send(
+                f"產生股權分佈圖失敗，請稍後再試（錯誤代碼：`{err_id}`）。",
+                ephemeral=True,
+            )
+
+    async def _on_vip_lv5_chart(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        try:
+            comp = await bot.api.get_company_detail(self.company_id)
+            if not comp:
+                await interaction.followup.send("查無該公司資料。", ephemeral=True)
+                return
+            embed, file = await build_vip_lv5_competition_message(bot.api, comp)
+            await interaction.followup.send(embed=embed, file=file)
+        except ValueError as val_exc:
+            await interaction.followup.send(str(val_exc), ephemeral=True)
+        except Exception as exc:
+            err_id = f"ERR-{secrets.token_hex(3).upper()}"
+            log.exception("產生 VIP 競爭線圖表失敗 (%s, cid=%s): %s", err_id, self.company_id, exc)
+            await interaction.followup.send(
+                f"產生 VIP 競爭線圖表失敗，請稍後再試（錯誤代碼：`{err_id}`）。",
                 ephemeral=True,
             )
 
@@ -1089,7 +1178,40 @@ class HoldingsActionView(discord.ui.View):
         if not embed:
             await interaction.followup.send(err, ephemeral=True)
             return
-        await interaction.followup.send(embed=embed)
+        await interaction.followup.send(
+            embed=embed,
+            view=DividendsChartView(self.user_id, max_companies=15, include_vip_dilution=True),
+        )
+
+    @discord.ui.button(label="🍩 資產配置圖", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_allocation_chart(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        await interaction.response.defer(thinking=True)
+        try:
+            embed, file = await build_portfolio_allocation_message(bot.api, self.user_id)
+            await interaction.followup.send(embed=embed, file=file)
+        except ValueError as val_exc:
+            await interaction.followup.send(str(val_exc), ephemeral=True)
+        except Exception as exc:
+            await interaction.followup.send(_format_safe_error("產生資產配置圖", exc), ephemeral=True)
+
+    @discord.ui.button(label="📊 分紅排行圖", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_dividend_chart(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        await interaction.response.defer(thinking=True)
+        try:
+            embed, file = await build_dividend_contribution_message(bot.api, self.user_id)
+            await interaction.followup.send(embed=embed, file=file)
+        except ValueError as val_exc:
+            await interaction.followup.send(str(val_exc), ephemeral=True)
+        except Exception as exc:
+            await interaction.followup.send(_format_safe_error("產生預估分紅排行圖", exc), ephemeral=True)
 
     @discord.ui.button(label="🏛️ 查詢歷史博物館", style=discord.ButtonStyle.secondary, row=0)
     async def btn_museum_player(
@@ -1462,3 +1584,60 @@ class CompanyChartView(discord.ui.View):
                 )
 
         return _callback
+
+
+class DividendsChartView(discord.ui.View):
+    """附於 /dividends 回覆下方的圖表按鈕（預估分紅排行圖＋資產配置圖）。"""
+
+    def __init__(
+        self,
+        user_id: str,
+        *,
+        max_companies: int = 15,
+        include_vip_dilution: bool = True,
+        ephemeral: bool = False,
+    ) -> None:
+        super().__init__(timeout=300)
+        self.user_id = str(user_id)
+        self.max_companies = int(max_companies)
+        self.include_vip_dilution = bool(include_vip_dilution)
+        self.ephemeral = bool(ephemeral)
+
+    @discord.ui.button(label="📊 預估分紅排行圖", style=discord.ButtonStyle.primary, row=0)
+    async def btn_div_rank_chart(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        await interaction.response.defer(ephemeral=self.ephemeral, thinking=True)
+        try:
+            embed, file = await build_dividend_contribution_message(
+                bot.api,
+                self.user_id,
+                max_companies=self.max_companies,
+                include_vip_dilution=self.include_vip_dilution,
+            )
+            await interaction.followup.send(embed=embed, file=file, ephemeral=self.ephemeral)
+        except ValueError as val_exc:
+            await interaction.followup.send(str(val_exc), ephemeral=True)
+        except Exception as exc:
+            await interaction.followup.send(_format_safe_error("產生預估分紅排行圖", exc), ephemeral=True)
+
+    @discord.ui.button(label="🍩 資產與持股配置圖", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_alloc_chart(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        await interaction.response.defer(ephemeral=self.ephemeral, thinking=True)
+        try:
+            embed, file = await build_portfolio_allocation_message(
+                bot.api,
+                self.user_id,
+                max_companies=max(15, self.max_companies),
+            )
+            await interaction.followup.send(embed=embed, file=file, ephemeral=self.ephemeral)
+        except ValueError as val_exc:
+            await interaction.followup.send(str(val_exc), ephemeral=True)
+        except Exception as exc:
+            await interaction.followup.send(_format_safe_error("產生資產配置圖", exc), ephemeral=True)
