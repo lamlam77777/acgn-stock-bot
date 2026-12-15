@@ -366,7 +366,7 @@ def build_unsubscribe_options(
             store.list_channel_foundation_invest_alerts(channel_id, user_id=user_id),
             key=lambda fi: (fi.company_name, fi.foundation_id),
         )
-        for fi in fi_subs[:25]:
+        for fi in fi_subs:
             af_short = format_auto_follow_summary(fi.auto_follow_types, short=True)
             desc = f"上市自動轉追蹤：{af_short}" if fi.auto_follow_types else "僅追蹤新創投資異動（不自動轉追蹤）"
             options.append(
@@ -402,7 +402,7 @@ def build_unsubscribe_options(
                 )
             )
 
-    return options[:25]
+    return options
 
 
 def _is_discord_moderator(member: discord.Member | discord.User | None) -> bool:
@@ -495,6 +495,8 @@ async def build_mod_non_admin_member_options(
 
 
 class UnsubscribeView(discord.ui.View):
+    PAGE_SIZE = 25
+
     def __init__(
         self,
         channel_id: int,
@@ -505,6 +507,7 @@ class UnsubscribeView(discord.ui.View):
         target_user_id: int | None = None,
         target_label: str | None = None,
         mod_member_options: list[discord.SelectOption] | None = None,
+        page: int = 0,
     ) -> None:
         super().__init__(timeout=180)
         self.channel_id = channel_id
@@ -514,8 +517,12 @@ class UnsubscribeView(discord.ui.View):
         self.category = category
         self.refresh_channel_embed = refresh_channel_embed
         self.mod_member_options = list(mod_member_options or [])
+        self.all_options = list(options)
+        self.total_pages = max(1, (len(self.all_options) + self.PAGE_SIZE - 1) // self.PAGE_SIZE) if self.all_options else 0
+        self.page = max(0, min(int(page), self.total_pages - 1)) if self.total_pages else 0
 
-        if options:
+        next_row = 0
+        if self.all_options:
             if self.target_user_id != self.owner_id:
                 placeholder = f"選取要替 {truncate_label(self.target_label or str(self.target_user_id), 25)} 取消的訂閱（可多選）…"
             else:
@@ -531,7 +538,10 @@ class UnsubscribeView(discord.ui.View):
                     "vip": "選取要取消的 VIP 監察通知（可多選）…",
                 }
                 placeholder = placeholder_map.get(category, "選取要取消的訂閱（可多選）…")
-            safe_options = list(options)[:25]
+            if self.total_pages > 1:
+                placeholder = f"{placeholder}（第 {self.page + 1}/{self.total_pages} 頁）"
+            start = self.page * self.PAGE_SIZE
+            safe_options = self.all_options[start : start + self.PAGE_SIZE]
             select = discord.ui.Select(
                 placeholder=truncate_label(placeholder, 150),
                 min_values=1,
@@ -541,17 +551,72 @@ class UnsubscribeView(discord.ui.View):
             )
             select.callback = self._on_select
             self.add_item(select)
+            next_row = 1
+
+            if self.total_pages > 1:
+                prev_btn = discord.ui.Button(
+                    label="⬅️ 上一頁",
+                    style=discord.ButtonStyle.secondary,
+                    disabled=(self.page <= 0),
+                    row=1,
+                )
+                prev_btn.callback = self._on_prev_page
+                self.add_item(prev_btn)
+
+                page_btn = discord.ui.Button(
+                    label=f"第 {self.page + 1} / {self.total_pages} 頁（共 {len(self.all_options)} 項）",
+                    style=discord.ButtonStyle.secondary,
+                    disabled=True,
+                    row=1,
+                )
+                self.add_item(page_btn)
+
+                next_btn = discord.ui.Button(
+                    label="下一頁 ➡️",
+                    style=discord.ButtonStyle.secondary,
+                    disabled=(self.page >= self.total_pages - 1),
+                    row=1,
+                )
+                next_btn.callback = self._on_next_page
+                self.add_item(next_btn)
+                next_row = 2
 
         if self.mod_member_options:
             mod_select = discord.ui.Select(
                 placeholder="🛡️ 管理人員：選取要管理訂閱的非管理成員…",
                 min_values=1,
                 max_values=1,
-                options=self.mod_member_options,
-                row=1 if options else 0,
+                options=self.mod_member_options[:25],
+                row=next_row,
             )
             mod_select.callback = self._on_mod_select_member
             self.add_item(mod_select)
+
+    async def _switch_page(self, interaction: discord.Interaction, new_page: int) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "這個選單僅限發起指令的操作者使用。",
+                ephemeral=True,
+            )
+            return
+        new_view = UnsubscribeView(
+            self.channel_id,
+            self.owner_id,
+            self.all_options,
+            category=self.category,
+            refresh_channel_embed=self.refresh_channel_embed,
+            target_user_id=self.target_user_id,
+            target_label=self.target_label,
+            mod_member_options=self.mod_member_options,
+            page=new_page,
+        )
+        await interaction.response.edit_message(view=new_view)
+
+    async def _on_prev_page(self, interaction: discord.Interaction) -> None:
+        await self._switch_page(interaction, self.page - 1)
+
+    async def _on_next_page(self, interaction: discord.Interaction) -> None:
+        await self._switch_page(interaction, self.page + 1)
 
     async def _on_mod_select_member(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.owner_id:
@@ -707,6 +772,7 @@ class UnsubscribeView(discord.ui.View):
                 target_user_id=self.target_user_id,
                 target_label=self.target_label,
                 mod_member_options=refreshed_mod_opts,
+                page=self.page,
             )
             if (remaining_options or refreshed_mod_opts)
             else None

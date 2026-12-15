@@ -9570,22 +9570,64 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_foundation_invest_unsubscribe_caps_at_25_options(self) -> None:
-        """P2 回歸：單一頻道追蹤超過 25 筆新創投資時，build_unsubscribe_options 與 UnsubscribeView 均須上限 25 筆以免 Discord Select 報錯。"""
+        """P2/P3 回歸：超過 25 筆新創投資追蹤時，UnsubscribeView 每頁上限 25 筆並提供分頁切換，可取消第 2 頁項目。"""
+        from unittest.mock import AsyncMock
+
         for i in range(30):
             self.store.upsert_foundation_invest_alert(8801, 751, f"fid_{i:02d}", f"新創_{i:02d}", ["price"])
 
         opts = bot_mod.build_unsubscribe_options(self.store, 8801, 751, category="foundation_invest")
-        self.assertEqual(len(opts), 25)
+        self.assertEqual(len(opts), 30)
 
-        # 即使直接傳入 30 個 SelectOption，UnsubscribeView 仍應安全裁切至 25 個
-        raw_30 = [
-            bot_mod.discord.SelectOption(label=f"opt {i}", value=f"finvest:fid_{i:02d}")
-            for i in range(30)
-        ]
-        view = bot_mod.UnsubscribeView(8801, 751, raw_30, category="foundation_invest")
-        sel = next(c for c in view.children if isinstance(c, bot_mod.discord.ui.Select))
-        self.assertEqual(len(sel.options), 25)
-        self.assertEqual(sel.max_values, 25)
+        view = bot_mod.UnsubscribeView(8801, 751, opts, category="foundation_invest")
+        sel0 = next(c for c in view.children if isinstance(c, bot_mod.discord.ui.Select))
+        self.assertEqual(len(sel0.options), 25)
+        self.assertEqual(sel0.max_values, 25)
+        self.assertEqual(view.total_pages, 2)
+        self.assertEqual(view.page, 0)
+
+        # 點擊下一頁按鈕 -> 顯示第 2 頁剩餘 5 筆（fid_25 ~ fid_29）
+        next_btn = next(c for c in view.children if isinstance(c, bot_mod.discord.ui.Button) and "下一頁" in str(c.label))
+        edited_views: list = []
+
+        async def _fake_edit_page(*, view=None, **kwargs):
+            edited_views.append(view)
+
+        inter_page = types.SimpleNamespace(
+            user=types.SimpleNamespace(id=751, mention="<@751>"),
+            response=types.SimpleNamespace(edit_message=_fake_edit_page, send_message=AsyncMock()),
+        )
+        await next_btn.callback(inter_page)
+        self.assertEqual(len(edited_views), 1)
+        view_p1 = edited_views[0]
+        self.assertEqual(view_p1.page, 1)
+        sel1 = next(c for c in view_p1.children if isinstance(c, bot_mod.discord.ui.Select))
+        self.assertEqual([o.value for o in sel1.options], [f"finvest:fid_{i:02d}" for i in range(25, 30)])
+
+        # 在第 2 頁勾選 fid_29 取消追蹤
+        import acgnbot.subscriptions_view as sv_mod
+
+        orig_bot = sv_mod.bot
+        fake_bot = types.SimpleNamespace(
+            store=self.store,
+            _run_db=AsyncMock(side_effect=lambda fn, *a, **kw: fn(*a, **kw)),
+            sync_realtime_watchers=AsyncMock(),
+        )
+        sv_mod.bot = fake_bot  # type: ignore[assignment]
+        try:
+            inter_sel = types.SimpleNamespace(
+                user=types.SimpleNamespace(id=751, mention="<@751>"),
+                guild=None,
+                data={"values": ["finvest:fid_29"]},
+                response=types.SimpleNamespace(edit_message=AsyncMock(), send_message=AsyncMock()),
+            )
+            await sel1.callback(inter_sel)
+        finally:
+            sv_mod.bot = orig_bot
+
+        remaining_fids = {s.foundation_id for s in self.store.list_channel_foundation_invest_alerts(8801, user_id=751)}
+        self.assertEqual(len(remaining_fids), 29)
+        self.assertNotIn("fid_29", remaining_fids)
 
     async def test_foundation_preview_and_setup_reject_settled_foundation(self) -> None:
         """P2 回歸：已結算／下架的新創若使用者點擊舊預覽按鈕或舊設定確認按鈕，不得寫入孤兒追蹤紀錄。"""
@@ -10085,6 +10127,156 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         val = fi_field["value"] if isinstance(fi_field, dict) else fi_field.value
         self.assertIn("\[點擊\](https://example.com)", val)
 
+
+    async def test_settlement_db_query_failure_preserves_schedule_and_recovers(self):
+        """P2 回歸：結算處理查詢訂閱發生 SQLite 例外時，不得刪除排程或污染 _settled_foundation_ids，重試後須正常完成。"""
+        from unittest.mock import AsyncMock
+
+        self.store.upsert_foundation_invest_alert(9201, 801, "fid_dbfail", "故障新創", ("price",))
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.company_catalog = {}
+        bot_inst.is_blacklisted = lambda _uid: False
+        bot_inst._foundation_end_tasks = {}
+        bot_inst._settled_foundation_ids = set()
+        bot_inst._foundation_invest_lock_stripes = [asyncio.Lock() for _ in range(4)]
+        bot_inst.is_closed = lambda: False
+        bot_inst.sync_realtime_watchers = AsyncMock()
+        bot_inst._refresh_company_catalog_once = AsyncMock()
+        bot_inst._deliver_to_channel = AsyncMock(return_value=(True, "delivered"))
+
+        fail_once = {"flag": True}
+
+        async def _flaky_run_db(fn, *a, **kw):
+            if fn == self.store.list_foundation_invest_alerts_by_foundation and fail_once["flag"]:
+                fail_once["flag"] = False
+                raise RuntimeError("sqlite database is locked")
+            return fn(*a, **kw)
+
+        bot_inst._run_db = _flaky_run_db  # type: ignore[method-assign]
+
+        removed: list[str] = []
+        rescheduled: list[tuple[str, dict]] = []
+        bot_inst._remove_tracked_foundation = lambda fid: removed.append(fid) or True
+        bot_inst._reschedule_foundation_end_check = lambda fid, info: rescheduled.append((fid, info))
+        bot_inst.api = types.SimpleNamespace(
+            get_company_detail=AsyncMock(return_value={"_id": "fid_dbfail", "companyName": "故障新創", "lastPrice": 200, "listPrice": 200}),
+            get_foundation_list=AsyncMock(return_value=[]),
+        )
+
+        # 第 1 次執行：查詢投資追蹤時失敗 -> 不可刪排程、不可標記已結算、必須重新排程
+        await bot_inst._wait_and_check_foundation_result(
+            "fid_dbfail",
+            {"companyName": "故障新創", "end_ts": 1, "created_ts": 1},
+        )
+        self.assertEqual(removed, [])
+        self.assertEqual(len(rescheduled), 1)
+        self.assertNotIn("fid_dbfail", bot_inst._settled_foundation_ids)
+        self.assertEqual(len(self.store.list_foundation_invest_alerts_by_foundation("fid_dbfail")), 1)
+
+        # 第 2 次重試（DB 恢復）：應完成轉追蹤、清理原訂閱、標記已結算並移除追蹤排程
+        next_info = {**rescheduled[0][1], "next_check_ts": 1}
+        await bot_inst._wait_and_check_foundation_result("fid_dbfail", next_info)
+        self.assertEqual(removed, ["fid_dbfail"])
+        self.assertIn("fid_dbfail", bot_inst._settled_foundation_ids)
+        self.assertEqual(self.store.list_foundation_invest_alerts_by_foundation("fid_dbfail"), [])
+        self.assertEqual([a.user_id for a in self.store.list_channel_price_alerts(9201)], [801])
+
+    async def test_settlement_mid_conversion_db_failure_reschedules_and_recovers(self):
+        """P2 回歸：自動轉追蹤寫入中途失敗時，保留原訂閱與排程以便重試補齊，且不污染 _settled_foundation_ids。"""
+        from unittest.mock import AsyncMock
+
+        self.store.upsert_foundation_invest_alert(9202, 811, "fid_midfail", "中途失敗新創", ("price",))
+        self.store.upsert_foundation_invest_alert(9202, 812, "fid_midfail", "中途失敗新創", ("price",))
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.company_catalog = {}
+        bot_inst.is_blacklisted = lambda _uid: False
+        bot_inst._foundation_end_tasks = {}
+        bot_inst._settled_foundation_ids = set()
+        bot_inst._foundation_invest_lock_stripes = [asyncio.Lock() for _ in range(4)]
+        bot_inst.is_closed = lambda: False
+        bot_inst.sync_realtime_watchers = AsyncMock()
+        bot_inst._refresh_company_catalog_once = AsyncMock()
+        bot_inst._deliver_to_channel = AsyncMock(return_value=(True, "delivered"))
+
+        upsert_calls = {"count": 0}
+
+        async def _mid_fail_run_db(fn, *a, **kw):
+            if fn == self.store.upsert_price_alert:
+                upsert_calls["count"] += 1
+                if upsert_calls["count"] == 2:
+                    raise RuntimeError("sqlite busy on 2nd subscriber")
+            return fn(*a, **kw)
+
+        bot_inst._run_db = _mid_fail_run_db  # type: ignore[method-assign]
+
+        removed: list[str] = []
+        rescheduled: list[tuple[str, dict]] = []
+        bot_inst._remove_tracked_foundation = lambda fid: removed.append(fid) or True
+        bot_inst._reschedule_foundation_end_check = lambda fid, info: rescheduled.append((fid, info))
+        bot_inst.api = types.SimpleNamespace(
+            get_company_detail=AsyncMock(return_value={"_id": "fid_midfail", "companyName": "中途失敗新創", "lastPrice": 150, "listPrice": 150}),
+            get_foundation_list=AsyncMock(return_value=[]),
+        )
+
+        # 第 1 次執行：第 2 位訂閱者寫入失敗 -> 保留原追蹤與排程
+        await bot_inst._wait_and_check_foundation_result(
+            "fid_midfail",
+            {"companyName": "中途失敗新創", "end_ts": 1, "created_ts": 1},
+        )
+        self.assertEqual(removed, [])
+        self.assertEqual(len(rescheduled), 1)
+        self.assertNotIn("fid_midfail", bot_inst._settled_foundation_ids)
+        self.assertEqual(len(self.store.list_foundation_invest_alerts_by_foundation("fid_midfail")), 2)
+
+        # 第 2 次重試：兩位訂閱者皆完成冪等轉追蹤並清理原紀錄
+        next_info = {**rescheduled[0][1], "next_check_ts": 1}
+        await bot_inst._wait_and_check_foundation_result("fid_midfail", next_info)
+        self.assertEqual(removed, ["fid_midfail"])
+        self.assertIn("fid_midfail", bot_inst._settled_foundation_ids)
+        self.assertEqual(self.store.list_foundation_invest_alerts_by_foundation("fid_midfail"), [])
+        self.assertEqual(sorted(a.user_id for a in self.store.list_channel_price_alerts(9202)), [811, 812])
+
+    def test_startup_prune_fail_closed_when_invest_query_fails(self):
+        """P2 回歸：啟動清理時若查詢投資追蹤發生 SQLite 失敗，採 fail-closed 保留所有超過 24 小時的追蹤紀錄。"""
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst._meta_json_lock = threading.Lock()
+        bot_inst.store = self.store
+
+        old_end_ts = 1_700_000_000
+        now_ts = old_end_ts + 86400 * 3
+        bot_inst._save_tracked_foundations(
+            {
+                "fid_expired_keep": {
+                    "id": "fid_expired_keep",
+                    "companyName": "停機超過24小時新創",
+                    "end_ts": old_end_ts,
+                }
+            }
+        )
+
+        class _BrokenStore:
+            def list_all_foundation_invest_alerts(self):
+                raise RuntimeError("sqlite read error")
+
+            def get_meta(self, k):
+                return self.store_ref.get_meta(k)
+
+            def set_meta(self, k, v):
+                return self.store_ref.set_meta(k, v)
+
+        broken = _BrokenStore()
+        broken.store_ref = self.store  # type: ignore[attr-defined]
+        bot_inst.store = broken  # type: ignore[assignment]
+
+        active = bot_inst._prune_expired_tracked_foundations(now_ts)
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0]["id"], "fid_expired_keep")
+        # 驗證持久化紀錄未被刪除
+        self.assertIn("fid_expired_keep", bot_inst._load_tracked_foundations())
 
 if __name__ == "__main__":
     unittest.main()

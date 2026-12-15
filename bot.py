@@ -2883,8 +2883,9 @@ class ACGNStockBot(discord.Client):
         return fid, end_ts, record
 
     def _prune_expired_tracked_foundations(self, now_ts: float) -> list[dict]:
-        """在鎖內原子清理超過 24 小時的過期新創紀錄；但仍有投資追蹤訂閱者一律保留以便重啟後繼續覆查。"""
+        """在鎖內原子清理超過 24 小時的過期新創紀錄；仍有投資追蹤或查詢失敗時採 fail-closed 保留紀錄以便繼續覆查。"""
         active_invest_fids: set[str] = set()
+        invest_query_ok = True
         store = getattr(self, "store", None)
         if store is not None and hasattr(store, "list_all_foundation_invest_alerts"):
             try:
@@ -2893,11 +2894,14 @@ class ACGNStockBot(discord.Client):
                     for s in store.list_all_foundation_invest_alerts()
                     if getattr(s, "foundation_id", None)
                 }
-            except Exception:
-                active_invest_fids = set()
+            except Exception as exc:
+                invest_query_ok = False
+                log.warning("啟動清理查詢新創投資追蹤失敗，採 fail-closed 保留所有追蹤紀錄: %s", exc)
 
         with self._get_meta_json_lock():
             tracked = self._load_tracked_foundations()
+            if not invest_query_ok:
+                return [dict(info) for info in tracked.values()]
             pruned = False
             active: list[dict] = []
             for fid, info in list(tracked.items()):
@@ -2984,9 +2988,25 @@ class ACGNStockBot(discord.Client):
         """休眠至新創結束時間（+20 秒緩衝），檢查是否成功上市並通知訂閱者與補查公司快取。"""
         outcome = "unknown"  # "success" | "failed" | "unknown"
         reschedule_info: dict | None = None
+        settlement_completed = False
+        retry_round = max(0, int(info.get("retry_round") or 0))
+        cname = str(info.get("companyName") or fid)
+
+        def _build_reschedule_info() -> tuple[dict, int, int]:
+            next_round = retry_round + 1
+            delay_sec = min(300 * (2 ** min(retry_round, 3)), 1800) if retry_round < 12 else 3600
+            return (
+                {
+                    **info,
+                    "retry_round": next_round,
+                    "next_check_ts": int(time.time()) + delay_sec,
+                },
+                delay_sec,
+                next_round,
+            )
+
         try:
             end_ts = int(info.get("end_ts") or 0)
-            retry_round = max(0, int(info.get("retry_round") or 0))
             next_check_ts = float(info.get("next_check_ts") or 0.0)
             target_ts = max(float(end_ts) + 20.0, next_check_ts)
             while not self.is_closed():
@@ -3050,16 +3070,7 @@ class ACGNStockBot(discord.Client):
                     log.warning("新創成功後補查公司選單快取失敗: %s", c_exc)
                 log.info("新創計畫 %s (%s) 已成功上市，完成公司選單快取補查。", cname, fid)
             elif outcome == "unknown":
-                next_round = retry_round + 1
-                if retry_round < 12:
-                    delay_sec = min(300 * (2 ** min(retry_round, 3)), 1800)
-                else:
-                    delay_sec = 3600
-                reschedule_info = {
-                    **info,
-                    "retry_round": next_round,
-                    "next_check_ts": int(time.time()) + delay_sec,
-                }
+                reschedule_info, delay_sec, next_round = _build_reschedule_info()
                 if still_in_foundation:
                     log.info(
                         "新創計畫 %s (%s) 到期後仍在盤面等待官方結算，已排程 %d 秒後第 %d 輪覆查並保留追蹤訂閱。",
@@ -3083,6 +3094,7 @@ class ACGNStockBot(discord.Client):
                 picture=picture,
                 end_ts=end_ts,
             )
+            settlement_completed = True
 
             # 通知所有訂閱新創的頻道與用戶（@mention）
             subs = await self._run_db(self.store.list_all_foundation_alerts)
@@ -3148,11 +3160,17 @@ class ACGNStockBot(discord.Client):
             raise
         except Exception as exc:
             log.warning("新創到期結果檢查任務異常 (%s): %s", fid, exc)
+            if not settlement_completed and reschedule_info is None:
+                reschedule_info, delay_sec, next_round = _build_reschedule_info()
+                log.warning(
+                    "新創計畫 %s (%s) 結算處理未完成，保留追蹤排程並於 %d 秒後進行第 %d 輪重試。",
+                    cname, fid, delay_sec, next_round,
+                )
         finally:
             cur_task = asyncio.current_task()
             if self._foundation_end_tasks.get(fid) is cur_task:
                 self._foundation_end_tasks.pop(fid, None)
-            if outcome in ("success", "failed"):
+            if outcome in ("success", "failed") and settlement_completed:
                 await self._run_db(self._remove_tracked_foundation, fid)
             elif reschedule_info is not None and not self.is_closed():
                 self._reschedule_foundation_end_check(fid, reschedule_info)
@@ -3274,12 +3292,11 @@ class ACGNStockBot(discord.Client):
         cname_final = str((company or {}).get("companyName") or cname or fid)
 
         async with self._get_foundation_invest_lock(fid):
-            if not hasattr(self, "_settled_foundation_ids"):
-                self._settled_foundation_ids = set()
-            self._settled_foundation_ids.add(fid)
-
             invest_subs = await self._run_db(self.store.list_foundation_invest_alerts_by_foundation, fid)
             if not invest_subs:
+                if not hasattr(self, "_settled_foundation_ids"):
+                    self._settled_foundation_ids = set()
+                self._settled_foundation_ids.add(fid)
                 return
 
             if outcome == "success" and company:
@@ -3370,9 +3387,16 @@ class ACGNStockBot(discord.Client):
                     if not self.is_blacklisted(sub.user_id):
                         failed_by_channel[sub.channel_id].append(sub.user_id)
 
+            if not hasattr(self, "_settled_foundation_ids"):
+                self._settled_foundation_ids = set()
+            self._settled_foundation_ids.add(fid)
+
         if outcome == "success" and company:
             if need_watcher_sync:
-                await self.sync_realtime_watchers()
+                try:
+                    await self.sync_realtime_watchers()
+                except Exception as w_exc:
+                    log.warning("自動轉追蹤後同步即時監控失敗 (%s): %s", fid, w_exc)
 
             thumb_url = company.get("pictureSmall") or company.get("pictureBig") or picture
             event_key = f"foundation_autofollow:{fid}:success"
