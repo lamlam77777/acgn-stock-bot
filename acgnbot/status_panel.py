@@ -223,10 +223,12 @@ async def build_status_embed() -> discord.Embed:
         if museum_due
         else "• **博物館自動更新**：待新賽季開始後自動排定"
     )
+    grace_sec = int(cfg.get("ddp_disconnect_grace_sec", 30))
+    grace_txt = f"斷線寬限 `{grace_sec}` 秒" if grace_sec > 0 else "斷線立即通知"
     sys_notify_line = (
-        f"• **系統監控通知**：🟢 已開啟（<#{sys_cfg['channel_id']}>）"
+        f"• **系統監控通知**：🟢 已開啟（<#{sys_cfg['channel_id']}>｜{grace_txt}）"
         if sys_cfg
-        else "• **系統監控通知**：⚪ 未開啟（點下方按鈕於此頻道開啟）"
+        else f"• **系統監控通知**：⚪ 未開啟（{grace_txt}，點下方按鈕於此頻道開啟）"
     )
     catchup_cap_line = (
         f"• **斷線有限補發**：`{CATCHUP_MAX_AGE_SEC // 3600}` 小時內／每公司每類上限 `{CATCHUP_MAX_ITEMS_PER_COMPANY}` 筆（防洗版）"
