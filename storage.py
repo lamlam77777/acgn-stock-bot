@@ -1619,6 +1619,8 @@ class SubscriptionStore:
         foundation_id: str,
         company_name: str,
         auto_follow_types: Iterable[str] | None = None,
+        *,
+        initial_sub_baseline: list[dict] | None = None,
     ) -> None:
         fid = str(foundation_id or "").strip()
         if not fid:
@@ -1627,6 +1629,13 @@ class SubscriptionStore:
         norm_types = normalize_foundation_auto_follow_types(auto_follow_types)
         types_json = json.dumps(list(norm_types), ensure_ascii=False)
         now_ts = time.time()
+        clean_base: list[dict] | None = None
+        if initial_sub_baseline is not None:
+            clean_base = [
+                {"userId": str(i.get("userId") or ""), "amount": int(i.get("amount") or 0)}
+                for i in initial_sub_baseline
+                if isinstance(i, dict) and str(i.get("userId") or "").strip()
+            ]
         with self._connect() as conn:
             conn.execute(
                 """
@@ -1639,6 +1648,34 @@ class SubscriptionStore:
                 """,
                 (int(channel_id), int(user_id), fid, cname, types_json, now_ts),
             )
+            if clean_base is not None:
+                row = conn.execute(
+                    "SELECT value FROM bot_meta WHERE key = ?",
+                    ("foundation_invest_sub_baselines",),
+                ).fetchone()
+                baselines: dict[str, dict[str, list[dict]]] = {}
+                if row and row["value"]:
+                    try:
+                        parsed = json.loads(row["value"])
+                        if isinstance(parsed, dict):
+                            baselines = parsed
+                    except Exception:
+                        baselines = {}
+                fid_map = baselines.get(fid)
+                if not isinstance(fid_map, dict):
+                    fid_map = {}
+                fid_map[f"{int(channel_id)}:{int(user_id)}"] = clean_base
+                baselines[fid] = fid_map
+                conn.execute(
+                    """
+                    INSERT INTO bot_meta (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (
+                        "foundation_invest_sub_baselines",
+                        json.dumps(baselines, ensure_ascii=False, separators=(",", ":")),
+                    ),
+                )
 
     def remove_foundation_invest_alert(
         self,

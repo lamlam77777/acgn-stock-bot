@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import TYPE_CHECKING, Iterable, cast
 
 import discord
@@ -31,6 +32,7 @@ from storage import normalize_foundation_auto_follow_types
 if TYPE_CHECKING:
     from bot import ACGNStockBot
 
+log = logging.getLogger("acgn-stock-bot")
 bot: ACGNStockBot = cast("ACGNStockBot", None)
 
 
@@ -602,23 +604,37 @@ class FoundationInvestSetupView(discord.ui.View):
             cname_final = str(fdoc.get("companyName") or self.company_name or self.foundation_id)
             self.company_name = cname_final
             self.foundation = dict(fdoc)
-            await bot._run_db(
-                bot.store.upsert_foundation_invest_alert,
-                channel_id=self.channel_id,
-                user_id=self.owner_id,
-                foundation_id=self.foundation_id,
-                company_name=cname_final,
-                auto_follow_types=self.selected_types,
-            )
             invest_snap = [dict(i) for i in (fdoc.get("invest") or []) if isinstance(i, dict)]
-            if not self.is_existing and hasattr(bot, "_record_foundation_invest_sub_baseline"):
-                await bot._run_db(
-                    bot._record_foundation_invest_sub_baseline,
-                    self.foundation_id,
-                    self.channel_id,
-                    self.owner_id,
-                    invest_snap,
-                )
+            initial_sub_baseline = None if self.is_existing else invest_snap
+            try:
+                if hasattr(bot, "_upsert_foundation_invest_alert_with_baseline"):
+                    await bot._run_db(
+                        bot._upsert_foundation_invest_alert_with_baseline,
+                        channel_id=self.channel_id,
+                        user_id=self.owner_id,
+                        foundation_id=self.foundation_id,
+                        company_name=cname_final,
+                        auto_follow_types=self.selected_types,
+                        initial_sub_baseline=initial_sub_baseline,
+                    )
+                else:
+                    await bot._run_db(
+                        bot.store.upsert_foundation_invest_alert,
+                        channel_id=self.channel_id,
+                        user_id=self.owner_id,
+                        foundation_id=self.foundation_id,
+                        company_name=cname_final,
+                        auto_follow_types=self.selected_types,
+                        initial_sub_baseline=initial_sub_baseline,
+                    )
+            except Exception as save_exc:
+                log.warning("儲存新創投資追蹤與起始基準失敗 (%s): %s", self.foundation_id, save_exc)
+                err_msg = "⚠️ 儲存新創投資追蹤失敗（資料庫暫時忙碌），請稍後再試。"
+                if deferred:
+                    await interaction.edit_original_response(content=err_msg, embed=None, view=None)
+                else:
+                    await interaction.response.edit_message(content=err_msg, embed=None, view=None)
+                return
             if hasattr(bot, "_update_foundation_invest_snapshot"):
                 await bot._run_db(
                     bot._update_foundation_invest_snapshot,

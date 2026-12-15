@@ -3783,6 +3783,40 @@ class ACGNStockBot(discord.Client):
             log.warning("儲存個別訂閱新創投資基準失敗，已標記背景重試: %s", exc)
             return False
 
+    def _upsert_foundation_invest_alert_with_baseline(
+        self,
+        *,
+        channel_id: int,
+        user_id: int,
+        foundation_id: str,
+        company_name: str,
+        auto_follow_types: tuple[str, ...] | list[str] | None = None,
+        initial_sub_baseline: list[dict] | None = None,
+    ) -> None:
+        """在 _meta_json_lock 協調下，於單一 SQLite 交易原子寫入投資追蹤訂閱與個別起始基準快照。"""
+        fid_str = str(foundation_id or "").strip()
+        if not fid_str:
+            return
+        self._ensure_foundation_snapshot_state()
+        clean_base = (
+            self._clean_foundation_invest_list(initial_sub_baseline)
+            if initial_sub_baseline is not None
+            else None
+        )
+        with self._get_meta_json_lock():
+            self.store.upsert_foundation_invest_alert(
+                channel_id=channel_id,
+                user_id=user_id,
+                foundation_id=fid_str,
+                company_name=company_name,
+                auto_follow_types=auto_follow_types,
+                initial_sub_baseline=clean_base,
+            )
+            if clean_base is not None:
+                self._foundation_sub_baselines.setdefault(fid_str, {})[
+                    f"{int(channel_id)}:{int(user_id)}"
+                ] = clean_base
+
     def _record_foundation_invest_sub_baseline(
         self,
         fid: str,
@@ -3928,19 +3962,19 @@ class ACGNStockBot(discord.Client):
             return False
 
     def _restore_foundation_invest_snapshots_for_realtime(self) -> dict[str, list[dict]]:
-        """啟動時讀取仍有投資追蹤訂閱的新創基準快照與個別訂閱基準，並順便清理已無訂閱者的過期快照。"""
+        """啟動時於 _meta_json_lock 協調下讀取有效投資追蹤訂閱、基準快照與個別訂閱基準，並清理過期項目。"""
         self._ensure_foundation_snapshot_state()
-        alerts = self.store.list_all_foundation_invest_alerts()
-        active_fids = {
-            str(s.foundation_id)
-            for s in alerts
-            if getattr(s, "foundation_id", None)
-        }
-        active_sub_keys_by_fid: dict[str, set[str]] = defaultdict(set)
-        for s in alerts:
-            if getattr(s, "foundation_id", None):
-                active_sub_keys_by_fid[str(s.foundation_id)].add(f"{s.channel_id}:{s.user_id}")
         with self._get_meta_json_lock():
+            alerts = self.store.list_all_foundation_invest_alerts()
+            active_fids = {
+                str(s.foundation_id)
+                for s in alerts
+                if getattr(s, "foundation_id", None)
+            }
+            active_sub_keys_by_fid: dict[str, set[str]] = defaultdict(set)
+            for s in alerts:
+                if getattr(s, "foundation_id", None):
+                    active_sub_keys_by_fid[str(s.foundation_id)].add(f"{s.channel_id}:{s.user_id}")
             snaps = self._load_foundation_invest_snapshots()
             pruned = {fid: inv for fid, inv in snaps.items() if fid in active_fids}
             if len(pruned) != len(snaps):

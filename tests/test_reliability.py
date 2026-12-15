@@ -11357,5 +11357,173 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             bot_mod._resolve_foundation_user_names = orig_bot_names  # type: ignore[assignment]
             await watcher.stop()
 
+    async def test_restore_and_concurrent_confirm_preserve_new_subscriber_baseline(self):
+        """P2 回歸：背景快照還原與新訂閱確認並行執行時，受 _meta_json_lock 協調不得誤刪剛建立的個別投資基準。"""
+        from unittest.mock import AsyncMock
+        import acgnbot.foundations as f_mod
+
+        # 既有訂閱者 A (ch 9601, user 601) 與舊快照
+        self.store.upsert_foundation_invest_alert(9601, 601, "fid_race_rst", "並行還原新創", ("price",))
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._meta_json_lock = threading.Lock()
+        bot_inst.is_blacklisted = lambda _uid: False
+        bot_inst._foundation_invest_lock_stripes = [asyncio.Lock() for _ in range(4)]
+        bot_inst._settled_foundation_ids = set()
+        bot_inst._in_flight_events = set()
+        bot_inst.fsc_member_ids = set()
+        bot_inst.user_roles_map = {}
+        # 使用真實 asyncio.to_thread 讓還原與確認在背景執行緒真並行競爭 _meta_json_lock
+        bot_inst._run_db = lambda fn, *a, **kw: asyncio.to_thread(fn, *a, **kw)
+        bot_inst.schedule_foundation_end_check_async = AsyncMock(return_value=1_900_000_000)
+
+        self.assertTrue(bot_inst._update_foundation_invest_snapshot("fid_race_rst", [{"userId": "u1", "amount": 1000}]))
+
+        # 在 list_all_foundation_invest_alerts 中加入短暫延遲，確保還原與新訂閱確認確實重疊執行
+        orig_list_all = self.store.list_all_foundation_invest_alerts
+        entered_restore = threading.Event()
+
+        def _slow_list_all():
+            entered_restore.set()
+            bot_mod.time.sleep(0.05)
+            return orig_list_all()
+
+        self.store.list_all_foundation_invest_alerts = _slow_list_all  # type: ignore[method-assign]
+
+        fdoc_b = {
+            "_id": "fid_race_rst",
+            "companyName": "並行還原新創",
+            "invest": [{"userId": "u1", "amount": 1000}, {"userId": "u2", "amount": 2000}],
+        }
+        view_b = f_mod.FoundationInvestSetupView(
+            channel_id=9602,
+            owner_id=602,
+            foundation_id="fid_race_rst",
+            company_name="並行還原新創",
+            foundation=fdoc_b,
+            current_auto_follow=("price",),
+            is_existing=False,
+        )
+        fake_ix_b = types.SimpleNamespace(
+            user=types.SimpleNamespace(id=602),
+            response=types.SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock(), send_message=AsyncMock()),
+            edit_original_response=AsyncMock(),
+        )
+
+        orig_bot = f_mod.bot
+        orig_cached = f_mod._get_cached_active_foundation
+        orig_resolve = f_mod._resolve_active_foundation
+        f_mod.bot = bot_inst  # type: ignore[assignment]
+        f_mod._get_cached_active_foundation = lambda _fid: None  # type: ignore[assignment]
+        f_mod._resolve_active_foundation = AsyncMock(return_value=fdoc_b)  # type: ignore[assignment]
+        try:
+            t_restore = asyncio.create_task(bot_inst._run_db(bot_inst._restore_foundation_invest_snapshots_for_realtime))
+            await asyncio.to_thread(entered_restore.wait, 1.0)
+            t_confirm = asyncio.create_task(view_b._on_confirm(fake_ix_b))
+            await asyncio.gather(t_restore, t_confirm)
+
+            # 無論先後順序，B (9602:602) 的個別基準必須同時保留於記憶體與 SQLite
+            mem_base = bot_inst._get_foundation_invest_sub_baselines("fid_race_rst").get("9602:602")
+            db_base = bot_inst._load_foundation_invest_sub_baselines_from_db().get("fid_race_rst", {}).get("9602:602")
+            expected = [{"userId": "u1", "amount": 1000}, {"userId": "u2", "amount": 2000}]
+            self.assertEqual(mem_base, expected)
+            self.assertEqual(db_base, expected)
+
+            # 再跑一次還原亦不得清除 B 的基準
+            bot_inst._restore_foundation_invest_snapshots_for_realtime()
+            self.assertEqual(
+                bot_inst._get_foundation_invest_sub_baselines("fid_race_rst").get("9602:602"),
+                expected,
+            )
+        finally:
+            self.store.list_all_foundation_invest_alerts = orig_list_all  # type: ignore[method-assign]
+            f_mod.bot = orig_bot  # type: ignore[assignment]
+            f_mod._get_cached_active_foundation = orig_cached  # type: ignore[assignment]
+            f_mod._resolve_active_foundation = orig_resolve  # type: ignore[assignment]
+
+    async def test_foundation_invest_confirm_rolls_back_atomically_on_baseline_write_failure(self):
+        """P2 回歸：新訂閱寫入個別起始基準失敗時，SQLite 交易必須整體回滾，不可殘留無基準的訂閱亦不得回報成功。"""
+        from unittest.mock import AsyncMock
+        import acgnbot.foundations as f_mod
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._meta_json_lock = threading.Lock()
+        bot_inst.is_blacklisted = lambda _uid: False
+        bot_inst._foundation_invest_lock_stripes = [asyncio.Lock() for _ in range(4)]
+        bot_inst._settled_foundation_ids = set()
+        bot_inst._run_db = AsyncMock(side_effect=lambda fn, *a, **kw: fn(*a, **kw))
+        bot_inst.schedule_foundation_end_check_async = AsyncMock(return_value=1_900_000_000)
+
+        # 建立 SQLite trigger 模擬寫入 foundation_invest_sub_baselines 時失敗，驗證同一交易自動回滾
+        with self.store._connect() as conn:
+            conn.execute(
+                """
+                CREATE TRIGGER trg_fail_sub_baseline_ins
+                BEFORE INSERT ON bot_meta
+                WHEN NEW.key = 'foundation_invest_sub_baselines'
+                BEGIN
+                    SELECT RAISE(ABORT, 'simulated baseline write failure');
+                END;
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER trg_fail_sub_baseline_upd
+                BEFORE UPDATE ON bot_meta
+                WHEN NEW.key = 'foundation_invest_sub_baselines'
+                BEGIN
+                    SELECT RAISE(ABORT, 'simulated baseline write failure');
+                END;
+                """
+            )
+
+        fdoc = {
+            "_id": "fid_atomic_fail",
+            "companyName": "原子回滾新創",
+            "invest": [{"userId": "u1", "amount": 1000}],
+        }
+        view = f_mod.FoundationInvestSetupView(
+            channel_id=9605,
+            owner_id=605,
+            foundation_id="fid_atomic_fail",
+            company_name="原子回滾新創",
+            foundation=fdoc,
+            current_auto_follow=("price",),
+            is_existing=False,
+        )
+        fake_ix = types.SimpleNamespace(
+            user=types.SimpleNamespace(id=605),
+            response=types.SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock(), send_message=AsyncMock()),
+            edit_original_response=AsyncMock(),
+        )
+
+        orig_bot = f_mod.bot
+        orig_cached = f_mod._get_cached_active_foundation
+        orig_resolve = f_mod._resolve_active_foundation
+        f_mod.bot = bot_inst  # type: ignore[assignment]
+        f_mod._get_cached_active_foundation = lambda _fid: None  # type: ignore[assignment]
+        f_mod._resolve_active_foundation = AsyncMock(return_value=fdoc)  # type: ignore[assignment]
+        try:
+            await view._on_confirm(fake_ix)
+        finally:
+            f_mod.bot = orig_bot  # type: ignore[assignment]
+            f_mod._get_cached_active_foundation = orig_cached  # type: ignore[assignment]
+            f_mod._resolve_active_foundation = orig_resolve  # type: ignore[assignment]
+            with self.store._connect() as conn:
+                conn.execute("DROP TRIGGER IF EXISTS trg_fail_sub_baseline_ins")
+                conn.execute("DROP TRIGGER IF EXISTS trg_fail_sub_baseline_upd")
+
+        # 1) 不得回報訂閱成功，應回覆失敗訊息
+        fake_ix.edit_original_response.assert_awaited_once()
+        err_content = str(fake_ix.edit_original_response.await_args.kwargs.get("content") or "")
+        self.assertIn("儲存新創投資追蹤失敗", err_content)
+        self.assertNotIn("已訂閱", err_content)
+
+        # 2) SQLite foundation_invest_alerts 與記憶體基準均不得殘留半成品紀錄
+        self.assertEqual(self.store.list_foundation_invest_alerts_by_foundation("fid_atomic_fail"), [])
+        self.assertEqual(bot_inst._get_foundation_invest_sub_baselines("fid_atomic_fail"), {})
+
 if __name__ == "__main__":
     unittest.main()
