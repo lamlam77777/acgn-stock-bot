@@ -404,5 +404,79 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertIsNone(self.store.get_vip_company_snapshot("comp_a"))
 
 
+    def test_vip_binding_recheck_snapshot_cleanup_and_rank7_holder(self) -> None:
+        # 1. 個人 VIP（vip:level: / vip:rank7:）重試收件人複查必須驗證帳號仍綁定同一 ACGN ID
+        self.store.bind_account(601, "acgn_old", "舊帳號")
+        self.store.upsert_vip_alert(2001, 601, "company", "comp_x", "公司X")
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:level:comp_x:acgn_old:2:3:100", 2001, [601]),
+            [601],
+        )
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:rank7:comp_x:acgn_old:deadbeef:100", 2001, [601]),
+            [601],
+        )
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:level:comp_x:acgn_other:2:3:100", 2001, [601]),
+            [],
+        )
+
+        # 建立個人快照與 pending 個人 VIP 補發紀錄
+        self.store.replace_vip_user_snapshot("acgn_old", {"comp_x": (2, 100.0)})
+        self.store.mark_notification_delivery(
+            event_key="vip:level:comp_x:acgn_old:2:3:100",
+            channel_id=2001,
+            status="pending",
+            payload_json='{"content": "upgrade", "recipient_user_ids": [601]}',
+            retry_delay_sec=0.0,
+        )
+
+        # 解綁後：公司訂閱仍在，但個人 VIP 補發被修剪、filter_active_recipients 過濾舊帳號、且個人快照清除
+        self.assertTrue(self.store.unbind_account(601))
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:level:comp_x:acgn_old:2:3:100", 2001, [601]),
+            [],
+        )
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:rank7:comp_x:acgn_old:deadbeef:100", 2001, [601]),
+            [],
+        )
+        # 非個人公司 Lv.5 名單異動仍不受解綁影響
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:lv5:comp_x:abc:100", 2001, [601]),
+            [601],
+        )
+        self.assertEqual(self.store.get_vip_user_snapshot("acgn_old"), (False, {}))
+        self.assertFalse(self.store.has_pending_delivery("vip:level:comp_x:acgn_old:2:3:100"))
+
+        # 改綁新帳號後仍不得收到舊帳號的 vip:level: 事件
+        self.store.bind_account(601, "acgn_new", "新帳號")
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:level:comp_x:acgn_old:2:3:100", 2001, [601]),
+            [],
+        )
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:level:comp_x:acgn_new:2:3:100", 2001, [601]),
+            [601],
+        )
+
+        # 2. 移除最後一筆 VIP 訂閱時，應同步清除個人基線快照
+        self.store.replace_vip_user_snapshot("acgn_new", {"comp_x": (4, 500.0)})
+        self.assertTrue(self.store.remove_vip_alert(2001, 601, "company", "comp_x"))
+        self.assertEqual(self.store.get_vip_user_snapshot("acgn_new"), (False, {}))
+
+        # 3. 公司快照應保存與清空 lv4_rank7_uid
+        lv5_rows = [{"userId": "u7", "score": 900.0, "createdAtMs": 1, "rank": 7}]
+        self.store.upsert_vip_company_snapshot("comp_x", lv5_rows, {"u_lv4": 400.0}, lv4_rank7_uid="u7")
+        snap = self.store.get_vip_company_snapshot("comp_x")
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap.lv4_rank7_uid, "u7")
+        self.store.upsert_vip_company_snapshot("comp_x", lv5_rows, None)
+        snap_cleared = self.store.get_vip_company_snapshot("comp_x")
+        self.assertIsNotNone(snap_cleared)
+        self.assertIsNone(snap_cleared.lv4_scores)
+        self.assertIsNone(snap_cleared.lv4_rank7_uid)
+
+
 if __name__ == "__main__":
     unittest.main()

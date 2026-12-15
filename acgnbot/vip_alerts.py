@@ -563,7 +563,7 @@ def _get_mem_blacklist_ids() -> set[int]:
 
 def _make_short_digest(payload: str) -> str:
     """產生短雜湊指紋供 event_key 去重使用。"""
-    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
 
 
 async def run_vip_watch_cycle() -> dict[str, int]:
@@ -595,6 +595,7 @@ async def run_vip_watch_cycle() -> dict[str, int]:
         active_subs = [s for s in all_subs if s.user_id not in all_bl]
         stats["active_subs"] = len(active_subs)
         if not active_subs:
+            await bot._run_db(bot.store.prune_inactive_vip_snapshots, set(), set())
             return stats
 
         cycle_ts = int(time.time())
@@ -660,6 +661,8 @@ async def run_vip_watch_cycle() -> dict[str, int]:
                         stats["errors"] += 1
                         log.warning("VIP 輪詢查詢玩家持股失敗（已 fail-safe 略過 %s）: %s", acgn_uid, exc)
 
+        await bot._run_db(bot.store.prune_inactive_vip_snapshots, unique_bound_users)
+
         if unique_bound_users:
             await asyncio.gather(*(_poll_one_user(aid) for aid in sorted(unique_bound_users)))
             stats["users_polled"] = len(unique_bound_users)
@@ -696,6 +699,13 @@ async def run_vip_watch_cycle() -> dict[str, int]:
                 company_watchers[cid][sub.channel_id].add(sub.user_id)
                 if acgn_uid:
                     company_bound_watchers[cid][acgn_uid].add((sub.channel_id, sub.user_id))
+
+        if not user_vip_failed and not user_holdings_failed:
+            await bot._run_db(
+                bot.store.prune_inactive_vip_snapshots,
+                unique_bound_users,
+                set(company_watchers.keys()),
+            )
 
         # 3) 限流抓取去重後的目標公司 Lv.5 名單（僅在已綁定訂閱者位於第 7 名時才抓取全數 Lv.4）
         company_meta_cache: dict[str, dict[str, Any]] = {}
@@ -780,13 +790,15 @@ async def run_vip_watch_cycle() -> dict[str, int]:
             # 釋放 DDP 限流信號量後，進行資料庫讀寫與 Discord 通知分派
             old_snap = await bot._run_db(bot.store.get_vip_company_snapshot, cid)
             if old_snap is None:
-                # 首次建立公司快照：靜默寫入基線（含第 7 名當下的 Lv.4 基線），不補發歷史通知
+                # 首次建立公司快照：靜默寫入基線（含第 7 名當下的 Lv.4 基線與持有人），不補發歷史通知
                 lv4_to_store = new_lv4_scores if (rank7_targets and not lv4_failed) else None
+                lv4_holder_to_store = rank7_uid if lv4_to_store is not None else None
                 await bot._run_db(
                     bot.store.upsert_vip_company_snapshot,
                     cid,
                     new_lv5,
                     lv4_to_store,
+                    lv4_rank7_uid=lv4_holder_to_store,
                 )
                 return
 
@@ -828,9 +840,9 @@ async def run_vip_watch_cycle() -> dict[str, int]:
                     if send_status == "ok":
                         stats["lv5_alerts_sent"] += 1
 
-            # 3B) 第 7 名專屬全數 Lv.4 威脅提醒
+            # 3B) 第 7 名專屬全數 Lv.4 威脅提醒（僅在舊基線屬於同一位第 7 名玩家時才比對；換人時靜默重建基線）
             if rank7_targets and not lv4_failed and rank7_entry is not None and rank7_uid and new_lv4_scores is not None:
-                if old_snap.lv4_scores is not None:
+                if old_snap.lv4_scores is not None and old_snap.lv4_rank7_uid == rank7_uid:
                     threats = compute_rank7_lv4_threats(
                         old_snap.lv4_scores,
                         new_lv4_scores,
@@ -876,16 +888,27 @@ async def run_vip_watch_cycle() -> dict[str, int]:
                             if send_status == "ok":
                                 stats["rank7_alerts_sent"] += 1
 
-            # 寫回更新後的公司快照（非第 7 名時清空 lv4_json，待日後重新進入第 7 名再靜默建立新基線）
+            # 寫回更新後的公司快照（非第 7 名時清空 lv4_json 與持有人；第 7 名查詢失敗時僅保留同一持有人舊基線）
             if rank7_targets:
-                lv4_to_store = old_snap.lv4_scores if lv4_failed else new_lv4_scores
+                if lv4_failed:
+                    if old_snap.lv4_rank7_uid == rank7_uid:
+                        lv4_to_store = old_snap.lv4_scores
+                        lv4_holder_to_store = old_snap.lv4_rank7_uid
+                    else:
+                        lv4_to_store = None
+                        lv4_holder_to_store = None
+                else:
+                    lv4_to_store = new_lv4_scores
+                    lv4_holder_to_store = rank7_uid if new_lv4_scores is not None else None
             else:
                 lv4_to_store = None
+                lv4_holder_to_store = None
             await bot._run_db(
                 bot.store.upsert_vip_company_snapshot,
                 cid,
                 new_lv5,
                 lv4_to_store,
+                lv4_rank7_uid=lv4_holder_to_store,
             )
 
         if company_watchers:

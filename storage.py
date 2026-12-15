@@ -110,6 +110,7 @@ class VipCompanySnapshot:
     lv5_entries: list[dict[str, Any]]
     lv4_scores: dict[str, float] | None
     updated_at: float
+    lv4_rank7_uid: str | None = None
 
 
 @dataclass
@@ -386,10 +387,16 @@ class SubscriptionStore:
                     company_id TEXT PRIMARY KEY,
                     lv5_json TEXT NOT NULL DEFAULT '[]',
                     lv4_json TEXT,
+                    lv4_rank7_uid TEXT,
                     updated_at REAL NOT NULL DEFAULT 0
                 )
                 """
             )
+
+            if "lv4_rank7_uid" not in self._table_columns(conn, "vip_company_snapshots"):
+                conn.execute(
+                    "ALTER TABLE vip_company_snapshots ADD COLUMN lv4_rank7_uid TEXT"
+                )
 
             if "lead_minutes" not in self._table_columns(conn, "market_event_alerts"):
                 conn.execute(
@@ -637,12 +644,28 @@ class SubscriptionStore:
         return ("ok", None)
 
     def unbind_account(self, discord_user_id: int) -> bool:
+        uid = int(discord_user_id)
         with self._connect() as conn:
+            old_row = conn.execute(
+                "SELECT acgn_user_id FROM user_bindings WHERE discord_user_id = ?",
+                (uid,),
+            ).fetchone()
             cur = conn.execute(
                 "DELETE FROM user_bindings WHERE discord_user_id = ?",
-                (int(discord_user_id),),
+                (uid,),
             )
-            return cur.rowcount > 0
+            if cur.rowcount > 0:
+                self._prune_user_from_pending_deliveries_conn(
+                    conn,
+                    uid,
+                    event_prefixes=("vip:level:", "vip:rank7:"),
+                )
+                if old_row and old_row["acgn_user_id"]:
+                    self._cleanup_vip_user_snapshot_if_unmonitored_conn(
+                        conn, str(old_row["acgn_user_id"])
+                    )
+                return True
+            return False
 
     def get_bound_account(self, discord_user_id: int) -> BoundAccount | None:
         with self._connect() as conn:
@@ -718,6 +741,16 @@ class SubscriptionStore:
                 """,
                 (uid, aid, acgn_user_name, now),
             )
+            for old_acc in replaced:
+                if old_acc.discord_user_id != uid or old_acc.acgn_user_id != aid:
+                    self._prune_user_from_pending_deliveries_conn(
+                        conn,
+                        old_acc.discord_user_id,
+                        event_prefixes=("vip:level:", "vip:rank7:"),
+                    )
+                    self._cleanup_vip_user_snapshot_if_unmonitored_conn(
+                        conn, old_acc.acgn_user_id
+                    )
         return ("ok", replaced)
 
     def unbind_by_acgn_user_id(self, acgn_user_id: str) -> list[BoundAccount]:
@@ -740,7 +773,15 @@ class SubscriptionStore:
                 "DELETE FROM user_bindings WHERE acgn_user_id = ?",
                 (aid,),
             )
-        return [BoundAccount(**dict(r)) for r in rows]
+            removed_accounts = [BoundAccount(**dict(r)) for r in rows]
+            for acc in removed_accounts:
+                self._prune_user_from_pending_deliveries_conn(
+                    conn,
+                    acc.discord_user_id,
+                    event_prefixes=("vip:level:", "vip:rank7:"),
+                )
+            self._cleanup_vip_user_snapshot_if_unmonitored_conn(conn, aid)
+        return removed_accounts
 
     def list_bound_accounts(self) -> list[BoundAccount]:
         """列出所有已綁定帳號紀錄（依更新時間由新到舊，供 Bot 擁有者管理與補全使用）。"""
@@ -1799,6 +1840,20 @@ class SubscriptionStore:
                             f"vip:rank7:{cid}:",
                         ),
                     )
+                # 若該使用者跨所有頻道已無任何 VIP 訂閱，清除其個人監察基線以便重訂時靜默重建
+                has_any_vip = conn.execute(
+                    "SELECT 1 FROM vip_alerts WHERE user_id = ? LIMIT 1",
+                    (uid,),
+                ).fetchone()
+                if has_any_vip is None:
+                    bind_row = conn.execute(
+                        "SELECT acgn_user_id FROM user_bindings WHERE discord_user_id = ?",
+                        (uid,),
+                    ).fetchone()
+                    if bind_row and bind_row["acgn_user_id"]:
+                        self._cleanup_vip_user_snapshot_if_unmonitored_conn(
+                            conn, str(bind_row["acgn_user_id"])
+                        )
             return removed
 
     def list_channel_vip_alerts(
@@ -1973,15 +2028,89 @@ class SubscriptionStore:
                     ],
                 )
 
+    def _cleanup_vip_user_snapshot_if_unmonitored_conn(
+        self,
+        conn: sqlite3.Connection,
+        acgn_user_id: str,
+    ) -> bool:
+        """若指定 ACGN 玩家已無任何已綁定的有效 VIP 訂閱，清除其個人監察與快照以利日後靜默重建基線。"""
+        aid = str(acgn_user_id or "").strip()
+        if not aid:
+            return False
+        still_monitored = conn.execute(
+            """
+            SELECT 1
+            FROM user_bindings b
+            INNER JOIN vip_alerts v ON v.user_id = b.discord_user_id
+            WHERE b.acgn_user_id = ?
+            LIMIT 1
+            """,
+            (aid,),
+        ).fetchone()
+        if still_monitored is not None:
+            return False
+        cur = conn.execute(
+            "DELETE FROM vip_user_monitors WHERE acgn_user_id = ?",
+            (aid,),
+        )
+        conn.execute(
+            "DELETE FROM vip_user_snapshots WHERE acgn_user_id = ?",
+            (aid,),
+        )
+        return cur.rowcount > 0
+
+    def prune_inactive_vip_snapshots(
+        self,
+        active_acgn_user_ids: set[str],
+        active_company_ids: set[str] | None = None,
+    ) -> tuple[int, int]:
+        """修剪已不再受監察的玩家個人基線與（可選）公司快照，避免停監空窗後重新訂閱誤發舊通知。"""
+        clean_users = sorted({str(u).strip() for u in active_acgn_user_ids if str(u).strip()})
+        removed_users = 0
+        removed_companies = 0
+        with self._connect() as conn:
+            if not clean_users:
+                removed_users = int(conn.execute("DELETE FROM vip_user_monitors").rowcount or 0)
+                conn.execute("DELETE FROM vip_user_snapshots")
+            else:
+                placeholders = ",".join("?" for _ in clean_users)
+                removed_users = int(
+                    conn.execute(
+                        f"DELETE FROM vip_user_monitors WHERE acgn_user_id NOT IN ({placeholders})",
+                        clean_users,
+                    ).rowcount
+                    or 0
+                )
+                conn.execute(
+                    f"DELETE FROM vip_user_snapshots WHERE acgn_user_id NOT IN ({placeholders})",
+                    clean_users,
+                )
+            if active_company_ids is not None:
+                clean_cids = sorted({str(c).strip() for c in active_company_ids if str(c).strip()})
+                if not clean_cids:
+                    removed_companies = int(
+                        conn.execute("DELETE FROM vip_company_snapshots").rowcount or 0
+                    )
+                else:
+                    c_placeholders = ",".join("?" for _ in clean_cids)
+                    removed_companies = int(
+                        conn.execute(
+                            f"DELETE FROM vip_company_snapshots WHERE company_id NOT IN ({c_placeholders})",
+                            clean_cids,
+                        ).rowcount
+                        or 0
+                    )
+        return (removed_users, removed_companies)
+
     def get_vip_company_snapshot(self, company_id: str) -> VipCompanySnapshot | None:
-        """讀取指定公司的 Lv.5 名單與可選的全數 Lv.4 分數快照。"""
+        """讀取指定公司的 Lv.5 名單與可選的全數 Lv.4 分數快照（含第 7 名持有人）。"""
         cid = str(company_id or "").strip()
         if not cid:
             return None
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT company_id, lv5_json, lv4_json, updated_at
+                SELECT company_id, lv5_json, lv4_json, lv4_rank7_uid, updated_at
                 FROM vip_company_snapshots
                 WHERE company_id = ?
                 """,
@@ -2002,11 +2131,18 @@ class SubscriptionStore:
                     lv4_scores = {str(k): float(v) for k, v in raw_lv4.items()}
             except Exception:
                 lv4_scores = None
+        raw_holder = row["lv4_rank7_uid"]
+        lv4_rank7_uid = (
+            (str(raw_holder).strip() or None)
+            if (lv4_scores is not None and raw_holder is not None)
+            else None
+        )
         return VipCompanySnapshot(
             company_id=str(row["company_id"]),
             lv5_entries=lv5_entries,
             lv4_scores=lv4_scores,
             updated_at=float(row["updated_at"] or 0.0),
+            lv4_rank7_uid=lv4_rank7_uid,
         )
 
     def upsert_vip_company_snapshot(
@@ -2015,9 +2151,10 @@ class SubscriptionStore:
         lv5_entries: list[dict[str, Any]],
         lv4_scores: dict[str, float] | None,
         *,
+        lv4_rank7_uid: str | None = None,
         updated_at: float | None = None,
     ) -> None:
-        """寫入或更新指定公司的 Lv.5 名單與可選 Lv.4 分數快照（lv4_scores 為 None 時清空 Lv.4 基線）。"""
+        """寫入或更新指定公司的 Lv.5 名單與可選 Lv.4 分數快照（lv4_scores 為 None 時清空 Lv.4 基線與持有人）。"""
         cid = str(company_id or "").strip()
         if not cid:
             return
@@ -2028,17 +2165,23 @@ class SubscriptionStore:
             if lv4_scores is None
             else json.dumps(lv4_scores, ensure_ascii=False, separators=(",", ":"))
         )
+        holder_uid = (
+            None
+            if (lv4_scores is None or lv4_rank7_uid is None)
+            else (str(lv4_rank7_uid).strip() or None)
+        )
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO vip_company_snapshots (company_id, lv5_json, lv4_json, updated_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO vip_company_snapshots (company_id, lv5_json, lv4_json, lv4_rank7_uid, updated_at)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(company_id) DO UPDATE SET
                     lv5_json = excluded.lv5_json,
                     lv4_json = excluded.lv4_json,
+                    lv4_rank7_uid = excluded.lv4_rank7_uid,
                     updated_at = excluded.updated_at
                 """,
-                (cid, lv5_json, lv4_json, now),
+                (cid, lv5_json, lv4_json, holder_uid, now),
             )
 
     # ---------- 通知送達紀錄（每筆事件 × 每個頻道獨立追蹤） ----------
@@ -2375,15 +2518,31 @@ class SubscriptionStore:
                 ).fetchall()
                 active_set = {int(r["user_id"]) for r in rows}
             elif event_key.startswith("vip:") and len(parts) >= 3:
+                sub_type = parts[1]
                 cid = parts[2]
-                rows = conn.execute(
-                    """
-                    SELECT user_id FROM vip_alerts
-                    WHERE channel_id = ?
-                      AND (scope IN ('all_vip', 'all_holdings') OR (scope = 'company' AND company_id = ?))
-                    """,
-                    (ch_id, cid),
-                ).fetchall()
+                if sub_type in ("level", "rank7") and len(parts) >= 4 and parts[3]:
+                    target_acgn_uid = parts[3]
+                    rows = conn.execute(
+                        """
+                        SELECT v.user_id
+                        FROM vip_alerts v
+                        INNER JOIN user_bindings b
+                            ON b.discord_user_id = v.user_id
+                           AND b.acgn_user_id = ?
+                        WHERE v.channel_id = ?
+                          AND (v.scope IN ('all_vip', 'all_holdings') OR (v.scope = 'company' AND v.company_id = ?))
+                        """,
+                        (target_acgn_uid, ch_id, cid),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT user_id FROM vip_alerts
+                        WHERE channel_id = ?
+                          AND (scope IN ('all_vip', 'all_holdings') OR (scope = 'company' AND company_id = ?))
+                        """,
+                        (ch_id, cid),
+                    ).fetchall()
                 active_set = {int(r["user_id"]) for r in rows}
         bl_ids = self.list_blacklisted_user_ids()
         if active_set is None:
@@ -3011,4 +3170,12 @@ class SubscriptionStore:
                 cur = conn.execute(f"DELETE FROM {tbl} WHERE user_id = ?", (uid,))
                 total += int(cur.rowcount or 0)
             self._prune_user_from_pending_deliveries_conn(conn, uid)
+            bind_row = conn.execute(
+                "SELECT acgn_user_id FROM user_bindings WHERE discord_user_id = ?",
+                (uid,),
+            ).fetchone()
+            if bind_row and bind_row["acgn_user_id"]:
+                self._cleanup_vip_user_snapshot_if_unmonitored_conn(
+                    conn, str(bind_row["acgn_user_id"])
+                )
         return total

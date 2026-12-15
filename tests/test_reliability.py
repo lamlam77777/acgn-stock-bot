@@ -8169,5 +8169,160 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             bot_inst.vip_watch_loop.change_interval.assert_called_with(minutes=15)
 
 
+    async def test_vip_watch_rebaseline_after_monitoring_gap_and_sha256_digest(self) -> None:
+        """退訂最後一個 VIP 監察後歷經升級再重新訂閱，應靜默重建基線且不補發停監期間通知；短指紋應採 SHA-256。"""
+        import hashlib
+        from unittest.mock import AsyncMock, patch
+
+        import acgnbot.vip_alerts as va_mod
+
+        # 驗證短指紋已升級為 SHA-256
+        self.assertEqual(
+            va_mod._make_short_digest("in:u1|out:u2"),
+            hashlib.sha256(b"in:u1|out:u2").hexdigest()[:12],
+        )
+
+        self.store.bind_account(4101, "u_gap", "中斷玩家")
+        self.store.upsert_vip_alert(6101, 4101, "all_vip")
+
+        state = {"level": 2, "score": 100.0}
+
+        async def _fake_titles(uid: str, max_pages: int = 5, use_cache: bool = True):
+            return [{"companyId": "comp_gap", "level": state["level"], "score": state["score"]}]
+
+        async def _fake_vips(cid: str, level: int | None = None, offset: int = 0, use_cache: bool = True):
+            return []
+
+        api = bot_mod.ACGNStockClient.__new__(bot_mod.ACGNStockClient)
+        api.get_user_vip_titles = _fake_titles  # type: ignore[method-assign]
+        api.get_company_vips = _fake_vips  # type: ignore[method-assign]
+        api.get_company_detail = AsyncMock(return_value={"_id": "comp_gap", "companyName": "空窗公司", "capital": 500_000})  # type: ignore[method-assign]
+        api.get_user_info_http = AsyncMock(return_value={"name": "中斷玩家"})  # type: ignore[method-assign]
+
+        delivered: list[dict] = []
+
+        async def _fake_deliver(event_key: str, ch_id: int, **kwargs):
+            delivered.append({"event_key": event_key, "channel_id": ch_id, **kwargs})
+            return (object(), "ok")
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.api = api
+        bot_inst.realtime = None
+        bot_inst.company_catalog = []
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[method-assign]
+
+        with patch.object(va_mod, "bot", bot_inst):
+            # 第 1 輪：建立初始基線（Lv.2）
+            await va_mod.run_vip_watch_cycle()
+            self.assertEqual(delivered, [])
+            self.assertEqual(self.store.get_vip_user_snapshot("u_gap")[0], True)
+
+            # 退訂最後一個 VIP 訂閱 -> 快照立即清除；停監期間升級至 Lv.4
+            self.assertTrue(self.store.remove_vip_alert(6101, 4101, "all_vip"))
+            self.assertEqual(self.store.get_vip_user_snapshot("u_gap"), (False, {}))
+            state["level"] = 4
+            state["score"] = 500.0
+
+            # 重新訂閱後第一輪：必須靜默重建基線，不可補發停監期間的 Lv.2 -> Lv.4 舊通知
+            self.store.upsert_vip_alert(6101, 4101, "all_vip")
+            await va_mod.run_vip_watch_cycle()
+            self.assertEqual(delivered, [])
+            self.assertEqual(self.store.get_vip_user_snapshot("u_gap")[1].get("comp_gap"), (4, 500.0))
+
+            # 後續在監察期間升級至 Lv.5：應正常發送個人升級通知
+            state["level"] = 5
+            state["score"] = 900.0
+            await va_mod.run_vip_watch_cycle()
+            level_events = [d for d in delivered if d["event_key"].startswith("vip:level:comp_gap:u_gap:4:5:")]
+            self.assertEqual(len(level_events), 1)
+
+    async def test_vip_rank7_rebaseline_when_holder_changes(self) -> None:
+        """Lv.5 第 7 名直接由訂閱者 A 換成訂閱者 B 時，應靜默重建 Lv.4 基線，不可向 B 補發上任前的舊威脅。"""
+        from unittest.mock import AsyncMock, patch
+
+        import acgnbot.vip_alerts as va_mod
+
+        self.store.bind_account(4201, "u_holder_a", "第7名A")
+        self.store.bind_account(4202, "u_holder_b", "第7名B")
+        self.store.upsert_vip_alert(6201, 4201, "company", "comp_r7swap", "換人公司")
+        self.store.upsert_vip_alert(6201, 4202, "company", "comp_r7swap", "換人公司")
+
+        state = {
+            "rank7_uid": "u_holder_a",
+            "lv4_score": 800.0,
+        }
+
+        async def _fake_titles(uid: str, max_pages: int = 5, use_cache: bool = True):
+            return [{"companyId": "comp_r7swap", "level": 5, "score": 950.0}]
+
+        async def _fake_vips(cid: str, level: int | None = None, offset: int = 0, use_cache: bool = True):
+            if offset > 0:
+                return []
+            if level == 5:
+                rows = [
+                    {"_id": f"s5_{i}", "userId": f"u_top{i}", "level": 5, "score": 1100.0 - i * 10.0, "createdAt": {"$date": i}}
+                    for i in range(1, 7)
+                ]
+                rows.append(
+                    {"_id": "s5_7", "userId": state["rank7_uid"], "level": 5, "score": 950.0, "createdAt": {"$date": 7}}
+                )
+                return rows
+            if level == 4:
+                return [
+                    {"_id": "s4_1", "userId": "u_chaser", "level": 4, "score": state["lv4_score"], "createdAt": {"$date": 20}}
+                ]
+            return []
+
+        api = bot_mod.ACGNStockClient.__new__(bot_mod.ACGNStockClient)
+        api.get_user_vip_titles = _fake_titles  # type: ignore[method-assign]
+        api.get_company_vips = _fake_vips  # type: ignore[method-assign]
+        api.get_company_detail = AsyncMock(return_value={"_id": "comp_r7swap", "companyName": "換人公司", "capital": 500_000})  # type: ignore[method-assign]
+        api.get_user_info_http = AsyncMock(side_effect=lambda uid, use_cache=True: {"name": f"玩家_{uid}"})  # type: ignore[method-assign]
+
+        delivered: list[dict] = []
+
+        async def _fake_deliver(event_key: str, ch_id: int, **kwargs):
+            delivered.append({"event_key": event_key, "channel_id": ch_id, **kwargs})
+            return (object(), "ok")
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.api = api
+        bot_inst.realtime = None
+        bot_inst.company_catalog = []
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[method-assign]
+
+        with patch.object(va_mod, "bot", bot_inst):
+            # 第 1 輪：A 為第 7 名，靜默建立 Lv.4 基線（holder=u_holder_a, score=800）
+            await va_mod.run_vip_watch_cycle()
+            self.assertEqual(delivered, [])
+            snap1 = self.store.get_vip_company_snapshot("comp_r7swap")
+            self.assertIsNotNone(snap1)
+            self.assertEqual(snap1.lv4_rank7_uid, "u_holder_a")
+            self.assertEqual(snap1.lv4_scores, {"u_chaser": 800.0})
+
+            # 第 2 輪：第 7 名直接由 A 換成 B，同時 Lv.4 挑戰者分數上升至 860 -> 不可向 B 發送舊威脅通知
+            state["rank7_uid"] = "u_holder_b"
+            state["lv4_score"] = 860.0
+            await va_mod.run_vip_watch_cycle()
+            rank7_events = [d for d in delivered if d["event_key"].startswith("vip:rank7:")]
+            self.assertEqual(rank7_events, [])
+            snap2 = self.store.get_vip_company_snapshot("comp_r7swap")
+            self.assertIsNotNone(snap2)
+            self.assertEqual(snap2.lv4_rank7_uid, "u_holder_b")
+            self.assertEqual(snap2.lv4_scores, {"u_chaser": 860.0})
+
+            # 第 3 輪：B 續任第 7 名且挑戰者分數再升至 910 -> 應正常向 B 發送威脅提醒
+            delivered.clear()
+            state["lv4_score"] = 910.0
+            await va_mod.run_vip_watch_cycle()
+            rank7_events_3 = [d for d in delivered if d["event_key"].startswith("vip:rank7:comp_r7swap:u_holder_b:")]
+            self.assertEqual(len(rank7_events_3), 1)
+            self.assertEqual(rank7_events_3[0]["recipient_user_ids"], [4202])
+
+
 if __name__ == "__main__":
     unittest.main()
