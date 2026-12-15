@@ -1420,7 +1420,10 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
             store=SimpleNamespace(
                 record_company_prices_batch=lambda batch: recorded.append(list(batch)) or len(batch),
             ),
-            company_catalog=[],
+            company_catalog=[
+                {"_id": "c_traded", "companyName": "已成交公司", "lastPrice": 80, "listPrice": 64, "totalValue": 900},
+                {"_id": "c_untraded", "companyName": "未成交公司", "lastPrice": None, "listPrice": 64, "totalValue": 500},
+            ],
             _persisted_company_catalog=None,
             _save_json_meta=lambda key, val: True,
         )
@@ -1458,7 +1461,10 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
             store=SimpleNamespace(
                 record_company_prices_batch=lambda batch: recorded.append(list(batch)) or len(batch),
             ),
-            company_catalog=[],
+            company_catalog=[
+                {"_id": f"c_{i}", "companyName": f"公司{i}", "lastPrice": 49 + i, "listPrice": 50, "totalValue": 1000 - i}
+                for i in range(305)
+            ],
             _persisted_company_catalog=None,
             _save_json_meta=lambda key, val: True,
         )
@@ -1602,6 +1608,51 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
             )
             await type(bot_mod.bot)._refresh_company_catalog_once(fake_self2)
             self.assertEqual(recorded_stale, [[("c_traded_today", 125.0)]])
+
+            # 6) 模擬正式服 companyList（不含任何成交時間欄位）：
+            #    - 冷啟動無前次基準價 → fail-closed 不寫入
+            #    - 沿用前次相同 lastPrice（無成交日）→ fail-closed 不寫入
+            #    - lastPrice 相較前次基準價發生實質變動 → 確認當日有成交才寫入
+            recorded_no_ts: list[list[tuple[str, float]]] = []
+            poll_state = {"round": 0}
+
+            async def _fake_search_no_ts(*, offset: int = 0, **kwargs):
+                if offset > 0:
+                    return []
+                r = poll_state["round"]
+                if r in (0, 1):
+                    # 第 1 輪冷啟動、第 2 輪價格不變（無成交沿用價）
+                    return [
+                        {"_id": "c_flat", "companyName": "無成交沿用", "lastPrice": 100, "listPrice": 80, "totalValue": 500},
+                        {"_id": "c_move", "companyName": "稍後變動", "lastPrice": 200, "listPrice": 150, "totalValue": 600},
+                    ]
+                # 第 3 輪 c_move 發生價格變動，c_flat 依然維持 100
+                return [
+                    {"_id": "c_flat", "companyName": "無成交沿用", "lastPrice": 100, "listPrice": 80, "totalValue": 500},
+                    {"_id": "c_move", "companyName": "稍後變動", "lastPrice": 210, "listPrice": 150, "totalValue": 630},
+                ]
+
+            fake_self3 = SimpleNamespace(
+                api=SimpleNamespace(search_companies=_fake_search_no_ts),
+                store=SimpleNamespace(
+                    record_company_prices_batch=lambda batch: recorded_no_ts.append(list(batch)) or len(batch),
+                ),
+                company_catalog=[],
+                _persisted_company_catalog=None,
+                _save_json_meta=lambda key, val: True,
+                _run_db=_run_db,
+            )
+            # 冷啟動：建立基準但不誤寫當日快照
+            await type(bot_mod.bot)._refresh_company_catalog_once(fake_self3)
+            self.assertEqual(recorded_no_ts, [])
+            # 價格未變動（無成交沿用價）：依然不寫入
+            poll_state["round"] = 1
+            await type(bot_mod.bot)._refresh_company_catalog_once(fake_self3)
+            self.assertEqual(recorded_no_ts, [])
+            # c_move 價格變動為 210：僅寫入 c_move，c_flat 仍略過
+            poll_state["round"] = 2
+            await type(bot_mod.bot)._refresh_company_catalog_once(fake_self3)
+            self.assertEqual(recorded_no_ts, [[("c_move", 210.0)]])
 
     async def test_get_company_candlesticks_preserves_original_fetched_ts_ms_in_cache(self):
         from ddp_client import ACGNStockClient

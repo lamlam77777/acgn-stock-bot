@@ -70,8 +70,19 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
         begin_ms = _extract_begin_ms(cur_round)
         self.assertGreater(begin_ms, 1_500_000_000_000, f"無效的賽季 beginDate: {cur_round!r}")
 
+        from acgnbot.charts import _extract_last_trade_ms, should_record_company_price_snapshot
+
         candidates = await self._resolve_candidate_companies()
-        self.assertTrue(str(candidates[0].get("companyName") or "").strip())
+        sample = candidates[0]
+        self.assertTrue(str(sample.get("companyName") or "").strip())
+
+        # 驗證正式服 companyList 回傳欄位下的 fail-closed 行為：
+        # 若無成交時間欄位，冷啟動或價格未變動時不得寫入快照；價格變動時才允許寫入
+        if _extract_last_trade_ms(sample) is None and sample.get("lastPrice"):
+            lp = float(sample["lastPrice"])
+            self.assertFalse(should_record_company_price_snapshot(sample, prev_last_price=None))
+            self.assertFalse(should_record_company_price_snapshot(sample, prev_last_price=lp))
+            self.assertTrue(should_record_company_price_snapshot(sample, prev_last_price=lp + 1.0))
 
     async def test_live_query_stocks_price_contract(self) -> None:
         cur_round = await self.client.get_current_round(use_cache=False)

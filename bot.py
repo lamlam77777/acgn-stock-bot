@@ -1329,12 +1329,29 @@ class ACGNStockBot(discord.Client):
             await asyncio.sleep(1.5)
 
         if merged:
-            from acgnbot.charts import is_company_snapshot_stale_for_today
+            from acgnbot.charts import should_record_company_price_snapshot
 
             now_ms = int(time.time() * 1000)
+            prev_price_by_cid: dict[str, float] = {}
+            for prev in self.company_catalog or []:
+                prev_cid = str(prev.get("_id") or "").strip()
+                prev_raw = prev.get("lastPrice")
+                if prev_cid and prev_raw is not None:
+                    try:
+                        prev_val = float(prev_raw)
+                        if prev_val > 0:
+                            prev_price_by_cid[prev_cid] = prev_val
+                    except (TypeError, ValueError):
+                        pass
+
             price_batch: list[tuple[str, float]] = []
             for cid, item in merged.items():
-                if is_company_snapshot_stale_for_today(raw_by_cid.get(cid, item), now_ms=now_ms):
+                raw_comp = raw_by_cid.get(cid, item)
+                if not should_record_company_price_snapshot(
+                    raw_comp,
+                    prev_last_price=prev_price_by_cid.get(cid),
+                    now_ms=now_ms,
+                ):
                     continue
                 p_raw = item.get("lastPrice")
                 if p_raw is not None:

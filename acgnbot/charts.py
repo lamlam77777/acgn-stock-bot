@@ -467,13 +467,37 @@ def _extract_last_trade_ms(company: dict[str, Any]) -> int | None:
     return None
 
 
-def is_company_snapshot_stale_for_today(company: dict[str, Any], *, now_ms: int | None = None) -> bool:
-    """若公司資料附帶最後成交時間且早於今日（UTC+8），視為無當日成交的沿用價格。"""
-    trade_ms = _extract_last_trade_ms(company)
-    if trade_ms is None:
+def should_record_company_price_snapshot(
+    company: dict[str, Any],
+    *,
+    prev_last_price: float | None = None,
+    now_ms: int | None = None,
+) -> bool:
+    """採 fail-closed 判斷是否應將公司 lastPrice 寫入今日（UTC+8）本機快照。
+
+    1. 無有效正數 lastPrice 一律不寫入。
+    2. 若公司資料附帶最後成交時間欄位，僅在該成交時間屬於今日（UTC+8）時寫入；早於今日則略過。
+    3. 若 API 未提供成交時間欄位，必須相較前次已知 lastPrice 有實質價格變動才寫入，
+       避免無成交日或冷啟動將未知時間的沿用 lastPrice 誤記為當日採樣 K 線。
+    """
+    raw_price = company.get("lastPrice")
+    if raw_price is None:
         return False
-    ref_ms = int(now_ms) if now_ms is not None else int(datetime.now(timezone.utc).timestamp() * 1000)
-    return _tw_day_start_ms(trade_ms) < _tw_day_start_ms(ref_ms)
+    try:
+        price = float(raw_price)
+    except (TypeError, ValueError):
+        return False
+    if price <= 0:
+        return False
+
+    trade_ms = _extract_last_trade_ms(company)
+    if trade_ms is not None:
+        ref_ms = int(now_ms) if now_ms is not None else int(datetime.now(timezone.utc).timestamp() * 1000)
+        return _tw_day_start_ms(trade_ms) == _tw_day_start_ms(ref_ms)
+
+    if prev_last_price is not None and prev_last_price > 0 and price != prev_last_price:
+        return True
+    return False
 
 
 async def build_company_chart_message(
@@ -518,7 +542,7 @@ async def build_company_chart_message(
         and last_price is not None
         and store is not None
         and hasattr(store, "record_company_prices_batch")
-        and not is_company_snapshot_stale_for_today(company)
+        and should_record_company_price_snapshot(company)
     ):
         try:
             lp_val = float(last_price)
