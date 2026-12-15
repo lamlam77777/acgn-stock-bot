@@ -9438,6 +9438,81 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             bot_mod.bot = orig_bot
             bot_inst._cancel_ddp_disconnect_grace_task()
 
+    async def test_ddp_deferred_recovery_suppressed_when_redisconnected_before_old_alert_finishes(self) -> None:
+        """恢復連線後若於舊斷線警報完成前立即再次斷線，舊延後恢復通知不得在第二輪斷線後誤發。"""
+        from types import SimpleNamespace
+
+        self.store.set_meta("interval_ddp_disconnect_grace_sec", "0")
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._last_ddp_disconnect_notice_ts = 0.0
+        bot_inst._last_ddp_disconnect_retry_ts = 0.0
+        bot_inst._ddp_disconnect_generation = 0
+        bot_inst._ddp_disconnect_in_flight_gen = None
+        bot_inst._ddp_disconnect_in_flight_future = None
+        bot_inst._ddp_disconnect_grace_task = None
+        bot_inst._ddp_disconnect_grace_gen = None
+        bot_inst._ddp_disconnect_started_mono = 0.0
+        bot_inst._ddp_disconnect_latest_reason = ""
+        bot_inst._ddp_disconnect_latest_retry_sec = 0.0
+        bot_inst._ddp_recovery_tasks = set()
+        bot_inst._ddp_disconnect_grace_config_version = 0
+        bot_inst._ddp_disconnect_grace_latest_sec = None
+        bot_inst._last_ddp_partial_failure_notice_ts = 0.0
+        bot_inst._ddp_sync_stalled_alerted = False
+        bot_inst._ddp_sync_pending_since_mono = 0.0
+        bot_inst._write_health_status = lambda **kwargs: None  # type: ignore[method-assign]
+        bot_inst.get_system_notify_config = lambda: {"channel_id": 9001, "owner_id": 123, "enabled": True}  # type: ignore[method-assign]
+        bot_inst.realtime = SimpleNamespace(_desired_subs={"c1": ("companyDetail", ["c1"])})
+
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        sent_titles: list[str] = []
+
+        async def _fake_send(embed):
+            title = str(embed.title)
+            if title == "⚠️ [系統警報] DDP 即時長連線中斷" and not first_started.is_set():
+                first_started.set()
+                await release_first.wait()
+            sent_titles.append(title)
+            return True
+
+        bot_inst._send_system_status_notice = _fake_send  # type: ignore[method-assign]
+
+        # 1. 第一輪斷線警報開始發送並暫停
+        t1 = asyncio.create_task(
+            bot_inst._on_realtime_connection_state("disconnected", "outage 1", 1.0)
+        )
+        await first_started.wait()
+
+        # 2. 短暫恢復連線 -> 建立延後恢復通知任務
+        await bot_inst._on_realtime_connection_state("reconnected", None, 2.0)
+        pending_recovery = list(bot_inst._ddp_recovery_tasks)
+        self.assertEqual(len(pending_recovery), 1)
+
+        # 3. 舊警報尚未完成前立即再次斷線（0 秒寬限立即送出第二輪斷線警報）
+        await bot_inst._on_realtime_connection_state("disconnected", "outage 2", 1.0)
+        self.assertEqual(sent_titles, ["⚠️ [系統警報] DDP 即時長連線中斷"])
+
+        # 4. 此時第一輪舊警報才延遲成功 -> 舊延後恢復通知不得送出
+        release_first.set()
+        await t1
+        await asyncio.gather(*pending_recovery, return_exceptions=True)
+        await asyncio.sleep(0)
+        self.assertEqual(
+            sent_titles,
+            [
+                "⚠️ [系統警報] DDP 即時長連線中斷",
+                "⚠️ [系統警報] DDP 即時長連線中斷",
+            ],
+        )
+        self.assertNotIn("✅ [系統恢復] DDP 即時長連線已恢復", sent_titles)
+
+        # 5. 第二輪真正恢復連線 -> 正常發送恢復通知
+        await bot_inst._on_realtime_connection_state("reconnected", None, 3.0)
+        self.assertEqual(sent_titles[-1], "✅ [系統恢復] DDP 即時長連線已恢復")
+
 
     async def test_ddp_foundation_changed_triggers_invest_diff_and_alert(self) -> None:
         """DDP foundations changed 事件應比對 invest 陣列並發送新投資／加碼即時通知（含達標人數進度）。"""
