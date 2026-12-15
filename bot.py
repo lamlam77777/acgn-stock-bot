@@ -330,6 +330,8 @@ class ACGNStockBot(discord.Client):
         self._mention_link_cooldowns: dict[int, float] = {}
         self._pending_binds: dict[int, dict[str, object]] = {}
         self._last_ddp_disconnect_notice_ts: float = 0.0
+        self._last_ddp_disconnect_retry_ts: float = 0.0
+        self._ddp_disconnect_notice_in_flight: bool = False
         self._last_ddp_partial_failure_notice_ts: float = 0.0
         self._ddp_sync_pending_since_mono: float = 0.0
         self._ddp_sync_stalled_alerted: bool = False
@@ -936,16 +938,26 @@ class ACGNStockBot(discord.Client):
             return
         if state == "connected":
             self._last_ddp_disconnect_notice_ts = 0.0
+            self._last_ddp_disconnect_retry_ts = 0.0
             return
         if state == "sync_progress":
             return
+        if state == "reconnected":
+            # 無論系統通知目前是否啟用，重連恢復時皆須先重置斷線去重狀態，避免重新啟用後永久漏報
+            self._last_ddp_disconnect_notice_ts = 0.0
+            self._last_ddp_disconnect_retry_ts = 0.0
         if not (await self._run_db(self.get_system_notify_config)):
             return
         if state == "disconnected":
-            # 同一輪斷線期間僅發送首次警報，避免對方網站下線／維護時連續重試洗版，待 reconnected 後重置
+            # 同一輪斷線期間僅於成功送出首報後鎖定，避免網站下線連續洗版；若首報發送失敗則以 60 秒退避重試
             if self._last_ddp_disconnect_notice_ts > 0.0:
                 return
-            self._last_ddp_disconnect_notice_ts = time.time()
+            if getattr(self, "_ddp_disconnect_notice_in_flight", False):
+                return
+            now = time.time()
+            last_retry_ts = float(getattr(self, "_last_ddp_disconnect_retry_ts", 0.0))
+            if last_retry_ts > 0.0 and (now - last_retry_ts) < 60.0:
+                return
             short_reason = truncate_label(str(reason or "連線異常"), 200)
             embed = discord.Embed(
                 title="⚠️ [系統警報] DDP 即時長連線中斷",
@@ -958,9 +970,17 @@ class ACGNStockBot(discord.Client):
             embed.add_field(name="斷線原因", value=f"`{short_reason}`", inline=False)
             embed.add_field(name="預計重連", value=f"約 `{int(round(metric_sec))}` 秒後重試", inline=True)
             _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
-            await self._send_system_status_notice(embed)
+            self._ddp_disconnect_notice_in_flight = True
+            try:
+                sent = await self._send_system_status_notice(embed)
+            finally:
+                self._ddp_disconnect_notice_in_flight = False
+            if sent:
+                self._last_ddp_disconnect_notice_ts = time.time()
+                self._last_ddp_disconnect_retry_ts = 0.0
+            else:
+                self._last_ddp_disconnect_retry_ts = time.time()
         elif state == "reconnected":
-            self._last_ddp_disconnect_notice_ts = 0.0
             embed = discord.Embed(
                 title="✅ [系統恢復] DDP 即時長連線已恢復",
                 color=discord.Color.green(),
