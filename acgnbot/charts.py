@@ -266,7 +266,7 @@ def render_candlestick_chart(
     list_price: int | float | None = None,
     unit_time_sec: int | None = None,
 ) -> bytes:
-    """將 OHLC K 線資料依真實時間軸渲染為 Discord 深色主題 PNG K 線圖（含 MA5 / MA10）。"""
+    """將 OHLC K 線資料依等距交易區間渲染為 Discord 深色主題 PNG K 線圖（含 MA5 / MA10）。"""
     valid = [
         {
             "time_ms": int(b["time_ms"]),
@@ -288,29 +288,27 @@ def render_candlestick_chart(
     valid.sort(key=lambda x: x["time_ms"])
 
     times = [b["time_ms"] for b in valid]
-    dts = [datetime.fromtimestamp(t / 1000.0, tz=_TW_TZ) for t in times]
-    x_nums = [float(mdates.date2num(dt)) for dt in dts]
+    x_nums = list(range(len(valid)))
     opens = [b["open"] for b in valid]
     highs = [b["high"] for b in valid]
     lows = [b["low"] for b in valid]
     closes = [b["close"] for b in valid]
 
-    pos_diffs = [x_nums[i] - x_nums[i - 1] for i in range(1, len(x_nums)) if x_nums[i] > x_nums[i - 1]]
-    if unit_time_sec is not None and int(unit_time_sec) > 0:
-        base_span = int(unit_time_sec) / 86400.0
-    elif pos_diffs:
-        base_span = min(pos_diffs)
-    else:
-        base_span = 1.0 / 24.0
-    min_dx = min(pos_diffs) if pos_diffs else base_span
-    width = max(1.0 / 1440.0, min(base_span, min_dx) * 0.62)
+    width = 0.62 if len(x_nums) >= 6 else 0.45
 
     hi_p = max(highs)
     lo_p = min(lows)
     last_bar = valid[-1]
     pct = ((last_bar["close"] - opens[0]) / opens[0] * 100.0) if opens[0] > 0 else 0.0
     delta_sign = "+" if pct >= 0 else ""
+    is_daily = unit_time_sec is not None and int(unit_time_sec) >= 86400
     multi_day = (times[-1] - times[0]) >= 36 * 3600_000 or (unit_time_sec is not None and int(unit_time_sec) >= 14400)
+
+    def _fmt_bar_tick(ms: int) -> str:
+        dt = datetime.fromtimestamp(ms / 1000.0, tz=_TW_TZ)
+        if is_daily:
+            return dt.strftime("%m/%d")
+        return dt.strftime("%m/%d %H:%M" if multi_day else "%H:%M")
 
     with _MPL_LOCK:
         _configure_cjk_font()
@@ -355,19 +353,17 @@ def render_candlestick_chart(
             if has_legend:
                 ax.legend(loc="upper left", ncol=3, frameon=False, labelcolor=_TEXT_MUTED, fontsize=8.5)
 
-            x_margin = max(width * 1.4, (x_nums[-1] - x_nums[0]) * 0.03)
-            ax.set_xlim(x_nums[0] - x_margin, x_nums[-1] + x_margin)
+            x_margin = max(0.75, (len(x_nums) - 1) * 0.03)
+            ax.set_xlim(-x_margin, (len(x_nums) - 1) + x_margin)
             pad = max(1.0, (hi_p - lo_p) * 0.12)
             ax.set_ylim(max(0.0, lo_p - pad), hi_p + pad)
 
-            if len(x_nums) == 1 or x_nums[-1] <= x_nums[0]:
-                ax.set_xticks([x_nums[0]])
-                ax.set_xticklabels([_fmt_dt(times[0], multi_day=multi_day)])
+            if len(x_nums) <= 7:
+                tick_idx = x_nums
             else:
-                ax.xaxis.set_major_locator(mdates.AutoDateLocator(tz=_TW_TZ, minticks=3, maxticks=8))
-                ax.xaxis.set_major_formatter(
-                    mdates.DateFormatter("%m/%d %H:%M" if multi_day else "%H:%M", tz=_TW_TZ)
-                )
+                tick_idx = sorted({round(i * (len(x_nums) - 1) / 6.0) for i in range(7)})
+            ax.set_xticks(tick_idx)
+            ax.set_xticklabels([_fmt_bar_tick(times[i]) for i in tick_idx])
             ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"${v:,.0f}"))
 
             ax.set_title(

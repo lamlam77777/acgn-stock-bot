@@ -671,7 +671,7 @@ class TestChartReviewRegressions(unittest.IsolatedAsyncioTestCase):
         ratio = (xs[2] - xs[1]) / (xs[1] - xs[0])
         self.assertAlmostEqual(ratio, 30.0, places=3)
 
-        # K 線圖同樣驗證真實時間座標
+        # K 線圖採等距排列（剔除無成交空檔），X 軸依序列出實際時間標籤
         bars = [
             {"time_ms": t0, "open": 100, "high": 105, "low": 98, "close": 102},
             {"time_ms": t1, "open": 102, "high": 108, "low": 101, "close": 106},
@@ -691,11 +691,9 @@ class TestChartReviewRegressions(unittest.IsolatedAsyncioTestCase):
             return fig, ax
 
         with patch.object(charts_mod.plt, "subplots", side_effect=_spy_candle_subplots):
-            png_k = render_candlestick_chart("K線時間軸測試", bars, unit_time_sec=60)
+            png_k = render_candlestick_chart("K線等距測試", bars, unit_time_sec=60)
         self.assertTrue(png_k.startswith(b"\x89PNG\r\n\x1a\n"))
-        self.assertEqual(len(captured_candle_x), 3)
-        k_ratio = (captured_candle_x[2] - captured_candle_x[1]) / (captured_candle_x[1] - captured_candle_x[0])
-        self.assertAlmostEqual(k_ratio, 30.0, places=3)
+        self.assertEqual(captured_candle_x, [0.0, 1.0, 2.0])
 
     async def test_p2_3_full_season_candlestick_filters_prior_round_bars(self):
         begin_ms = 1_765_000_000_000
