@@ -1805,6 +1805,9 @@ class ACGNStockBot(discord.Client):
             except ValueError:
                 pass
 
+        if self.store.list_pending_new_round_unsub_notices():
+            candidates.append((now + 300.0, "換季訂閱解除通知補發"))
+
         if end_sec:
             rollover_ts = float(end_sec) + 15.0
             if rollover_ts > now:
@@ -1985,10 +1988,6 @@ class ACGNStockBot(discord.Client):
                     target_user_ids = sorted(
                         {int(uid) for uid in (ch_entry.get("user_ids") or []) if int(uid or 0) > 0}
                     )
-                    if not target_user_ids:
-                        await self._run_db(self.store.mark_new_round_unsub_channel_handled, new_round_id, ch_id)
-                        continue
-
                     raw_counts = ch_entry.get("counts") or {}
                     channel_counts = {
                         str(k): int(v or 0)
@@ -1996,25 +1995,37 @@ class ACGNStockBot(discord.Client):
                         if int(v or 0) > 0
                     }
                     total_cleared = sum(channel_counts.values())
+                    if not target_user_ids and total_cleared <= 0:
+                        await self._run_db(self.store.mark_new_round_unsub_channel_handled, new_round_id, ch_id)
+                        continue
+
                     cleared_lines = [
                         f"• {label}：`{channel_counts[kind]}` 筆"
                         for kind, label in kind_labels
                         if channel_counts.get(kind, 0) > 0
                     ]
 
-                    batches = chunk_mention_user_ids(
-                        target_user_ids,
-                        title=base_title,
-                        max_content_len=2000,
-                        max_users_per_batch=80,
-                    )
-                    if len(batches) > 1:
+                    if target_user_ids:
                         batches = chunk_mention_user_ids(
                             target_user_ids,
-                            title=f"{base_title}（第 999/999 批）",
+                            title=base_title,
                             max_content_len=2000,
                             max_users_per_batch=80,
                         )
+                        if len(batches) > 1:
+                            batches = chunk_mention_user_ids(
+                                target_user_ids,
+                                title=f"{base_title}（第 999/999 批）",
+                                max_content_len=2000,
+                                max_users_per_batch=80,
+                            )
+                        summary_line = (
+                            f"本頻道共 `{len(target_user_ids)}` 位使用者的 `{total_cleared}` 筆舊賽季訂閱已隨換季自動解除。"
+                        )
+                    else:
+                        batches = [[]]
+                        summary_line = f"本頻道共 `{total_cleared}` 筆舊賽季訂閱已隨換季自動解除。"
+
                     total_batches = len(batches)
                     channel_handled = True
 
@@ -2034,7 +2045,7 @@ class ACGNStockBot(discord.Client):
                             description=(
                                 f"偵測到賽季切換：`{old_round_id}` → **`{new_round_id}`**\n"
                                 f"賽季時間：{period_txt}\n"
-                                f"本頻道共 `{len(target_user_ids)}` 位使用者的 `{total_cleared}` 筆舊賽季訂閱已隨換季自動解除。"
+                                f"{summary_line}"
                             ),
                             color=discord.Color.blue(),
                         )
@@ -2056,20 +2067,30 @@ class ACGNStockBot(discord.Client):
                             "新賽季公司上市後，歡迎使用 /sub、/sub_price、/sub_target 等指令重新訂閱。",
                         )
 
-                        mentions = format_mentions(batch_uids)
+                        mentions = format_mentions(batch_uids) if batch_uids else None
                         try:
                             _, send_status = await self._deliver_to_channel(
                                 batch_event_key,
                                 ch_id,
                                 content=_build_push_content(embed, mentions),
                                 embed=embed,
-                                allowed_mentions=discord.AllowedMentions(users=True),
-                                recipient_user_ids=batch_uids,
+                                allowed_mentions=discord.AllowedMentions(users=bool(batch_uids)),
+                                recipient_user_ids=batch_uids if batch_uids else None,
                                 skip_subscription_recheck=True,
                             )
                             if send_status == "permanent":
                                 log.warning("換季訂閱解除通知頻道 %s 無法存取（已刪除或無權限）", ch_id)
                                 break
+                            if send_status != "ok":
+                                channel_handled = False
+                                log.warning(
+                                    "換季訂閱解除通知至頻道 %s（賽季 %s 第 %d/%d 批）暫時未送達 (%s)，保留 outbox 待補發",
+                                    ch_id,
+                                    new_round_id,
+                                    b_idx + 1,
+                                    total_batches,
+                                    send_status,
+                                )
                         except Exception as exc:
                             channel_handled = False
                             log.warning(

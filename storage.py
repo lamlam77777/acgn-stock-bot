@@ -642,7 +642,7 @@ class SubscriptionStore:
                     ch_id = int(r["channel_id"] or 0)
                     uid = int(r["user_id"] or 0)
                     cnt = int(r["c"] or 0)
-                    if ch_id <= 0 or uid <= 0 or cnt <= 0:
+                    if ch_id <= 0 or uid < 0 or cnt <= 0:
                         continue
                     ch_map = affected_channels.setdefault(ch_id, {})
                     u_map = ch_map.setdefault(uid, {})
@@ -670,7 +670,7 @@ class SubscriptionStore:
             ).rowcount
             conn.execute("UPDATE saved_users SET rank_pos = NULL, rank_wealth = 0")
             conn.execute("UPDATE foundation_alerts SET seen_foundation_ids = '[]'")
-            conn.execute("DELETE FROM notification_deliveries")
+            conn.execute("DELETE FROM notification_deliveries WHERE event_key NOT LIKE 'new_round_unsub:%'")
             conn.execute("DELETE FROM order_source_links")
             del_daily_prices = conn.execute("DELETE FROM company_daily_prices").rowcount
 
@@ -678,14 +678,14 @@ class SubscriptionStore:
                 outbox_channels: dict[str, dict[str, Any]] = {}
                 for ch_id, users_map in sorted(affected_channels.items()):
                     user_ids = sorted(int(uid) for uid in users_map.keys() if int(uid) > 0)
-                    if not user_ids:
-                        continue
                     counts: dict[str, int] = {}
                     for u_counts in users_map.values():
                         for kind, cnt in u_counts.items():
                             c_int = int(cnt or 0)
                             if c_int > 0:
                                 counts[kind] = counts.get(kind, 0) + c_int
+                    if not user_ids and not counts:
+                        continue
                     outbox_channels[str(int(ch_id))] = {
                         "user_ids": user_ids,
                         "counts": counts,

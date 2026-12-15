@@ -216,6 +216,25 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertEqual(self.store.list_pending_new_round_unsub_notices(), [])
         self.assertIsNone(self.store.get_pending_new_round_unsub_notice())
 
+    def test_cleanup_for_new_round_keeps_legacy_channel_wide_user_zero_and_unsub_deliveries(self) -> None:
+        self.store.upsert_scheduled_sub(301, 0, "c1", "LegacyCo", 60)
+        self.store.upsert_price_alert(302, 0, "c2", "MixedCo", 100, 100)
+        self.store.upsert_price_alert(302, 1005, "c2", "MixedCo", 100, 100)
+        self.store.mark_notification_delivery("new_round_unsub:r0", 301, "delivered")
+        self.store.mark_notification_delivery("trade:c1:t1", 301, "delivered")
+
+        res = self.store.cleanup_for_new_round("r0", "r1", "P1")
+        self.assertEqual(res["affected_channels"][301], {0: {"scheduled": 1}})
+        self.assertEqual(res["affected_channels"][302], {0: {"price": 1}, 1005: {"price": 1}})
+
+        outbox = self.store.get_pending_new_round_unsub_notice()
+        self.assertIsNotNone(outbox)
+        self.assertEqual(outbox["channels"]["301"], {"user_ids": [], "counts": {"scheduled": 1}})
+        self.assertEqual(outbox["channels"]["302"], {"user_ids": [1005], "counts": {"price": 2}})
+        # 一般通知送達紀錄應清除，但換季通知送達紀錄應保留供去重／補發
+        self.assertEqual(self.store.get_delivered_channel_ids("trade:c1:t1"), set())
+        self.assertEqual(self.store.get_delivered_channel_ids("new_round_unsub:r0"), {301})
+
     def test_blacklist_and_remove_all_user_subscriptions(self) -> None:
         self.store.upsert_scheduled_sub(100, 5001, "c1", "Co1", 60)
         self.store.upsert_price_alert(100, 5001, "c1", "Co1", 100, 100)
