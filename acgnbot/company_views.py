@@ -1295,6 +1295,7 @@ class HoldingsActionView(discord.ui.View):
                 active_tab="overview",
                 page=0,
                 total_pages=total_pages,
+                ephemeral=self.ephemeral,
             )
             content = (
                 f"跨賽季共找到 `{len(matches)}` 筆歷史紀錄（涵蓋 `{matched_rounds_cnt}` 個歷史賽季），已顯示最新／最接近結果："

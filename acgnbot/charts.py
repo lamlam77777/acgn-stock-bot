@@ -402,8 +402,14 @@ async def build_company_chart_message(
     list_price = company.get("listPrice")
 
     begin_ms: int | None = None
+    effective_label = str(preset["label"])
+    effective_candle_label = str(preset["candle_label"])
     if timeframe == "season":
         begin_ms = await _resolve_current_round_begin_ms(api)
+        if begin_ms is None:
+            fallback_days = max(1, int(preset["hours"]) // 24)
+            effective_label = f"最近 {fallback_days} 天"
+            effective_candle_label = f"最近 {fallback_days} 天日K"
 
     if chart_type == "candlestick":
         if begin_ms is not None:
@@ -423,16 +429,16 @@ async def build_company_chart_message(
                 use_cache=use_cache,
             )
         if not bars:
-            raise ValueError(f"**{cname}** 在 {preset['candle_label']} 區間暫無 K 線資料。")
+            raise ValueError(f"**{cname}** 在 {effective_candle_label} 區間暫無 K 線資料。")
         png_bytes = await asyncio.to_thread(
             render_candlestick_chart,
             cname,
             bars,
-            candle_label=str(preset["candle_label"]),
+            candle_label=effective_candle_label,
             list_price=list_price,
             unit_time_sec=int(preset["unit_time_sec"]),
         )
-        mode_title = f"K 線圖（{preset['candle_label']}）"
+        mode_title = f"K 線圖（{effective_candle_label}）"
         filename = f"chart_{cid}_candle_{timeframe}.png"
     else:
         if begin_ms is not None:
@@ -449,17 +455,17 @@ async def build_company_chart_message(
                 use_cache=use_cache,
             )
         if not points:
-            raise ValueError(f"**{cname}** 在最近 {preset['label']} 暫無成交股價紀錄。")
+            raise ValueError(f"**{cname}** 在 {effective_label} 暫無成交股價紀錄。")
         png_bytes = await asyncio.to_thread(
             render_price_line_chart,
             cname,
             points,
             last_price=last_price,
             list_price=list_price,
-            timeframe_label=str(preset["label"]),
+            timeframe_label=effective_label,
             hours=int(preset["hours"]),
         )
-        mode_title = f"股價走勢圖（{preset['label']}）"
+        mode_title = f"股價走勢圖（{effective_label}）"
         filename = f"chart_{cid}_line_{timeframe}.png"
 
     file = discord.File(io.BytesIO(png_bytes), filename=filename)

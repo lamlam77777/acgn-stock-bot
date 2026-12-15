@@ -1289,8 +1289,10 @@ class MuseumPlayerView(discord.ui.View):
         total_pages: int = 1,
         matches_page: int = 0,
         player_wealth: dict[str, Any] | None = None,
+        ephemeral: bool = False,
     ) -> None:
         super().__init__(timeout=300)
+        self.ephemeral = bool(ephemeral)
         self.round_info = round_info
         self.matches = list(matches)
         self.user_map = user_map
@@ -1435,7 +1437,7 @@ class MuseumPlayerView(discord.ui.View):
         self.add_item(btn_player_trend)
 
     async def _on_cross_season_wealth_trend(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=self.ephemeral)
         try:
             rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
             bot.museum_rounds = rounds
@@ -1454,7 +1456,7 @@ class MuseumPlayerView(discord.ui.View):
                 self.selected_uid,
                 player_name=pname,
             )
-            await interaction.followup.send(embed=embed, file=file)
+            await interaction.followup.send(embed=embed, file=file, ephemeral=self.ephemeral)
         except ValueError as val_exc:
             await interaction.followup.send(str(val_exc), ephemeral=True)
         except Exception as exc:
@@ -1486,6 +1488,7 @@ class MuseumPlayerView(discord.ui.View):
             page=max(0, min(new_page, total_pages - 1)),
             total_pages=total_pages,
             matches_page=self.matches_page,
+            ephemeral=self.ephemeral,
         )
         await interaction.response.edit_message(embed=embed, view=new_view)
 
@@ -1503,7 +1506,7 @@ class MuseumPlayerView(discord.ui.View):
 
     async def _on_current_season(self, interaction: discord.Interaction) -> None:
         """從歷史博物館玩家頁一鍵查詢該玩家於本賽季的即時資料與持股。"""
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=self.ephemeral)
         try:
             embed, err = await build_holdings_embed(bot.api, bot.store, self.selected_uid, limit=10)
         except Exception as exc:
@@ -1517,7 +1520,8 @@ class MuseumPlayerView(discord.ui.View):
             return
         await interaction.followup.send(
             embed=embed,
-            view=HoldingsActionView(self.selected_uid, limit=10),
+            view=HoldingsActionView(self.selected_uid, limit=10, ephemeral=self.ephemeral),
+            ephemeral=self.ephemeral,
         )
 
     async def _on_select(self, interaction: discord.Interaction) -> None:
@@ -1567,6 +1571,7 @@ class MuseumPlayerView(discord.ui.View):
             page=0,
             total_pages=total_pages,
             matches_page=self.matches_page,
+            ephemeral=self.ephemeral,
         )
         await interaction.edit_original_response(embed=embed, view=new_view)
 
@@ -1585,6 +1590,7 @@ class MuseumPlayerView(discord.ui.View):
             page=self.page,
             total_pages=self.total_pages,
             matches_page=max(0, self.matches_page - 1),
+            ephemeral=self.ephemeral,
         )
         await interaction.response.edit_message(view=new_view)
 
@@ -1603,6 +1609,7 @@ class MuseumPlayerView(discord.ui.View):
             page=self.page,
             total_pages=self.total_pages,
             matches_page=min(self.matches_total_pages - 1, self.matches_page + 1),
+            ephemeral=self.ephemeral,
         )
         await interaction.response.edit_message(view=new_view)
 

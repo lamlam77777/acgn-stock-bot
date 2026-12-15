@@ -785,6 +785,12 @@ class TestChartReviewRegressions(unittest.IsolatedAsyncioTestCase):
                 followup=SimpleNamespace(send=AsyncMock()),
             )
 
+        async def _invoke_view_button(view, attr_name: str, interaction):
+            item = getattr(view, attr_name)
+            if hasattr(item, "callback") and callable(item.callback):
+                return await item.callback(interaction)
+            return await item(interaction, None)
+
         with (
             patch.object(cv_mod, "bot", SimpleNamespace(api=SimpleNamespace(), store=SimpleNamespace())),
             patch.object(
@@ -807,17 +813,17 @@ class TestChartReviewRegressions(unittest.IsolatedAsyncioTestCase):
             priv_view = cv_mod.HoldingsActionView("u_priv", ephemeral=True)
 
             inter_alloc = _make_interaction()
-            await priv_view.btn_allocation_chart(inter_alloc, None)
+            await _invoke_view_button(priv_view, "btn_allocation_chart", inter_alloc)
             inter_alloc.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
             inter_alloc.followup.send.assert_awaited_once_with(embed=fake_emb, file=fake_file, ephemeral=True)
 
             inter_div_chart = _make_interaction()
-            await priv_view.btn_dividend_chart(inter_div_chart, None)
+            await _invoke_view_button(priv_view, "btn_dividend_chart", inter_div_chart)
             inter_div_chart.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
             inter_div_chart.followup.send.assert_awaited_once_with(embed=fake_emb, file=fake_file, ephemeral=True)
 
             inter_div = _make_interaction()
-            await priv_view.btn_dividends(inter_div, None)
+            await _invoke_view_button(priv_view, "btn_dividends", inter_div)
             inter_div.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
             div_send_kw = inter_div.followup.send.call_args.kwargs
             self.assertTrue(div_send_kw["ephemeral"])
@@ -826,9 +832,146 @@ class TestChartReviewRegressions(unittest.IsolatedAsyncioTestCase):
             # 2) 公開 /player（ephemeral=False）：按鈕回覆維持公開
             pub_view = cv_mod.HoldingsActionView("u_pub", ephemeral=False)
             inter_pub = _make_interaction()
-            await pub_view.btn_allocation_chart(inter_pub, None)
+            await _invoke_view_button(pub_view, "btn_allocation_chart", inter_pub)
             inter_pub.response.defer.assert_awaited_once_with(thinking=True, ephemeral=False)
             inter_pub.followup.send.assert_awaited_once_with(embed=fake_emb, file=fake_file, ephemeral=False)
+
+    async def test_p2_museum_player_view_preserves_ephemeral_across_nested_interactions(self):
+        import acgnbot.company_views as cv_mod
+        import acgnbot.museum as museum_mod
+
+        round_info = {"round": "round10", "beginDate": 1_700_000_000_000, "endDate": 1_710_000_000_000}
+        matches = [(round_info, "u_priv", "私密玩家")]
+        fake_emb = SimpleNamespace(title="nested")
+        fake_file = SimpleNamespace(filename="trend.png")
+
+        def _make_interaction():
+            return SimpleNamespace(
+                response=SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+            )
+
+        fake_api = SimpleNamespace(
+            get_museum_rounds=AsyncMock(return_value=[round_info]),
+            get_museum_round_companies=AsyncMock(return_value=[]),
+            get_museum_round_users=AsyncMock(return_value={"u_priv": "私密玩家"}),
+            get_museum_round_wealth_rank=AsyncMock(return_value={}),
+            get_museum_player_detail=AsyncMock(return_value={"stocks": [], "wealth": {}}),
+        )
+        fake_bot = SimpleNamespace(api=fake_api, store=SimpleNamespace(), museum_rounds=[round_info])
+
+        with (
+            patch.object(cv_mod, "bot", fake_bot),
+            patch.object(museum_mod, "bot", fake_bot),
+            patch.object(museum_mod, "HoldingsActionView", cv_mod.HoldingsActionView),
+            patch.object(
+                cv_mod,
+                "search_museum_players_across_rounds",
+                AsyncMock(return_value=matches),
+            ),
+            patch.object(
+                cv_mod,
+                "build_museum_player_embed",
+                return_value=(fake_emb, 1),
+            ),
+            patch.object(
+                museum_mod,
+                "build_museum_player_embed",
+                return_value=(fake_emb, 1),
+            ),
+            patch.object(
+                museum_mod,
+                "build_museum_player_trend_message",
+                AsyncMock(return_value=(fake_emb, fake_file)),
+            ),
+            patch.object(
+                museum_mod,
+                "build_holdings_embed",
+                AsyncMock(return_value=(fake_emb, "")),
+            ),
+        ):
+            # 1) 從私密 HoldingsActionView 點「查詢歷史博物館」應透傳 ephemeral=True 至 MuseumPlayerView
+            priv_holdings = cv_mod.HoldingsActionView("u_priv", ephemeral=True)
+            inter_museum = _make_interaction()
+            btn_museum = priv_holdings.btn_museum_player
+            if hasattr(btn_museum, "callback") and callable(btn_museum.callback):
+                await btn_museum.callback(inter_museum)
+            else:
+                await btn_museum(inter_museum, None)
+            inter_museum.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
+            m_send_kw = inter_museum.followup.send.call_args.kwargs
+            self.assertTrue(m_send_kw["ephemeral"])
+            museum_view = m_send_kw["view"]
+            self.assertTrue(museum_view.ephemeral)
+
+            # 2) 在私密 MuseumPlayerView 點「跨賽季財富曲線」必須維持 ephemeral=True
+            trend_btn = next(c for c in museum_view.children if getattr(c, "label", "") == "📈 跨賽季財富曲線")
+            inter_trend = _make_interaction()
+            await trend_btn.callback(inter_trend)
+            inter_trend.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
+            inter_trend.followup.send.assert_awaited_once_with(embed=fake_emb, file=fake_file, ephemeral=True)
+
+            # 3) 在私密 MuseumPlayerView 點「查詢本賽季」必須維持 ephemeral=True 並透傳至新 HoldingsActionView
+            cur_btn = next(c for c in museum_view.children if "本賽季" in str(getattr(c, "label", "")))
+            inter_cur = _make_interaction()
+            await cur_btn.callback(inter_cur)
+            inter_cur.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
+            cur_send_kw = inter_cur.followup.send.call_args.kwargs
+            self.assertTrue(cur_send_kw["ephemeral"])
+            self.assertTrue(cur_send_kw["view"].ephemeral)
+
+            # 4) 切換分頁重建 MuseumPlayerView 仍須保留 ephemeral=True
+            stocks_btn = next(c for c in museum_view.children if "持股" in str(getattr(c, "label", "")))
+            inter_tab = _make_interaction()
+            await stocks_btn.callback(inter_tab)
+            rebuilt_view = inter_tab.response.edit_message.call_args.kwargs["view"]
+            self.assertTrue(rebuilt_view.ephemeral)
+
+            # 5) 公開 MuseumPlayerView 維持 ephemeral=False
+            pub_museum = museum_mod.MuseumPlayerView(
+                round_info,
+                matches,
+                user_map={"u_priv": "公開玩家"},
+                companies=[],
+                wealth_data={},
+                player_stocks=[],
+                selected_uid="u_priv",
+                ephemeral=False,
+            )
+            pub_trend_btn = next(c for c in pub_museum.children if getattr(c, "label", "") == "📈 跨賽季財富曲線")
+            inter_pub_trend = _make_interaction()
+            await pub_trend_btn.callback(inter_pub_trend)
+            inter_pub_trend.response.defer.assert_awaited_once_with(thinking=True, ephemeral=False)
+            inter_pub_trend.followup.send.assert_awaited_once_with(embed=fake_emb, file=fake_file, ephemeral=False)
+
+    async def test_p3_full_season_fallback_label_when_round_begin_missing(self):
+        base_ms = 1_760_000_000_000
+        api = SimpleNamespace(
+            get_current_round=AsyncMock(side_effect=RuntimeError("round api unavailable")),
+            get_company_price_history=AsyncMock(
+                return_value=[
+                    {"time_ms": base_ms, "price": 100},
+                    {"time_ms": base_ms + 86_400_000, "price": 115},
+                ]
+            ),
+            get_company_candlesticks=AsyncMock(
+                return_value=[
+                    {"time_ms": base_ms, "open": 100, "high": 110, "low": 95, "close": 105},
+                    {"time_ms": base_ms + 86_400_000, "open": 105, "high": 120, "low": 102, "close": 118},
+                ]
+            ),
+        )
+        comp = {"_id": "cid_fb", "companyName": "回退標籤測試", "lastPrice": 118, "listPrice": 100}
+
+        emb_line, f_line = await build_company_chart_message(api, comp, chart_type="line", timeframe="season")
+        f_line.close()
+        self.assertIn("最近 120 天", emb_line.title)
+        self.assertNotIn("全賽季", emb_line.title)
+
+        emb_k, f_k = await build_company_chart_message(api, comp, chart_type="candlestick", timeframe="season")
+        f_k.close()
+        self.assertIn("最近 120 天日K", emb_k.title)
+        self.assertNotIn("全賽季", emb_k.title)
 
 
 if __name__ == "__main__":
