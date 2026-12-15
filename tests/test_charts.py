@@ -1435,5 +1435,63 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(recorded), 1)
         self.assertEqual(recorded[0], [("c_traded", 88.0)])
 
+    async def test_sampled_bars_labeled_as_estimated_and_catalog_paginates_past_60(self):
+        import bot as bot_mod
+        from storage import SubscriptionStore
+        import tempfile
+
+        # 1) 超過 60 家公司（65 家）應完整分頁採集，不截斷於 60
+        recorded: list[list[tuple[str, float]]] = []
+        pages = {
+            offset: [
+                {"_id": f"c_{i}", "companyName": f"公司{i}", "lastPrice": 50 + i, "listPrice": 50, "totalValue": 1000 - i}
+                for i in range(offset, min(offset + 12, 65))
+            ]
+            for offset in range(0, 65, 12)
+        }
+
+        async def _fake_search(*, offset: int = 0, **kwargs):
+            return pages.get(offset, [])
+
+        fake_self = SimpleNamespace(
+            api=SimpleNamespace(search_companies=_fake_search),
+            store=SimpleNamespace(
+                record_company_prices_batch=lambda batch: recorded.append(list(batch)) or len(batch),
+            ),
+            company_catalog=[],
+            _persisted_company_catalog=None,
+            _save_json_meta=lambda key, val: True,
+        )
+
+        async def _run_db(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        fake_self._run_db = _run_db
+        with patch("asyncio.sleep", new=AsyncMock()):
+            total_cnt = await type(bot_mod.bot)._refresh_company_catalog_once(fake_self)
+        self.assertEqual(total_cnt, 65)
+        self.assertEqual(len(recorded[0]), 65)
+
+        # 2) 本機採樣紀錄於 K 線圖應標示為「採樣估算，非官方完整 OHLC」
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(f"{td}/test.db")
+            day_ms = 86_400_000
+            now_ms = 1_765_500_000_000
+            store.record_company_prices_batch([("cid_est", 80)], ts_ms=now_ms - 10 * day_ms)
+            api_empty = SimpleNamespace(
+                get_current_round=AsyncMock(return_value={"beginDate": {"$date": now_ms - 30 * day_ms}}),
+                get_company_candlesticks=AsyncMock(return_value=[]),
+            )
+            emb, f = await build_company_chart_message(
+                api_empty,
+                {"_id": "cid_est", "companyName": "採樣測試", "lastPrice": 80, "listPrice": 64},
+                chart_type="candlestick",
+                timeframe="season",
+                store=store,
+            )
+            f.close()
+            ft = emb.footer["text"] if isinstance(emb.footer, dict) else (getattr(emb.footer, "text", None) or "")
+            self.assertIn("採樣估算，非官方完整 OHLC", ft)
+
 if __name__ == "__main__":
     unittest.main()

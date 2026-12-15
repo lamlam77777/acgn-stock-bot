@@ -1296,7 +1296,7 @@ class ACGNStockBot(discord.Client):
     async def _refresh_company_catalog_once(self) -> int:
         """重新抓取上市公司清單並更新記憶體與 SQLite 選單快取。"""
         merged: dict[str, dict] = {}
-        for offset in (0, 12, 24, 36, 48):
+        for offset in range(0, 300, 12):
             batch = await self.api.search_companies(
                 keyword="",
                 match_type="fuzzy",

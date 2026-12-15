@@ -437,6 +437,7 @@ class SubscriptionStore:
                     low_price REAL NOT NULL,
                     close_price REAL NOT NULL,
                     last_ts_ms INTEGER NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'snapshot',
                     PRIMARY KEY (company_id, day_ms)
                 )
                 """
@@ -450,6 +451,11 @@ class SubscriptionStore:
             if "lv4_rank7_uid" not in self._table_columns(conn, "vip_company_snapshots"):
                 conn.execute(
                     "ALTER TABLE vip_company_snapshots ADD COLUMN lv4_rank7_uid TEXT"
+                )
+
+            if "source" not in self._table_columns(conn, "company_daily_prices"):
+                conn.execute(
+                    "ALTER TABLE company_daily_prices ADD COLUMN source TEXT NOT NULL DEFAULT 'snapshot'"
                 )
 
             if "lead_minutes" not in self._table_columns(conn, "market_event_alerts"):
@@ -670,8 +676,8 @@ class SubscriptionStore:
             cur = conn.executemany(
                 """
                 INSERT INTO company_daily_prices
-                    (company_id, day_ms, open_price, high_price, low_price, close_price, last_ts_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (company_id, day_ms, open_price, high_price, low_price, close_price, last_ts_ms, source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'snapshot')
                 ON CONFLICT(company_id, day_ms) DO UPDATE SET
                     high_price = MAX(company_daily_prices.high_price, excluded.high_price),
                     low_price = MIN(company_daily_prices.low_price, excluded.low_price),
@@ -679,7 +685,11 @@ class SubscriptionStore:
                         WHEN excluded.last_ts_ms >= company_daily_prices.last_ts_ms THEN excluded.close_price
                         ELSE company_daily_prices.close_price
                     END,
-                    last_ts_ms = MAX(company_daily_prices.last_ts_ms, excluded.last_ts_ms)
+                    last_ts_ms = MAX(company_daily_prices.last_ts_ms, excluded.last_ts_ms),
+                    source = CASE
+                        WHEN company_daily_prices.source = 'official' THEN 'official'
+                        ELSE 'snapshot'
+                    END
                 WHERE excluded.high_price > company_daily_prices.high_price
                    OR excluded.low_price < company_daily_prices.low_price
                    OR (
@@ -724,18 +734,43 @@ class SubscriptionStore:
             cur = conn.executemany(
                 """
                 INSERT INTO company_daily_prices
-                    (company_id, day_ms, open_price, high_price, low_price, close_price, last_ts_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (company_id, day_ms, open_price, high_price, low_price, close_price, last_ts_ms, source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'official')
                 ON CONFLICT(company_id, day_ms) DO UPDATE SET
                     open_price = excluded.open_price,
-                    high_price = excluded.high_price,
-                    low_price = excluded.low_price,
-                    close_price = excluded.close_price,
-                    last_ts_ms = MAX(company_daily_prices.last_ts_ms, excluded.last_ts_ms)
-                WHERE excluded.open_price != company_daily_prices.open_price
-                   OR excluded.high_price != company_daily_prices.high_price
-                   OR excluded.low_price != company_daily_prices.low_price
-                   OR excluded.close_price != company_daily_prices.close_price
+                    high_price = CASE
+                        WHEN company_daily_prices.last_ts_ms > excluded.last_ts_ms
+                            THEN MAX(company_daily_prices.high_price, excluded.high_price)
+                        ELSE excluded.high_price
+                    END,
+                    low_price = CASE
+                        WHEN company_daily_prices.last_ts_ms > excluded.last_ts_ms
+                            THEN MIN(company_daily_prices.low_price, excluded.low_price)
+                        ELSE excluded.low_price
+                    END,
+                    close_price = CASE
+                        WHEN excluded.last_ts_ms >= company_daily_prices.last_ts_ms THEN excluded.close_price
+                        ELSE company_daily_prices.close_price
+                    END,
+                    last_ts_ms = MAX(company_daily_prices.last_ts_ms, excluded.last_ts_ms),
+                    source = 'official'
+                WHERE company_daily_prices.source != 'official'
+                   OR excluded.open_price != company_daily_prices.open_price
+                   OR (
+                       excluded.last_ts_ms >= company_daily_prices.last_ts_ms
+                       AND (
+                           excluded.high_price != company_daily_prices.high_price
+                           OR excluded.low_price != company_daily_prices.low_price
+                           OR excluded.close_price != company_daily_prices.close_price
+                       )
+                   )
+                   OR (
+                       company_daily_prices.last_ts_ms > excluded.last_ts_ms
+                       AND (
+                           excluded.high_price > company_daily_prices.high_price
+                           OR excluded.low_price < company_daily_prices.low_price
+                       )
+                   )
                 """,
                 rows,
             )
@@ -765,7 +800,7 @@ class SubscriptionStore:
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT day_ms, open_price, high_price, low_price, close_price, last_ts_ms
+                SELECT day_ms, open_price, high_price, low_price, close_price, last_ts_ms, source
                 FROM company_daily_prices
                 WHERE {where_sql}
                 ORDER BY day_ms ASC
@@ -781,6 +816,7 @@ class SubscriptionStore:
                 "low": float(r["low_price"]),
                 "close": float(r["close_price"]),
                 "price": float(r["close_price"]),
+                "source": str(r["source"] or "snapshot"),
             }
             for r in rows
         ]

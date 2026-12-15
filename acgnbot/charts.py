@@ -318,10 +318,21 @@ def render_candlestick_chart(
             _apply_dark_style(ax)
 
             min_body = max(0.25, (hi_p - lo_p) * 0.008)
+            has_estimated = any(bool(b.get("is_estimated")) for b in valid)
             for x, b in zip(x_nums, valid):
                 is_up = b["close"] >= b["open"]
+                is_est = bool(b.get("is_estimated"))
                 col = _UP_COLOR if is_up else _DOWN_COLOR
-                ax.vlines(x, b["low"], b["high"], color=col, linewidth=1.2, zorder=2)
+                ax.vlines(
+                    x,
+                    b["low"],
+                    b["high"],
+                    color=col,
+                    linewidth=1.1 if is_est else 1.2,
+                    linestyle="--" if is_est else "-",
+                    alpha=0.72 if is_est else 1.0,
+                    zorder=2,
+                )
                 body_lo = min(b["open"], b["close"])
                 body_h = abs(b["close"] - b["open"])
                 if body_h < min_body:
@@ -332,7 +343,9 @@ def render_candlestick_chart(
                     body_h,
                     facecolor=col,
                     edgecolor=col,
-                    linewidth=0.8,
+                    alpha=0.38 if is_est else 1.0,
+                    linestyle="--" if is_est else "-",
+                    linewidth=0.9 if is_est else 0.8,
                     zorder=3,
                 )
                 ax.add_patch(rect)
@@ -387,13 +400,18 @@ def render_candlestick_chart(
                 va="bottom",
                 ha="left",
             )
+            right_note = (
+                "虛線半透明=本機採樣估算 ｜ 僅顯示有成交區間（等距排列）"
+                if has_estimated
+                else "僅顯示有成交區間（等距排列）"
+            )
             ax.text(
                 1.0,
                 1.02,
-                "僅顯示有成交區間（等距排列）",
+                right_note,
                 transform=ax.transAxes,
                 color=_TEXT_MUTED,
-                fontsize=8.2,
+                fontsize=8.0 if has_estimated else 8.2,
                 va="bottom",
                 ha="right",
             )
@@ -462,7 +480,16 @@ async def build_company_chart_message(
         else int((datetime.now(timezone.utc) - timedelta(hours=int(preset["hours"]))).timestamp() * 1000)
     )
     merged_local_count = 0
+    merged_estimated_count = 0
     local_only = False
+
+    if use_local_history and cid and last_price is not None and store is not None and hasattr(store, "record_company_prices_batch"):
+        try:
+            lp_val = float(last_price)
+            if lp_val > 0:
+                await asyncio.to_thread(store.record_company_prices_batch, [(cid, lp_val)])
+        except Exception:
+            pass
 
     if chart_type == "candlestick":
         if begin_ms is not None:
@@ -510,6 +537,7 @@ async def build_company_chart_message(
                                 "high": float(r["high"]),
                                 "low": float(r["low"]),
                                 "close": float(r["close"]),
+                                "is_estimated": str(r.get("source") or "snapshot") != "official",
                             }
                             for r in local_rows
                             if int(r["day_ms"]) < earliest_day_ms
@@ -517,6 +545,7 @@ async def build_company_chart_message(
                         if older_bars:
                             bars = older_bars + bars
                             merged_local_count = len(older_bars)
+                            merged_estimated_count = sum(1 for b in older_bars if b["is_estimated"])
                     else:
                         bars = [
                             {
@@ -525,10 +554,12 @@ async def build_company_chart_message(
                                 "high": float(r["high"]),
                                 "low": float(r["low"]),
                                 "close": float(r["close"]),
+                                "is_estimated": str(r.get("source") or "snapshot") != "official",
                             }
                             for r in local_rows
                         ]
                         merged_local_count = len(bars)
+                        merged_estimated_count = sum(1 for b in bars if b["is_estimated"])
                         local_only = True
 
         if not bars:
@@ -578,14 +609,21 @@ async def build_company_chart_message(
                         if int(r["time_ms"]) < earliest_ms
                     ]
                     if older_pts:
+                        older_rows = [r for r in local_rows if int(r["time_ms"]) < earliest_ms]
                         points = older_pts + points
                         merged_local_count = len(older_pts)
+                        merged_estimated_count = sum(
+                            1 for r in older_rows if str(r.get("source") or "snapshot") != "official"
+                        )
                 else:
                     points = [
                         {"time_ms": int(r["time_ms"]), "price": float(r["close"])}
                         for r in local_rows
                     ]
                     merged_local_count = len(points)
+                    merged_estimated_count = sum(
+                        1 for r in local_rows if str(r.get("source") or "snapshot") != "official"
+                    )
                     local_only = True
 
         if not points:
@@ -612,12 +650,17 @@ async def build_company_chart_message(
     embed.set_image(url=f"attachment://{filename}")
     footer_parts = [f"最後價格 {_fmt_price(last_price or 0)}", f"掛牌參考價 {_fmt_price(list_price or 0)}"]
     if use_local_history:
+        est_suffix = (
+            f"（含 {merged_estimated_count} 天採樣估算，非官方完整 OHLC）"
+            if merged_estimated_count > 0
+            else ""
+        )
         if local_only:
-            footer_parts.append(f"本機每日紀錄（{merged_local_count} 天）")
+            footer_parts.append(f"本機每日紀錄（{merged_local_count} 天）{est_suffix}")
         elif merged_local_count > 0:
-            footer_parts.append(f"含本機每日紀錄 +{merged_local_count} 天")
+            footer_parts.append(f"含本機每日紀錄 +{merged_local_count} 天{est_suffix}")
         else:
-            footer_parts.append("官方僅保留約 7–14 天明細，Bot 每日自動累積長期紀錄")
+            footer_parts.append("官方僅保留約 7–14 天明細，Bot 每 15 分鐘自動累積全公司紀錄")
     embed.set_footer(text=" ｜ ".join(footer_parts))
     return embed, file
 

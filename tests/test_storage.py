@@ -697,12 +697,31 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertEqual(rows2[1]["low"], 90.0)
         self.assertEqual(rows2[1]["close"], 98.0)
 
+        self.assertEqual(rows2[0]["source"], "official")
+        self.assertEqual(rows2[1]["source"], "official")
+
         # 重複回填相同官方日 K 應為 no-op（零額外寫入）
         noop_backfill = self.store.record_company_daily_bars(
             "c1",
             [{"time_ms": day1_t3, "open": 95, "high": 130, "low": 90, "close": 98}],
         )
         self.assertEqual(noop_backfill, 0)
+
+        # 較舊的官方快取（day2_t1）回填時，不得覆蓋較新的本機快照高低價與收盤價
+        day2_t2 = day2_t1 + 4 * 3600_000
+        self.assertEqual(self.store.record_company_prices_batch([("c1", 130)], ts_ms=day2_t2), 1)
+        stale_official = self.store.record_company_daily_bars(
+            "c1",
+            [{"time_ms": day2_t1, "open": 105, "high": 120, "low": 102, "close": 118}],
+        )
+        self.assertEqual(stale_official, 1)
+        rows3 = self.store.get_company_daily_prices("c1")
+        self.assertEqual(rows3[2]["open"], 105.0)
+        self.assertEqual(rows3[2]["high"], 130.0)
+        self.assertEqual(rows3[2]["low"], 102.0)
+        self.assertEqual(rows3[2]["close"], 130.0)
+        self.assertEqual(rows3[2]["time_ms"], day2_t2)
+        self.assertEqual(rows3[2]["source"], "official")
 
         # begin_ms 範圍過濾
         filtered = self.store.get_company_daily_prices("c1", begin_ms=day1_t1)
