@@ -2104,12 +2104,28 @@ class ACGNStockBot(discord.Client):
                     seen.append(doc_id)
                 entry["seen_ids"] = seen[-40:]
             if advance_ms:
-                # 公司共用水位推進後，順便清理已早於共用水位的個別訂閱起始水位
+                # 僅清理明顯早於公司共用水位（超過 5 分鐘緩衝）的個別訂閱起始水位，避免延遲抵達的即時事件繞過保護
                 cur_ms = int(entry.get("last_order_ms" if kind == "order" else "last_trade_ms") or 0)
+                prune_before = cur_ms - 300_000
                 sub_key = "order_sub_starts" if kind == "order" else "trade_sub_starts"
                 sub_map = entry.get(sub_key)
-                if isinstance(sub_map, dict) and cur_ms > 0:
-                    pruned_map = {k: int(v) for k, v in sub_map.items() if int(v or 0) > cur_ms}
+                if isinstance(sub_map, dict) and prune_before > 0:
+                    pruned_map: dict[str, Any] = {}
+                    for k, v in sub_map.items():
+                        if isinstance(v, dict):
+                            if kind == "order":
+                                kept_sides = {
+                                    s: int(ts)
+                                    for s, ts in v.items()
+                                    if int(ts or 0) > prune_before
+                                }
+                                if kept_sides:
+                                    pruned_map[k] = kept_sides
+                            else:
+                                if int(v.get("start_ms") or 0) > prune_before:
+                                    pruned_map[k] = v
+                        elif int(v or 0) > prune_before:
+                            pruned_map[k] = int(v)
                     if pruned_map:
                         entry[sub_key] = pruned_map
                     else:
@@ -2121,13 +2137,13 @@ class ACGNStockBot(discord.Client):
         self,
         cid: str,
         kind: str,  # "order" | "trade"
-        sub_keys: list[tuple[int, int]],
+        rules: dict[tuple[int, int], Any],
         start_ms: int,
         *,
         advance_company_if_empty: bool = False,
     ) -> None:
-        """記錄個別訂閱者 (channel_id, user_id) 的訂閱起始水位，避免覆寫公司共用水位而影響既有訂閱者補發。"""
-        if not cid or not sub_keys:
+        """記錄個別訂閱者 (channel_id, user_id) 的訂閱／範圍擴大起始水位，避免覆寫公司共用水位。"""
+        if not cid or not rules:
             return
         ts_ms = int(start_ms or 0) or int(time.time() * 1000)
         map_key = "order_sub_starts" if kind == "order" else "trade_sub_starts"
@@ -2140,15 +2156,72 @@ class ACGNStockBot(discord.Client):
             sub_map = entry.get(map_key)
             if not isinstance(sub_map, dict):
                 sub_map = {}
-            for ch_id, uid in sub_keys:
+            for (ch_id, uid), rule in rules.items():
                 k = f"{int(ch_id)}:{int(uid)}"
-                if ts_ms > int(sub_map.get(k) or 0):
-                    sub_map[k] = ts_ms
+                if kind == "order" and isinstance(rule, dict):
+                    existing = sub_map.get(k)
+                    merged = dict(existing) if isinstance(existing, dict) else (
+                        {"buy": int(existing), "sell": int(existing)} if existing else {}
+                    )
+                    for side, side_ts in rule.items():
+                        if int(side_ts) > int(merged.get(side) or 0):
+                            merged[side] = int(side_ts)
+                    sub_map[k] = merged
+                elif kind == "trade" and isinstance(rule, dict):
+                    sub_map[k] = {
+                        "start_ms": int(rule.get("start_ms") or ts_ms),
+                        "prev_min_total": rule.get("prev_min_total"),
+                    }
+                else:
+                    prev_val = int(sub_map.get(k) or 0) if not isinstance(sub_map.get(k), dict) else 0
+                    if ts_ms > prev_val:
+                        sub_map[k] = ts_ms
             entry[map_key] = sub_map
             if advance_company_if_empty and ts_ms > int(entry.get(comp_key) or 0):
                 entry[comp_key] = ts_ms
             wm[cid] = entry
             self._save_log_watermarks(wm)
+
+    @staticmethod
+    def _order_passes_sub_start_watermark(
+        order_sub_starts: dict[str, Any],
+        channel_id: int,
+        user_id: int,
+        order_side: str,
+        order_created_ms: int,
+    ) -> bool:
+        if not order_sub_starts or order_created_ms <= 0:
+            return True
+        rule = order_sub_starts.get(f"{channel_id}:{user_id}")
+        if rule is None:
+            return True
+        if isinstance(rule, dict):
+            cutoff = int(rule.get(order_side) or 0)
+        else:
+            cutoff = int(rule or 0)
+        return cutoff <= 0 or order_created_ms > cutoff
+
+    @staticmethod
+    def _trade_passes_sub_start_watermark(
+        trade_sub_starts: dict[str, Any],
+        channel_id: int,
+        user_id: int,
+        total_money: int,
+        trade_created_ms: int,
+    ) -> bool:
+        if not trade_sub_starts or trade_created_ms <= 0:
+            return True
+        rule = trade_sub_starts.get(f"{channel_id}:{user_id}")
+        if rule is None:
+            return True
+        if isinstance(rule, dict):
+            start_ms = int(rule.get("start_ms") or 0)
+            prev_min = rule.get("prev_min_total")
+            if start_ms <= 0 or trade_created_ms > start_ms:
+                return True
+            return prev_min is not None and total_money >= int(prev_min)
+        cutoff = int(rule or 0)
+        return cutoff <= 0 or trade_created_ms > cutoff
 
     def _load_market_begins(self) -> dict[str, int]:
         raw = self.store.get_meta("catchup_market_begins")
@@ -2714,21 +2787,20 @@ class ACGNStockBot(discord.Client):
         self._recent_order_fingerprints.append(fp_entry)
 
         try:
-            order_sub_starts: dict[str, int] = {}
-            if order.get("_catchup") and order_created_ms > 0:
+            order_sub_starts: dict[str, Any] = {}
+            if order_created_ms > 0:
                 wm_entry = (await self._run_db(self._load_log_watermarks)).get(cid) or {}
                 raw_starts = wm_entry.get("order_sub_starts") if isinstance(wm_entry, dict) else None
                 if isinstance(raw_starts, dict):
-                    order_sub_starts = {str(k): int(v or 0) for k, v in raw_starts.items()}
+                    order_sub_starts = raw_starts
             subs = [
                 s
                 for s in await self._run_db(self.store.list_all_order_alerts)
                 if s.company_id == cid
                 and s.watch_type in ("both", t_key)
                 and oid not in set(s.seen_order_ids)
-                and (
-                    not order_sub_starts
-                    or order_created_ms > order_sub_starts.get(f"{s.channel_id}:{s.user_id}", 0)
+                and self._order_passes_sub_start_watermark(
+                    order_sub_starts, s.channel_id, s.user_id, t_key, order_created_ms
                 )
             ]
             if not subs:
@@ -3385,22 +3457,60 @@ class ACGNStockBot(discord.Client):
                 active_subs = [s for s in invest_subs if not self.is_blacklisted(s.user_id)]
                 need_order_sub = any("order" in s.auto_follow_types for s in active_subs)
                 need_trade_sub = any("trade" in s.auto_follow_types for s in active_subs)
-                existing_order_keys: set[tuple[int, int]] = set()
+                existing_order_map: dict[tuple[int, int], str] = {}
                 if need_order_sub:
-                    existing_order_keys = {
-                        (o.channel_id, o.user_id)
+                    existing_order_map = {
+                        (o.channel_id, o.user_id): str(o.watch_type or "both")
                         for o in await self._run_db(self.store.list_all_order_alerts)
                         if o.company_id == fid
                     }
-                existing_trade_keys: set[tuple[int, int]] = set()
+                existing_trade_map: dict[tuple[int, int], int] = {}
                 if need_trade_sub:
-                    existing_trade_keys = {
-                        (t.channel_id, t.user_id)
+                    existing_trade_map = {
+                        (t.channel_id, t.user_id): int(t.min_total or 0)
                         for t in await self._run_db(self.store.list_all_trade_alerts)
                         if t.company_id == fid
                     }
-                new_order_sub_keys: list[tuple[int, int]] = []
-                new_trade_sub_keys: list[tuple[int, int]] = []
+
+                # 在寫入新訂閱或擴大既有訂閱範圍之前先持久化個別起始水位，保護延遲抵達的即時事件與補發事件
+                now_ms = int(time.time() * 1000)
+                order_start_rules: dict[tuple[int, int], dict[str, int]] = {}
+                trade_start_rules: dict[tuple[int, int], dict[str, Any]] = {}
+                for sub in active_subs:
+                    key = (sub.channel_id, sub.user_id)
+                    if "order" in sub.auto_follow_types:
+                        prev_wt = existing_order_map.get(key)
+                        if prev_wt is None:
+                            order_start_rules[key] = {"buy": now_ms, "sell": now_ms}
+                        elif prev_wt == "buy":
+                            order_start_rules[key] = {"sell": now_ms}
+                        elif prev_wt == "sell":
+                            order_start_rules[key] = {"buy": now_ms}
+                    if "trade" in sub.auto_follow_types:
+                        prev_min = existing_trade_map.get(key)
+                        if prev_min is None:
+                            trade_start_rules[key] = {"start_ms": now_ms, "prev_min_total": None}
+                        elif prev_min > 0:
+                            trade_start_rules[key] = {"start_ms": now_ms, "prev_min_total": prev_min}
+
+                if order_start_rules:
+                    await self._run_db(
+                        self._record_subscriber_start_watermarks,
+                        fid,
+                        "order",
+                        order_start_rules,
+                        now_ms,
+                        advance_company_if_empty=(not existing_order_map),
+                    )
+                if trade_start_rules:
+                    await self._run_db(
+                        self._record_subscriber_start_watermarks,
+                        fid,
+                        "trade",
+                        trade_start_rules,
+                        now_ms,
+                        advance_company_if_empty=(not existing_trade_map),
+                    )
 
                 # 若有人勾選 order 自動轉追蹤，比照手動 /sub_orders 取得目前掛單作為基準快照
                 seen_order_ids: list[str] = []
@@ -3443,8 +3553,6 @@ class ACGNStockBot(discord.Client):
                                 "both",
                                 seen_order_ids,
                             )
-                            if (sub.channel_id, sub.user_id) not in existing_order_keys:
-                                new_order_sub_keys.append((sub.channel_id, sub.user_id))
                             need_watcher_sync = True
                             applied.append(ft)
                         elif ft == "trade":
@@ -3456,8 +3564,6 @@ class ACGNStockBot(discord.Client):
                                 cname_final,
                                 0,
                             )
-                            if (sub.channel_id, sub.user_id) not in existing_trade_keys:
-                                new_trade_sub_keys.append((sub.channel_id, sub.user_id))
                             need_watcher_sync = True
                             applied.append(ft)
                         elif ft == "vip":
@@ -3471,27 +3577,6 @@ class ACGNStockBot(discord.Client):
                             )
                             applied.append(ft)
                     converted_by_channel[sub.channel_id].append((sub.user_id, applied))
-
-                # 僅為新轉入的訂閱者記錄個別起始水位；若公司原本已有其他訂閱者，不覆寫公司共用水位以免影響既有訂閱者補發
-                now_ms = int(time.time() * 1000)
-                if new_order_sub_keys:
-                    await self._run_db(
-                        self._record_subscriber_start_watermarks,
-                        fid,
-                        "order",
-                        new_order_sub_keys,
-                        now_ms,
-                        advance_company_if_empty=(not existing_order_keys),
-                    )
-                if new_trade_sub_keys:
-                    await self._run_db(
-                        self._record_subscriber_start_watermarks,
-                        fid,
-                        "trade",
-                        new_trade_sub_keys,
-                        now_ms,
-                        advance_company_if_empty=(not existing_trade_keys),
-                    )
 
                 await self._run_db(self.store.remove_foundation_invest_alerts_by_foundation, fid)
                 await self._run_db(self._remove_foundation_invest_snapshot, fid)
@@ -3764,20 +3849,19 @@ class ACGNStockBot(discord.Client):
                 return True
 
             trade_created_ms = _ejson_unix_ms(trade_log.get("createdAt"))
-            trade_sub_starts: dict[str, int] = {}
-            if trade_log.get("_catchup") and trade_created_ms > 0:
+            trade_sub_starts: dict[str, Any] = {}
+            if trade_created_ms > 0:
                 wm_entry_t = (await self._run_db(self._load_log_watermarks)).get(cid) or {}
                 raw_t_starts = wm_entry_t.get("trade_sub_starts") if isinstance(wm_entry_t, dict) else None
                 if isinstance(raw_t_starts, dict):
-                    trade_sub_starts = {str(k): int(v or 0) for k, v in raw_t_starts.items()}
+                    trade_sub_starts = raw_t_starts
             subs = [
                 s
                 for s in await self._run_db(self.store.list_all_trade_alerts)
                 if s.company_id == cid
                 and total_money >= s.min_total
-                and (
-                    not trade_sub_starts
-                    or trade_created_ms > trade_sub_starts.get(f"{s.channel_id}:{s.user_id}", 0)
+                and self._trade_passes_sub_start_watermark(
+                    trade_sub_starts, s.channel_id, s.user_id, total_money, trade_created_ms
                 )
             ]
             if not subs:

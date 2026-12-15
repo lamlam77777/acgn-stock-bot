@@ -610,8 +610,18 @@ class FoundationInvestSetupView(discord.ui.View):
                 company_name=cname_final,
                 auto_follow_types=self.selected_types,
             )
+            invest_snap = [dict(i) for i in (fdoc.get("invest") or []) if isinstance(i, dict)]
             if hasattr(bot, "_update_foundation_invest_snapshot"):
-                await bot._run_db(bot._update_foundation_invest_snapshot, self.foundation_id, fdoc.get("invest") or [])
+                await bot._run_db(bot._update_foundation_invest_snapshot, self.foundation_id, invest_snap)
+            if (
+                hasattr(bot, "realtime")
+                and bot.realtime is not None
+                and hasattr(bot.realtime, "seed_foundation_invest_snapshots")
+            ):
+                bot.realtime.seed_foundation_invest_snapshots(
+                    {self.foundation_id: invest_snap},
+                    only_if_unready=True,
+                )
             await bot.schedule_foundation_end_check_async(fdoc)
         summary = format_auto_follow_summary(self.selected_types)
         action_txt = "已更新" if self.is_existing else "已訂閱"

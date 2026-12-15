@@ -3152,11 +3152,18 @@ class DDPRealtimeWatcher:
                 self._pending_retry_counts.pop(key, None)
             self._prune_generation_if_idle(key)
 
-    def seed_foundation_invest_snapshots(self, snapshots: dict[str, list[dict]]) -> None:
-        """啟動時預載持久化於 SQLite 的新創投資快照，供初次 foundations ready 比對補發停機期間異動。"""
+    def seed_foundation_invest_snapshots(
+        self,
+        snapshots: dict[str, list[dict]],
+        *,
+        only_if_unready: bool = False,
+    ) -> None:
+        """預載新創投資基準快照至 _foundation_prev_invest，供下次 foundations ready 比對補發異動。"""
         for fid, invest_list in (snapshots or {}).items():
             fid_str = str(fid or "").strip()
             if not fid_str or not isinstance(invest_list, list):
+                continue
+            if only_if_unready and ("foundations" in self._ready_keys) and (fid_str in self.docs["foundations"]):
                 continue
             self._foundation_prev_invest.setdefault(
                 fid_str,
