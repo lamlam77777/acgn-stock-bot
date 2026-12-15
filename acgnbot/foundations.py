@@ -96,6 +96,31 @@ def format_auto_follow_summary(
     return "、".join(FOUNDATION_AUTO_FOLLOW_LABEL.get(ft, ft) for ft in norm)
 
 
+def summarize_foundation_investors(
+    invest_list: list[dict] | None,
+) -> tuple[list[tuple[str, int]], int, int]:
+    """依唯一 userId 合併新創投資紀錄，回傳 (依金額降序的 (userId, amount) 清單, 唯一投資人數, 募資總額)。"""
+    totals: dict[str, int] = {}
+    anon_amount = 0
+    for item in invest_list or []:
+        if not isinstance(item, dict):
+            continue
+        amt = int(item.get("amount") or 0)
+        uid = str(item.get("userId") or "").strip()
+        if not uid:
+            if amt > 0:
+                anon_amount += amt
+            continue
+        totals[uid] = totals.get(uid, 0) + amt
+
+    ranked = sorted(
+        ((uid, amt) for uid, amt in totals.items() if amt > 0),
+        key=lambda kv: (-kv[1], kv[0]),
+    )
+    total_invest = sum(amt for _, amt in ranked) + anon_amount
+    return ranked, len(ranked), total_invest
+
+
 def diff_foundation_investments(
     old_invest: list[dict] | None,
     new_invest: list[dict] | None,
@@ -147,8 +172,7 @@ def build_foundation_invest_alert_embed(
     fid = str(foundation.get("_id") or "")
     cname = str(foundation.get("companyName") or fid)
     invest_list = [i for i in (foundation.get("invest") or []) if isinstance(i, dict)]
-    total_invest = sum(int(i.get("amount") or 0) for i in invest_list)
-    investor_count = len(invest_list)
+    _, investor_count, total_invest = summarize_foundation_investors(invest_list)
     threshold_txt = _format_foundation_threshold_status(investor_count)
 
     embed = discord.Embed(
@@ -209,8 +233,8 @@ def build_foundation_preview_embed(foundation: dict, founder_name: str) -> disco
     safe_founder = _escape_foundation_md(founder_name)
     founder_disp = f"[{safe_founder}]({BASE_URL}/accountInfo/{f_uid})" if f_uid else safe_founder
     invest_list = foundation.get("invest") or []
-    total_invest = sum(int(i.get("amount") or 0) for i in invest_list)
-    threshold_txt = _format_foundation_threshold_status(len(invest_list))
+    _, investor_count, total_invest = summarize_foundation_investors(invest_list)
+    threshold_txt = _format_foundation_threshold_status(investor_count)
     tags = ", ".join(foundation.get("tags") or []) or "無"
     desc = _format_discord_markdown(
         foundation.get("description") or "",
@@ -233,7 +257,7 @@ def build_foundation_preview_embed(foundation: dict, founder_name: str) -> disco
     embed.add_field(name="創立人", value=founder_disp, inline=True)
     embed.add_field(
         name="投資人數",
-        value=f"`{len(invest_list)}` 人（{threshold_txt}）",
+        value=f"`{investor_count}` 人（{threshold_txt}）",
         inline=True,
     )
     embed.add_field(name="目前募資金額", value=f"`${fmt_num(total_invest)}`", inline=True)
@@ -313,18 +337,16 @@ async def build_foundation_detail_embed(foundation: dict) -> discord.Embed:
     url = f"{BASE_URL}/foundation/view/{fid}"
 
     invest_list = [i for i in (foundation.get("invest") or []) if isinstance(i, dict)]
-    invest_sorted = sorted(invest_list, key=lambda i: int(i.get("amount") or 0), reverse=True)
-    total_invest = sum(int(i.get("amount") or 0) for i in invest_list)
-    threshold_txt = _format_foundation_threshold_status(len(invest_list))
+    ranked_investors, investor_count, total_invest = summarize_foundation_investors(invest_list)
+    threshold_txt = _format_foundation_threshold_status(investor_count)
 
     uids: set[str] = set()
     if foundation.get("founder"):
         uids.add(str(foundation["founder"]))
     if foundation.get("manager"):
         uids.add(str(foundation["manager"]))
-    for inv in invest_sorted[:10]:
-        if inv.get("userId"):
-            uids.add(str(inv["userId"]))
+    for inv_uid, _ in ranked_investors[:10]:
+        uids.add(inv_uid)
     name_map = await _resolve_foundation_user_names(uids)
 
     desc = _format_discord_markdown(
@@ -355,7 +377,7 @@ async def build_foundation_detail_embed(foundation: dict) -> discord.Embed:
     embed.add_field(name="📋 經理人", value=mgr_txt, inline=True)
     embed.add_field(
         name="💰 目前募資與達標進度",
-        value=f"**`${fmt_num(total_invest)}`**（`{len(invest_list)}` 人｜{threshold_txt}）",
+        value=f"**`${fmt_num(total_invest)}`**（`{investor_count}` 人｜{threshold_txt}）",
         inline=True,
     )
 
@@ -374,18 +396,17 @@ async def build_foundation_detail_embed(foundation: dict) -> discord.Embed:
             inline=True,
         )
 
-    if invest_sorted:
+    if ranked_investors:
         inv_lines: list[str] = []
-        for idx, inv in enumerate(invest_sorted[:10], start=1):
-            u_link = _format_foundation_user_link(inv.get("userId"), name_map)
-            amt = int(inv.get("amount") or 0)
+        for idx, (inv_uid, amt) in enumerate(ranked_investors[:10], start=1):
+            u_link = _format_foundation_user_link(inv_uid, name_map)
             pct = (amt / total_invest * 100.0) if total_invest > 0 else 0.0
             inv_lines.append(f"{idx}. {u_link} — `${fmt_num(amt)}`（`{pct:.1f}%`）")
         embed.add_field(
-            name=f"👥 投資人排行（前 {min(10, len(invest_sorted))} 名）",
+            name=f"👥 投資人排行（前 {min(10, len(ranked_investors))} 名）",
             value=_join_foundation_lines_within_limit(
                 inv_lines,
-                total_count=len(invest_sorted),
+                total_count=len(ranked_investors),
                 overflow_fmt="…其餘尚有 `{rem}` 位投資人",
                 max_chars=1000,
             ),
@@ -416,13 +437,13 @@ async def _build_foundations_list_embed(items: list[dict], founder_map: dict[str
         safe_cname = _escape_foundation_md(cname)
         founder = _escape_foundation_md(founder_map.get(str(f.get("founder") or ""), "未知"))
         invest_list = f.get("invest") or []
-        total_invest = sum(int(i.get("amount") or 0) for i in invest_list)
-        status_txt = _format_foundation_threshold_status(len(invest_list))
+        _, investor_count, total_invest = summarize_foundation_investors(invest_list)
+        status_txt = _format_foundation_threshold_status(investor_count)
         end_ts = await bot.schedule_foundation_end_check_async(f)
         end_txt = f"｜截止 <t:{end_ts}:R>" if end_ts else ""
         lines.append(
             f"{idx}. [{safe_cname}]({BASE_URL}/foundation/view/{fid})｜"
-            f"創立人：{founder}｜`{len(invest_list)}` 人（{status_txt}）／`${fmt_num(total_invest)}`{end_txt}"
+            f"創立人：{founder}｜`{investor_count}` 人（{status_txt}）／`${fmt_num(total_invest)}`{end_txt}"
         )
 
     embed = discord.Embed(
