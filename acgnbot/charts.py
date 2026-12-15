@@ -1315,17 +1315,20 @@ def render_orderbook_depth_chart(
                 fontsize=13,
                 fontweight="bold",
                 loc="left",
-                pad=22,
+                pad=26,
             )
-            fig.text(
-                0.095,
-                0.905,
+            ax.text(
+                0.0,
+                1.02,
                 f"最高買價 {best_bid}  |  最低賣價 {best_ask}  |  買單總量 {total_buy:,} 股  |  賣單總量 {total_sell:,} 股",
+                transform=ax.transAxes,
                 color=_TEXT_MUTED,
                 fontsize=9.0,
+                va="bottom",
+                ha="left",
             )
 
-            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.97))
             buf = io.BytesIO()
             fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
             return buf.getvalue()
@@ -1616,17 +1619,20 @@ def render_vip_lv5_competition_chart(
                 fontsize=13,
                 fontweight="bold",
                 loc="left",
-                pad=22,
+                pad=26,
             )
-            fig.text(
-                0.095,
-                0.905,
+            ax.text(
+                0.0,
+                1.02,
                 f"Lv.5 人數 {len(lv5_sorted)}/7  |  顯示前 {len(lv4_sorted)} 名 Lv.4 追兵  |  黃色=Lv.5、藍色=Lv.4",
+                transform=ax.transAxes,
                 color=_TEXT_MUTED,
                 fontsize=9.0,
+                va="bottom",
+                ha="left",
             )
 
-            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.97))
             buf = io.BytesIO()
             fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
             return buf.getvalue()
@@ -1851,17 +1857,20 @@ def render_dividend_contribution_chart(
                 fontsize=13,
                 fontweight="bold",
                 loc="left",
-                pad=22,
+                pad=26,
             )
-            fig.text(
-                0.095,
-                0.905,
+            ax.text(
+                0.0,
+                1.02,
                 f"預估總分紅 {_fmt_compact_money(sum_total)}  |  前 {len(top)} 檔 VIP 加權貢獻 {_fmt_compact_money(sum_bonus)}",
+                transform=ax.transAxes,
                 color=_TEXT_MUTED,
                 fontsize=9.0,
+                va="bottom",
+                ha="left",
             )
 
-            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.97))
             buf = io.BytesIO()
             fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
             return buf.getvalue()
@@ -1996,20 +2005,23 @@ def render_season_quota_chart(
                 fontsize=13,
                 fontweight="bold",
                 loc="left",
-                pad=22,
+                pad=26,
             )
-            fig.text(
-                0.095,
-                0.905,
+            ax.text(
+                0.0,
+                1.02,
                 (
                     f"本季累計消費 {_fmt_compact_money(total_spent)}  |  "
                     f"消費券 {_fmt_compact_money(total_voucher)}  |  現金 {_fmt_compact_money(total_money)}"
                 ),
+                transform=ax.transAxes,
                 color=_TEXT_MUTED,
                 fontsize=9.0,
+                va="bottom",
+                ha="left",
             )
 
-            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.97))
             buf = io.BytesIO()
             fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
             return buf.getvalue()
