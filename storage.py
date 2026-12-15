@@ -11,6 +11,7 @@ SQLite 持久化儲存模組（SubscriptionStore）。
                   vip_company_snapshots（公司 Lv.5 名單與第 7 名專屬全數 Lv.4 分數快照）
 - 使用者與名冊  ：user_bindings（Discord ↔ ACGN 帳號綁定）、saved_users（全域公開玩家名冊與身分徽章快取）、user_roster_prefs（每位 Discord 使用者獨立玩家釘選與別稱）
 - 系統運作狀態  ：bot_meta（賽季 ID 與起訖時間、待結算新創排程、排程週期設定、公司選單與博物館快取）、
+                  company_daily_prices（本機每日股價 OHLC 快照，供 30 天／全賽季圖表補齊官方 7 天清除前之紀錄）、
                   blacklisted_users（Bot 全域黑名單，跨伺服器封鎖）
 """
 
@@ -426,6 +427,22 @@ class SubscriptionStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS company_daily_prices (
+                    company_id TEXT NOT NULL,
+                    day_ms INTEGER NOT NULL,
+                    open_price REAL NOT NULL,
+                    high_price REAL NOT NULL,
+                    low_price REAL NOT NULL,
+                    close_price REAL NOT NULL,
+                    last_ts_ms INTEGER NOT NULL,
+                    observed_ts_ms INTEGER NOT NULL DEFAULT 0,
+                    source TEXT NOT NULL DEFAULT 'snapshot',
+                    PRIMARY KEY (company_id, day_ms)
+                )
+                """
+            )
 
             if "holdings_json" not in self._table_columns(conn, "vip_user_monitors"):
                 conn.execute(
@@ -435,6 +452,19 @@ class SubscriptionStore:
             if "lv4_rank7_uid" not in self._table_columns(conn, "vip_company_snapshots"):
                 conn.execute(
                     "ALTER TABLE vip_company_snapshots ADD COLUMN lv4_rank7_uid TEXT"
+                )
+
+            if "source" not in self._table_columns(conn, "company_daily_prices"):
+                conn.execute(
+                    "ALTER TABLE company_daily_prices ADD COLUMN source TEXT NOT NULL DEFAULT 'snapshot'"
+                )
+
+            if "observed_ts_ms" not in self._table_columns(conn, "company_daily_prices"):
+                conn.execute(
+                    "ALTER TABLE company_daily_prices ADD COLUMN observed_ts_ms INTEGER NOT NULL DEFAULT 0"
+                )
+                conn.execute(
+                    "UPDATE company_daily_prices SET observed_ts_ms = last_ts_ms WHERE observed_ts_ms = 0"
                 )
 
             if "lead_minutes" not in self._table_columns(conn, "market_event_alerts"):
@@ -600,6 +630,7 @@ class SubscriptionStore:
             conn.execute("UPDATE foundation_alerts SET seen_foundation_ids = '[]'")
             conn.execute("DELETE FROM notification_deliveries")
             conn.execute("DELETE FROM order_source_links")
+            del_daily_prices = conn.execute("DELETE FROM company_daily_prices").rowcount
 
             kept_bindings = conn.execute("SELECT COUNT(*) AS c FROM user_bindings").fetchone()["c"]
             kept_users = conn.execute("SELECT COUNT(*) AS c FROM saved_users").fetchone()["c"]
@@ -613,9 +644,241 @@ class SubscriptionStore:
             "deleted_vip_alerts": del_vip,
             "deleted_foundation_invest_alerts": del_found_invest,
             "deleted_users": del_users,
+            "deleted_daily_prices": del_daily_prices,
             "kept_bindings": int(kept_bindings),
             "kept_users": int(kept_users),
         }
+
+    # ---------- 本機每日股價歷史（供 30 天／全賽季圖表補齊） ----------
+    _TW_OFFSET_MS = 8 * 3600 * 1000
+    _DAY_MS = 86_400_000
+
+    @classmethod
+    def _tw_day_start_ms(cls, ts_ms: int) -> int:
+        """將 epoch 毫秒時間戳對齊至台北時間（UTC+8）當日 00:00:00 的 epoch 毫秒。"""
+        return ((int(ts_ms) + cls._TW_OFFSET_MS) // cls._DAY_MS) * cls._DAY_MS - cls._TW_OFFSET_MS
+
+    def record_company_prices_batch(
+        self,
+        items: list[tuple[str, float]],
+        *,
+        ts_ms: int | None = None,
+    ) -> int:
+        """批次寫入或更新當日（UTC+8）公司股價 OHLC；同日價格未變動時零寫入。"""
+        now_ms = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
+        day_ms = self._tw_day_start_ms(now_ms)
+        rows: list[tuple[str, int, float, float, float, float, int, int]] = []
+        for raw_cid, raw_price in items or []:
+            cid = str(raw_cid or "").strip()
+            if not cid:
+                continue
+            try:
+                price = float(raw_price)
+            except (TypeError, ValueError):
+                continue
+            if price <= 0:
+                continue
+            rows.append((cid, day_ms, price, price, price, price, now_ms, now_ms))
+        if not rows:
+            return 0
+        with self._connect() as conn:
+            cur = conn.executemany(
+                """
+                INSERT INTO company_daily_prices
+                    (company_id, day_ms, open_price, high_price, low_price, close_price, last_ts_ms, observed_ts_ms, source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'snapshot')
+                ON CONFLICT(company_id, day_ms) DO UPDATE SET
+                    high_price = MAX(company_daily_prices.high_price, excluded.high_price),
+                    low_price = MIN(company_daily_prices.low_price, excluded.low_price),
+                    close_price = CASE
+                        WHEN excluded.observed_ts_ms >= company_daily_prices.observed_ts_ms THEN excluded.close_price
+                        ELSE company_daily_prices.close_price
+                    END,
+                    last_ts_ms = MAX(company_daily_prices.last_ts_ms, excluded.last_ts_ms),
+                    observed_ts_ms = MAX(company_daily_prices.observed_ts_ms, excluded.observed_ts_ms),
+                    source = CASE
+                        WHEN company_daily_prices.source IN ('official', 'mixed') THEN 'mixed'
+                        ELSE 'snapshot'
+                    END
+                WHERE (
+                    company_daily_prices.source != 'official'
+                    OR excluded.observed_ts_ms >= company_daily_prices.observed_ts_ms
+                )
+                  AND (
+                    excluded.high_price > company_daily_prices.high_price
+                    OR excluded.low_price < company_daily_prices.low_price
+                    OR (
+                        excluded.observed_ts_ms >= company_daily_prices.observed_ts_ms
+                        AND excluded.close_price != company_daily_prices.close_price
+                    )
+                )
+                """,
+                rows,
+            )
+            return int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(rows))
+
+    def record_company_daily_bars(
+        self,
+        company_id: str,
+        bars: list[dict[str, Any]],
+        *,
+        fetched_ts_ms: int | None = None,
+    ) -> int:
+        """將官方日 K 資料回填至本機每日股價表，並以實際抓取時間 observed_ts_ms 區分新舊。"""
+        cid = str(company_id or "").strip()
+        if not cid or not bars:
+            return 0
+        default_obs_ms = int(fetched_ts_ms) if fetched_ts_ms is not None and int(fetched_ts_ms) > 0 else int(time.time() * 1000)
+        rows: list[tuple[str, int, float, float, float, float, int, int]] = []
+        for b in bars:
+            if not isinstance(b, dict):
+                continue
+            try:
+                t_ms = int(b["time_ms"])
+                o = float(b["open"])
+                h = float(b["high"])
+                l = float(b["low"])
+                c = float(b["close"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if t_ms <= 0 or min(o, h, l, c) <= 0:
+                continue
+            raw_obs = b.get("fetched_ts_ms")
+            try:
+                obs_ms = int(raw_obs) if raw_obs is not None and int(raw_obs) > 0 else default_obs_ms
+            except (TypeError, ValueError):
+                obs_ms = default_obs_ms
+            hi = max(o, h, l, c)
+            lo = min(o, h, l, c)
+            day_ms = self._tw_day_start_ms(t_ms)
+            rows.append((cid, day_ms, o, hi, lo, c, t_ms, obs_ms))
+        if not rows:
+            return 0
+        with self._connect() as conn:
+            cur = conn.executemany(
+                """
+                INSERT INTO company_daily_prices
+                    (company_id, day_ms, open_price, high_price, low_price, close_price, last_ts_ms, observed_ts_ms, source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'official')
+                ON CONFLICT(company_id, day_ms) DO UPDATE SET
+                    open_price = CASE
+                        WHEN excluded.observed_ts_ms >= company_daily_prices.observed_ts_ms
+                          OR company_daily_prices.source = 'snapshot'
+                            THEN excluded.open_price
+                        ELSE company_daily_prices.open_price
+                    END,
+                    high_price = CASE
+                        WHEN company_daily_prices.observed_ts_ms > excluded.observed_ts_ms
+                            THEN MAX(company_daily_prices.high_price, excluded.high_price)
+                        ELSE excluded.high_price
+                    END,
+                    low_price = CASE
+                        WHEN company_daily_prices.observed_ts_ms > excluded.observed_ts_ms
+                            THEN MIN(company_daily_prices.low_price, excluded.low_price)
+                        ELSE excluded.low_price
+                    END,
+                    close_price = CASE
+                        WHEN excluded.observed_ts_ms >= company_daily_prices.observed_ts_ms THEN excluded.close_price
+                        ELSE company_daily_prices.close_price
+                    END,
+                    last_ts_ms = MAX(company_daily_prices.last_ts_ms, excluded.last_ts_ms),
+                    observed_ts_ms = MAX(company_daily_prices.observed_ts_ms, excluded.observed_ts_ms),
+                    source = CASE
+                        WHEN company_daily_prices.observed_ts_ms > excluded.observed_ts_ms
+                         AND (
+                             company_daily_prices.high_price > excluded.high_price
+                             OR company_daily_prices.low_price < excluded.low_price
+                             OR company_daily_prices.close_price != excluded.close_price
+                         ) THEN 'mixed'
+                        ELSE 'official'
+                    END
+                WHERE (
+                    company_daily_prices.source != 'official'
+                    OR excluded.observed_ts_ms >= company_daily_prices.observed_ts_ms
+                )
+                  AND (
+                    company_daily_prices.source != CASE
+                        WHEN company_daily_prices.observed_ts_ms > excluded.observed_ts_ms
+                         AND (
+                             company_daily_prices.high_price > excluded.high_price
+                             OR company_daily_prices.low_price < excluded.low_price
+                             OR company_daily_prices.close_price != excluded.close_price
+                         ) THEN 'mixed'
+                        ELSE 'official'
+                    END
+                    OR (
+                        (
+                            excluded.observed_ts_ms >= company_daily_prices.observed_ts_ms
+                            OR company_daily_prices.source = 'snapshot'
+                        )
+                        AND excluded.open_price != company_daily_prices.open_price
+                    )
+                    OR (
+                        excluded.observed_ts_ms >= company_daily_prices.observed_ts_ms
+                        AND (
+                            excluded.high_price != company_daily_prices.high_price
+                            OR excluded.low_price != company_daily_prices.low_price
+                            OR excluded.close_price != company_daily_prices.close_price
+                        )
+                    )
+                    OR (
+                        company_daily_prices.observed_ts_ms > excluded.observed_ts_ms
+                        AND (
+                            excluded.high_price > company_daily_prices.high_price
+                            OR excluded.low_price < company_daily_prices.low_price
+                        )
+                    )
+                )
+                """,
+                rows,
+            )
+            return int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(rows))
+
+    def get_company_daily_prices(
+        self,
+        company_id: str,
+        *,
+        begin_ms: int | None = None,
+        end_ms: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """依日期升冪讀取指定公司的本機每日股價 OHLC 紀錄。"""
+        cid = str(company_id or "").strip()
+        if not cid:
+            return []
+        clauses = ["company_id = ?"]
+        params: list[Any] = [cid]
+        if begin_ms is not None:
+            b_ms = int(begin_ms)
+            clauses.append("(day_ms >= ? OR last_ts_ms >= ?)")
+            params.extend([b_ms, b_ms])
+        if end_ms is not None:
+            clauses.append("day_ms <= ?")
+            params.append(int(end_ms))
+        where_sql = " AND ".join(clauses)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT day_ms, open_price, high_price, low_price, close_price, last_ts_ms, observed_ts_ms, source
+                FROM company_daily_prices
+                WHERE {where_sql}
+                ORDER BY day_ms ASC
+                """,
+                params,
+            ).fetchall()
+        return [
+            {
+                "day_ms": int(r["day_ms"]),
+                "time_ms": int(r["last_ts_ms"]),
+                "observed_ts_ms": int(r["observed_ts_ms"] or r["last_ts_ms"]),
+                "open": float(r["open_price"]),
+                "high": float(r["high_price"]),
+                "low": float(r["low_price"]),
+                "close": float(r["close_price"]),
+                "price": float(r["close_price"]),
+                "source": str(r["source"] or "snapshot"),
+            }
+            for r in rows
+        ]
 
     # ---------- Discord ↔ ACGN 帳號綁定 ----------
     def bind_account(
@@ -3185,6 +3448,7 @@ class SubscriptionStore:
             "CREATE INDEX IF NOT EXISTS idx_order_source_links_lookup ON order_source_links(company_id, order_type, user_id, unit_price, matched_event_key, created_ms)",
             "CREATE INDEX IF NOT EXISTS idx_foundation_invest_fid ON foundation_invest_alerts(foundation_id)",
             "CREATE INDEX IF NOT EXISTS idx_foundation_invest_ch_user ON foundation_invest_alerts(channel_id, user_id)",
+            "CREATE INDEX IF NOT EXISTS idx_company_daily_prices_day ON company_daily_prices(day_ms)",
         ]
         for ddl in index_ddls:
             conn.execute(ddl)
@@ -3371,6 +3635,11 @@ class SubscriptionStore:
                 conn.execute(
                     "DELETE FROM order_source_links WHERE updated_at < ?",
                     (delivery_cutoff,),
+                )
+                price_cutoff_ms = int((time.time() - 180 * 86400) * 1000)
+                conn.execute(
+                    "DELETE FROM company_daily_prices WHERE day_ms < ?",
+                    (price_cutoff_ms,),
                 )
 
             if not dry_run:

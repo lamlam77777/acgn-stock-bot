@@ -753,31 +753,31 @@ class VipPlanView(discord.ui.View):
         self.page = 0
         await self._render(interaction)
 
-    @discord.ui.button(label="📈 逐階升級試算", style=discord.ButtonStyle.secondary, row=0)
+    @discord.ui.button(label="📈 逐階升級試算", style=discord.ButtonStyle.secondary, row=1)
     async def btn_ladder(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         self.mode = "ladder"
         self.page = 0
         await self._render(interaction)
 
-    @discord.ui.button(label="🧾 本季購買明細", style=discord.ButtonStyle.secondary, row=0)
+    @discord.ui.button(label="🧾 本季購買明細", style=discord.ButtonStyle.secondary, row=1)
     async def btn_purchases(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         self.mode = "purchases"
         self.page = 0
         await self._render(interaction)
 
-    @discord.ui.button(label="◀️ 上一頁", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="◀️ 上一頁", style=discord.ButtonStyle.secondary, row=3)
     async def btn_prev(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         if self.page > 0:
             self.page -= 1
         await self._render(interaction)
 
-    @discord.ui.button(label="下一頁 ▶️", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="下一頁 ▶️", style=discord.ButtonStyle.secondary, row=3)
     async def btn_next(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         if self.page < self.total_pages - 1:
             self.page += 1
         await self._render(interaction)
 
-    @discord.ui.button(label="📊 消費額度分佈圖", style=discord.ButtonStyle.primary, row=1)
+    @discord.ui.button(label="📊 消費額度分佈圖", style=discord.ButtonStyle.primary, row=2)
     async def btn_quota_chart(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         is_ephemeral = bool(getattr(getattr(interaction, "message", None), "flags", None) and interaction.message.flags.ephemeral)
         await interaction.response.defer(ephemeral=is_ephemeral, thinking=True)

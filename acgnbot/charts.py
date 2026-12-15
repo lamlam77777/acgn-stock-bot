@@ -187,10 +187,34 @@ def render_price_line_chart(
                 ax.set_xticks([x_nums[0]])
                 ax.set_xticklabels([_fmt_dt(times[0], multi_day=multi_day)])
             else:
-                ax.plot(x_nums, prices, color=line_col, linewidth=2.2, zorder=3)
+                ax.plot(
+                    x_nums,
+                    prices,
+                    color=line_col,
+                    linewidth=2.2,
+                    drawstyle="steps-post",
+                    zorder=3,
+                )
                 y_floor = min(prices) - max(1.0, (hi_p - lo_p) * 0.08)
-                ax.fill_between(x_nums, prices, y_floor, color=line_col, alpha=0.14, zorder=2)
-                ax.scatter([x_nums[-1]], [prices[-1]], color=line_col, s=36, zorder=4)
+                ax.fill_between(
+                    x_nums,
+                    prices,
+                    y_floor,
+                    step="post",
+                    color=line_col,
+                    alpha=0.14,
+                    zorder=2,
+                )
+                if len(x_nums) <= 25:
+                    ax.scatter(
+                        x_nums[:-1],
+                        prices[:-1],
+                        color=line_col,
+                        s=16,
+                        alpha=0.85,
+                        zorder=4,
+                    )
+                ax.scatter([x_nums[-1]], [prices[-1]], color=line_col, s=36, zorder=5)
                 x_pad = max((x_nums[-1] - x_nums[0]) * 0.03, 1.0 / 1440.0)
                 ax.set_xlim(x_nums[0] - x_pad, x_nums[-1] + x_pad)
                 ax.xaxis.set_major_locator(mdates.AutoDateLocator(tz=_TW_TZ, minticks=3, maxticks=8))
@@ -213,17 +237,20 @@ def render_price_line_chart(
                 fontsize=13,
                 fontweight="bold",
                 loc="left",
-                pad=22,
+                pad=26,
             )
-            fig.text(
-                0.095,
-                0.905,
+            ax.text(
+                0.0,
+                1.02,
                 f"最新 {_fmt_price(cur_p)}（{delta_sign}{pct:.2f}%）  |  高 {_fmt_price(hi_p)}  |  低 {_fmt_price(lo_p)}  |  筆數 {len(valid)}",
+                transform=ax.transAxes,
                 color=_TEXT_MUTED,
                 fontsize=9.2,
+                va="bottom",
+                ha="left",
             )
 
-            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.97))
             buf = io.BytesIO()
             fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
             return buf.getvalue()
@@ -239,7 +266,7 @@ def render_candlestick_chart(
     list_price: int | float | None = None,
     unit_time_sec: int | None = None,
 ) -> bytes:
-    """將 OHLC K 線資料依真實時間軸渲染為 Discord 深色主題 PNG K 線圖（含 MA5 / MA10）。"""
+    """將 OHLC K 線資料依等距交易區間渲染為 Discord 深色主題 PNG K 線圖（含 MA5 / MA10）。"""
     valid = [
         {
             "time_ms": int(b["time_ms"]),
@@ -247,6 +274,7 @@ def render_candlestick_chart(
             "high": float(b["high"]),
             "low": float(b["low"]),
             "close": float(b["close"]),
+            "is_estimated": bool(b.get("is_estimated")),
         }
         for b in (bars or [])
         if isinstance(b, dict)
@@ -261,29 +289,27 @@ def render_candlestick_chart(
     valid.sort(key=lambda x: x["time_ms"])
 
     times = [b["time_ms"] for b in valid]
-    dts = [datetime.fromtimestamp(t / 1000.0, tz=_TW_TZ) for t in times]
-    x_nums = [float(mdates.date2num(dt)) for dt in dts]
+    x_nums = list(range(len(valid)))
     opens = [b["open"] for b in valid]
     highs = [b["high"] for b in valid]
     lows = [b["low"] for b in valid]
     closes = [b["close"] for b in valid]
 
-    pos_diffs = [x_nums[i] - x_nums[i - 1] for i in range(1, len(x_nums)) if x_nums[i] > x_nums[i - 1]]
-    if unit_time_sec is not None and int(unit_time_sec) > 0:
-        base_span = int(unit_time_sec) / 86400.0
-    elif pos_diffs:
-        base_span = min(pos_diffs)
-    else:
-        base_span = 1.0 / 24.0
-    min_dx = min(pos_diffs) if pos_diffs else base_span
-    width = max(1.0 / 1440.0, min(base_span, min_dx) * 0.62)
+    width = 0.62 if len(x_nums) >= 6 else 0.45
 
     hi_p = max(highs)
     lo_p = min(lows)
     last_bar = valid[-1]
     pct = ((last_bar["close"] - opens[0]) / opens[0] * 100.0) if opens[0] > 0 else 0.0
     delta_sign = "+" if pct >= 0 else ""
+    is_daily = unit_time_sec is not None and int(unit_time_sec) >= 86400
     multi_day = (times[-1] - times[0]) >= 36 * 3600_000 or (unit_time_sec is not None and int(unit_time_sec) >= 14400)
+
+    def _fmt_bar_tick(ms: int) -> str:
+        dt = datetime.fromtimestamp(ms / 1000.0, tz=_TW_TZ)
+        if is_daily:
+            return dt.strftime("%m/%d")
+        return dt.strftime("%m/%d %H:%M" if multi_day else "%H:%M")
 
     with _MPL_LOCK:
         _configure_cjk_font()
@@ -293,10 +319,21 @@ def render_candlestick_chart(
             _apply_dark_style(ax)
 
             min_body = max(0.25, (hi_p - lo_p) * 0.008)
+            has_estimated = any(bool(b.get("is_estimated")) for b in valid)
             for x, b in zip(x_nums, valid):
                 is_up = b["close"] >= b["open"]
+                is_est = bool(b.get("is_estimated"))
                 col = _UP_COLOR if is_up else _DOWN_COLOR
-                ax.vlines(x, b["low"], b["high"], color=col, linewidth=1.2, zorder=2)
+                ax.vlines(
+                    x,
+                    b["low"],
+                    b["high"],
+                    color=col,
+                    linewidth=1.1 if is_est else 1.2,
+                    linestyle="--" if is_est else "-",
+                    alpha=0.72 if is_est else 1.0,
+                    zorder=2,
+                )
                 body_lo = min(b["open"], b["close"])
                 body_h = abs(b["close"] - b["open"])
                 if body_h < min_body:
@@ -307,7 +344,9 @@ def render_candlestick_chart(
                     body_h,
                     facecolor=col,
                     edgecolor=col,
-                    linewidth=0.8,
+                    alpha=0.38 if is_est else 1.0,
+                    linestyle="--" if is_est else "-",
+                    linewidth=0.9 if is_est else 0.8,
                     zorder=3,
                 )
                 ax.add_patch(rect)
@@ -328,19 +367,17 @@ def render_candlestick_chart(
             if has_legend:
                 ax.legend(loc="upper left", ncol=3, frameon=False, labelcolor=_TEXT_MUTED, fontsize=8.5)
 
-            x_margin = max(width * 1.4, (x_nums[-1] - x_nums[0]) * 0.03)
-            ax.set_xlim(x_nums[0] - x_margin, x_nums[-1] + x_margin)
+            x_margin = max(0.75, (len(x_nums) - 1) * 0.03)
+            ax.set_xlim(-x_margin, (len(x_nums) - 1) + x_margin)
             pad = max(1.0, (hi_p - lo_p) * 0.12)
             ax.set_ylim(max(0.0, lo_p - pad), hi_p + pad)
 
-            if len(x_nums) == 1 or x_nums[-1] <= x_nums[0]:
-                ax.set_xticks([x_nums[0]])
-                ax.set_xticklabels([_fmt_dt(times[0], multi_day=multi_day)])
+            if len(x_nums) <= 7:
+                tick_idx = x_nums
             else:
-                ax.xaxis.set_major_locator(mdates.AutoDateLocator(tz=_TW_TZ, minticks=3, maxticks=8))
-                ax.xaxis.set_major_formatter(
-                    mdates.DateFormatter("%m/%d %H:%M" if multi_day else "%H:%M", tz=_TW_TZ)
-                )
+                tick_idx = sorted({round(i * (len(x_nums) - 1) / 6.0) for i in range(7)})
+            ax.set_xticks(tick_idx)
+            ax.set_xticklabels([_fmt_bar_tick(times[i]) for i in tick_idx])
             ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"${v:,.0f}"))
 
             ax.set_title(
@@ -349,20 +386,38 @@ def render_candlestick_chart(
                 fontsize=13,
                 fontweight="bold",
                 loc="left",
-                pad=22,
+                pad=26,
             )
-            fig.text(
-                0.095,
-                0.905,
+            ax.text(
+                0.0,
+                1.02,
                 (
                     f"開 {_fmt_price(last_bar['open'])}  高 {_fmt_price(last_bar['high'])}  "
                     f"低 {_fmt_price(last_bar['low'])}  收 {_fmt_price(last_bar['close'])}（{delta_sign}{pct:.2f}%）"
                 ),
+                transform=ax.transAxes,
                 color=_TEXT_MUTED,
                 fontsize=9.2,
+                va="bottom",
+                ha="left",
+            )
+            right_note = (
+                "虛線半透明=本機採樣估算（未驗證當日成交） ｜ 等距排列"
+                if has_estimated
+                else "僅顯示有成交區間（等距排列）"
+            )
+            ax.text(
+                1.0,
+                1.02,
+                right_note,
+                transform=ax.transAxes,
+                color=_TEXT_MUTED,
+                fontsize=8.0 if has_estimated else 8.2,
+                va="bottom",
+                ha="right",
             )
 
-            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.97))
             buf = io.BytesIO()
             fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
             return buf.getvalue()
@@ -386,6 +441,65 @@ async def _resolve_current_round_begin_ms(api: Any) -> int | None:
     return None
 
 
+def _tw_day_start_ms(ts_ms: int) -> int:
+    """將 epoch 毫秒對齊至台北時間（UTC+8）當日 00:00:00。"""
+    offset_ms = 8 * 3600 * 1000
+    day_ms = 86_400_000
+    return ((int(ts_ms) + offset_ms) // day_ms) * day_ms - offset_ms
+
+
+def _extract_last_trade_ms(company: dict[str, Any]) -> int | None:
+    """嘗試自公司資料擷取最後成交時間（毫秒）；若 API 未提供則回傳 None。"""
+    for key in ("lastTradeTime", "lastDealTime", "lastPriceUpdatedAt", "lastDealAt", "tradedAt"):
+        raw = company.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, dict) and "$date" in raw:
+            raw = raw["$date"]
+        try:
+            val = int(float(raw))
+        except (TypeError, ValueError):
+            continue
+        if 0 < val < 10_000_000_000:
+            val *= 1000
+        if val > 0:
+            return val
+    return None
+
+
+def should_record_company_price_snapshot(
+    company: dict[str, Any],
+    *,
+    prev_last_price: float | None = None,
+    now_ms: int | None = None,
+) -> bool:
+    """採 fail-closed 判斷是否應將公司 lastPrice 寫入今日（UTC+8）本機快照。
+
+    1. 無有效正數 lastPrice 一律不寫入。
+    2. 若公司資料附帶最後成交時間欄位，僅在該成交時間屬於今日（UTC+8）時寫入；早於今日則略過。
+    3. 若 API 未提供成交時間欄位，必須相較前次已知 lastPrice 有實質價格變動才寫入，
+       避免無成交日或冷啟動將未知時間的沿用 lastPrice 誤記為當日採樣 K 線。
+    """
+    raw_price = company.get("lastPrice")
+    if raw_price is None:
+        return False
+    try:
+        price = float(raw_price)
+    except (TypeError, ValueError):
+        return False
+    if price <= 0:
+        return False
+
+    trade_ms = _extract_last_trade_ms(company)
+    if trade_ms is not None:
+        ref_ms = int(now_ms) if now_ms is not None else int(datetime.now(timezone.utc).timestamp() * 1000)
+        return _tw_day_start_ms(trade_ms) == _tw_day_start_ms(ref_ms)
+
+    if prev_last_price is not None and prev_last_price > 0 and price != prev_last_price:
+        return True
+    return False
+
+
 async def build_company_chart_message(
     api: Any,
     company: dict[str, Any],
@@ -393,6 +507,7 @@ async def build_company_chart_message(
     chart_type: str = "line",
     timeframe: str = "24h",
     use_cache: bool = True,
+    store: Any | None = None,
 ) -> tuple[discord.Embed, discord.File]:
     """抓取指定公司的走勢／K 線資料並於背景執行緒渲染 PNG，回傳 (Embed, File)。"""
     cid = str(company.get("_id") or "")
@@ -411,6 +526,31 @@ async def build_company_chart_message(
             effective_label = f"最近 {fallback_days} 天"
             effective_candle_label = f"最近 {fallback_days} 天日K"
 
+    use_local_history = timeframe in ("30d", "season")
+    effective_begin_ms = (
+        begin_ms
+        if begin_ms is not None
+        else int((datetime.now(timezone.utc) - timedelta(hours=int(preset["hours"]))).timestamp() * 1000)
+    )
+    merged_local_count = 0
+    merged_estimated_count = 0
+    local_only = False
+
+    if (
+        use_local_history
+        and cid
+        and last_price is not None
+        and store is not None
+        and hasattr(store, "record_company_prices_batch")
+        and should_record_company_price_snapshot(company)
+    ):
+        try:
+            lp_val = float(last_price)
+            if lp_val > 0:
+                await asyncio.to_thread(store.record_company_prices_batch, [(cid, lp_val)])
+        except Exception:
+            pass
+
     if chart_type == "candlestick":
         if begin_ms is not None:
             bars = await api.get_company_candlesticks(
@@ -428,6 +568,60 @@ async def build_company_chart_message(
                 count=int(preset["count"]),
                 use_cache=use_cache,
             )
+            bars = list(bars or [])
+
+        if use_local_history and store is not None:
+            if bars and int(preset["unit_time_sec"]) == 86400 and hasattr(store, "record_company_daily_bars"):
+                try:
+                    await asyncio.to_thread(store.record_company_daily_bars, cid, bars)
+                except Exception as exc:
+                    log.debug("回填本機日 K 紀錄失敗 (%s): %s", cid, exc)
+            if hasattr(store, "get_company_daily_prices"):
+                try:
+                    local_rows = await asyncio.to_thread(
+                        store.get_company_daily_prices,
+                        cid,
+                        begin_ms=effective_begin_ms,
+                    )
+                except Exception as exc:
+                    log.debug("讀取本機每日股價失敗 (%s): %s", cid, exc)
+                    local_rows = []
+                if local_rows:
+                    if bars:
+                        earliest_ms = min(int(b["time_ms"]) for b in bars if b.get("time_ms") is not None)
+                        earliest_day_ms = _tw_day_start_ms(earliest_ms)
+                        older_bars = [
+                            {
+                                "time_ms": int(r["day_ms"]),
+                                "open": float(r["open"]),
+                                "high": float(r["high"]),
+                                "low": float(r["low"]),
+                                "close": float(r["close"]),
+                                "is_estimated": str(r.get("source") or "snapshot") != "official",
+                            }
+                            for r in local_rows
+                            if int(r["day_ms"]) < earliest_day_ms
+                        ]
+                        if older_bars:
+                            bars = older_bars + bars
+                            merged_local_count = len(older_bars)
+                            merged_estimated_count = sum(1 for b in older_bars if b["is_estimated"])
+                    else:
+                        bars = [
+                            {
+                                "time_ms": int(r["day_ms"]),
+                                "open": float(r["open"]),
+                                "high": float(r["high"]),
+                                "low": float(r["low"]),
+                                "close": float(r["close"]),
+                                "is_estimated": str(r.get("source") or "snapshot") != "official",
+                            }
+                            for r in local_rows
+                        ]
+                        merged_local_count = len(bars)
+                        merged_estimated_count = sum(1 for b in bars if b["is_estimated"])
+                        local_only = True
+
         if not bars:
             raise ValueError(f"**{cname}** 在 {effective_candle_label} 區間暫無 K 線資料。")
         png_bytes = await asyncio.to_thread(
@@ -454,6 +648,44 @@ async def build_company_chart_message(
                 hours=int(preset["hours"]),
                 use_cache=use_cache,
             )
+        points = list(points or [])
+
+        if use_local_history and store is not None and hasattr(store, "get_company_daily_prices"):
+            try:
+                local_rows = await asyncio.to_thread(
+                    store.get_company_daily_prices,
+                    cid,
+                    begin_ms=effective_begin_ms,
+                )
+            except Exception as exc:
+                log.debug("讀取本機每日股價失敗 (%s): %s", cid, exc)
+                local_rows = []
+            if local_rows:
+                if points:
+                    earliest_ms = min(int(p["time_ms"]) for p in points if p.get("time_ms") is not None)
+                    older_pts = [
+                        {"time_ms": int(r["time_ms"]), "price": float(r["close"])}
+                        for r in local_rows
+                        if int(r["time_ms"]) < earliest_ms
+                    ]
+                    if older_pts:
+                        older_rows = [r for r in local_rows if int(r["time_ms"]) < earliest_ms]
+                        points = older_pts + points
+                        merged_local_count = len(older_pts)
+                        merged_estimated_count = sum(
+                            1 for r in older_rows if str(r.get("source") or "snapshot") != "official"
+                        )
+                else:
+                    points = [
+                        {"time_ms": int(r["time_ms"]), "price": float(r["close"])}
+                        for r in local_rows
+                    ]
+                    merged_local_count = len(points)
+                    merged_estimated_count = sum(
+                        1 for r in local_rows if str(r.get("source") or "snapshot") != "official"
+                    )
+                    local_only = True
+
         if not points:
             raise ValueError(f"**{cname}** 在 {effective_label} 暫無成交股價紀錄。")
         png_bytes = await asyncio.to_thread(
@@ -476,7 +708,20 @@ async def build_company_chart_message(
         timestamp=datetime.now(timezone.utc),
     )
     embed.set_image(url=f"attachment://{filename}")
-    embed.set_footer(text=f"最後價格 {_fmt_price(last_price or 0)} ｜ 掛牌參考價 {_fmt_price(list_price or 0)}")
+    footer_parts = [f"最後價格 {_fmt_price(last_price or 0)}", f"掛牌參考價 {_fmt_price(list_price or 0)}"]
+    if use_local_history:
+        est_suffix = (
+            f"（含 {merged_estimated_count} 天採樣估算，未必代表當日有成交，非官方完整 OHLC）"
+            if merged_estimated_count > 0
+            else ""
+        )
+        if local_only:
+            footer_parts.append(f"本機每日紀錄（{merged_local_count} 天）{est_suffix}")
+        elif merged_local_count > 0:
+            footer_parts.append(f"含本機每日紀錄 +{merged_local_count} 天{est_suffix}")
+        else:
+            footer_parts.append("官方僅保留約 7–14 天明細，Bot 每 15 分鐘自動累積全公司紀錄")
+    embed.set_footer(text=" ｜ ".join(footer_parts))
     return embed, file
 
 
@@ -518,18 +763,27 @@ def render_season_report_bar_chart(
     *,
     subtitle: str = "",
     bar_color: str = _LINE_COLOR,
+    value_labels: list[str] | None = None,
+    is_percent: bool = False,
 ) -> bytes:
     """將商業季報 Top 10 資料渲染為 Discord 深色主題橫向長條圖 PNG。"""
-    clean = [
-        (str(name or "未知"), float(val))
-        for name, val in (entries or [])[:10]
-        if val is not None
-    ]
+    raw_pairs = list(entries or [])[:10]
+    clean: list[tuple[str, float, str | None]] = []
+    for idx, (name, val) in enumerate(raw_pairs):
+        if val is None:
+            continue
+        v_lbl = (
+            str(value_labels[idx])
+            if value_labels is not None and idx < len(value_labels)
+            else None
+        )
+        clean.append((str(name or "未知"), float(val), v_lbl))
     if not clean:
         raise ValueError("本排行榜暫無可繪製的資料。")
 
-    labels = [f"#{i + 1} {_truncate_chart_label(name, 14)}" for i, (name, _) in enumerate(clean)]
-    values = [val for _, val in clean]
+    labels = [f"#{i + 1} {_truncate_chart_label(name, 14)}" for i, (name, _, _) in enumerate(clean)]
+    values = [val for _, val, _ in clean]
+    custom_val_labels = [lbl for _, _, lbl in clean]
     colors = [
         _MEDAL_BAR_COLORS[i] if i < len(_MEDAL_BAR_COLORS) else bar_color
         for i in range(len(clean))
@@ -553,9 +807,11 @@ def render_season_report_bar_chart(
             ax.set_yticks(ys)
             ax.set_yticklabels(labels, color=_TEXT_PRIMARY, fontsize=9.5)
 
+            has_custom_labels = any(lbl is not None for lbl in custom_val_labels)
+            right_pad = 0.34 if has_custom_labels else 0.24
             if min_v < 0.0 < max_v:
                 span = max(max_v - min_v, 1.0)
-                ax.set_xlim(min_v - span * 0.24, max_v + span * 0.24)
+                ax.set_xlim(min_v - span * 0.24, max_v + span * right_pad)
                 ax.axvline(0.0, color=_TEXT_MUTED, linewidth=1.0, alpha=0.75, zorder=2)
             elif max_v <= 0.0:
                 span = max(abs(min_v), 1.0)
@@ -563,21 +819,31 @@ def render_season_report_bar_chart(
                 ax.axvline(0.0, color=_TEXT_MUTED, linewidth=1.0, alpha=0.75, zorder=2)
             else:
                 span = max(max_v, 1.0)
-                ax.set_xlim(0.0, span * 1.24)
-            ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
+                ax.set_xlim(0.0, span * (1.0 + right_pad))
+            if is_percent:
+                ax.xaxis.set_major_formatter(
+                    plt.FuncFormatter(lambda v, _: f"{v:.1f}%" if span < 5.0 else f"{v:.0f}%")
+                )
+            else:
+                ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
 
             offset = span * 0.015
-            for bar, val in zip(bars, values):
+            for bar, val, custom_lbl in zip(bars, values, custom_val_labels):
                 if val < 0.0:
                     tx = val - offset
                     ha = "right"
                 else:
                     tx = val + offset
                     ha = "left"
+                txt = (
+                    custom_lbl
+                    if custom_lbl is not None
+                    else (f"{val:.1f}%" if is_percent else _fmt_compact_money(val))
+                )
                 ax.text(
                     tx,
                     bar.get_y() + bar.get_height() / 2.0,
-                    _fmt_compact_money(val),
+                    txt,
                     va="center",
                     ha=ha,
                     color=_TEXT_PRIMARY,
@@ -591,12 +857,21 @@ def render_season_report_bar_chart(
                 fontsize=13,
                 fontweight="bold",
                 loc="left",
-                pad=22,
+                pad=26 if subtitle else 14,
             )
             if subtitle:
-                fig.text(0.095, 0.905, subtitle, color=_TEXT_MUTED, fontsize=9.0)
+                ax.text(
+                    0.0,
+                    1.02,
+                    subtitle,
+                    transform=ax.transAxes,
+                    color=_TEXT_MUTED,
+                    fontsize=9.0,
+                    va="bottom",
+                    ha="left",
+                )
 
-            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.97))
             buf = io.BytesIO()
             fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
             return buf.getvalue()
@@ -621,6 +896,9 @@ async def build_season_report_chart_message(
         raise ValueError(f"本季度「{board_title}」尚無資料可繪製。")
 
     entries: list[tuple[str, float]] = []
+    value_labels: list[str] | None = None
+    is_percent = False
+    top_profit_for_sub: float | None = None
     if tab_key == "wealth":
         for r in rows:
             uid = str(r.get("userId") or "")
@@ -628,10 +906,26 @@ async def build_season_report_chart_message(
             total = int(r.get("money") or 0) + int(r.get("stocksValue") or 0)
             entries.append((name, float(total)))
     elif tab_key == "profit":
-        for r in rows:
-            cid = str(r.get("companyId") or "")
-            name = company_names.get(cid) or cid[:8]
-            entries.append((name, float(r.get("profit") or 0)))
+        # 官方公司營利排行係依「益本比（priceToEarn）」由高到低排序；有提供時以益本比作長條長度並附註總營利
+        has_p2e = any(r.get("priceToEarn") is not None for r in rows)
+        if has_p2e:
+            is_percent = True
+            value_labels = []
+            board_title = "公司營利排行 Top 10（依益本比）"
+            for r in rows:
+                cid = str(r.get("companyId") or "")
+                name = company_names.get(cid) or cid[:8]
+                p2e_pct = float(r.get("priceToEarn") or 0) * 100.0
+                prof = float(r.get("profit") or 0)
+                if top_profit_for_sub is None:
+                    top_profit_for_sub = prof
+                entries.append((name, p2e_pct))
+                value_labels.append(f"{p2e_pct:.1f}%（{_fmt_compact_money(prof)}）")
+        else:
+            for r in rows:
+                cid = str(r.get("companyId") or "")
+                name = company_names.get(cid) or cid[:8]
+                entries.append((name, float(r.get("profit") or 0)))
     elif tab_key == "price":
         for r in rows:
             cid = str(r.get("companyId") or "")
@@ -653,13 +947,19 @@ async def build_season_report_chart_message(
             entries.append((name, float(r.get("capital") or 0)))
 
     top_name, top_val = entries[0]
-    subtitle = f"第 1 名：{top_name}（{_fmt_compact_money(top_val)}）  |  顯示前 {len(entries)} 名"
+    if is_percent:
+        prof_note = f"｜營利 {_fmt_compact_money(top_profit_for_sub)}" if top_profit_for_sub is not None else ""
+        subtitle = f"第 1 名：{top_name}（益本比 {top_val:.1f}%{prof_note}）  |  顯示前 {len(entries)} 名"
+    else:
+        subtitle = f"第 1 名：{top_name}（{_fmt_compact_money(top_val)}）  |  顯示前 {len(entries)} 名"
     png_bytes = await asyncio.to_thread(
         render_season_report_bar_chart,
         board_title,
         entries,
         subtitle=subtitle,
         bar_color=bar_color,
+        value_labels=value_labels,
+        is_percent=is_percent,
     )
     filename = f"season_report_{sid or 'latest'}_{tab_key}_top10.png"
     file = discord.File(io.BytesIO(png_bytes), filename=filename)
@@ -867,7 +1167,7 @@ async def collect_museum_player_history(
     user_id: str,
     player_name: str = "",
 ) -> list[dict[str, Any]]:
-    """跨歷史賽季彙整玩家最終季報總財富與大富翁排名紀錄（由舊到新排序）。"""
+    """跨歷史賽季彙整玩家最終季報總財富與大富翁排名紀錄（未進前 100 名時自動補查 accountInfo 估算結算資產）。"""
     uid_target = str(user_id or "").strip()
     name_norm = str(player_name or "").strip().casefold()
     if (not uid_target and not name_norm) or not rounds:
@@ -879,11 +1179,16 @@ async def collect_museum_player_history(
         rkey = str(rinfo.get("round") or "")
         if not rkey:
             return None
+        num = int(rinfo.get("num") or 0)
+        label = f"R{num}" if num > 0 else rkey
+        title = str(rinfo.get("title") or rkey)
+
         async with sem:
             try:
                 wealth_data = await api.get_museum_round_wealth_rank(rkey, use_cache=True)
             except Exception:
-                return None
+                wealth_data = None
+
         rows = (wealth_data or {}).get("rows") or []
         hit_idx: int | None = None
         hit_row: dict[str, Any] | None = None
@@ -902,22 +1207,101 @@ async def collect_museum_player_history(
                     hit_idx = idx
                     hit_row = row
                     break
-        if hit_row is None or hit_idx is None:
+
+        if hit_row is not None and hit_idx is not None:
+            total_w = float(
+                hit_row.get("totalWealth")
+                if hit_row.get("totalWealth") is not None
+                else (float(hit_row.get("money") or 0) + float(hit_row.get("stocksValue") or 0))
+            )
+            return {
+                "round": rkey,
+                "num": num,
+                "label": label,
+                "title": title,
+                "total_wealth": total_w,
+                "rank": hit_idx,
+                "total_ranked": len(rows),
+            }
+
+        # 未進入該屆大富翁前 100 名：先查名冊確認是否參賽，有參賽才補查 accountInfo 計算估算總資產
+        if not (hasattr(api, "get_museum_round_users") and hasattr(api, "get_museum_player_detail")):
             return None
 
-        total_w = float(
-            hit_row.get("totalWealth")
-            if hit_row.get("totalWealth") is not None
-            else (float(hit_row.get("money") or 0) + float(hit_row.get("stocksValue") or 0))
-        )
-        num = int(rinfo.get("num") or 0)
+        async with sem:
+            try:
+                user_map = await api.get_museum_round_users(rkey, use_cache=True)
+            except Exception:
+                return None
+
+        if not isinstance(user_map, dict) or not user_map:
+            return None
+
+        matched_uid = ""
+        if uid_target and uid_target in user_map:
+            matched_uid = uid_target
+        elif name_norm:
+            for u_k, u_v in user_map.items():
+                if str(u_v or "").strip().casefold() == name_norm:
+                    matched_uid = str(u_k)
+                    break
+        if not matched_uid:
+            return None
+
+        async with sem:
+            try:
+                detail = await api.get_museum_player_detail(rkey, matched_uid, use_cache=True)
+            except Exception:
+                return None
+
+        pw = (detail or {}).get("wealth") if isinstance(detail, dict) else None
+        stocks = (detail or {}).get("stocks") if isinstance(detail, dict) else None
+        pw_dict = pw if isinstance(pw, dict) else {}
+        stock_list = stocks if isinstance(stocks, list) else []
+
+        has_money = pw_dict.get("money") is not None
+        has_last_w = pw_dict.get("lastSeasonTotalWealth") is not None
+        if not has_money and not has_last_w and not stock_list:
+            return None
+
+        total_stock_val = 0.0
+        if stock_list and hasattr(api, "get_museum_round_companies"):
+            async with sem:
+                try:
+                    comps = await api.get_museum_round_companies(rkey, use_cache=True)
+                except Exception:
+                    comps = []
+            price_map: dict[str, float] = {}
+            for c in comps or []:
+                if not isinstance(c, dict) or c.get("isSeal"):
+                    continue
+                cid = str(c.get("_id") or "")
+                if not cid:
+                    continue
+                p_raw = c.get("lastPrice") if c.get("lastPrice") is not None else c.get("listPrice")
+                price_map[cid] = float(p_raw or 0)
+            for s in stock_list:
+                if not isinstance(s, dict) or s.get("isSeal"):
+                    continue
+                cid = str(s.get("companyId") or "")
+                qty = int(s.get("stocks") or 0)
+                if qty > 0 and cid in price_map:
+                    total_stock_val += qty * price_map[cid]
+
+        if has_money:
+            total_w = float(pw_dict["money"]) + total_stock_val
+        elif has_last_w:
+            total_w = float(pw_dict["lastSeasonTotalWealth"])
+        else:
+            total_w = total_stock_val
+
         return {
             "round": rkey,
             "num": num,
-            "label": f"R{num}" if num > 0 else rkey,
-            "title": str(rinfo.get("title") or rkey),
-            "total_wealth": total_w,
-            "rank": hit_idx,
+            "label": label,
+            "title": title,
+            "total_wealth": max(0.0, total_w),
+            "rank": None,
             "total_ranked": len(rows),
         }
 
@@ -931,20 +1315,22 @@ def render_museum_player_trend_chart(
     player_name: str,
     history: list[dict[str, Any]],
 ) -> bytes:
-    """將玩家跨賽季最終季報總財富與大富翁排名渲染為雙面板 Discord 深色主題 PNG。"""
+    """將玩家跨賽季總財富與大富翁排名渲染為雙面板 Discord 深色主題 PNG（支援未入榜賽季補查）。"""
     valid = [h for h in (history or []) if isinstance(h, dict)]
     if not valid:
-        raise ValueError(f"歷史博物館季報中找不到「{player_name}」的入榜財富紀錄。")
+        raise ValueError(f"歷史博物館中找不到「{player_name}」的跨賽季財富紀錄。")
 
     with _MPL_LOCK:
         _configure_cjk_font()
         xs = list(range(len(valid)))
         labels = [str(h.get("label") or h.get("round") or f"#{i + 1}") for i, h in enumerate(valid)]
         wealths = [float(h.get("total_wealth") or 0) for h in valid]
-        ranks = [int(h.get("rank") or 1) for h in valid]
+        raw_ranks: list[int | None] = [
+            int(h["rank"]) if h.get("rank") is not None else None for h in valid
+        ]
+        ranked_pts = [(x, r) for x, r in zip(xs, raw_ranks) if r is not None]
 
         best_w_idx = max(range(len(wealths)), key=lambda i: wealths[i])
-        best_r_idx = min(range(len(ranks)), key=lambda i: ranks[i])
 
         fig, (ax_w, ax_r) = plt.subplots(
             2,
@@ -959,8 +1345,26 @@ def render_museum_player_trend_chart(
             _apply_dark_style(ax_w)
             _apply_dark_style(ax_r)
 
-            # 上圖：最終季報總財富
-            ax_w.plot(xs, wealths, color=_MA5_COLOR, marker="o", linewidth=2.2, markersize=5.5, zorder=3)
+            # 上圖：跨賽季結算總財富（入榜實心圓點、未入榜補查空心圓點）
+            ax_w.plot(xs, wealths, color=_MA5_COLOR, linewidth=2.2, zorder=3)
+            ranked_w_x = [x for x, r in zip(xs, raw_ranks) if r is not None]
+            ranked_w_y = [w for w, r in zip(wealths, raw_ranks) if r is not None]
+            unranked_w_x = [x for x, r in zip(xs, raw_ranks) if r is None]
+            unranked_w_y = [w for w, r in zip(wealths, raw_ranks) if r is None]
+            if ranked_w_x:
+                ax_w.scatter(ranked_w_x, ranked_w_y, color=_MA5_COLOR, s=30, zorder=4)
+            if unranked_w_x:
+                ax_w.scatter(
+                    unranked_w_x,
+                    unranked_w_y,
+                    facecolors=_BG_PLOT,
+                    edgecolors=_MA5_COLOR,
+                    linewidths=1.6,
+                    s=30,
+                    zorder=4,
+                    label="未入前100補查",
+                )
+                ax_w.legend(loc="upper right", frameon=False, labelcolor=_TEXT_MUTED, fontsize=8.3)
             if len(xs) > 1:
                 ax_w.fill_between(xs, wealths, 0.0, color=_MA5_COLOR, alpha=0.14, zorder=2)
             w_hi = max(wealths) if wealths else 1.0
@@ -979,29 +1383,47 @@ def render_museum_player_trend_chart(
                         fontsize=8.2,
                     )
 
-            # 下圖：大富翁排名（第 1 名在最上方）
-            ax_r.plot(xs, ranks, color=_MA10_COLOR, marker="D", linewidth=2.2, markersize=5.5, zorder=3)
-            r_max = max(ranks) if ranks else 10
-            r_min = min(ranks) if ranks else 1
-            r_pad = max(1.0, (r_max - r_min) * 0.22)
-            ax_r.set_ylim(r_max + r_pad, max(0.3, r_min - r_pad * 0.7))
+            # 下圖：大富翁排名（第 1 名在最上方；未入榜賽季留空斷線）
             ax_r.set_ylabel("大富翁排名", color=_TEXT_MUTED, fontsize=9.5)
-            ax_r.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"#{int(round(v))}" if v >= 1 else ""))
-            if len(xs) <= 14:
-                for x, r in zip(xs, ranks):
-                    ax_r.annotate(
-                        f"#{r}",
-                        (x, r),
-                        textcoords="offset points",
-                        xytext=(0, 7),
-                        ha="center",
-                        color=_TEXT_PRIMARY,
-                        fontsize=8.4,
-                        fontweight="bold",
-                    )
+            if ranked_pts:
+                rank_series = [float(r) if r is not None else float("nan") for r in raw_ranks]
+                ax_r.plot(xs, rank_series, color=_MA10_COLOR, marker="D", linewidth=2.2, markersize=5.5, zorder=3)
+                only_ranks = [r for _, r in ranked_pts]
+                r_max = max(only_ranks)
+                r_min = min(only_ranks)
+                r_pad = max(1.0, (r_max - r_min) * 0.22)
+                ax_r.set_ylim(r_max + r_pad, max(0.3, r_min - r_pad * 0.7))
+                ax_r.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"#{int(round(v))}" if v >= 1 else ""))
+                if len(xs) <= 14:
+                    for x, r in ranked_pts:
+                        ax_r.annotate(
+                            f"#{r}",
+                            (x, r),
+                            textcoords="offset points",
+                            xytext=(0, 7),
+                            ha="center",
+                            color=_TEXT_PRIMARY,
+                            fontsize=8.4,
+                            fontweight="bold",
+                        )
+            else:
+                ax_r.set_ylim(100, 1)
+                ax_r.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"#{int(round(v))}" if v >= 1 else ""))
+                ax_r.text(
+                    0.5,
+                    0.5,
+                    "尚無大富翁前 100 名入榜紀錄",
+                    transform=ax_r.transAxes,
+                    ha="center",
+                    va="center",
+                    color=_TEXT_MUTED,
+                    fontsize=10.0,
+                )
 
             ax_r.set_xticks(xs)
-            ax_r.set_xticklabels(labels, rotation=0 if len(xs) <= 12 else 30, ha="center")
+            rot = 0 if len(xs) <= 12 else (30 if len(xs) <= 22 else 45)
+            tick_fs = 9.0 if len(xs) <= 20 else 7.8
+            ax_r.set_xticklabels(labels, rotation=rot, ha="center", fontsize=tick_fs)
 
             fig.suptitle(
                 f"{player_name}｜跨賽季財富與大富翁排名走勢",
@@ -1012,13 +1434,24 @@ def render_museum_player_trend_chart(
                 fontsize=13,
                 fontweight="bold",
             )
+            ranked_cnt = len(ranked_pts)
+            unranked_cnt = len(valid) - ranked_cnt
+            count_txt = (
+                f"參賽 {len(valid)} 屆（入榜 {ranked_cnt} 屆）"
+                if unranked_cnt > 0
+                else f"入榜 {ranked_cnt} 屆"
+            )
+            sub_parts = [
+                count_txt,
+                f"最高總財富 {_fmt_compact_money(wealths[best_w_idx])} ({labels[best_w_idx]})",
+            ]
+            if ranked_pts:
+                best_x, best_r = min(ranked_pts, key=lambda p: p[1])
+                sub_parts.append(f"最佳名次 #{best_r} ({labels[best_x]})")
             fig.text(
                 0.075,
                 0.915,
-                (
-                    f"入榜 {len(valid)} 屆  |  最高總財富 {_fmt_compact_money(wealths[best_w_idx])} ({labels[best_w_idx]})  |  "
-                    f"最佳名次 #{ranks[best_r_idx]} ({labels[best_r_idx]})"
-                ),
+                "  |  ".join(sub_parts),
                 color=_TEXT_MUTED,
                 fontsize=9.0,
             )
@@ -1030,6 +1463,7 @@ def render_museum_player_trend_chart(
         finally:
             plt.close(fig)
 
+
 async def build_museum_player_trend_message(
     api: Any,
     rounds: list[dict[str, Any]],
@@ -1040,7 +1474,7 @@ async def build_museum_player_trend_message(
     display_name = str(player_name or user_id or "未知玩家").strip()
     history = await collect_museum_player_history(api, rounds, user_id, player_name=player_name)
     if not history:
-        raise ValueError(f"歷史博物館最終季報中找不到「{display_name}」的入榜財富紀錄。")
+        raise ValueError(f"歷史博物館中找不到「{display_name}」的跨賽季財富紀錄。")
 
     png_bytes = await asyncio.to_thread(
         render_museum_player_trend_chart,
@@ -1056,7 +1490,16 @@ async def build_museum_player_trend_message(
         timestamp=datetime.now(timezone.utc),
     )
     embed.set_image(url=f"attachment://{filename}")
-    embed.set_footer(text=f"共入榜 {len(history)} 屆歷史賽季（{history[0]['label']} ～ {history[-1]['label']}）")
+    ranked_cnt = sum(1 for h in history if h.get("rank") is not None)
+    unranked_cnt = len(history) - ranked_cnt
+    if unranked_cnt > 0:
+        footer = (
+            f"共 {len(history)} 屆歷史賽季（大富翁入榜 {ranked_cnt} 屆、未入榜補查 {unranked_cnt} 屆｜"
+            f"{history[0]['label']} ～ {history[-1]['label']}）"
+        )
+    else:
+        footer = f"共入榜 {len(history)} 屆歷史賽季（{history[0]['label']} ～ {history[-1]['label']}）"
+    embed.set_footer(text=footer)
     return embed, file
 
 
@@ -1170,17 +1613,20 @@ def render_orderbook_depth_chart(
                 fontsize=13,
                 fontweight="bold",
                 loc="left",
-                pad=22,
+                pad=26,
             )
-            fig.text(
-                0.095,
-                0.905,
+            ax.text(
+                0.0,
+                1.02,
                 f"最高買價 {best_bid}  |  最低賣價 {best_ask}  |  買單總量 {total_buy:,} 股  |  賣單總量 {total_sell:,} 股",
+                transform=ax.transAxes,
                 color=_TEXT_MUTED,
                 fontsize=9.0,
+                va="bottom",
+                ha="left",
             )
 
-            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.97))
             buf = io.BytesIO()
             fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
             return buf.getvalue()
@@ -1471,17 +1917,20 @@ def render_vip_lv5_competition_chart(
                 fontsize=13,
                 fontweight="bold",
                 loc="left",
-                pad=22,
+                pad=26,
             )
-            fig.text(
-                0.095,
-                0.905,
+            ax.text(
+                0.0,
+                1.02,
                 f"Lv.5 人數 {len(lv5_sorted)}/7  |  顯示前 {len(lv4_sorted)} 名 Lv.4 追兵  |  黃色=Lv.5、藍色=Lv.4",
+                transform=ax.transAxes,
                 color=_TEXT_MUTED,
                 fontsize=9.0,
+                va="bottom",
+                ha="left",
             )
 
-            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.97))
             buf = io.BytesIO()
             fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
             return buf.getvalue()
@@ -1706,17 +2155,20 @@ def render_dividend_contribution_chart(
                 fontsize=13,
                 fontweight="bold",
                 loc="left",
-                pad=22,
+                pad=26,
             )
-            fig.text(
-                0.095,
-                0.905,
+            ax.text(
+                0.0,
+                1.02,
                 f"預估總分紅 {_fmt_compact_money(sum_total)}  |  前 {len(top)} 檔 VIP 加權貢獻 {_fmt_compact_money(sum_bonus)}",
+                transform=ax.transAxes,
                 color=_TEXT_MUTED,
                 fontsize=9.0,
+                va="bottom",
+                ha="left",
             )
 
-            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.97))
             buf = io.BytesIO()
             fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
             return buf.getvalue()
@@ -1851,20 +2303,23 @@ def render_season_quota_chart(
                 fontsize=13,
                 fontweight="bold",
                 loc="left",
-                pad=22,
+                pad=26,
             )
-            fig.text(
-                0.095,
-                0.905,
+            ax.text(
+                0.0,
+                1.02,
                 (
                     f"本季累計消費 {_fmt_compact_money(total_spent)}  |  "
                     f"消費券 {_fmt_compact_money(total_voucher)}  |  現金 {_fmt_compact_money(total_money)}"
                 ),
+                transform=ax.transAxes,
                 color=_TEXT_MUTED,
                 fontsize=9.0,
+                va="bottom",
+                ha="left",
             )
 
-            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.97))
             buf = io.BytesIO()
             fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
             return buf.getvalue()

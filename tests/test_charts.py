@@ -133,6 +133,63 @@ class TestChartRendering(unittest.TestCase):
         with self.assertRaises(ValueError):
             render_price_line_chart("空資料公司", [])
 
+    def test_render_price_line_chart_uses_steps_post_and_sparse_markers(self):
+        from matplotlib.axes import Axes
+
+        base_ms = 1_765_000_000_000
+        sparse_pts = [
+            {"time_ms": base_ms + i * 86_400_000, "price": 50 + i * 5}
+            for i in range(6)
+        ]
+        dense_pts = [
+            {"time_ms": base_ms + i * 3600_000, "price": 100 + (i % 7)}
+            for i in range(30)
+        ]
+
+        recorded_plot_kwargs: list[dict] = []
+        recorded_fill_kwargs: list[dict] = []
+        scatter_counts: list[int] = []
+
+        orig_plot = Axes.plot
+        orig_fill = Axes.fill_between
+        orig_scatter = Axes.scatter
+
+        def _spy_plot(ax_self, *args, **kwargs):
+            recorded_plot_kwargs.append(dict(kwargs))
+            return orig_plot(ax_self, *args, **kwargs)
+
+        def _spy_fill(ax_self, *args, **kwargs):
+            recorded_fill_kwargs.append(dict(kwargs))
+            return orig_fill(ax_self, *args, **kwargs)
+
+        def _spy_scatter(ax_self, *args, **kwargs):
+            scatter_counts.append(len(args[0]) if args else 0)
+            return orig_scatter(ax_self, *args, **kwargs)
+
+        with (
+            patch.object(Axes, "plot", _spy_plot),
+            patch.object(Axes, "fill_between", _spy_fill),
+            patch.object(Axes, "scatter", _spy_scatter),
+        ):
+            # 1) 稀疏資料（6 筆 <= 25）：steps-post + 填色 step='post' + 5 個歷史小圓點與 1 個最新圓點
+            png_sparse = render_price_line_chart(
+                "冷門股", sparse_pts, last_price=75, list_price=60, timeframe_label="7 天", hours=168
+            )
+            self.assertTrue(png_sparse.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertEqual(recorded_plot_kwargs[-1].get("drawstyle"), "steps-post")
+            self.assertEqual(recorded_fill_kwargs[-1].get("step"), "post")
+            self.assertEqual(scatter_counts, [5, 1])
+
+            # 2) 密集資料（30 筆 > 25）：維持 steps-post，僅保留最新 1 個圓點
+            scatter_counts.clear()
+            png_dense = render_price_line_chart(
+                "熱門股", dense_pts, last_price=105, list_price=100, timeframe_label="24 小時", hours=24
+            )
+            self.assertTrue(png_dense.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertEqual(recorded_plot_kwargs[-1].get("drawstyle"), "steps-post")
+            self.assertEqual(recorded_fill_kwargs[-1].get("step"), "post")
+            self.assertEqual(scatter_counts, [1])
+
     def test_render_candlestick_chart_with_ma_and_list_price(self):
         base_ms = 1_765_000_000_000
         bars = []
@@ -405,6 +462,33 @@ class TestAnalyticsCharts(unittest.IsolatedAsyncioTestCase):
         self.assertIn("玩家財富排行", emb_w.title)
         fw.close()
 
+        # 含 priceToEarn 時，營利排行應以益本比（%）作為長條長度以符合官方名次順序
+        report_p2e = {
+            "profit": [
+                {"companyId": "c1", "profit": 361_012, "priceToEarn": 0.558},
+                {"companyId": "c2", "profit": 796_268, "priceToEarn": 0.556},
+            ]
+        }
+        captured_args: dict = {}
+        orig_render = charts_mod.render_season_report_bar_chart
+
+        def _spy_render(board_title, entries, **kwargs):
+            captured_args["board_title"] = board_title
+            captured_args["entries"] = entries
+            captured_args["kwargs"] = kwargs
+            return orig_render(board_title, entries, **kwargs)
+
+        with patch.object(charts_mod, "render_season_report_bar_chart", side_effect=_spy_render):
+            emb_p2e, fp2e = await build_season_report_chart_message(
+                season_doc, report_p2e, {"c1": "春日野穹", "c2": "黑貓"}, {}, tab="profit"
+            )
+            fp2e.close()
+        self.assertIn("依益本比", emb_p2e.title)
+        self.assertTrue(captured_args["kwargs"]["is_percent"])
+        self.assertGreater(captured_args["entries"][0][1], captured_args["entries"][1][1])
+        self.assertIn("55.8%", captured_args["kwargs"]["value_labels"][0])
+        self.assertIn("$361.0K", captured_args["kwargs"]["value_labels"][0])
+
     async def test_museum_company_and_player_trend_messages(self):
         rounds = [
             {"round": "round2", "num": 2, "title": "第 2 期"},
@@ -441,6 +525,58 @@ class TestAnalyticsCharts(unittest.IsolatedAsyncioTestCase):
         self.assertIn("跨賽季財富／排名走勢", emb_p.title)
         self.assertEqual(fp.filename, "museum_player_trend.png")
         fp.close()
+
+        # 未入大富翁前 100 名但有參賽之賽季應補查 accountInfo 估算總資產；未參賽賽季不應多發 detail 請求
+        rounds_ext = [
+            {"round": "round1", "num": 1, "title": "第 1 期"},
+            {"round": "round2", "num": 2, "title": "第 2 期"},
+            {"round": "round3", "num": 3, "title": "第 3 期"},
+        ]
+        detail_mock = AsyncMock(
+            return_value={
+                "wealth": {"money": 25_000},
+                "stocks": [{"companyId": "c1", "stocks": 100, "isSeal": False}],
+            }
+        )
+        api_ext = SimpleNamespace(
+            get_museum_round_wealth_rank=AsyncMock(
+                side_effect=lambda rkey, use_cache=True: (
+                    {"rows": [{"userId": "u_a", "name": "玩家A", "totalWealth": 500_000}]}
+                    if rkey == "round1"
+                    else {"rows": [{"userId": "u_other", "name": "玩家B", "totalWealth": 900_000}]}
+                )
+            ),
+            get_museum_round_users=AsyncMock(
+                side_effect=lambda rkey, use_cache=True: (
+                    {"u_a": "玩家A"} if rkey in ("round1", "round2") else {"u_other": "玩家B"}
+                )
+            ),
+            get_museum_player_detail=detail_mock,
+            get_museum_round_companies=AsyncMock(
+                return_value=[{"_id": "c1", "lastPrice": 200, "isSeal": False}]
+            ),
+        )
+        emb_ext, f_ext = await build_museum_player_trend_message(
+            api_ext, rounds_ext, "u_a", player_name="玩家A"
+        )
+        f_ext.close()
+        detail_mock.assert_awaited_once_with("round2", "u_a", use_cache=True)
+        ft = emb_ext.footer["text"] if isinstance(emb_ext.footer, dict) else (getattr(emb_ext.footer, "text", None) or "")
+        self.assertIn("大富翁入榜 1 屆、未入榜補查 1 屆", ft)
+
+        # 全程未入榜玩家仍可單獨繪製總財富曲線，下圖顯示無入榜提示
+        api_unranked_only = SimpleNamespace(
+            get_museum_round_wealth_rank=AsyncMock(return_value={"rows": []}),
+            get_museum_round_users=AsyncMock(return_value={"u_c": "休閒玩家"}),
+            get_museum_player_detail=AsyncMock(
+                return_value={"wealth": {"money": 10_000}, "stocks": []}
+            ),
+            get_museum_round_companies=AsyncMock(return_value=[]),
+        )
+        emb_u, f_u = await build_museum_player_trend_message(
+            api_unranked_only, [{"round": "round2", "num": 2, "title": "第 2 期"}], "u_c", player_name="休閒玩家"
+        )
+        f_u.close()
 
     async def test_orderbook_ownership_and_vip_lv5_charts(self):
         comp = {"_id": "c_demo", "companyName": "演示公司", "lastPrice": 150, "listPrice": 140, "totalRelease": 1000, "capital": 500_000}
@@ -614,7 +750,7 @@ class TestChartReviewRegressions(unittest.IsolatedAsyncioTestCase):
         ratio = (xs[2] - xs[1]) / (xs[1] - xs[0])
         self.assertAlmostEqual(ratio, 30.0, places=3)
 
-        # K 線圖同樣驗證真實時間座標
+        # K 線圖採等距排列（剔除無成交空檔），X 軸依序列出實際時間標籤
         bars = [
             {"time_ms": t0, "open": 100, "high": 105, "low": 98, "close": 102},
             {"time_ms": t1, "open": 102, "high": 108, "low": 101, "close": 106},
@@ -634,11 +770,9 @@ class TestChartReviewRegressions(unittest.IsolatedAsyncioTestCase):
             return fig, ax
 
         with patch.object(charts_mod.plt, "subplots", side_effect=_spy_candle_subplots):
-            png_k = render_candlestick_chart("K線時間軸測試", bars, unit_time_sec=60)
+            png_k = render_candlestick_chart("K線等距測試", bars, unit_time_sec=60)
         self.assertTrue(png_k.startswith(b"\x89PNG\r\n\x1a\n"))
-        self.assertEqual(len(captured_candle_x), 3)
-        k_ratio = (captured_candle_x[2] - captured_candle_x[1]) / (captured_candle_x[1] - captured_candle_x[0])
-        self.assertAlmostEqual(k_ratio, 30.0, places=3)
+        self.assertEqual(captured_candle_x, [0.0, 1.0, 2.0])
 
     async def test_p2_3_full_season_candlestick_filters_prior_round_bars(self):
         begin_ms = 1_765_000_000_000
@@ -980,6 +1114,612 @@ class TestChartReviewRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertIn("最近 120 天日K", emb_k.title)
         self.assertNotIn("全賽季", emb_k.title)
 
+
+    async def test_build_company_chart_message_merges_local_daily_history(self):
+        import os
+        import tempfile
+        from datetime import datetime, timezone
+        from storage import SubscriptionStore
+
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(os.path.join(td, "chart_hist.db"))
+            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            day_ms = 86_400_000
+            # 在本機寫入 20 天前到 6 天前的 15 天每日紀錄
+            for days_ago in range(20, 5, -1):
+                ts = now_ms - days_ago * day_ms
+                price = 50.0 + (20 - days_ago)
+                store.record_company_prices_batch([("cid_hist", price)], ts_ms=ts)
+
+            # 官方 API 僅回傳最近 5 天資料（模擬官方 7 天清理機制）
+            official_pts = [
+                {"time_ms": now_ms - d * day_ms, "price": 70.0 + (5 - d)}
+                for d in range(5, -1, -1)
+            ]
+            official_bars = [
+                {
+                    "time_ms": now_ms - d * day_ms,
+                    "open": 68.0 + (5 - d),
+                    "high": 74.0 + (5 - d),
+                    "low": 66.0 + (5 - d),
+                    "close": 70.0 + (5 - d),
+                }
+                for d in range(4, -1, -1)
+            ]
+            api = SimpleNamespace(
+                get_current_round=AsyncMock(
+                    return_value={"beginDate": {"$date": now_ms - 60 * day_ms}}
+                ),
+                get_company_price_history=AsyncMock(return_value=official_pts),
+                get_company_candlesticks=AsyncMock(return_value=official_bars),
+            )
+            comp = {"_id": "cid_hist", "companyName": "長期紀錄測試", "lastPrice": 75, "listPrice": 64}
+
+            def _footer_text(emb):
+                ft = emb.footer
+                return ft["text"] if isinstance(ft, dict) else (getattr(ft, "text", None) or "")
+
+            # 1) 30d 走勢圖應合併 15 天本機歷史，且頁尾註記 +15 天
+            emb_line, f_line = await build_company_chart_message(
+                api, comp, chart_type="line", timeframe="30d", store=store
+            )
+            f_line.close()
+            self.assertIn("含本機每日紀錄 +15 天", _footer_text(emb_line))
+
+            # 2) 全賽季 K 線應合併較早的本機日 K 並將官方日 K 回填進本機表
+            emb_k, f_k = await build_company_chart_message(
+                api, comp, chart_type="candlestick", timeframe="season", store=store
+            )
+            f_k.close()
+            self.assertIn("含本機每日紀錄 +", _footer_text(emb_k))
+            all_saved = store.get_company_daily_prices("cid_hist")
+            self.assertGreaterEqual(len(all_saved), 19)
+
+            # 3) 官方 API 回傳空時，30d 仍應可由本機每日紀錄正常繪圖
+            api_empty = SimpleNamespace(
+                get_company_price_history=AsyncMock(return_value=[]),
+                get_company_candlesticks=AsyncMock(return_value=[]),
+            )
+            emb_fb, f_fb = await build_company_chart_message(
+                api_empty, comp, chart_type="line", timeframe="30d", store=store
+            )
+            f_fb.close()
+            self.assertIn("本機每日紀錄（", _footer_text(emb_fb))
+
+            # 4) 尚無較早本機紀錄時，頁尾應提示官方 7–14 天清理與本機累積機制
+            comp_new = {"_id": "cid_brand_new", "companyName": "新公司", "lastPrice": 75, "listPrice": 64}
+            emb_new, f_new = await build_company_chart_message(
+                api, comp_new, chart_type="line", timeframe="30d", store=store
+            )
+            f_new.close()
+            self.assertIn("官方僅保留約 7–14 天明細", _footer_text(emb_new))
+
+
+
+class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
+    """驗證所有多按鈕互動面板均符合手機友善排版、同類分排、分頁置底與 Discord 5 列上限規則。"""
+
+    def _assert_valid_discord_rows(self, view) -> dict[int, list]:
+        rows: dict[int, list] = {}
+        for item in view.children:
+            r = getattr(item, "row", None)
+            self.assertIsNotNone(r, f"{type(view).__name__} 存在未指定 row 的元件：{item}")
+            self.assertGreaterEqual(r, 0)
+            self.assertLessEqual(r, 4)
+            rows.setdefault(r, []).append(item)
+        for r, items in rows.items():
+            has_select = any(isinstance(i, discord.ui.Select) for i in items)
+            if has_select:
+                self.assertEqual(len(items), 1, f"{type(view).__name__} row {r} Select 不可與其他元件同列")
+            else:
+                self.assertLessEqual(len(items), 5, f"{type(view).__name__} row {r} 超過 5 顆按鈕")
+        return rows
+
+    def _collect_decorated_button_rows(self, rel_path: str, class_name: str) -> dict[int, list[str]]:
+        import ast
+
+        src = (ROOT_DIR / rel_path).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == class_name:
+                rows: dict[int, list[str]] = {}
+                for item in node.body:
+                    if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        continue
+                    for dec in item.decorator_list:
+                        if not isinstance(dec, ast.Call):
+                            continue
+                        if "button" not in ast.unparse(dec.func):
+                            continue
+                        kw = {k.arg: k.value for k in dec.keywords if k.arg}
+                        self.assertIn("row", kw, f"{class_name}.{item.name} 應明確指定 row=")
+                        r = ast.literal_eval(kw["row"])
+                        lbl = ast.literal_eval(kw["label"]) if "label" in kw else item.name
+                        self.assertGreaterEqual(r, 0)
+                        self.assertLessEqual(r, 4)
+                        rows.setdefault(r, []).append(str(lbl))
+                for r, labels in rows.items():
+                    self.assertLessEqual(len(labels), 5, f"{class_name} row {r} 超過 5 顆按鈕")
+                return rows
+        self.fail(f"找不到 {rel_path} 中的 class {class_name}")
+
+    async def test_company_chart_and_season_report_layouts(self):
+        from acgnbot.company_views import CompanyChartView
+        from acgnbot.season_report import SeasonReportChartView, SeasonReportView
+
+        chart_view = CompanyChartView(company_id="c1", requester_id=1, chart_type="line", timeframe="24h")
+        c_rows = self._assert_valid_discord_rows(chart_view)
+        self.assertEqual([len(c_rows[r]) for r in sorted(c_rows)], [3, 3, 3])
+
+        sr_view = SeasonReportView(
+            season_doc={"_id": "s1"},
+            report={"profit": [{"companyId": "c1", "profit": 100}]},
+            company_names={"c1": "甲"},
+            user_names={},
+        )
+        sr_rows = self._assert_valid_discord_rows(sr_view)
+        self.assertEqual([len(sr_rows[r]) for r in sorted(sr_rows)], [3, 2, 1, 3])
+        self.assertEqual([b.label for b in sr_rows[2]], ["📊 Top 10 圖表"])
+        self.assertEqual(sr_rows[max(sr_rows)][0].label, "◀️ 上一頁")
+
+        src_view = SeasonReportChartView(
+            season_doc={"_id": "s1"},
+            report={"profit": [{"companyId": "c1", "profit": 100}]},
+            company_names={"c1": "甲"},
+            user_names={},
+        )
+        src_rows = self._assert_valid_discord_rows(src_view)
+        self.assertEqual([len(src_rows[r]) for r in sorted(src_rows)], [3, 2])
+
+    async def test_vip_holdings_bind_and_status_layouts(self):
+        from acgnbot.company_views import HoldingsActionView
+        from acgnbot.subscriptions_view import UnsubscribeView
+        from storage import SavedUser
+
+        vip_rows = self._collect_decorated_button_rows("acgnbot/vip.py", "VipPlanView")
+        self.assertEqual([len(vip_rows[r]) for r in sorted(vip_rows)], [2, 2, 1, 2])
+        self.assertEqual(vip_rows[2], ["📊 消費額度分佈圖"])
+        self.assertEqual(vip_rows[3], ["◀️ 上一頁", "下一頁 ▶️"])
+
+        h_dec_rows = self._collect_decorated_button_rows("acgnbot/company_views.py", "HoldingsActionView")
+        self.assertEqual([len(h_dec_rows[r]) for r in sorted(h_dec_rows)], [2, 2])
+        saved = [
+            SavedUser("u1", "玩家甲", "", False, 1, 1000.0, "", 0),
+            SavedUser("u2", "玩家乙", "", False, 2, 900.0, "", 0),
+        ]
+        h_view = HoldingsActionView("u1", fuzzy_candidates=saved)
+        selects = [c for c in h_view.children if isinstance(c, discord.ui.Select)]
+        self.assertEqual(len(selects), 1)
+        self.assertEqual(selects[0].row, 2)
+
+        b_rows = self._collect_decorated_button_rows("acgnbot/bind_view.py", "BindVerifyView")
+        self.assertEqual(b_rows[0], ["📋 單獨顯示驗證碼", "✅ 我已貼上，立即驗證"])
+        self.assertEqual(b_rows[1], ["❌ 取消驗證"])
+
+        sl_rows = self._collect_decorated_button_rows("acgnbot/status_panel.py", "StatusLogView")
+        self.assertEqual([len(sl_rows[r]) for r in sorted(sl_rows)], [2, 1])
+
+        st_rows = self._collect_decorated_button_rows("bot.py", "StatusRefreshView")
+        self.assertEqual(st_rows[0], ["🔄 重新整理倒數與狀態", "📜 查看最近日誌"])
+        self.assertEqual(st_rows[1], ["🔔 開啟此頻道系統監控通知", "📥 立即背景預熱"])
+        self.assertEqual(st_rows[2], ["🧹 清除記憶體快取", "🗑️ 清空本地博物館快取"])
+
+        bl_rows = self._collect_decorated_button_rows("bot.py", "BlacklistManageView")
+        self.assertEqual(bl_rows[0], ["✏️ 修改原因", "✅ 移出黑名單"])
+
+        fu_rows = self._collect_decorated_button_rows("bot.py", "ForceUnbindConfirmView")
+        self.assertEqual(fu_rows[0], ["❌ 取消", "🔓 確認強制解綁"])
+
+        # UnsubscribeView：管理員選單在分頁按鈕之上，分頁列置最底
+        opts = [discord.SelectOption(label=f"訂閱{i}", value=f"v{i}") for i in range(30)]
+        mod_opts = [discord.SelectOption(label="成員甲", value="123")]
+        u_view = UnsubscribeView(owner_id=1, channel_id=10, options=opts, mod_member_options=mod_opts)
+        u_rows = self._assert_valid_discord_rows(u_view)
+        self.assertEqual([len(u_rows[r]) for r in sorted(u_rows)], [1, 1, 3])
+        self.assertEqual(u_rows[max(u_rows)][0].label, "⬅️ 上一頁")
+
+    async def test_company_dashboard_dynamic_row_packing(self):
+        from acgnbot.company_views import CompanyDashboardView
+
+        fuzzy = [{"_id": "c1", "companyName": "甲", "lastPrice": 10}, {"_id": "c2", "companyName": "乙", "lastPrice": 20}]
+        dir_opts = [discord.SelectOption(label="股東1", value="u1")]
+
+        # 1) 一般頁面無模糊選單：3+2 分頁 + 2 行情圖表 + 3 持股／股權（共 4 列）
+        v1 = CompanyDashboardView("c1", requester_id=1, active_tab="overview")
+        r1 = self._assert_valid_discord_rows(v1)
+        self.assertEqual([len(r1[k]) for k in sorted(r1)], [3, 2, 2, 3])
+        self.assertEqual([b.label for b in r1[2]], ["📈 走勢與K線", "📊 買賣盤深度"])
+        self.assertEqual([b.label for b in r1[3]], ["🔒 我的持股", "🍩 股權分佈", "👑 VIP 競爭線"])
+
+        # 2) 一般頁面含模糊選單：3+2 分頁 + 選單 + 2 行情圖表 + 3 持股／股權（共 5 列）
+        v2 = CompanyDashboardView("c1", requester_id=1, active_tab="overview", fuzzy_candidates=fuzzy)
+        r2 = self._assert_valid_discord_rows(v2)
+        self.assertEqual([len(r2[k]) for k in sorted(r2)], [3, 2, 1, 2, 3])
+
+        # 3) 股東排行頁無模糊選單：5 分頁 + Select + 2 行情圖表 + 3 持股／股權 + 3 翻頁置最底（共 5 列）
+        v3 = CompanyDashboardView("c1", requester_id=1, active_tab="directors", director_options=dir_opts)
+        r3 = self._assert_valid_discord_rows(v3)
+        self.assertEqual([len(r3[k]) for k in sorted(r3)], [5, 1, 2, 3, 3])
+        self.assertEqual(r3[max(r3)][0].label, "◀️ 上一頁")
+
+        # 4) 最滿狀態（股東排行 + 股東選單 + 模糊選單）：翻頁仍置最底且嚴守 5 列
+        v4 = CompanyDashboardView(
+            "c1", requester_id=1, active_tab="directors", director_options=dir_opts, fuzzy_candidates=fuzzy
+        )
+        r4 = self._assert_valid_discord_rows(v4)
+        self.assertEqual([len(r4[k]) for k in sorted(r4)], [5, 1, 1, 5, 3])
+        self.assertEqual(r4[max(r4)][0].label, "◀️ 上一頁")
+
+    async def test_museum_views_layouts_including_worst_case(self):
+        from acgnbot.museum import MuseumPlayerView, MuseumStockView, MuseumTop3View
+
+        rinfo = {"round": "r10", "title": "第 10 賽季"}
+        top3 = MuseumTop3View(rinfo, companies=[])
+        t3_rows = self._assert_valid_discord_rows(top3)
+        self.assertEqual([len(t3_rows[r]) for r in sorted(t3_rows)], [3, 2])
+
+        many_comps = [{"_id": f"c{i}", "companyName": f"公司{i}", "lastPrice": 10, "totalValue": 100} for i in range(30)]
+        ms_worst = MuseumStockView(
+            rinfo,
+            matches=many_comps,
+            user_map={},
+            selected_cid="c0",
+            active_tab="directors",
+            directors_page=0,
+            directors_total_pages=3,
+        )
+        ms_rows = self._assert_valid_discord_rows(ms_worst)
+        self.assertEqual([len(ms_rows[r]) for r in sorted(ms_rows)], [3, 1, 1, 3, 2])
+        self.assertEqual([b.label for b in ms_rows[0]], ["公司總覽", "👥 股東排行", "角色簡介"])
+        self.assertEqual([b.label for b in ms_rows[1]], ["📈 跨賽季走勢圖"])
+        self.assertEqual([b.label for b in ms_rows[max(ms_rows)]], ["◀️ 上頁", "下頁 ▶️"])
+
+        many_players = [(rinfo, f"u{i}", f"玩家{i}") for i in range(30)]
+        mp_simple = MuseumPlayerView(
+            rinfo,
+            matches=many_players[:1],
+            user_map={"u0": "玩家0"},
+            companies=[],
+            wealth_data=None,
+            player_stocks=[],
+            selected_uid="u0",
+            total_pages=1,
+        )
+        mps_rows = self._assert_valid_discord_rows(mp_simple)
+        self.assertEqual([len(mps_rows[r]) for r in sorted(mps_rows)], [2, 2])
+        self.assertEqual([b.label for b in mps_rows[1]], ["📈 跨賽季財富曲線", "📊 查詢本賽季資料"])
+
+        mp_worst = MuseumPlayerView(
+            rinfo,
+            matches=many_players,
+            user_map={"u0": "玩家0"},
+            companies=[],
+            wealth_data=None,
+            player_stocks=[],
+            selected_uid="u0",
+            total_pages=3,
+        )
+        mpw_rows = self._assert_valid_discord_rows(mp_worst)
+        self.assertEqual([len(mpw_rows[r]) for r in sorted(mpw_rows)], [2, 2, 1, 3, 2])
+        self.assertEqual([b.label for b in mpw_rows[max(mpw_rows)]], ["◀️ 上一頁", "下一頁 ▶️"])
+
+    async def test_catalog_price_snapshot_ignores_list_price_when_last_price_missing(self):
+        import bot as bot_mod
+
+        recorded: list[list[tuple[str, float]]] = []
+
+        fake_self = SimpleNamespace(
+            api=SimpleNamespace(
+                search_companies=AsyncMock(
+                    return_value=[
+                        {"_id": "c_traded", "companyName": "已成交公司", "lastPrice": 88, "listPrice": 64, "totalValue": 1000},
+                        {"_id": "c_untraded", "companyName": "未成交公司", "lastPrice": None, "listPrice": 64, "totalValue": 500},
+                    ]
+                )
+            ),
+            store=SimpleNamespace(
+                record_company_prices_batch=lambda batch: recorded.append(list(batch)) or len(batch),
+            ),
+            company_catalog=[
+                {"_id": "c_traded", "companyName": "已成交公司", "lastPrice": 80, "listPrice": 64, "totalValue": 900},
+                {"_id": "c_untraded", "companyName": "未成交公司", "lastPrice": None, "listPrice": 64, "totalValue": 500},
+            ],
+            _persisted_company_catalog=None,
+            _save_json_meta=lambda key, val: True,
+        )
+
+        async def _run_db(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        fake_self._run_db = _run_db
+
+        count = await type(bot_mod.bot)._refresh_company_catalog_once(fake_self)
+        self.assertEqual(count, 2)
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0], [("c_traded", 88.0)])
+
+    async def test_sampled_bars_labeled_as_estimated_and_catalog_paginates_past_60(self):
+        import bot as bot_mod
+        from storage import SubscriptionStore
+        import tempfile
+
+        # 1) 超過 300 家公司（305 家）應完整分頁採集，無硬上限截斷
+        recorded: list[list[tuple[str, float]]] = []
+        pages = {
+            offset: [
+                {"_id": f"c_{i}", "companyName": f"公司{i}", "lastPrice": 50 + i, "listPrice": 50, "totalValue": 1000 - i}
+                for i in range(offset, min(offset + 12, 305))
+            ]
+            for offset in range(0, 305, 12)
+        }
+
+        async def _fake_search(*, offset: int = 0, **kwargs):
+            return pages.get(offset, [])
+
+        fake_self = SimpleNamespace(
+            api=SimpleNamespace(search_companies=_fake_search),
+            store=SimpleNamespace(
+                record_company_prices_batch=lambda batch: recorded.append(list(batch)) or len(batch),
+            ),
+            company_catalog=[
+                {"_id": f"c_{i}", "companyName": f"公司{i}", "lastPrice": 49 + i, "listPrice": 50, "totalValue": 1000 - i}
+                for i in range(305)
+            ],
+            _persisted_company_catalog=None,
+            _save_json_meta=lambda key, val: True,
+        )
+
+        async def _run_db(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        fake_self._run_db = _run_db
+        with patch("asyncio.sleep", new=AsyncMock()):
+            total_cnt = await type(bot_mod.bot)._refresh_company_catalog_once(fake_self)
+        self.assertEqual(total_cnt, 305)
+        self.assertEqual(len(recorded[0]), 305)
+
+        # 2) 本機採樣紀錄於 K 線圖應標示為「採樣估算，非官方完整 OHLC」
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(f"{td}/test.db")
+            day_ms = 86_400_000
+            now_ms = 1_765_500_000_000
+            store.record_company_prices_batch([("cid_est", 80)], ts_ms=now_ms - 10 * day_ms)
+            api_empty = SimpleNamespace(
+                get_current_round=AsyncMock(return_value={"beginDate": {"$date": now_ms - 30 * day_ms}}),
+                get_company_candlesticks=AsyncMock(return_value=[]),
+            )
+            emb, f = await build_company_chart_message(
+                api_empty,
+                {"_id": "cid_est", "companyName": "採樣測試", "lastPrice": 80, "listPrice": 64},
+                chart_type="candlestick",
+                timeframe="season",
+                store=store,
+            )
+            f.close()
+            ft = emb.footer["text"] if isinstance(emb.footer, dict) else (getattr(emb.footer, "text", None) or "")
+            self.assertIn("採樣估算，未必代表當日有成交，非官方完整 OHLC", ft)
+
+            # 3) 驗證 render_candlestick_chart 實際將 is_estimated=True 繪製為虛線半透明矩形，
+            #    且含估算採樣時不再宣稱「僅顯示有成交區間」；純官方 K 線則維持「僅顯示有成交區間」
+            captured_rects: list[tuple[float | None, str | None]] = []
+            captured_texts: list[str] = []
+            orig_rect = charts_mod.Rectangle
+            orig_subplots = charts_mod.plt.subplots
+
+            def _spy_rect(*args, **kwargs):
+                captured_rects.append((kwargs.get("alpha"), kwargs.get("linestyle")))
+                return orig_rect(*args, **kwargs)
+
+            def _spy_subplots(*args, **kwargs):
+                fig, ax = orig_subplots(*args, **kwargs)
+                orig_text = ax.text
+
+                def _spy_text(*ta, **tkw):
+                    if len(ta) >= 3:
+                        captured_texts.append(str(ta[2]))
+                    return orig_text(*ta, **tkw)
+
+                ax.text = _spy_text
+                return fig, ax
+
+            with patch.object(charts_mod, "Rectangle", side_effect=_spy_rect), patch.object(
+                charts_mod.plt, "subplots", side_effect=_spy_subplots
+            ):
+                render_candlestick_chart(
+                    "樣式驗證",
+                    [
+                        {"time_ms": now_ms - 2 * day_ms, "open": 80, "high": 90, "low": 75, "close": 85, "is_estimated": True},
+                        {"time_ms": now_ms - day_ms, "open": 85, "high": 95, "low": 82, "close": 92, "is_estimated": False},
+                    ],
+                    candle_label="日K",
+                    unit_time_sec=86400,
+                )
+            self.assertEqual(captured_rects, [(0.38, "--"), (1.0, "-")])
+            self.assertTrue(any("虛線半透明=本機採樣估算（未驗證當日成交）" in t for t in captured_texts))
+            self.assertFalse(any("僅顯示有成交區間" in t for t in captured_texts))
+
+            captured_texts.clear()
+            with patch.object(charts_mod.plt, "subplots", side_effect=_spy_subplots):
+                render_candlestick_chart(
+                    "純官方驗證",
+                    [
+                        {"time_ms": now_ms - day_ms, "open": 85, "high": 95, "low": 82, "close": 92, "is_estimated": False},
+                    ],
+                    candle_label="日K",
+                    unit_time_sec=86400,
+                )
+            self.assertTrue(any("僅顯示有成交區間（等距排列）" in t for t in captured_texts))
+
+            # 4) 混合來源（較舊快取 official 回填＋較新快照極值 → source='mixed'）於圖表合併時仍須標示為採樣估算
+            day_mix = now_ms - 12 * day_ms
+            store.record_company_prices_batch([("cid_mix", 130)], ts_ms=day_mix + 4 * 3600_000)
+            store.record_company_daily_bars(
+                "cid_mix",
+                [{"time_ms": day_mix, "fetched_ts_ms": day_mix + 3 * 3600_000, "open": 100, "high": 120, "low": 98, "close": 115}],
+            )
+            emb_mix, f_mix = await build_company_chart_message(
+                api_empty,
+                {"_id": "cid_mix", "companyName": "混合來源測試", "lastPrice": 130, "listPrice": 64},
+                chart_type="candlestick",
+                timeframe="season",
+                store=store,
+            )
+            f_mix.close()
+            ft_mix = emb_mix.footer["text"] if isinstance(emb_mix.footer, dict) else (getattr(emb_mix.footer, "text", None) or "")
+            self.assertIn("採樣估算，未必代表當日有成交，非官方完整 OHLC", ft_mix)
+
+            # 5) 帶有前一日 lastTradeTime 的沿用 lastPrice 不應寫入今日採樣快照；今日有成交者則正常寫入
+            import time as _time
+            recorded_stale: list[list[tuple[str, float]]] = []
+            now_real_ms = int(_time.time() * 1000)
+            yesterday_ms = now_real_ms - 86_400_000
+
+            async def _fake_search_trade_ts(*, offset: int = 0, **kwargs):
+                if offset > 0:
+                    return []
+                return [
+                    {
+                        "_id": "c_stale_carryover",
+                        "companyName": "無當日成交沿用價",
+                        "lastPrice": 120,
+                        "listPrice": 100,
+                        "totalValue": 500,
+                        "lastTradeTime": {"$date": yesterday_ms},
+                    },
+                    {
+                        "_id": "c_traded_today",
+                        "companyName": "當日有成交",
+                        "lastPrice": 125,
+                        "listPrice": 100,
+                        "totalValue": 600,
+                        "lastTradeTime": {"$date": now_real_ms},
+                    },
+                ]
+
+            fake_self2 = SimpleNamespace(
+                api=SimpleNamespace(search_companies=_fake_search_trade_ts),
+                store=SimpleNamespace(
+                    record_company_prices_batch=lambda batch: recorded_stale.append(list(batch)) or len(batch),
+                ),
+                company_catalog=[],
+                _persisted_company_catalog=None,
+                _save_json_meta=lambda key, val: True,
+                _run_db=_run_db,
+            )
+            await type(bot_mod.bot)._refresh_company_catalog_once(fake_self2)
+            self.assertEqual(recorded_stale, [[("c_traded_today", 125.0)]])
+
+            # 6) 模擬正式服 companyList（不含任何成交時間欄位）：
+            #    - 冷啟動無前次基準價 → fail-closed 不寫入
+            #    - 沿用前次相同 lastPrice（無成交日）→ fail-closed 不寫入
+            #    - lastPrice 相較前次基準價發生實質變動 → 確認當日有成交才寫入
+            recorded_no_ts: list[list[tuple[str, float]]] = []
+            poll_state = {"round": 0}
+
+            async def _fake_search_no_ts(*, offset: int = 0, **kwargs):
+                if offset > 0:
+                    return []
+                r = poll_state["round"]
+                if r in (0, 1):
+                    # 第 1 輪冷啟動、第 2 輪價格不變（無成交沿用價）
+                    return [
+                        {"_id": "c_flat", "companyName": "無成交沿用", "lastPrice": 100, "listPrice": 80, "totalValue": 500},
+                        {"_id": "c_move", "companyName": "稍後變動", "lastPrice": 200, "listPrice": 150, "totalValue": 600},
+                    ]
+                # 第 3 輪 c_move 發生價格變動，c_flat 依然維持 100
+                return [
+                    {"_id": "c_flat", "companyName": "無成交沿用", "lastPrice": 100, "listPrice": 80, "totalValue": 500},
+                    {"_id": "c_move", "companyName": "稍後變動", "lastPrice": 210, "listPrice": 150, "totalValue": 630},
+                ]
+
+            fake_self3 = SimpleNamespace(
+                api=SimpleNamespace(search_companies=_fake_search_no_ts),
+                store=SimpleNamespace(
+                    record_company_prices_batch=lambda batch: recorded_no_ts.append(list(batch)) or len(batch),
+                ),
+                company_catalog=[],
+                _persisted_company_catalog=None,
+                _save_json_meta=lambda key, val: True,
+                _run_db=_run_db,
+            )
+            # 冷啟動：建立基準但不誤寫當日快照
+            await type(bot_mod.bot)._refresh_company_catalog_once(fake_self3)
+            self.assertEqual(recorded_no_ts, [])
+            # 價格未變動（無成交沿用價）：依然不寫入
+            poll_state["round"] = 1
+            await type(bot_mod.bot)._refresh_company_catalog_once(fake_self3)
+            self.assertEqual(recorded_no_ts, [])
+            # c_move 價格變動為 210：僅寫入 c_move，c_flat 仍略過
+            poll_state["round"] = 2
+            await type(bot_mod.bot)._refresh_company_catalog_once(fake_self3)
+            self.assertEqual(recorded_no_ts, [[("c_move", 210.0)]])
+
+    async def test_get_company_candlesticks_preserves_original_fetched_ts_ms_in_cache(self):
+        from ddp_client import ACGNStockClient
+
+        client = ACGNStockClient()
+        day_start_ms = 1_796_832_000_000
+        client._ddp_call = AsyncMock(
+            return_value=[{"time": {"$date": day_start_ms}, "open": 100, "high": 120, "low": 98, "close": 115}]
+        )
+        with patch("ddp_client.time.time", side_effect=[1_796_860_000.0, 1_796_860_000.0, 1_796_860_030.0]):
+            bars1 = await client.get_company_candlesticks("cid_1", unit_time_sec=86400, count=10, use_cache=True)
+            bars2 = await client.get_company_candlesticks("cid_1", unit_time_sec=86400, count=10, use_cache=True)
+        self.assertEqual(client._ddp_call.await_count, 1)
+        self.assertEqual(bars1[0]["time_ms"], day_start_ms)
+        self.assertEqual(bars1[0]["fetched_ts_ms"], 1_796_860_000_000)
+        self.assertEqual(bars2[0]["fetched_ts_ms"], 1_796_860_000_000)
+
+    async def test_museum_disk_cache_clear_blocks_stale_in_flight_writes(self):
+        import os
+        import tempfile
+        import threading
+        from pathlib import Path
+        from ddp_client import ACGNStockClient
+
+        with tempfile.TemporaryDirectory() as td:
+            client = ACGNStockClient(museum_cache_dir=td)
+            # 1) 排隊中的舊寫入（generation 較舊）在 clear 後取得鎖時必須直接放棄，不可重新寫回快取
+            old_gen = client._museum_disk_generation
+            client._write_museum_disk_sync("museum:companies:round1", [{"_id": "c1"}], expected_generation=old_gen)
+            self.assertEqual(len(list(Path(td).rglob("*.json.gz"))), 1)
+
+            removed = client.clear_museum_disk_cache()
+            self.assertEqual(removed, 1)
+            self.assertEqual(list(Path(td).rglob("*.json.gz")), [])
+
+            # 模擬清除前就已排程的舊寫入執行緒在清除完成後才執行
+            client._write_museum_disk_sync("museum:companies:round1", [{"_id": "c_stale"}], expected_generation=old_gen)
+            self.assertEqual(list(Path(td).rglob("*.json.gz")), [])
+
+            # 2) 並發測試：寫檔進行中呼叫 clear_museum_disk_cache()，清除完成後磁碟上不可殘留檔案
+            write_started = threading.Event()
+            release_write = threading.Event()
+            orig_replace = os.replace
+
+            def _slow_replace(src_p, dst_p):
+                write_started.set()
+                release_write.wait(timeout=2.0)
+                return orig_replace(src_p, dst_p)
+
+            gen_now = client._museum_disk_generation
+            with patch("ddp_client.os.replace", side_effect=_slow_replace):
+                writer = threading.Thread(
+                    target=client._write_museum_disk_sync,
+                    args=("museum:companies:round2", [{"_id": "c2"}], gen_now),
+                )
+                writer.start()
+                self.assertTrue(write_started.wait(timeout=2.0))
+                clear_result: list[int] = []
+                cleaner = threading.Thread(target=lambda: clear_result.append(client.clear_museum_disk_cache()))
+                cleaner.start()
+                release_write.set()
+                writer.join(timeout=2.0)
+                cleaner.join(timeout=2.0)
+
+            self.assertEqual(clear_result, [1])
+            self.assertEqual(list(Path(td).rglob("*.json.gz")), [])
+            self.assertEqual(list(Path(td).rglob("*.tmp")), [])
 
 if __name__ == "__main__":
     unittest.main()

@@ -77,7 +77,22 @@ class BindVerifyView(discord.ui.View):
             if hasattr(child, "disabled"):
                 child.disabled = True
 
-    @discord.ui.button(label="✅ 我已貼上，立即驗證", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="📋 單獨顯示驗證碼", style=discord.ButtonStyle.primary, row=0)
+    async def copy_code_btn(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if interaction.user.id != self.discord_user_id:
+            await interaction.response.send_message(
+                "⛔ 此按鈕僅限發起 `/bind` 的本人使用。",
+                ephemeral=True,
+            )
+            return
+        # 僅發送純文字驗證碼（無多餘字元與 Markdown），方便手機版長按直接「複製文字」
+        await interaction.response.send_message(self.code, ephemeral=True)
+
+    @discord.ui.button(label="✅ 我已貼上，立即驗證", style=discord.ButtonStyle.success, row=0)
     async def verify_btn(
         self,
         interaction: discord.Interaction,
@@ -182,22 +197,7 @@ class BindVerifyView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(label="📋 單獨顯示驗證碼", style=discord.ButtonStyle.primary)
-    async def copy_code_btn(
-        self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button,
-    ) -> None:
-        if interaction.user.id != self.discord_user_id:
-            await interaction.response.send_message(
-                "⛔ 此按鈕僅限發起 `/bind` 的本人使用。",
-                ephemeral=True,
-            )
-            return
-        # 僅發送純文字驗證碼（無多餘字元與 Markdown），方便手機版長按直接「複製文字」
-        await interaction.response.send_message(self.code, ephemeral=True)
-
-    @discord.ui.button(label="❌ 取消驗證", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="❌ 取消驗證", style=discord.ButtonStyle.secondary, row=1)
     async def cancel_btn(
         self,
         interaction: discord.Interaction,

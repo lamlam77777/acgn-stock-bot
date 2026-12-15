@@ -171,7 +171,7 @@ class SeasonReportView(discord.ui.View):
         self.total_pages = max(1, (total_rows + page_size - 1) // page_size)
         self.page = max(0, min(page, self.total_pages - 1))
 
-        # Row 0：五張排行榜切換按鈕
+        # Row 0–1：五張排行榜切換按鈕（同類分頁集中 3+2）
         btn_specs = [
             ("profit", "營利排行"),
             ("price", "熱門排行"),
@@ -179,21 +179,30 @@ class SeasonReportView(discord.ui.View):
             ("capital", "資本額排行"),
             ("wealth", "大富翁排行"),
         ]
-        for key, label in btn_specs:
+        for idx, (key, label) in enumerate(btn_specs):
             btn = discord.ui.Button(
                 label=label,
                 style=discord.ButtonStyle.primary if key == active_tab else discord.ButtonStyle.secondary,
-                row=0,
+                row=0 if idx < 3 else 1,
             )
             btn.callback = self._make_tab_callback(key)
             self.add_item(btn)
 
-        # Row 1：上下頁翻閱後續排名按鈕
+        # Row 2：圖表功能獨立一列
+        btn_chart = discord.ui.Button(
+            label="📊 Top 10 圖表",
+            style=discord.ButtonStyle.primary,
+            row=2,
+        )
+        btn_chart.callback = self._on_top10_chart
+        self.add_item(btn_chart)
+
+        # Row 3：上下頁分頁按鈕統一置於最底
         btn_prev = discord.ui.Button(
             label="◀️ 上一頁",
             style=discord.ButtonStyle.secondary,
             disabled=(self.page <= 0),
-            row=1,
+            row=3,
         )
         btn_prev.callback = self._make_page_callback(self.page - 1)
         self.add_item(btn_prev)
@@ -202,7 +211,7 @@ class SeasonReportView(discord.ui.View):
             label=f"第 {self.page + 1} / {self.total_pages} 頁",
             style=discord.ButtonStyle.secondary,
             disabled=True,
-            row=1,
+            row=3,
         )
         self.add_item(btn_indicator)
 
@@ -210,18 +219,10 @@ class SeasonReportView(discord.ui.View):
             label="下一頁 ▶️",
             style=discord.ButtonStyle.secondary,
             disabled=(self.page >= self.total_pages - 1),
-            row=1,
+            row=3,
         )
         btn_next.callback = self._make_page_callback(self.page + 1)
         self.add_item(btn_next)
-
-        btn_chart = discord.ui.Button(
-            label="📊 Top 10 圖表",
-            style=discord.ButtonStyle.primary,
-            row=1,
-        )
-        btn_chart.callback = self._on_top10_chart
-        self.add_item(btn_chart)
 
     async def _ensure_page_names(self, tab: str, page: int) -> None:
         """翻到後面頁面時自動補查尚未解析的公司或玩家名稱。"""
@@ -364,11 +365,11 @@ class SeasonReportChartView(discord.ui.View):
             ("capital", "資本額 Top 10"),
             ("wealth", "大富翁 Top 10"),
         ]
-        for key, label in btn_specs:
+        for idx, (key, label) in enumerate(btn_specs):
             btn = discord.ui.Button(
                 label=label,
                 style=discord.ButtonStyle.primary if key == active_tab else discord.ButtonStyle.secondary,
-                row=0,
+                row=0 if idx < 3 else 1,
             )
             btn.callback = self._make_switch_callback(key)
             self.add_item(btn)

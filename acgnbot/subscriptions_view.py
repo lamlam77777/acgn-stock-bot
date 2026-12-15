@@ -553,34 +553,6 @@ class UnsubscribeView(discord.ui.View):
             self.add_item(select)
             next_row = 1
 
-            if self.total_pages > 1:
-                prev_btn = discord.ui.Button(
-                    label="⬅️ 上一頁",
-                    style=discord.ButtonStyle.secondary,
-                    disabled=(self.page <= 0),
-                    row=1,
-                )
-                prev_btn.callback = self._on_prev_page
-                self.add_item(prev_btn)
-
-                page_btn = discord.ui.Button(
-                    label=f"第 {self.page + 1} / {self.total_pages} 頁（共 {len(self.all_options)} 項）",
-                    style=discord.ButtonStyle.secondary,
-                    disabled=True,
-                    row=1,
-                )
-                self.add_item(page_btn)
-
-                next_btn = discord.ui.Button(
-                    label="下一頁 ➡️",
-                    style=discord.ButtonStyle.secondary,
-                    disabled=(self.page >= self.total_pages - 1),
-                    row=1,
-                )
-                next_btn.callback = self._on_next_page
-                self.add_item(next_btn)
-                next_row = 2
-
         if self.mod_member_options:
             mod_select = discord.ui.Select(
                 placeholder="🛡️ 管理人員：選取要管理訂閱的非管理成員…",
@@ -591,6 +563,34 @@ class UnsubscribeView(discord.ui.View):
             )
             mod_select.callback = self._on_mod_select_member
             self.add_item(mod_select)
+            next_row += 1
+
+        if self.all_options and self.total_pages > 1:
+            prev_btn = discord.ui.Button(
+                label="⬅️ 上一頁",
+                style=discord.ButtonStyle.secondary,
+                disabled=(self.page <= 0),
+                row=next_row,
+            )
+            prev_btn.callback = self._on_prev_page
+            self.add_item(prev_btn)
+
+            page_btn = discord.ui.Button(
+                label=f"第 {self.page + 1} / {self.total_pages} 頁（共 {len(self.all_options)} 項）",
+                style=discord.ButtonStyle.secondary,
+                disabled=True,
+                row=next_row,
+            )
+            self.add_item(page_btn)
+
+            next_btn = discord.ui.Button(
+                label="下一頁 ➡️",
+                style=discord.ButtonStyle.secondary,
+                disabled=(self.page >= self.total_pages - 1),
+                row=next_row,
+            )
+            next_btn.callback = self._on_next_page
+            self.add_item(next_btn)
 
     async def _switch_page(self, interaction: discord.Interaction, new_page: int) -> None:
         if interaction.user.id != self.owner_id:

@@ -317,7 +317,7 @@ class StatusLogView(discord.ui.View):
             view=self,
         )
 
-    @discord.ui.button(label="📥 下載完整日誌 (.txt)", style=discord.ButtonStyle.primary, row=0)
+    @discord.ui.button(label="📥 下載完整日誌 (.txt)", style=discord.ButtonStyle.primary, row=1)
     async def download_log_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
