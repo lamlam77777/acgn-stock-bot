@@ -981,5 +981,85 @@ class TestChartReviewRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("全賽季", emb_k.title)
 
 
+    async def test_build_company_chart_message_merges_local_daily_history(self):
+        import os
+        import tempfile
+        from datetime import datetime, timezone
+        from storage import SubscriptionStore
+
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(os.path.join(td, "chart_hist.db"))
+            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            day_ms = 86_400_000
+            # 在本機寫入 20 天前到 6 天前的 15 天每日紀錄
+            for days_ago in range(20, 5, -1):
+                ts = now_ms - days_ago * day_ms
+                price = 50.0 + (20 - days_ago)
+                store.record_company_prices_batch([("cid_hist", price)], ts_ms=ts)
+
+            # 官方 API 僅回傳最近 5 天資料（模擬官方 7 天清理機制）
+            official_pts = [
+                {"time_ms": now_ms - d * day_ms, "price": 70.0 + (5 - d)}
+                for d in range(5, -1, -1)
+            ]
+            official_bars = [
+                {
+                    "time_ms": now_ms - d * day_ms,
+                    "open": 68.0 + (5 - d),
+                    "high": 74.0 + (5 - d),
+                    "low": 66.0 + (5 - d),
+                    "close": 70.0 + (5 - d),
+                }
+                for d in range(4, -1, -1)
+            ]
+            api = SimpleNamespace(
+                get_current_round=AsyncMock(
+                    return_value={"beginDate": {"$date": now_ms - 60 * day_ms}}
+                ),
+                get_company_price_history=AsyncMock(return_value=official_pts),
+                get_company_candlesticks=AsyncMock(return_value=official_bars),
+            )
+            comp = {"_id": "cid_hist", "companyName": "長期紀錄測試", "lastPrice": 75, "listPrice": 64}
+
+            def _footer_text(emb):
+                ft = emb.footer
+                return ft["text"] if isinstance(ft, dict) else (getattr(ft, "text", None) or "")
+
+            # 1) 30d 走勢圖應合併 15 天本機歷史，且頁尾註記 +15 天
+            emb_line, f_line = await build_company_chart_message(
+                api, comp, chart_type="line", timeframe="30d", store=store
+            )
+            f_line.close()
+            self.assertIn("含本機每日紀錄 +15 天", _footer_text(emb_line))
+
+            # 2) 全賽季 K 線應合併較早的本機日 K 並將官方日 K 回填進本機表
+            emb_k, f_k = await build_company_chart_message(
+                api, comp, chart_type="candlestick", timeframe="season", store=store
+            )
+            f_k.close()
+            self.assertIn("含本機每日紀錄 +", _footer_text(emb_k))
+            all_saved = store.get_company_daily_prices("cid_hist")
+            self.assertGreaterEqual(len(all_saved), 19)
+
+            # 3) 官方 API 回傳空時，30d 仍應可由本機每日紀錄正常繪圖
+            api_empty = SimpleNamespace(
+                get_company_price_history=AsyncMock(return_value=[]),
+                get_company_candlesticks=AsyncMock(return_value=[]),
+            )
+            emb_fb, f_fb = await build_company_chart_message(
+                api_empty, comp, chart_type="line", timeframe="30d", store=store
+            )
+            f_fb.close()
+            self.assertIn("本機每日紀錄（", _footer_text(emb_fb))
+
+            # 4) 尚無較早本機紀錄時，頁尾應提示官方 7–14 天清理與本機累積機制
+            comp_new = {"_id": "cid_brand_new", "companyName": "新公司", "lastPrice": 75, "listPrice": 64}
+            emb_new, f_new = await build_company_chart_message(
+                api, comp_new, chart_type="line", timeframe="30d", store=store
+            )
+            f_new.close()
+            self.assertIn("官方僅保留約 7–14 天明細", _footer_text(emb_new))
+
+
 if __name__ == "__main__":
     unittest.main()

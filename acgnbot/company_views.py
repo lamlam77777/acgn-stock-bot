@@ -783,6 +783,7 @@ class CompanyDashboardView(discord.ui.View):
                 comp,
                 chart_type="line",
                 timeframe="24h",
+                store=getattr(bot, "store", None),
             )
             chart_view = CompanyChartView(
                 company_id=self.company_id,
@@ -1572,6 +1573,7 @@ class CompanyChartView(discord.ui.View):
                     chart_type=chart_type,
                     timeframe=timeframe,
                     use_cache=use_cache,
+                    store=getattr(bot, "store", None),
                 )
                 new_view = CompanyChartView(
                     company_id=self.company_id,

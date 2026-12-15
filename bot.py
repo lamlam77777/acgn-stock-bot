@@ -1322,6 +1322,24 @@ class ACGNStockBot(discord.Client):
             await asyncio.sleep(1.5)
 
         if merged:
+            price_batch: list[tuple[str, float]] = []
+            for cid, item in merged.items():
+                p_raw = item.get("lastPrice")
+                if p_raw is None:
+                    p_raw = item.get("listPrice")
+                if p_raw is not None:
+                    try:
+                        p_val = float(p_raw)
+                        if p_val > 0:
+                            price_batch.append((cid, p_val))
+                    except (TypeError, ValueError):
+                        pass
+            if price_batch:
+                try:
+                    await self._run_db(self.store.record_company_prices_batch, price_batch)
+                except Exception as exc:
+                    log.debug("寫入本機每日股價快照失敗: %s", exc)
+
             new_catalog = sorted(
                 merged.values(),
                 key=lambda c: c.get("totalValue") or 0,
@@ -4755,6 +4773,7 @@ async def cmd_chart(
             data,
             chart_type=ctype,
             timeframe=tf,
+            store=bot.store,
         )
         view = CompanyChartView(
             company_id=str(data["_id"]),

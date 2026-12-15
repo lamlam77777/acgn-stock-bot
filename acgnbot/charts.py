@@ -213,17 +213,20 @@ def render_price_line_chart(
                 fontsize=13,
                 fontweight="bold",
                 loc="left",
-                pad=22,
+                pad=26,
             )
-            fig.text(
-                0.095,
-                0.905,
+            ax.text(
+                0.0,
+                1.02,
                 f"最新 {_fmt_price(cur_p)}（{delta_sign}{pct:.2f}%）  |  高 {_fmt_price(hi_p)}  |  低 {_fmt_price(lo_p)}  |  筆數 {len(valid)}",
+                transform=ax.transAxes,
                 color=_TEXT_MUTED,
                 fontsize=9.2,
+                va="bottom",
+                ha="left",
             )
 
-            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.97))
             buf = io.BytesIO()
             fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
             return buf.getvalue()
@@ -349,20 +352,23 @@ def render_candlestick_chart(
                 fontsize=13,
                 fontweight="bold",
                 loc="left",
-                pad=22,
+                pad=26,
             )
-            fig.text(
-                0.095,
-                0.905,
+            ax.text(
+                0.0,
+                1.02,
                 (
                     f"開 {_fmt_price(last_bar['open'])}  高 {_fmt_price(last_bar['high'])}  "
                     f"低 {_fmt_price(last_bar['low'])}  收 {_fmt_price(last_bar['close'])}（{delta_sign}{pct:.2f}%）"
                 ),
+                transform=ax.transAxes,
                 color=_TEXT_MUTED,
                 fontsize=9.2,
+                va="bottom",
+                ha="left",
             )
 
-            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.97))
             buf = io.BytesIO()
             fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
             return buf.getvalue()
@@ -386,6 +392,13 @@ async def _resolve_current_round_begin_ms(api: Any) -> int | None:
     return None
 
 
+def _tw_day_start_ms(ts_ms: int) -> int:
+    """將 epoch 毫秒對齊至台北時間（UTC+8）當日 00:00:00。"""
+    offset_ms = 8 * 3600 * 1000
+    day_ms = 86_400_000
+    return ((int(ts_ms) + offset_ms) // day_ms) * day_ms - offset_ms
+
+
 async def build_company_chart_message(
     api: Any,
     company: dict[str, Any],
@@ -393,6 +406,7 @@ async def build_company_chart_message(
     chart_type: str = "line",
     timeframe: str = "24h",
     use_cache: bool = True,
+    store: Any | None = None,
 ) -> tuple[discord.Embed, discord.File]:
     """抓取指定公司的走勢／K 線資料並於背景執行緒渲染 PNG，回傳 (Embed, File)。"""
     cid = str(company.get("_id") or "")
@@ -411,6 +425,15 @@ async def build_company_chart_message(
             effective_label = f"最近 {fallback_days} 天"
             effective_candle_label = f"最近 {fallback_days} 天日K"
 
+    use_local_history = timeframe in ("30d", "season")
+    effective_begin_ms = (
+        begin_ms
+        if begin_ms is not None
+        else int((datetime.now(timezone.utc) - timedelta(hours=int(preset["hours"]))).timestamp() * 1000)
+    )
+    merged_local_count = 0
+    local_only = False
+
     if chart_type == "candlestick":
         if begin_ms is not None:
             bars = await api.get_company_candlesticks(
@@ -428,6 +451,56 @@ async def build_company_chart_message(
                 count=int(preset["count"]),
                 use_cache=use_cache,
             )
+            bars = list(bars or [])
+
+        if use_local_history and store is not None:
+            if bars and int(preset["unit_time_sec"]) == 86400 and hasattr(store, "record_company_daily_bars"):
+                try:
+                    await asyncio.to_thread(store.record_company_daily_bars, cid, bars)
+                except Exception as exc:
+                    log.debug("回填本機日 K 紀錄失敗 (%s): %s", cid, exc)
+            if hasattr(store, "get_company_daily_prices"):
+                try:
+                    local_rows = await asyncio.to_thread(
+                        store.get_company_daily_prices,
+                        cid,
+                        begin_ms=effective_begin_ms,
+                    )
+                except Exception as exc:
+                    log.debug("讀取本機每日股價失敗 (%s): %s", cid, exc)
+                    local_rows = []
+                if local_rows:
+                    if bars:
+                        earliest_ms = min(int(b["time_ms"]) for b in bars if b.get("time_ms") is not None)
+                        earliest_day_ms = _tw_day_start_ms(earliest_ms)
+                        older_bars = [
+                            {
+                                "time_ms": int(r["day_ms"]),
+                                "open": float(r["open"]),
+                                "high": float(r["high"]),
+                                "low": float(r["low"]),
+                                "close": float(r["close"]),
+                            }
+                            for r in local_rows
+                            if int(r["day_ms"]) < earliest_day_ms
+                        ]
+                        if older_bars:
+                            bars = older_bars + bars
+                            merged_local_count = len(older_bars)
+                    else:
+                        bars = [
+                            {
+                                "time_ms": int(r["day_ms"]),
+                                "open": float(r["open"]),
+                                "high": float(r["high"]),
+                                "low": float(r["low"]),
+                                "close": float(r["close"]),
+                            }
+                            for r in local_rows
+                        ]
+                        merged_local_count = len(bars)
+                        local_only = True
+
         if not bars:
             raise ValueError(f"**{cname}** 在 {effective_candle_label} 區間暫無 K 線資料。")
         png_bytes = await asyncio.to_thread(
@@ -454,6 +527,37 @@ async def build_company_chart_message(
                 hours=int(preset["hours"]),
                 use_cache=use_cache,
             )
+        points = list(points or [])
+
+        if use_local_history and store is not None and hasattr(store, "get_company_daily_prices"):
+            try:
+                local_rows = await asyncio.to_thread(
+                    store.get_company_daily_prices,
+                    cid,
+                    begin_ms=effective_begin_ms,
+                )
+            except Exception as exc:
+                log.debug("讀取本機每日股價失敗 (%s): %s", cid, exc)
+                local_rows = []
+            if local_rows:
+                if points:
+                    earliest_ms = min(int(p["time_ms"]) for p in points if p.get("time_ms") is not None)
+                    older_pts = [
+                        {"time_ms": int(r["time_ms"]), "price": float(r["close"])}
+                        for r in local_rows
+                        if int(r["time_ms"]) < earliest_ms
+                    ]
+                    if older_pts:
+                        points = older_pts + points
+                        merged_local_count = len(older_pts)
+                else:
+                    points = [
+                        {"time_ms": int(r["time_ms"]), "price": float(r["close"])}
+                        for r in local_rows
+                    ]
+                    merged_local_count = len(points)
+                    local_only = True
+
         if not points:
             raise ValueError(f"**{cname}** 在 {effective_label} 暫無成交股價紀錄。")
         png_bytes = await asyncio.to_thread(
@@ -476,7 +580,15 @@ async def build_company_chart_message(
         timestamp=datetime.now(timezone.utc),
     )
     embed.set_image(url=f"attachment://{filename}")
-    embed.set_footer(text=f"最後價格 {_fmt_price(last_price or 0)} ｜ 掛牌參考價 {_fmt_price(list_price or 0)}")
+    footer_parts = [f"最後價格 {_fmt_price(last_price or 0)}", f"掛牌參考價 {_fmt_price(list_price or 0)}"]
+    if use_local_history:
+        if local_only:
+            footer_parts.append(f"本機每日紀錄（{merged_local_count} 天）")
+        elif merged_local_count > 0:
+            footer_parts.append(f"含本機每日紀錄 +{merged_local_count} 天")
+        else:
+            footer_parts.append("官方僅保留約 7–14 天明細，Bot 每日自動累積長期紀錄")
+    embed.set_footer(text=" ｜ ".join(footer_parts))
     return embed, file
 
 
@@ -591,12 +703,21 @@ def render_season_report_bar_chart(
                 fontsize=13,
                 fontweight="bold",
                 loc="left",
-                pad=22,
+                pad=26 if subtitle else 14,
             )
             if subtitle:
-                fig.text(0.095, 0.905, subtitle, color=_TEXT_MUTED, fontsize=9.0)
+                ax.text(
+                    0.0,
+                    1.02,
+                    subtitle,
+                    transform=ax.transAxes,
+                    color=_TEXT_MUTED,
+                    fontsize=9.0,
+                    va="bottom",
+                    ha="left",
+                )
 
-            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.97))
             buf = io.BytesIO()
             fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
             return buf.getvalue()
