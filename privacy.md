@@ -1,6 +1,6 @@
 # ACGN Stock Discord Bot 隱私權政策（Privacy Policy）
 
-**最後更新日期**：2026-12-14
+**最後更新日期**：2026-12-16
 
 本隱私權政策說明 **ACGN Stock Discord Bot**（以下簡稱「本機器人」）在您使用本服務時，如何蒐集、使用、儲存與刪除相關資料。使用本機器人即表示您同意本政策所述之資料處理方式。
 
@@ -16,8 +16,8 @@
 | 訂閱與推播設定 | Discord Channel ID、Discord User ID、訂閱之公司 ID／名稱、價位條件、週期設定、新創投資追蹤與上市自動轉追蹤偏好（`foundation_invest_alerts`）、VIP 監察範圍（`vip_alerts`）、已通知紀錄 | 執行定時推播、股價變動、目標價、掛單、即時成交、系統市場事件（股價更新／高價釋股／低量釋股）、新創計畫／新創投資即時追蹤（含上市自動轉追蹤）與 VIP 升級／Lv.5 監察的 `@通知` | 除系統市場事件與全站新創計畫通知外，每賽季（Round）結束自動清空（單一新創投資追蹤另於該新創結算完成時自動清除）；您可隨時執行 `/unsubscribe`（或 `/unsub_foundation_invest`、`/unsub_vip` 等個別取消指令）立即刪除 |
 | VIP 監察比對快照 | 已訂閱監察對象之 ACGN 公開玩家 ID、各公司 VIP 等級／分數基線與持股公司清單（`vip_user_monitors`、`vip_user_snapshots`）、受監察公司之公開 Lv.5 名單與第 7 名專屬全數 Lv.4 分數快照（`vip_company_snapshots`） | 供背景輪詢（預設 15 分鐘，可於 `/set_intervals` 調整為 3～180 分鐘）比對個人實際升級、Lv.5 降級、Lv.5 名單進出及第 7 名專屬 Lv.4 逼近威脅，避免冷啟動或網路異常時誤報 | 隨輪詢自動覆寫更新（離開第 7 名或停監／解綁時自動清空對應快照），並於每賽季（Round）結束時全部清空 |
 | 玩家選單名冊 | ACGN 公開玩家 ID、顯示名稱、公開大富翁排名與資產、公開身分標籤（如金管會），以及每位 Discord 使用者獨立的個人釘選與自訂別稱（依 Discord User ID 保存） | 提供每位使用者獨立的指令下拉選單（Autocomplete）快速選擇玩家與顯示身分徽章 | 公開名冊未釘選／未綁定資料於新賽季自動清除；個人釘選與別稱可透過 `/user_remove` 隨時移除 |
-| 系統運作狀態與公開快取 | 當前賽季 ID 與起訖時間、待結算新創排程、背景排程週期設定、公司選單與歷史博物館本地壓縮快取、斷線／重啟通知補回水位與服務心跳（事件時間戳、近期已通知事件 ID、最後存活時間） | 維持排程運作、加速歷史博物館查詢、賽季切換偵測與斷線重連通知補回（不含個人資料） | 隨系統運作自動覆寫更新；博物館快取可由擁有者於 `/status` 清除 |
-| 通知送達與跨來源掛單去重紀錄 | 事件 ID、目標 Discord Channel ID、送達狀態與失敗補發內容（`notification_deliveries`），以及公開掛單之跨來源配對欄位（ACGN 公開 User ID、公司 ID、買賣方向、單價、股數與時間戳，`order_source_links`） | 確保斷線重連或短暫發送失敗時可補發通知，並防止 `companyOrders` 與 `companyLog` 重複推播同一筆掛單 | 背景排程每 6 小時自動清理超過 **7 天** 之紀錄，並於新賽季（Round）結束時全部清空 |
+| 系統運作狀態與公開快取 | 當前賽季 ID 與起訖時間、待結算新創排程、背景排程週期設定、公司選單、本機每日股價 OHLC 歷史快照（`company_daily_prices`）與歷史博物館本地壓縮快取、斷線／重啟通知補回水位與服務心跳（事件時間戳、近期已通知事件 ID、最後存活時間） | 維持排程運作、補齊 `/chart` 歷史股價走勢與 K 線、加速歷史博物館查詢、賽季切換偵測與斷線重連通知補回（不含個人資料） | 隨系統運作自動覆寫更新；本機每日股價快照於新賽季（Round）結束自動清空，博物館快取可由擁有者於 `/status` 清除 |
+| 通知送達與跨來源掛單去重紀錄 | 事件 ID、目標 Discord Channel ID、送達狀態與失敗補發內容（`notification_deliveries`）、換季訂閱解除通知待發佇列（`pending_new_round_unsub_notice`，僅暫存受影響頻道、非黑名單 Discord User ID 與各類清除筆數），以及公開掛單之跨來源配對欄位（ACGN 公開 User ID、公司 ID、買賣方向、單價、股數與時間戳，`order_source_links`） | 確保斷線重連、換季清理或短暫發送失敗時可補發通知並防止重複推播，以及避免 `companyOrders` 與 `companyLog` 重複推播同一筆掛單 | 換季待發佇列於各頻道送達完畢後自動移除；`notification_deliveries` 與 `order_source_links` 由背景排程每 6 小時自動清理超過 **7 天** 之紀錄，並於新賽季（Round）結束時清空（僅保留換季通知去重紀錄 `new_round_unsub:*` 至 7 天期滿自動清除） |
 | 系統監控通知設定（僅限 Bot 擁有者） | Bot 擁有者透過 `/status` 指定的 Discord Channel ID、擁有者 User ID 與開關狀態 | 發送斷線／重啟、DDP 限流、換賽季清理與歷史博物館自動更新等維運通知 | 僅限擁有者管理；可隨時於 `/status` 一鍵關閉 |
 | 黑名單防濫用紀錄（僅限 Bot 擁有者／管理員） | 被封鎖之 Discord User ID、封鎖原因備註、操作者 User ID 與建立時間 | 跨伺服器防止濫用與限制違規帳號使用本機器人功能 | 永久保留至 Bot 擁有者／管理員透過 `/blacklist` 移出為止 |
 
@@ -50,5 +50,5 @@
 
 如對本隱私權政策或資料刪除有任何疑問，請透過以下管道聯繫開發者：
 
-- **一般程式錯誤或功能建議（公開管道，切勿附帶個人識別資訊）**：[GitHub Issues](https://github.com/lamlam77777/acgn-stock-bot/issues)
+- **一般程式錯誤或功能建議（公開管道，切勿附帶個人識別資料）**：[GitHub Issues](https://github.com/lamlam77777/acgn-stock-bot/issues)
 - **隱私查詢與人工資料刪除（私下聯絡，請勿公開提交 User ID）**：[Discord 個人檔案（私訊開發者）](https://discord.com/users/213693948709830666)
