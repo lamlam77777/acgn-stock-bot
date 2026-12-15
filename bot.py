@@ -934,21 +934,26 @@ class ACGNStockBot(discord.Client):
             else:
                 self._ddp_sync_pending_since_mono = 0.0
             return
-        if state in ("connected", "sync_progress"):
+        if state == "connected":
+            self._last_ddp_disconnect_notice_ts = 0.0
+            return
+        if state == "sync_progress":
             return
         if not (await self._run_db(self.get_system_notify_config)):
             return
         if state == "disconnected":
-            now = time.time()
-            # 60 秒內不重複洗版，避免網路抖動連續推播
-            if (now - self._last_ddp_disconnect_notice_ts) < 60.0:
+            # 同一輪斷線期間僅發送首次警報，避免對方網站下線／維護時連續重試洗版，待 reconnected 後重置
+            if self._last_ddp_disconnect_notice_ts > 0.0:
                 return
-            self._last_ddp_disconnect_notice_ts = now
+            self._last_ddp_disconnect_notice_ts = time.time()
             short_reason = truncate_label(str(reason or "連線異常"), 200)
             embed = discord.Embed(
                 title="⚠️ [系統警報] DDP 即時長連線中斷",
                 color=discord.Color.orange(),
-                description="與 ACGN Stock 伺服器的 WebSocket 即時連線已中斷，系統將自動重連並在恢復後補回遺漏通知。",
+                description=(
+                    "與 ACGN Stock 伺服器的 WebSocket 即時連線已中斷，系統將自動重連並在恢復後補回遺漏通知"
+                    "（本次斷線期間不重複告警，恢復連線後將另行通知）。"
+                ),
             )
             embed.add_field(name="斷線原因", value=f"`{short_reason}`", inline=False)
             embed.add_field(name="預計重連", value=f"約 `{int(round(metric_sec))}` 秒後重試", inline=True)

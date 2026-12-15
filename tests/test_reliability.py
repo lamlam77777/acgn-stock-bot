@@ -8781,5 +8781,51 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any(k.startswith("vip:level:comp_st:u_streak:5:0:") for k in ev_keys))
 
 
+    async def test_ddp_disconnect_notice_dedup_until_reconnected(self) -> None:
+        """同一輪 DDP 斷線期間無論重試失敗幾次，皆只發送首次斷線警報；待 reconnected 恢復後才重置並允許下一次斷線再告警。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._last_ddp_disconnect_notice_ts = 0.0
+        bot_inst._last_ddp_partial_failure_notice_ts = 0.0
+        bot_inst._ddp_sync_stalled_alerted = False
+        bot_inst._ddp_sync_pending_since_mono = 0.0
+        bot_inst._write_health_status = lambda **kwargs: None  # type: ignore[method-assign]
+        bot_inst.get_system_notify_config = lambda: {"channel_id": 9001, "owner_id": 123, "enabled": True}  # type: ignore[method-assign]
+        bot_inst.realtime = SimpleNamespace(_desired_subs={"c1": ("companyDetail", ["c1"])})
+
+        sent_titles: list[str] = []
+
+        async def _fake_send(embed):
+            sent_titles.append(str(embed.title))
+
+        bot_inst._send_system_status_notice = _fake_send  # type: ignore[method-assign]
+
+        # 同一輪斷線連續觸發 3 次（含跨過舊版 60 秒門檻）-> 只應發 1 次警報
+        await bot_inst._on_realtime_connection_state("disconnected", "keepalive ping timeout", 1.0)
+        bot_inst._last_ddp_disconnect_notice_ts -= 600.0
+        await bot_inst._on_realtime_connection_state("disconnected", "timed out during opening handshake", 16.0)
+        await bot_inst._on_realtime_connection_state("disconnected", "timed out during opening handshake", 30.0)
+        self.assertEqual(sent_titles, ["⚠️ [系統警報] DDP 即時長連線中斷"])
+
+        # 恢復連線 -> 發送綠色恢復通知並重置狀態
+        await bot_inst._on_realtime_connection_state("reconnected", None, 620.0)
+        self.assertEqual(bot_inst._last_ddp_disconnect_notice_ts, 0.0)
+        self.assertEqual(
+            sent_titles,
+            [
+                "⚠️ [系統警報] DDP 即時長連線中斷",
+                "✅ [系統恢復] DDP 即時長連線已恢復",
+            ],
+        )
+
+        # 下一次新斷線 -> 應能再次發送首報
+        await bot_inst._on_realtime_connection_state("disconnected", "connection closed", 1.0)
+        self.assertEqual(len(sent_titles), 3)
+        self.assertEqual(sent_titles[-1], "⚠️ [系統警報] DDP 即時長連線中斷")
+
+
 if __name__ == "__main__":
     unittest.main()
