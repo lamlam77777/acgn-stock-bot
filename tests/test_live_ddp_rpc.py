@@ -105,7 +105,7 @@ class _RequestPacer:
 
 
 class _PacedWebSocketConnect:
-    """包裝 websockets.connect，攔截內部 create_connection() 使初始連線、重試與自動 redirect 逐跳節流。"""
+    """包裝 websockets.connect，攔截 open_tcp_connection() 使初始連線、重試與自動 redirect 逐跳節流。"""
 
     def __init__(self, pacer: _RequestPacer, factory: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
         self._pacer = pacer
@@ -117,13 +117,22 @@ class _PacedWebSocketConnect:
     async def __aenter__(self) -> Any:
         inner = self._factory(*self._args, **self._kwargs)
         self._inner = inner
-        raw_create = getattr(inner, "create_connection", None)
-        if callable(raw_create):
-            async def _paced_create_connection(*c_args: Any, **c_kwargs: Any) -> Any:
-                await self._pacer.wait()
-                return await raw_create(*c_args, **c_kwargs)
+        # websockets 17.x 於 connect.__await_impl__() 內對初始連線與每次 3xx redirect
+        # 皆呼叫 open_tcp_connection()；舊版回退至 create_connection() 或 __aenter__()
+        hook_name = None
+        if callable(getattr(inner, "open_tcp_connection", None)):
+            hook_name = "open_tcp_connection"
+        elif callable(getattr(inner, "create_connection", None)):
+            hook_name = "create_connection"
 
-            inner.create_connection = _paced_create_connection
+        if hook_name is not None:
+            raw_open = getattr(inner, hook_name)
+
+            async def _paced_open(*c_args: Any, **c_kwargs: Any) -> Any:
+                await self._pacer.wait()
+                return await raw_open(*c_args, **c_kwargs)
+
+            setattr(inner, hook_name, _paced_open)
         else:
             await self._pacer.wait()
         return await inner.__aenter__()
@@ -135,16 +144,13 @@ class _PacedWebSocketConnect:
 
 
 def _attach_http_pacer_hooks(trace_config: Any, pacer: _RequestPacer) -> Any:
-    """掛載 aiohttp TraceConfig hooks，確保初始 HTTP 請求與每一次自動 redirect 皆觸發節流。"""
+    """掛載 aiohttp TraceConfig 連線取得 hooks（新建與重用），涵蓋初始請求、自動 redirect 與內部重試。"""
 
-    async def _on_request_start(_session: Any, _ctx: Any, _params: Any) -> None:
+    async def _on_conn_acquire(_session: Any, _ctx: Any, _params: Any) -> None:
         await pacer.wait()
 
-    async def _on_request_redirect(_session: Any, _ctx: Any, _params: Any) -> None:
-        await pacer.wait()
-
-    trace_config.on_request_start.append(_on_request_start)
-    trace_config.on_request_redirect.append(_on_request_redirect)
+    trace_config.on_connection_create_start.append(_on_conn_acquire)
+    trace_config.on_connection_reuseconn.append(_on_conn_acquire)
     return trace_config
 
 
@@ -218,13 +224,25 @@ class TestLiveContractHelpers(unittest.IsolatedAsyncioTestCase):
             slept.append(round(sec, 4))
             now += sec
 
+        # 若環境已安裝 websockets（如 GitHub Actions CI），同步驗證真實 connect 物件具備 open_tcp_connection()
+        try:
+            import websockets  # type: ignore[import-not-found]
+        except ImportError:
+            websockets = None
+        if websockets is not None:
+            real_conn = websockets.connect("wss://acgn-stock.com/websocket")
+            self.assertTrue(
+                callable(getattr(real_conn, "open_tcp_connection", None)),
+                "websockets.connect 物件應具備 open_tcp_connection() 方法",
+            )
+
         class _FakeRedirectingWSConnect:
-            """模擬 websockets.connect 內部對 3xx redirect 連續呼叫 create_connection()。"""
+            """模擬 websockets 17.x connect 內部對 3xx redirect 連續呼叫 open_tcp_connection()。"""
 
             def __init__(self, _uri: str) -> None:
                 self._attempt = 0
 
-            async def create_connection(self) -> str:
+            async def open_tcp_connection(self) -> str:
                 nonlocal now
                 self._attempt += 1
                 attempts.append(self._attempt)
@@ -235,20 +253,22 @@ class TestLiveContractHelpers(unittest.IsolatedAsyncioTestCase):
                 # 模擬初始連線 + 2 次內部自動 redirect
                 last_ws = ""
                 for _ in range(3):
-                    last_ws = await self.create_connection()
+                    last_ws = await self.open_tcp_connection()
                 return last_ws
 
             async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
                 return False
 
         pacer = _RequestPacer(1.2, clock=fake_clock, sleeper=fake_sleep)
-        async with _PacedWebSocketConnect(pacer, _FakeRedirectingWSConnect, ("wss://acgn-stock.com/websocket",), {}) as ws:
+        async with _PacedWebSocketConnect(
+            pacer, _FakeRedirectingWSConnect, ("wss://acgn-stock.com/websocket",), {}
+        ) as ws:
             self.assertEqual(ws, "ws-hop-3")
 
         self.assertEqual(attempts, [1, 2, 3])
         self.assertEqual(slept, [1.0, 1.0])
 
-    async def test_http_trace_hooks_pace_initial_and_auto_redirects(self) -> None:
+    async def test_http_trace_hooks_pace_redirects_and_internal_retries(self) -> None:
         now = 200.0
         slept: list[float] = []
 
@@ -260,22 +280,31 @@ class TestLiveContractHelpers(unittest.IsolatedAsyncioTestCase):
             slept.append(round(sec, 4))
             now += sec
 
-        class _FakeTraceConfig:
-            def __init__(self) -> None:
-                self.on_request_start: list[Any] = []
-                self.on_request_redirect: list[Any] = []
+        try:
+            import aiohttp  # type: ignore[import-not-found]
+        except ImportError:
+            aiohttp = None
 
-        pacer = _RequestPacer(1.5, clock=fake_clock, sleeper=fake_sleep)
-        trace = _attach_http_pacer_hooks(_FakeTraceConfig(), pacer)
+        if aiohttp is not None:
+            trace = _attach_http_pacer_hooks(aiohttp.TraceConfig(), _RequestPacer(1.5, clock=fake_clock, sleeper=fake_sleep))
+        else:
+            class _FakeTraceConfig:
+                def __init__(self) -> None:
+                    self.on_connection_create_start: list[Any] = []
+                    self.on_connection_reuseconn: list[Any] = []
 
-        # 模擬 aiohttp ClientSession._request() 內部觸發 1 次初始請求 + 2 次自動 redirect
-        for cb in trace.on_request_start:
+            trace = _attach_http_pacer_hooks(_FakeTraceConfig(), _RequestPacer(1.5, clock=fake_clock, sleeper=fake_sleep))
+
+        # 模擬 aiohttp ClientSession._request()：
+        # 1) 初始請求（新建連線） -> 2) 遇 ClientOSError / ServerDisconnectedError 內部重試（新建連線）
+        # -> 3) 收到 302 自動 redirect（重用連線）
+        for cb in trace.on_connection_create_start:
             await cb(None, None, None)
         now += 0.3
-        for cb in trace.on_request_redirect:
+        for cb in trace.on_connection_create_start:
             await cb(None, None, None)
         now += 0.5
-        for cb in trace.on_request_redirect:
+        for cb in trace.on_connection_reuseconn:
             await cb(None, None, None)
 
         self.assertEqual(slept, [1.2, 1.0])
@@ -295,14 +324,14 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
         def _paced_ws_connect(*args: Any, **kwargs: Any) -> _PacedWebSocketConnect:
             return _PacedWebSocketConnect(pacer, raw_ws_connect, args, kwargs)
 
-        # 攔截底層 websockets.connect 並包裝內部 create_connection()，
+        # 攔截底層 websockets.connect 並包裝內部 open_tcp_connection()，
         # 確保包含 DDP 重試與 WebSocket 自動 redirect 在內的每一次連線皆遵守跨測試節流
         ws_patcher = mock.patch.object(ddp_client.websockets, "connect", side_effect=_paced_ws_connect)
         ws_patcher.start()
         self.addCleanup(ws_patcher.stop)
 
         class _PacedACGNStockClient(ACGNStockClient):
-            """透過 aiohttp.TraceConfig 在初始 HTTP 請求與每一次自動 redirect 前套用跨測試節流。"""
+            """透過 aiohttp.TraceConfig 連線取得 hooks 在初始請求、自動 redirect 與內部重試前套用跨測試節流。"""
 
             async def _get_http(self) -> Any:
                 if self._http_session is None or self._http_session.closed:
