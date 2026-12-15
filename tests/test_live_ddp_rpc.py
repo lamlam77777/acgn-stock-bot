@@ -104,8 +104,8 @@ class _RequestPacer:
             self._last_ts = self._clock()
 
 
-class _PacedAsyncContextManager:
-    """包裝 websockets.connect / aiohttp session.get，每次實際連線（含重試與 redirect）前皆節流。"""
+class _PacedWebSocketConnect:
+    """包裝 websockets.connect，攔截內部 create_connection() 使初始連線、重試與自動 redirect 逐跳節流。"""
 
     def __init__(self, pacer: _RequestPacer, factory: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
         self._pacer = pacer
@@ -115,14 +115,37 @@ class _PacedAsyncContextManager:
         self._inner: Any = None
 
     async def __aenter__(self) -> Any:
-        await self._pacer.wait()
-        self._inner = self._factory(*self._args, **self._kwargs)
-        return await self._inner.__aenter__()
+        inner = self._factory(*self._args, **self._kwargs)
+        self._inner = inner
+        raw_create = getattr(inner, "create_connection", None)
+        if callable(raw_create):
+            async def _paced_create_connection(*c_args: Any, **c_kwargs: Any) -> Any:
+                await self._pacer.wait()
+                return await raw_create(*c_args, **c_kwargs)
+
+            inner.create_connection = _paced_create_connection
+        else:
+            await self._pacer.wait()
+        return await inner.__aenter__()
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
         if self._inner is None:
             return False
         return await self._inner.__aexit__(exc_type, exc, tb)
+
+
+def _attach_http_pacer_hooks(trace_config: Any, pacer: _RequestPacer) -> Any:
+    """掛載 aiohttp TraceConfig hooks，確保初始 HTTP 請求與每一次自動 redirect 皆觸發節流。"""
+
+    async def _on_request_start(_session: Any, _ctx: Any, _params: Any) -> None:
+        await pacer.wait()
+
+    async def _on_request_redirect(_session: Any, _ctx: Any, _params: Any) -> None:
+        await pacer.wait()
+
+    trace_config.on_request_start.append(_on_request_start)
+    trace_config.on_request_redirect.append(_on_request_redirect)
+    return trace_config
 
 
 _SHARED_LIVE_PACER: _RequestPacer | None = None
@@ -182,10 +205,10 @@ class TestLiveContractHelpers(unittest.IsolatedAsyncioTestCase):
         asyncio.run(pacer.wait())
         self.assertEqual(slept, [1.1])
 
-    async def test_paced_context_manager_paces_retries_and_redirects(self) -> None:
+    async def test_paced_websocket_connect_paces_internal_redirect_loop(self) -> None:
         now = 50.0
         slept: list[float] = []
-        opened_urls: list[str] = []
+        attempts: list[int] = []
 
         def fake_clock() -> float:
             return now
@@ -195,39 +218,67 @@ class TestLiveContractHelpers(unittest.IsolatedAsyncioTestCase):
             slept.append(round(sec, 4))
             now += sec
 
-        class _FakeConn:
-            def __init__(self, target: str) -> None:
-                self.target = target
+        class _FakeRedirectingWSConnect:
+            """模擬 websockets.connect 內部對 3xx redirect 連續呼叫 create_connection()。"""
+
+            def __init__(self, _uri: str) -> None:
+                self._attempt = 0
+
+            async def create_connection(self) -> str:
+                nonlocal now
+                self._attempt += 1
+                attempts.append(self._attempt)
+                now += 0.2
+                return f"ws-hop-{self._attempt}"
 
             async def __aenter__(self) -> str:
-                opened_urls.append(self.target)
-                return self.target
+                # 模擬初始連線 + 2 次內部自動 redirect
+                last_ws = ""
+                for _ in range(3):
+                    last_ws = await self.create_connection()
+                return last_ws
 
             async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
                 return False
 
         pacer = _RequestPacer(1.2, clock=fake_clock, sleeper=fake_sleep)
+        async with _PacedWebSocketConnect(pacer, _FakeRedirectingWSConnect, ("wss://acgn-stock.com/websocket",), {}) as ws:
+            self.assertEqual(ws, "ws-hop-3")
 
-        def paced_open(target: str) -> _PacedAsyncContextManager:
-            return _PacedAsyncContextManager(pacer, _FakeConn, (target,), {})
+        self.assertEqual(attempts, [1, 2, 3])
+        self.assertEqual(slept, [1.0, 1.0])
 
-        # 模擬初始請求 + 重試／HTTP redirect 連續 3 次底層連線
-        async with paced_open("https://museum.acgn-stock.com/round1"):
-            now += 0.2
-        async with paced_open("https://museum.acgn-stock.com/round1/"):
-            now += 0.3
-        async with paced_open("wss://acgn-stock.com/websocket"):
-            pass
+    async def test_http_trace_hooks_pace_initial_and_auto_redirects(self) -> None:
+        now = 200.0
+        slept: list[float] = []
 
-        self.assertEqual(
-            opened_urls,
-            [
-                "https://museum.acgn-stock.com/round1",
-                "https://museum.acgn-stock.com/round1/",
-                "wss://acgn-stock.com/websocket",
-            ],
-        )
-        self.assertEqual(slept, [1.0, 0.9])
+        def fake_clock() -> float:
+            return now
+
+        async def fake_sleep(sec: float) -> None:
+            nonlocal now
+            slept.append(round(sec, 4))
+            now += sec
+
+        class _FakeTraceConfig:
+            def __init__(self) -> None:
+                self.on_request_start: list[Any] = []
+                self.on_request_redirect: list[Any] = []
+
+        pacer = _RequestPacer(1.5, clock=fake_clock, sleeper=fake_sleep)
+        trace = _attach_http_pacer_hooks(_FakeTraceConfig(), pacer)
+
+        # 模擬 aiohttp ClientSession._request() 內部觸發 1 次初始請求 + 2 次自動 redirect
+        for cb in trace.on_request_start:
+            await cb(None, None, None)
+        now += 0.3
+        for cb in trace.on_request_redirect:
+            await cb(None, None, None)
+        now += 0.5
+        for cb in trace.on_request_redirect:
+            await cb(None, None, None)
+
+        self.assertEqual(slept, [1.2, 1.0])
 
 
 @unittest.skipUnless(_RUN_LIVE, "需設定 RUN_LIVE_ACGN_API=1 才執行正式服 Meteor DDP RPC 整合測試")
@@ -241,28 +292,26 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
         pacer = _get_shared_live_pacer()
         raw_ws_connect = ddp_client.websockets.connect
 
-        def _paced_ws_connect(*args: Any, **kwargs: Any) -> _PacedAsyncContextManager:
-            return _PacedAsyncContextManager(pacer, raw_ws_connect, args, kwargs)
+        def _paced_ws_connect(*args: Any, **kwargs: Any) -> _PacedWebSocketConnect:
+            return _PacedWebSocketConnect(pacer, raw_ws_connect, args, kwargs)
 
-        # 攔截底層 websockets.connect，確保包含重試在內的每一次 WebSocket 連線皆遵守節流
+        # 攔截底層 websockets.connect 並包裝內部 create_connection()，
+        # 確保包含 DDP 重試與 WebSocket 自動 redirect 在內的每一次連線皆遵守跨測試節流
         ws_patcher = mock.patch.object(ddp_client.websockets, "connect", side_effect=_paced_ws_connect)
         ws_patcher.start()
         self.addCleanup(ws_patcher.stop)
 
         class _PacedACGNStockClient(ACGNStockClient):
-            """在底層 HTTP session.get 統一套用節流，涵蓋所有 HTTP 查詢與 redirect hop。"""
+            """透過 aiohttp.TraceConfig 在初始 HTTP 請求與每一次自動 redirect 前套用跨測試節流。"""
 
             async def _get_http(self) -> Any:
-                session = await super()._get_http()
-                if not getattr(session, "_acgn_live_paced", False):
-                    raw_get = session.get
-
-                    def _paced_get(*args: Any, **kwargs: Any) -> _PacedAsyncContextManager:
-                        return _PacedAsyncContextManager(pacer, raw_get, args, kwargs)
-
-                    session.get = _paced_get
-                    setattr(session, "_acgn_live_paced", True)
-                return session
+                if self._http_session is None or self._http_session.closed:
+                    trace_config = _attach_http_pacer_hooks(ddp_client.aiohttp.TraceConfig(), pacer)
+                    self._http_session = ddp_client.aiohttp.ClientSession(
+                        timeout=ddp_client.aiohttp.ClientTimeout(total=self.timeout),
+                        trace_configs=[trace_config],
+                    )
+                return self._http_session
 
         self.client = _PacedACGNStockClient(timeout=20.0)
 
