@@ -9654,5 +9654,65 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             bot_mod._foundations_mod.bot = orig_found_bot
 
 
+    async def test_foundation_settlement_high_retry_and_over_24h_retention(self) -> None:
+        """P2 回歸：超過 12 輪仍未結算須維持低頻（每小時）持續覆查不停止，且超過 24 小時仍有投資追蹤者不得被啟動清理刪除。"""
+        from unittest.mock import AsyncMock, patch
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._owner_ids = set()
+        bot_inst._in_flight_events = set()
+        bot_inst._foundation_end_tasks = {}
+        bot_inst._meta_json_lock = bot_mod.threading.Lock()
+        bot_inst.is_closed = lambda: False
+
+        # 1. 第 12 輪仍為 unknown 時，不得停止排程，須改以 3600 秒低頻繼續排程第 13 輪
+        rescheduled: list[dict] = []
+
+        def _capture_reschedule(fid: str, next_info: dict):
+            rescheduled.append({"fid": fid, "info": dict(next_info)})
+            return None
+
+        bot_inst._reschedule_foundation_end_check = _capture_reschedule  # type: ignore[method-assign]
+
+        async def _always_err(*args, **kwargs):
+            raise RuntimeError("extended upstream outage")
+
+        bot_inst.api = types.SimpleNamespace(
+            get_company_detail=_always_err,
+            get_foundation_list=_always_err,
+        )
+        self.store.upsert_foundation_invest_alert(8951, 771, "fid_long", "長延遲新創", ["price"])
+        before_ts = int(bot_mod.time.time())
+        with patch("bot.asyncio.sleep", new=AsyncMock()):
+            await bot_inst._wait_and_check_foundation_result(
+                "fid_long",
+                {"companyName": "長延遲新創", "founder": "u1", "end_ts": 1, "retry_round": 12, "next_check_ts": 1},
+            )
+
+        self.assertEqual(len(rescheduled), 1)
+        self.assertEqual(rescheduled[0]["info"]["retry_round"], 13)
+        self.assertGreaterEqual(rescheduled[0]["info"]["next_check_ts"], before_ts + 3590)
+        self.assertEqual(len(self.store.list_foundation_invest_alerts_by_foundation("fid_long")), 1)
+
+        # 2. 超過 24 小時（90000 秒）之 tracked_foundations：有投資追蹤者保留，無投資追蹤者正常清理
+        now_ts = 2_000_000.0
+        old_end = int(now_ts) - 90000
+        bot_inst._save_tracked_foundations(
+            {
+                "fid_long": {"_id": "fid_long", "companyName": "長延遲新創", "end_ts": old_end},
+                "fid_orphan_old": {"_id": "fid_orphan_old", "companyName": "過期無追蹤", "end_ts": old_end},
+            }
+        )
+        active = bot_inst._prune_expired_tracked_foundations(now_ts)
+        active_ids = {str(item.get("_id") or "") for item in active}
+        self.assertIn("fid_long", active_ids)
+        self.assertNotIn("fid_orphan_old", active_ids)
+        persisted_after = bot_inst._load_tracked_foundations()
+        self.assertIn("fid_long", persisted_after)
+        self.assertNotIn("fid_orphan_old", persisted_after)
+
+
 if __name__ == "__main__":
     unittest.main()

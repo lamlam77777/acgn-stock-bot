@@ -2880,14 +2880,27 @@ class ACGNStockBot(discord.Client):
         return fid, end_ts, record
 
     def _prune_expired_tracked_foundations(self, now_ts: float) -> list[dict]:
-        """在鎖內原子清理超過 24 小時的過期新創紀錄並回傳仍有效的追蹤清單。"""
+        """在鎖內原子清理超過 24 小時的過期新創紀錄；但仍有投資追蹤訂閱者一律保留以便重啟後繼續覆查。"""
+        active_invest_fids: set[str] = set()
+        store = getattr(self, "store", None)
+        if store is not None and hasattr(store, "list_all_foundation_invest_alerts"):
+            try:
+                active_invest_fids = {
+                    str(s.foundation_id)
+                    for s in store.list_all_foundation_invest_alerts()
+                    if getattr(s, "foundation_id", None)
+                }
+            except Exception:
+                active_invest_fids = set()
+
         with self._get_meta_json_lock():
             tracked = self._load_tracked_foundations()
             pruned = False
             active: list[dict] = []
             for fid, info in list(tracked.items()):
                 end_ts = int(info.get("end_ts") or 0)
-                if not end_ts or (now_ts - end_ts) > 86400:
+                has_invest_subs = fid in active_invest_fids
+                if (not end_ts or (now_ts - end_ts) > 86400) and not has_invest_subs:
                     tracked.pop(fid, None)
                     pruned = True
                 else:
@@ -3034,29 +3047,25 @@ class ACGNStockBot(discord.Client):
                     log.warning("新創成功後補查公司選單快取失敗: %s", c_exc)
                 log.info("新創計畫 %s (%s) 已成功上市，完成公司選單快取補查。", cname, fid)
             elif outcome == "unknown":
-                max_retry_rounds = 12
                 next_round = retry_round + 1
-                if next_round <= max_retry_rounds:
-                    delay_sec = min(300 * (2 ** min(retry_round, 2)), 1800)
-                    reschedule_info = {
-                        **info,
-                        "retry_round": next_round,
-                        "next_check_ts": int(time.time()) + delay_sec,
-                    }
-                    if still_in_foundation:
-                        log.info(
-                            "新創計畫 %s (%s) 到期後仍在盤面等待官方結算，已排程 %d 秒後第 %d/%d 輪覆查並保留追蹤訂閱。",
-                            cname, fid, delay_sec, next_round, max_retry_rounds,
-                        )
-                    else:
-                        log.warning(
-                            "新創計畫 %s (%s) 結算查詢因 API 異常或資料不完整無法確認結果，已排程 %d 秒後第 %d/%d 輪覆查並保留追蹤訂閱。",
-                            cname, fid, delay_sec, next_round, max_retry_rounds,
-                        )
+                if retry_round < 12:
+                    delay_sec = min(300 * (2 ** min(retry_round, 3)), 1800)
+                else:
+                    delay_sec = 3600
+                reschedule_info = {
+                    **info,
+                    "retry_round": next_round,
+                    "next_check_ts": int(time.time()) + delay_sec,
+                }
+                if still_in_foundation:
+                    log.info(
+                        "新創計畫 %s (%s) 到期後仍在盤面等待官方結算，已排程 %d 秒後第 %d 輪覆查並保留追蹤訂閱。",
+                        cname, fid, delay_sec, next_round,
+                    )
                 else:
                     log.warning(
-                        "新創計畫 %s (%s) 超過最大結算覆查輪次（%d 輪）仍無法確認結果，暫停背景重試並保留追蹤訂閱。",
-                        cname, fid, max_retry_rounds,
+                        "新創計畫 %s (%s) 結算查詢因 API 異常或資料不完整無法確認結果，已排程 %d 秒後第 %d 輪覆查並保留追蹤訂閱。",
+                        cname, fid, delay_sec, next_round,
                     )
                 return
             else:
