@@ -327,6 +327,222 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertEqual(self.store.get_saved_user_name("u_ranked"), "NewRanked")
         self.assertEqual(self.store.get_saved_user_name("u_fallback_only_1234"), "u_fallba")
 
+    def test_vip_alerts_crud_snapshots_cleanup_and_lifecycle(self) -> None:
+        # 1. 三種 scope（all_vip / all_holdings / company）建立、列表與重複覆寫
+        self.store.upsert_vip_alert(1001, 501, "all_vip")
+        self.store.upsert_vip_alert(1001, 501, "all_holdings")
+        self.store.upsert_vip_alert(1001, 501, "company", "comp_a", "公司A")
+        self.store.upsert_vip_alert(1001, 501, "company", "comp_a", "公司A改名")
+        self.store.upsert_vip_alert(1002, 502, "company", "comp_b", "公司B")
+
+        with self.assertRaises(ValueError):
+            self.store.upsert_vip_alert(1001, 501, "company", "")
+        with self.assertRaises(ValueError):
+            self.store.upsert_vip_alert(1001, 501, "invalid_scope")
+
+        ch1_subs = self.store.list_channel_vip_alerts(1001, user_id=501)
+        self.assertEqual([(s.scope, s.company_id, s.company_name) for s in ch1_subs], [
+            ("all_holdings", "", ""),
+            ("all_vip", "", ""),
+            ("company", "comp_a", "公司A改名"),
+        ])
+        self.assertEqual(len(self.store.list_all_vip_alerts()), 4)
+        self.assertEqual(self.store.get_status_db_counts()["vip_alerts"], 4)
+        self.assertEqual(self.store.list_all_subscribed_channel_ids(), {1001, 1002})
+
+        # 2. filter_active_recipients_for_event 應正確支援 vip: 事件鍵
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:lv5:comp_a:abc:1", 1001, [501, 999]),
+            [501],
+        )
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:lv5:comp_b:abc:1", 1002, [502, 501]),
+            [502],
+        )
+
+        # 3. 個人與公司快照讀寫驗證
+        init_before, snap_before = self.store.get_vip_user_snapshot("acgn_u1")
+        self.assertFalse(init_before)
+        self.assertEqual(snap_before, {})
+        self.store.replace_vip_user_snapshot("acgn_u1", {"comp_a": (3, 120.5), "comp_b": (5, 900.0)})
+        init_after, snap_after = self.store.get_vip_user_snapshot("acgn_u1")
+        self.assertTrue(init_after)
+        self.assertEqual(snap_after, {"comp_a": (3, 120.5), "comp_b": (5, 900.0)})
+
+        self.assertIsNone(self.store.get_vip_company_snapshot("comp_a"))
+        lv5_data = [{"userId": "acgn_u1", "score": 900.0, "createdAtMs": 1000, "rank": 1}]
+        self.store.upsert_vip_company_snapshot("comp_a", lv5_data, {"lv4_u": 450.25})
+        comp_snap = self.store.get_vip_company_snapshot("comp_a")
+        self.assertIsNotNone(comp_snap)
+        self.assertEqual(comp_snap.lv5_entries, lv5_data)
+        self.assertEqual(comp_snap.lv4_scores, {"lv4_u": 450.25})
+
+        self.store.upsert_vip_company_snapshot("comp_a", lv5_data, None)
+        comp_snap_no_lv4 = self.store.get_vip_company_snapshot("comp_a")
+        self.assertIsNotNone(comp_snap_no_lv4)
+        self.assertIsNone(comp_snap_no_lv4.lv4_scores)
+
+        # 4. 單筆移除、黑名單清除與失效頻道清理
+        self.assertTrue(self.store.remove_vip_alert(1001, 501, "company", "comp_a"))
+        self.assertFalse(self.store.remove_vip_alert(1001, 501, "company", "comp_a"))
+        self.assertEqual(len(self.store.list_channel_vip_alerts(1001, user_id=501)), 2)
+
+        opt = self.store.optimize_database(dead_channel_ids={1002}, dry_run=False)
+        self.assertEqual(opt["deleted_dead_channel_subs"], 1)
+        self.assertEqual(self.store.list_channel_vip_alerts(1002), [])
+
+        self.store.upsert_vip_alert(1003, 503, "all_vip")
+        self.assertEqual(self.store.remove_all_user_subscriptions(503), 1)
+        self.assertEqual(self.store.list_channel_vip_alerts(1003), [])
+
+        # 5. 新賽季清理應清空全部 vip_alerts 與三張快照表
+        self.store.upsert_vip_alert(1001, 501, "company", "comp_a", "公司A")
+        cleanup = self.store.cleanup_for_new_round()
+        self.assertEqual(cleanup["deleted_vip_alerts"], 3)
+        self.assertEqual(self.store.list_all_vip_alerts(), [])
+        self.assertEqual(self.store.get_vip_user_snapshot("acgn_u1"), (False, {}))
+        self.assertIsNone(self.store.get_vip_company_snapshot("comp_a"))
+
+
+    def test_vip_binding_recheck_snapshot_cleanup_and_rank7_holder(self) -> None:
+        # 1. 個人 VIP（vip:level: / vip:rank7:）重試收件人複查必須驗證帳號仍綁定同一 ACGN ID
+        self.store.bind_account(601, "acgn_old", "舊帳號")
+        self.store.upsert_vip_alert(2001, 601, "company", "comp_x", "公司X")
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:level:comp_x:acgn_old:2:3:100", 2001, [601]),
+            [601],
+        )
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:rank7:comp_x:acgn_old:deadbeef:100", 2001, [601]),
+            [601],
+        )
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:level:comp_x:acgn_other:2:3:100", 2001, [601]),
+            [],
+        )
+
+        # 建立個人快照與 pending 個人 VIP 補發紀錄
+        self.store.replace_vip_user_snapshot("acgn_old", {"comp_x": (2, 100.0)})
+        self.store.mark_notification_delivery(
+            event_key="vip:level:comp_x:acgn_old:2:3:100",
+            channel_id=2001,
+            status="pending",
+            payload_json='{"content": "upgrade", "recipient_user_ids": [601]}',
+            retry_delay_sec=0.0,
+        )
+
+        # 解綁後：公司訂閱仍在，但個人 VIP 補發被修剪、filter_active_recipients 過濾舊帳號、且個人快照清除
+        self.assertTrue(self.store.unbind_account(601))
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:level:comp_x:acgn_old:2:3:100", 2001, [601]),
+            [],
+        )
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:rank7:comp_x:acgn_old:deadbeef:100", 2001, [601]),
+            [],
+        )
+        # 非個人公司 Lv.5 名單異動仍不受解綁影響
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:lv5:comp_x:abc:100", 2001, [601]),
+            [601],
+        )
+        self.assertEqual(self.store.get_vip_user_snapshot("acgn_old"), (False, {}))
+        self.assertFalse(self.store.has_pending_delivery("vip:level:comp_x:acgn_old:2:3:100"))
+
+        # 改綁新帳號後仍不得收到舊帳號的 vip:level: 事件
+        self.store.bind_account(601, "acgn_new", "新帳號")
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:level:comp_x:acgn_old:2:3:100", 2001, [601]),
+            [],
+        )
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:level:comp_x:acgn_new:2:3:100", 2001, [601]),
+            [601],
+        )
+
+        # 2. 移除最後一筆 VIP 訂閱時，應同步清除個人基線快照
+        self.store.replace_vip_user_snapshot("acgn_new", {"comp_x": (4, 500.0)})
+        self.assertTrue(self.store.remove_vip_alert(2001, 601, "company", "comp_x"))
+        self.assertEqual(self.store.get_vip_user_snapshot("acgn_new"), (False, {}))
+
+        # 3. 公司快照應保存與清空 lv4_rank7_uid
+        lv5_rows = [{"userId": "u7", "score": 900.0, "createdAtMs": 1, "rank": 7}]
+        self.store.upsert_vip_company_snapshot("comp_x", lv5_rows, {"u_lv4": 400.0}, lv4_rank7_uid="u7")
+        snap = self.store.get_vip_company_snapshot("comp_x")
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap.lv4_rank7_uid, "u7")
+        self.store.upsert_vip_company_snapshot("comp_x", lv5_rows, None)
+        snap_cleared = self.store.get_vip_company_snapshot("comp_x")
+        self.assertIsNotNone(snap_cleared)
+        self.assertIsNone(snap_cleared.lv4_scores)
+        self.assertIsNone(snap_cleared.lv4_rank7_uid)
+
+
+    def test_vip_lv5_delivery_rechecks_binding_for_broad_scopes_after_unbind(self) -> None:
+        # 訂閱 all_vip 且有待重試 vip:lv5: 通知 -> 解綁後應修剪且複查回空
+        self.store.bind_account(701, "acgn_broad", "廣域玩家")
+        self.store.upsert_vip_alert(2101, 701, "all_vip")
+        self.store.mark_notification_delivery(
+            event_key="vip:lv5:comp_z:abc123:100",
+            channel_id=2101,
+            status="pending",
+            payload_json='{"content": "lv5", "recipient_user_ids": [701]}',
+            retry_delay_sec=0.0,
+        )
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:lv5:comp_z:abc123:100", 2101, [701]),
+            [701],
+        )
+
+        # 解綁後：all_vip 訂閱仍在，但未綁定者不得再收到 vip:lv5: 補發通知
+        self.assertTrue(self.store.unbind_account(701))
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:lv5:comp_z:abc123:100", 2101, [701]),
+            [],
+        )
+        self.assertFalse(self.store.has_pending_delivery("vip:lv5:comp_z:abc123:100"))
+
+        # 單一公司訂閱（scope='company'）即使未綁定仍可正常接收 vip:lv5: 通知
+        self.store.upsert_vip_alert(2101, 702, "company", "comp_z", "公司Z")
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:lv5:comp_z:abc123:100", 2101, [701, 702]),
+            [702],
+        )
+
+        # 移除最後一筆單一公司訂閱（且無廣域訂閱）時，立即清理該公司快照
+        self.store.upsert_vip_company_snapshot("comp_z", [{"userId": "u1", "score": 100.0}], None)
+        self.store.remove_vip_alert(2101, 701, "all_vip")
+        self.assertTrue(self.store.remove_vip_alert(2101, 702, "company", "comp_z"))
+        self.assertIsNone(self.store.get_vip_company_snapshot("comp_z"))
+
+
+    def test_force_bind_overwrite_prunes_broad_lv5_but_keeps_explicit_company_lv5(self) -> None:
+        # 使用者同時訂閱 all_vip 與單一公司 comp_explicit，並有兩筆 pending vip:lv5: 通知
+        self.store.bind_account(711, "acgn_a", "帳號A")
+        self.store.upsert_vip_alert(2201, 711, "all_vip")
+        self.store.upsert_vip_alert(2201, 711, "company", "comp_explicit", "明確公司")
+        self.store.mark_notification_delivery(
+            event_key="vip:lv5:comp_broad_only:h1:100",
+            channel_id=2201,
+            status="pending",
+            payload_json='{"content": "broad", "recipient_user_ids": [711]}',
+            retry_delay_sec=0.0,
+        )
+        self.store.mark_notification_delivery(
+            event_key="vip:lv5:comp_explicit:h2:100",
+            channel_id=2201,
+            status="pending",
+            payload_json='{"content": "explicit", "recipient_user_ids": [711]}',
+            retry_delay_sec=0.0,
+        )
+
+        # 強制改綁至帳號 B：廣域 comp_broad_only 的 vip:lv5: 應被修剪，但明確單一公司 comp_explicit 應保留
+        status, replaced = self.store.force_bind_account(711, "acgn_b", "帳號B", overwrite=True)
+        self.assertEqual(status, "ok")
+        self.assertEqual(len(replaced), 1)
+        self.assertFalse(self.store.has_pending_delivery("vip:lv5:comp_broad_only:h1:100"))
+        self.assertTrue(self.store.has_pending_delivery("vip:lv5:comp_explicit:h2:100"))
+
 
 if __name__ == "__main__":
     unittest.main()

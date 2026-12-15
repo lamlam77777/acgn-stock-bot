@@ -60,6 +60,7 @@
 | `/sub_trades` / `/unsub_trades` | 訂閱或取消公司即時成交紀錄追蹤（可設最低成交金額門檻） | 
 | `/sub_market_events` / `/unsub_market_events` | 訂閱或取消股價更新、高價釋股與低量釋股通知（支援剛觸發＋進區間提早 0～60 分鐘預警） |
 | `/sub_foundation` / `/unsub_foundation` | 訂閱或取消新創計畫發起與結果通知 | 
+| `/sub_vip` / `/unsub_vip` | 訂閱或取消 VIP 監察通知（支援 `all_vip` 全部 VIP 公司、`all_holdings` 全部持股公司與 `company` 單一公司；通知個人實際升級與 Lv.5 降級、公司整體 Lv.5 名單進出，以及僅在本人位於 Lv.5 第 7 名時啟用的全數 Lv.4 威脅提醒） | 
 | `/subscriptions` | 列出本頻道所有訂閱，並附互動選單可直接取消自己的訂閱 | 
 | `/unsubscribe` | 開啟互動多選選單，一次勾選取消你在本頻道的各項訂閱（Discord 管理人員可額外選取取消非管理成員的訂閱） | 
 
@@ -89,6 +90,7 @@
 │   ├── formatting.py               # 時間戳、數值、Discord Markdown、身分顯示與錯誤遮罩格式化工具
 │   ├── fuzzy.py                    # 玩家名冊與歷史博物館公司／玩家多權重模糊搜尋引擎
 │   ├── vip.py                      # VIP 分紅加權、Lv.0→Lv.5 逐階升級試算、Lv.5 競爭線與 VipPlanView
+│   ├── vip_alerts.py               # VIP 升級／Lv.5 降級、公司 Lv.5 名單異動與第 7 名專屬全數 Lv.4 威脅監察輪詢與 Embed
 │   ├── museum.py                   # 歷史博物館 Top 3、公司／玩家跨賽季查詢、自動補全與互動分頁 Views
 │   ├── foundations.py              # 新創計畫清單／詳情／連結預覽 Embed、FoundationBrowserView 與自動補全
 │   ├── season_report.py            # 商業季度五大排行榜 Embed 與 SeasonReportView 分頁面板
@@ -162,6 +164,7 @@ BOT_OWNER_ID=
 SCHEDULE_CHECK_SECONDS=30
 CATALOG_REFRESH_MINUTES=15
 RANK_SYNC_HOURS=6
+VIP_WATCH_MINUTES=15
 ```
 
 ### 4. 啟動 Bot

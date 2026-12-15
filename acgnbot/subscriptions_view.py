@@ -14,6 +14,8 @@ from acgnbot.config import (
     MARKET_NOTIFY_MODE_LABEL,
     ORDER_WATCH_LABEL,
     PRICE_FIELD_LABEL,
+    VIP_ALERT_SCOPE_LABEL,
+    VIP_ALERT_SCOPES,
 )
 from acgnbot.formatting import (
     _fmt_interval_label,
@@ -67,6 +69,15 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
             m.user_id,
         ),
     )
+    vip_subs = sorted(
+        store.list_channel_vip_alerts(channel_id),
+        key=lambda v: (
+            VIP_ALERT_SCOPES.index(v.scope) if v.scope in VIP_ALERT_SCOPES else 99,
+            v.company_name,
+            v.company_id,
+            v.user_id,
+        ),
+    )
 
     def fmt_users(uids: list[int]) -> str:
         seen: list[int] = []
@@ -84,7 +95,7 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
     short_dir = {"above": "≥", "below": "≤"}
     short_order = {"both": "買/賣", "buy": "買單", "sell": "賣單"}
 
-    total_count = len(alerts) + len(targets) + len(order_subs) + len(trade_subs) + len(sched) + len(market_subs) + len(found_subs)
+    total_count = len(alerts) + len(targets) + len(order_subs) + len(trade_subs) + len(sched) + len(market_subs) + len(found_subs) + len(vip_subs)
     embed = discord.Embed(
         title=f"📋 本頻道訂閱清單（共 {total_count} 筆）",
         color=discord.Color.blurple(),
@@ -191,6 +202,19 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
         else []
     )
 
+    # 8) VIP 監察通知：同範圍與同公司合併 @提及
+    vip_groups: dict[tuple[str, str, str], list] = {}
+    for v in vip_subs:
+        vip_groups.setdefault((v.scope, v.company_id, v.company_name), []).append(v)
+    vip_lines: list[str] = []
+    for (v_scope, v_cid, v_cname), grp in vip_groups.items():
+        if v_scope == "company":
+            label = f"**{v_cname or v_cid}**｜單一公司（Lv.5／個人升級／第 7 名威脅）"
+        else:
+            scope_lbl = VIP_ALERT_SCOPE_LABEL.get(v_scope, v_scope)
+            label = f"**{scope_lbl}**｜動態監察（升級／Lv.5／第 7 名威脅）"
+        vip_lines.append(f"• {label}{fmt_users([x.user_id for x in grp])}")
+
     sections: list[tuple[str, list[str]]] = [
         (f"📈 股價更新通知（{len(alerts)}）", alert_lines),
         (f"🎯 指定價位通知（{len(targets)}）", target_lines),
@@ -199,6 +223,7 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
         (f"⏰ 定時推播通知（{len(sched)}）", sched_lines),
         (f"⚡ 系統市場事件（{len(market_subs)}）", market_lines),
         (f"🌱 新創計畫通知（{len(found_subs)}）", found_lines),
+        (f"👑 VIP 監察通知（{len(vip_subs)}）", vip_lines),
     ]
 
     for sec_name, sec_lines in sections:
@@ -320,6 +345,31 @@ def build_unsubscribe_options(
                 )
             )
 
+    if category in ("all", "vip"):
+        vip_subs = sorted(
+            store.list_channel_vip_alerts(channel_id, user_id=user_id),
+            key=lambda v: (
+                VIP_ALERT_SCOPES.index(v.scope) if v.scope in VIP_ALERT_SCOPES else 99,
+                v.company_name,
+                v.company_id,
+            ),
+        )
+        for v in vip_subs:
+            if v.scope == "company":
+                lbl = f"[VIP監察] {v.company_name or v.company_id}"
+                desc = "單一公司 Lv.5 名單異動（已綁定含個人升級／第 7 名威脅）"
+            else:
+                scope_lbl = VIP_ALERT_SCOPE_LABEL.get(v.scope, v.scope)
+                lbl = f"[VIP監察] {scope_lbl}"
+                desc = "動態監察個人升級／Lv.5 降級、Lv.5 名單與第 7 名威脅"
+            options.append(
+                discord.SelectOption(
+                    label=truncate_label(lbl),
+                    description=truncate_label(desc),
+                    value=f"vip:{v.scope}:{v.company_id}"[:100],
+                )
+            )
+
     return options[:25]
 
 
@@ -369,6 +419,7 @@ def _list_channel_subscriber_ids(store: SubscriptionStore, channel_id: int) -> l
         + list(store.list_channel_scheduled_subs(channel_id))
         + list(store.list_channel_market_event_alerts(channel_id))
         + list(store.list_channel_foundation_alerts(channel_id))
+        + list(store.list_channel_vip_alerts(channel_id))
     )
     for row in all_rows:
         uid = int(getattr(row, "user_id", 0) or 0)
@@ -443,6 +494,7 @@ class UnsubscribeView(discord.ui.View):
                     "order": "選取要取消的新買賣單追蹤通知（可多選）…",
                     "trade": "選取要取消的即時成交追蹤通知（可多選）…",
                     "market": "選取要取消的系統市場事件通知（可多選）…",
+                    "vip": "選取要取消的 VIP 監察通知（可多選）…",
                 }
                 placeholder = placeholder_map.get(category, "選取要取消的訂閱（可多選）…")
             select = discord.ui.Select(
@@ -579,6 +631,16 @@ class UnsubscribeView(discord.ui.View):
                     removed_count += 1
             elif kind == "foundation":
                 if await bot._run_db(bot.store.remove_foundation_alert, self.channel_id, self.target_user_id):
+                    removed_count += 1
+            elif kind == "vip":
+                sub_scope, sub_cid = key.split(":", 1) if ":" in key else (key, "")
+                if await bot._run_db(
+                    bot.store.remove_vip_alert,
+                    self.channel_id,
+                    self.target_user_id,
+                    sub_scope,
+                    sub_cid,
+                ):
                     removed_count += 1
 
         if removed_count > 0:
@@ -748,4 +810,41 @@ async def channel_trade_alert_autocomplete(
         return choices[:25]
     except Exception as exc:
         log.warning("channel_trade_alert_autocomplete 發生例外: %s", exc)
+        return []
+
+
+async def channel_vip_alert_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    if bot.is_blacklisted(interaction.user.id):
+        return []
+    try:
+        if interaction.channel_id is None:
+            return []
+        subs = await bot._run_db(
+            bot.store.list_channel_vip_alerts,
+            interaction.channel_id,
+            user_id=interaction.user.id,
+        )
+        q = current.strip().lower()
+        choices: list[app_commands.Choice[str]] = []
+        for v in subs:
+            scope_lbl = VIP_ALERT_SCOPE_LABEL.get(v.scope, v.scope)
+            if v.scope == "company":
+                display = f"{v.company_name or v.company_id}（指定單一公司）"
+                haystack = f"{v.company_name} {v.company_id} {scope_lbl} company".lower()
+            else:
+                display = f"{scope_lbl}（{v.scope}）"
+                haystack = f"{scope_lbl} {v.scope}".lower()
+            if not q or q in haystack:
+                choices.append(
+                    app_commands.Choice(
+                        name=truncate_label(display),
+                        value=f"{v.scope}:{v.company_id}"[:100],
+                    )
+                )
+        return choices[:25]
+    except Exception as exc:
+        log.warning("channel_vip_alert_autocomplete 發生例外: %s", exc)
         return []

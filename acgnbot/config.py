@@ -6,6 +6,10 @@ from datetime import timedelta, timezone
 SCHEDULE_CHECK_SECONDS = max(15, int(os.getenv("SCHEDULE_CHECK_SECONDS", "30")))
 CATALOG_REFRESH_MINUTES = max(5, int(os.getenv("CATALOG_REFRESH_MINUTES", "15")))
 RANK_SYNC_HOURS = max(1, int(os.getenv("RANK_SYNC_HOURS", "6")))
+VIP_WATCH_MINUTES = max(3, int(os.getenv("VIP_WATCH_MINUTES", "15")))
+VIP_POLL_CONCURRENCY = max(1, int(os.getenv("VIP_POLL_CONCURRENCY", "2")))
+VIP_LV5_MAX_SLOTS = 7
+VIP_PAGINATION_MAX_PAGES = 50
 MUSEUM_PREFETCH_ENABLED = os.getenv("MUSEUM_PREFETCH_ENABLED", "true").strip().lower() not in (
     "0",
     "false",
@@ -82,6 +86,13 @@ ORDER_WATCH_LABEL = {
     "both": "買單與賣單",
     "buy": "僅買單",
     "sell": "僅賣單",
+}
+
+VIP_ALERT_SCOPES = ("all_vip", "all_holdings", "company")
+VIP_ALERT_SCOPE_LABEL = {
+    "all_vip": "全部 VIP 公司",
+    "all_holdings": "全部持股公司",
+    "company": "指定單一公司",
 }
 
 CATCHUP_MAX_AGE_SEC = 6 * 3600

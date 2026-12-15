@@ -75,7 +75,7 @@ async def build_status_embed() -> discord.Embed:
     db_counts = await bot._run_db(bot.store.get_status_db_counts)
 
     total_subs = sum(
-        db_counts[t]
+        db_counts.get(t, 0)
         for t in (
             "scheduled_subs",
             "price_alerts",
@@ -84,6 +84,7 @@ async def build_status_embed() -> discord.Embed:
             "foundation_alerts",
             "trade_alerts",
             "market_event_alerts",
+            "vip_alerts",
         )
     )
 
@@ -134,6 +135,7 @@ async def build_status_embed() -> discord.Embed:
         (bot.scheduled_push_loop, f"定時 `{cfg['schedule_check_sec']}秒`"),
         (bot.refresh_company_catalog_loop, f"公司 `{cfg['catalog_refresh_min']}分`"),
         (bot.refresh_rank_users_loop, f"排行 `{cfg['rank_sync_hours']}時`"),
+        (bot.vip_watch_loop, f"VIP `{cfg['vip_watch_min']}分`"),
     )
     if all(lp.is_running() for lp, _ in periodic_loops):
         periodic_line = "🟢 **週期排程**：" + "｜".join(lbl for _, lbl in periodic_loops)
@@ -185,7 +187,7 @@ async def build_status_embed() -> discord.Embed:
     db_text = (
         f"• **基本資料**：綁定 `{db_counts['user_bindings']}`｜名冊 `{db_counts['saved_users']}`｜黑名單 `{db_counts['blacklisted_users']}`｜磁碟 {db_size_display}\n"
         f"• **推播訂閱（共 `{total_subs}` 筆）**：\n"
-        f"　└ 定時 `{db_counts['scheduled_subs']}`｜股價 `{db_counts['price_alerts']}`｜指定價 `{db_counts['target_price_alerts']}`｜買賣單 `{db_counts['order_alerts']}`｜成交 `{db_counts['trade_alerts']}`｜事件 `{db_counts['market_event_alerts']}`｜新創 `{db_counts['foundation_alerts']}`"
+        f"　└ 定時 `{db_counts['scheduled_subs']}`｜股價 `{db_counts['price_alerts']}`｜指定價 `{db_counts['target_price_alerts']}`｜買賣單 `{db_counts['order_alerts']}`｜成交 `{db_counts['trade_alerts']}`｜事件 `{db_counts['market_event_alerts']}`｜新創 `{db_counts['foundation_alerts']}`｜VIP `{db_counts.get('vip_alerts', 0)}`"
     )
     embed.add_field(name="🗄️ 資料庫與訂閱統計", value=db_text, inline=False)
 
