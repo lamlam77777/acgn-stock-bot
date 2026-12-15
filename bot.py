@@ -6481,7 +6481,7 @@ class StatusRefreshView(discord.ui.View):
             self.toggle_sys_notify_btn.label = "🔔 開啟此頻道系統監控通知"
             self.toggle_sys_notify_btn.style = discord.ButtonStyle.success
 
-    @discord.ui.button(label="🔄 重新整理倒數與狀態", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="🔄 重新整理倒數與狀態", style=discord.ButtonStyle.secondary, row=0)
     async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer()
         if not await bot.is_bot_owner(interaction.user.id):
@@ -6491,7 +6491,7 @@ class StatusRefreshView(discord.ui.View):
             return
         await interaction.edit_original_response(embed=await build_status_embed(), view=self)
 
-    @discord.ui.button(label="🧹 清除記憶體快取", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="🧹 清除記憶體快取", style=discord.ButtonStyle.secondary, row=1)
     async def clear_museum_cache_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
@@ -6509,7 +6509,7 @@ class StatusRefreshView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(label="🗑️ 清空本地博物館快取", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="🗑️ 清空本地博物館快取", style=discord.ButtonStyle.danger, row=1)
     async def clear_museum_disk_cache_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
@@ -6531,7 +6531,7 @@ class StatusRefreshView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(label="📥 立即背景預熱", style=discord.ButtonStyle.primary, row=1)
+    @discord.ui.button(label="📥 立即背景預熱", style=discord.ButtonStyle.primary, row=2)
     async def start_museum_prefetch_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
@@ -6554,7 +6554,7 @@ class StatusRefreshView(discord.ui.View):
                 ephemeral=True,
             )
 
-    @discord.ui.button(label="🔔 開啟此頻道系統監控通知", style=discord.ButtonStyle.success, row=1)
+    @discord.ui.button(label="🔔 開啟此頻道系統監控通知", style=discord.ButtonStyle.success, row=2)
     async def toggle_sys_notify_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
@@ -6582,7 +6582,7 @@ class StatusRefreshView(discord.ui.View):
         await interaction.edit_original_response(embed=await build_status_embed(), view=self)
         await interaction.followup.send(msg, ephemeral=True)
 
-    @discord.ui.button(label="📜 查看最近日誌", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="📜 查看最近日誌", style=discord.ButtonStyle.secondary, row=0)
     async def view_logs_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:

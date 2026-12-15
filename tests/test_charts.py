@@ -1195,5 +1195,182 @@ class TestChartReviewRegressions(unittest.IsolatedAsyncioTestCase):
             self.assertIn("官方僅保留約 7–14 天明細", _footer_text(emb_new))
 
 
+
+class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
+    """驗證所有多按鈕互動面板均符合手機友善排版與 Discord 5 列上限規則。"""
+
+    def _assert_valid_discord_rows(self, view) -> dict[int, list]:
+        rows: dict[int, list] = {}
+        for item in view.children:
+            r = getattr(item, "row", None)
+            self.assertIsNotNone(r, f"{type(view).__name__} 存在未指定 row 的元件：{item}")
+            self.assertGreaterEqual(r, 0)
+            self.assertLessEqual(r, 4)
+            rows.setdefault(r, []).append(item)
+        for r, items in rows.items():
+            has_select = any(isinstance(i, discord.ui.Select) for i in items)
+            if has_select:
+                self.assertEqual(len(items), 1, f"{type(view).__name__} row {r} Select 不可與其他元件同列")
+            else:
+                self.assertLessEqual(len(items), 5, f"{type(view).__name__} row {r} 超過 5 顆按鈕")
+        return rows
+
+    async def test_company_chart_and_season_report_layouts(self):
+        from acgnbot.company_views import CompanyChartView
+        from acgnbot.season_report import SeasonReportChartView, SeasonReportView
+
+        chart_view = CompanyChartView(company_id="c1", requester_id=1, chart_type="line", timeframe="24h")
+        c_rows = self._assert_valid_discord_rows(chart_view)
+        self.assertEqual([len(c_rows[r]) for r in sorted(c_rows)], [3, 3, 3])
+
+        sr_view = SeasonReportView(
+            season_doc={"_id": "s1"},
+            report={"profit": [{"companyId": "c1", "profit": 100}]},
+            company_names={"c1": "甲"},
+            user_names={},
+        )
+        sr_rows = self._assert_valid_discord_rows(sr_view)
+        self.assertEqual([len(sr_rows[r]) for r in sorted(sr_rows)], [3, 3, 3])
+
+        src_view = SeasonReportChartView(
+            season_doc={"_id": "s1"},
+            report={"profit": [{"companyId": "c1", "profit": 100}]},
+            company_names={"c1": "甲"},
+            user_names={},
+        )
+        src_rows = self._assert_valid_discord_rows(src_view)
+        self.assertEqual([len(src_rows[r]) for r in sorted(src_rows)], [3, 2])
+
+    def _collect_decorated_button_rows(self, rel_path: str, class_name: str) -> dict[int, list[str]]:
+        import ast
+
+        src = (ROOT_DIR / rel_path).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == class_name:
+                rows: dict[int, list[str]] = {}
+                for item in node.body:
+                    if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        continue
+                    for dec in item.decorator_list:
+                        if not isinstance(dec, ast.Call):
+                            continue
+                        if "button" not in ast.unparse(dec.func):
+                            continue
+                        kw = {k.arg: k.value for k in dec.keywords if k.arg}
+                        self.assertIn("row", kw, f"{class_name}.{item.name} 應明確指定 row=")
+                        r = ast.literal_eval(kw["row"])
+                        lbl = ast.literal_eval(kw["label"]) if "label" in kw else item.name
+                        self.assertGreaterEqual(r, 0)
+                        self.assertLessEqual(r, 4)
+                        rows.setdefault(r, []).append(str(lbl))
+                for r, labels in rows.items():
+                    self.assertLessEqual(len(labels), 5, f"{class_name} row {r} 超過 5 顆按鈕")
+                return rows
+        self.fail(f"找不到 {rel_path} 中的 class {class_name}")
+
+    async def test_vip_holdings_bind_and_status_layouts(self):
+        from acgnbot.company_views import HoldingsActionView
+        from storage import SavedUser
+
+        vip_rows = self._collect_decorated_button_rows("acgnbot/vip.py", "VipPlanView")
+        self.assertEqual([len(vip_rows[r]) for r in sorted(vip_rows)], [2, 2, 2, 1])
+
+        h_dec_rows = self._collect_decorated_button_rows("acgnbot/company_views.py", "HoldingsActionView")
+        self.assertEqual([len(h_dec_rows[r]) for r in sorted(h_dec_rows)], [2, 2])
+        saved = [
+            SavedUser("u1", "玩家甲", "", False, 1, 1000.0, "", 0),
+            SavedUser("u2", "玩家乙", "", False, 2, 900.0, "", 0),
+        ]
+        h_view = HoldingsActionView("u1", fuzzy_candidates=saved)
+        selects = [c for c in h_view.children if isinstance(c, discord.ui.Select)]
+        self.assertEqual(len(selects), 1)
+        self.assertEqual(selects[0].row, 2)
+
+        b_rows = self._collect_decorated_button_rows("acgnbot/bind_view.py", "BindVerifyView")
+        self.assertEqual([len(b_rows[r]) for r in sorted(b_rows)], [2, 1])
+
+        sl_rows = self._collect_decorated_button_rows("acgnbot/status_panel.py", "StatusLogView")
+        self.assertEqual([len(sl_rows[r]) for r in sorted(sl_rows)], [2, 1])
+
+        st_rows = self._collect_decorated_button_rows("bot.py", "StatusRefreshView")
+        self.assertEqual([len(st_rows[r]) for r in sorted(st_rows)], [2, 2, 2])
+
+    async def test_company_dashboard_dynamic_row_packing(self):
+        from acgnbot.company_views import CompanyDashboardView
+
+        fuzzy = [{"_id": "c1", "companyName": "甲", "lastPrice": 10}, {"_id": "c2", "companyName": "乙", "lastPrice": 20}]
+        dir_opts = [discord.SelectOption(label="股東1", value="u1")]
+
+        # 1) 一般頁面無模糊選單：3+2 分頁 + 3+2 功能（共 4 列）
+        v1 = CompanyDashboardView("c1", requester_id=1, active_tab="overview")
+        r1 = self._assert_valid_discord_rows(v1)
+        self.assertEqual([len(r1[k]) for k in sorted(r1)], [3, 2, 3, 2])
+
+        # 2) 一般頁面含模糊選單：3+2 分頁 + Select + 3+2 功能（共 5 列）
+        v2 = CompanyDashboardView("c1", requester_id=1, active_tab="overview", fuzzy_candidates=fuzzy)
+        r2 = self._assert_valid_discord_rows(v2)
+        self.assertEqual([len(r2[k]) for k in sorted(r2)], [3, 2, 1, 3, 2])
+
+        # 3) 股東排行頁無模糊選單：5 分頁 + Select + 3 翻頁 + 3+2 功能（共 5 列）
+        v3 = CompanyDashboardView("c1", requester_id=1, active_tab="directors", director_options=dir_opts)
+        r3 = self._assert_valid_discord_rows(v3)
+        self.assertEqual([len(r3[k]) for k in sorted(r3)], [5, 1, 3, 3, 2])
+
+        # 4) 最滿狀態（股東排行 + 股東選單 + 模糊選單）：壓縮為 5 列不爆表
+        v4 = CompanyDashboardView(
+            "c1", requester_id=1, active_tab="directors", director_options=dir_opts, fuzzy_candidates=fuzzy
+        )
+        r4 = self._assert_valid_discord_rows(v4)
+        self.assertEqual([len(r4[k]) for k in sorted(r4)], [5, 1, 3, 1, 5])
+
+    async def test_museum_views_layouts_including_worst_case(self):
+        from acgnbot.museum import MuseumPlayerView, MuseumStockView, MuseumTop3View
+
+        rinfo = {"round": "r10", "title": "第 10 賽季"}
+        top3 = MuseumTop3View(rinfo, companies=[])
+        t3_rows = self._assert_valid_discord_rows(top3)
+        self.assertEqual([len(t3_rows[r]) for r in sorted(t3_rows)], [3, 2])
+
+        many_comps = [{"_id": f"c{i}", "companyName": f"公司{i}", "lastPrice": 10, "totalValue": 100} for i in range(30)]
+        ms_worst = MuseumStockView(
+            rinfo,
+            matches=many_comps,
+            user_map={},
+            selected_cid="c0",
+            active_tab="directors",
+            directors_page=0,
+            directors_total_pages=3,
+        )
+        ms_rows = self._assert_valid_discord_rows(ms_worst)
+        self.assertEqual([len(ms_rows[r]) for r in sorted(ms_rows)], [3, 2, 1, 3, 1])
+
+        many_players = [(rinfo, f"u{i}", f"玩家{i}") for i in range(30)]
+        mp_simple = MuseumPlayerView(
+            rinfo,
+            matches=many_players[:1],
+            user_map={"u0": "玩家0"},
+            companies=[],
+            wealth_data=None,
+            player_stocks=[],
+            selected_uid="u0",
+            total_pages=1,
+        )
+        mps_rows = self._assert_valid_discord_rows(mp_simple)
+        self.assertEqual([len(mps_rows[r]) for r in sorted(mps_rows)], [2, 2])
+
+        mp_worst = MuseumPlayerView(
+            rinfo,
+            matches=many_players,
+            user_map={"u0": "玩家0"},
+            companies=[],
+            wealth_data=None,
+            player_stocks=[],
+            selected_uid="u0",
+            total_pages=3,
+        )
+        mpw_rows = self._assert_valid_discord_rows(mp_worst)
+        self.assertEqual([len(mpw_rows[r]) for r in sorted(mpw_rows)], [2, 2, 2, 1, 3])
+
 if __name__ == "__main__":
     unittest.main()
