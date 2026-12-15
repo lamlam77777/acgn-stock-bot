@@ -630,6 +630,7 @@ async def run_vip_watch_cycle() -> dict[str, int]:
         active_subs = [s for s in all_subs if s.user_id not in all_bl]
         stats["active_subs"] = len(active_subs)
         if not active_subs:
+            _empty_confirm_streak.clear()
             await bot._run_db(bot.store.prune_inactive_vip_snapshots, set(), set())
             return stats
 
@@ -685,6 +686,7 @@ async def run_vip_watch_cycle() -> dict[str, int]:
                     user_new_vip_maps[acgn_uid] = lvl_map
                 except Exception as exc:
                     user_vip_failed.add(acgn_uid)
+                    _empty_confirm_streak.pop(f"user_vip:{acgn_uid}", None)
                     stats["errors"] += 1
                     log.warning("VIP 輪詢查詢玩家 VIP 頭銜失敗（已 fail-safe 略過 %s）: %s", acgn_uid, exc)
 
@@ -696,6 +698,8 @@ async def run_vip_watch_cycle() -> dict[str, int]:
                         stats["errors"] += 1
                         log.warning("VIP 輪詢查詢玩家持股失敗（已 fail-safe 略過 %s）: %s", acgn_uid, exc)
 
+        for k in [k for k in _empty_confirm_streak if k.startswith("user_vip:") and k[len("user_vip:"):] not in unique_bound_users]:
+            _empty_confirm_streak.pop(k, None)
         await bot._run_db(bot.store.prune_inactive_vip_snapshots, unique_bound_users)
 
         if unique_bound_users:
@@ -776,6 +780,7 @@ async def run_vip_watch_cycle() -> dict[str, int]:
                         use_cache=False,
                     )
                 except Exception as exc:
+                    _empty_confirm_streak.pop(f"company_lv5:{cid}", None)
                     stats["errors"] += 1
                     log.warning("VIP 輪詢查詢公司 Lv.5 失敗（已 fail-safe 略過且保留舊快照 %s）: %s", cid, exc)
                     return
@@ -845,6 +850,7 @@ async def run_vip_watch_cycle() -> dict[str, int]:
             # 釋放 DDP 限流信號量後，進行資料庫讀寫與 Discord 通知分派
             old_snap = await bot._run_db(bot.store.get_vip_company_snapshot, cid)
             if old_snap is None:
+                _empty_confirm_streak.pop(f"company_lv5:{cid}", None)
                 # 首次建立公司快照：靜默寫入基線（含第 7 名當下的 Lv.4 基線與持有人），不補發歷史通知
                 lv4_to_store = new_lv4_scores if (rank7_targets and not lv4_failed) else None
                 lv4_holder_to_store = rank7_uid if lv4_to_store is not None else None
@@ -993,6 +999,7 @@ async def run_vip_watch_cycle() -> dict[str, int]:
             was_initialized, old_map = user_old_states.get(acgn_uid, (False, {}))
 
             if not was_initialized:
+                _empty_confirm_streak.pop(f"user_vip:{acgn_uid}", None)
                 # 首次建立玩家個人基線：靜默寫入，不補發歷史通知
                 await bot._run_db(
                     bot.store.replace_vip_user_snapshot,

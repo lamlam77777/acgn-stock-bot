@@ -8699,5 +8699,87 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.store.get_vip_company_snapshot("comp_eg").lv5_entries, [])
 
 
+    async def test_vip_empty_streak_resets_on_api_failure(self) -> None:
+        """空回應 → API 查詢失敗 → 空回應：API 失敗必須重置 streak，第三次空回應不得觸發確認，須再連續一次空回應才確認。"""
+        from unittest.mock import AsyncMock, patch
+
+        import acgnbot.vip_alerts as va_mod
+
+        va_mod._empty_confirm_streak.clear()
+        self.store.bind_account(4801, "u_streak", "重置玩家")
+        self.store.upsert_vip_alert(6801, 4801, "company", "comp_st", "重置公司")
+
+        state = {
+            "fail": False,
+            "titles": [{"companyId": "comp_st", "level": 5, "score": 950.0}],
+            "lv5": [{"_id": "st1", "userId": "u_streak", "level": 5, "score": 950.0, "createdAt": {"$date": 1}}],
+        }
+
+        async def _fake_titles(uid: str, max_pages: int = 5, use_cache: bool = True):
+            if state["fail"]:
+                raise asyncio.TimeoutError("vip timeout")
+            return list(state["titles"])
+
+        async def _fake_vips(cid: str, level: int | None = None, offset: int = 0, use_cache: bool = True):
+            if offset > 0:
+                return []
+            if level == 5:
+                if state["fail"]:
+                    raise RuntimeError("lv5 error")
+                return list(state["lv5"])
+            return []
+
+        api = bot_mod.ACGNStockClient.__new__(bot_mod.ACGNStockClient)
+        api.get_user_vip_titles = _fake_titles  # type: ignore[method-assign]
+        api.get_company_vips = _fake_vips  # type: ignore[method-assign]
+        api.get_company_detail = AsyncMock(return_value={"_id": "comp_st", "companyName": "重置公司", "capital": 500_000})  # type: ignore[method-assign]
+        api.get_user_info_http = AsyncMock(return_value={"name": "重置玩家"})  # type: ignore[method-assign]
+
+        delivered: list[dict] = []
+
+        async def _fake_deliver(event_key: str, ch_id: int, **kwargs):
+            delivered.append({"event_key": event_key, "channel_id": ch_id, **kwargs})
+            return (object(), "ok")
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.api = api
+        bot_inst.realtime = None
+        bot_inst.company_catalog = []
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[method-assign]
+
+        with patch.object(va_mod, "bot", bot_inst):
+            # 第 1 輪：建立基線
+            await va_mod.run_vip_watch_cycle()
+            self.assertEqual(delivered, [])
+
+            # 第 2 輪：空回應（streak=1）
+            state["titles"] = []
+            state["lv5"] = []
+            await va_mod.run_vip_watch_cycle()
+            self.assertEqual(delivered, [])
+
+            # 第 3 輪：API 失敗 -> 必須清空 streak
+            state["fail"] = True
+            await va_mod.run_vip_watch_cycle()
+            self.assertEqual(delivered, [])
+            self.assertNotIn("user_vip:u_streak", va_mod._empty_confirm_streak)
+            self.assertNotIn("company_lv5:comp_st", va_mod._empty_confirm_streak)
+
+            # 第 4 輪：再次空回應 -> streak 應從 1 重新起算，仍不可觸發通知或覆寫快照
+            state["fail"] = False
+            await va_mod.run_vip_watch_cycle()
+            self.assertEqual(delivered, [])
+            self.assertEqual(self.store.get_vip_user_snapshot("u_streak")[1], {"comp_st": (5, 950.0)})
+            self.assertEqual(len(self.store.get_vip_company_snapshot("comp_st").lv5_entries), 1)
+
+            # 第 5 輪：真正連續第 2 次成功取得空回應 -> 才確認通知與更新快照
+            await va_mod.run_vip_watch_cycle()
+            ev_keys = [d["event_key"] for d in delivered]
+            self.assertTrue(any(k.startswith("vip:lv5:comp_st:") for k in ev_keys))
+            self.assertTrue(any(k.startswith("vip:level:comp_st:u_streak:5:0:") for k in ev_keys))
+
+
 if __name__ == "__main__":
     unittest.main()
