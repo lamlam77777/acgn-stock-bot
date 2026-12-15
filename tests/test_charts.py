@@ -1197,7 +1197,7 @@ class TestChartReviewRegressions(unittest.IsolatedAsyncioTestCase):
 
 
 class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
-    """驗證所有多按鈕互動面板均符合手機友善排版與 Discord 5 列上限規則。"""
+    """驗證所有多按鈕互動面板均符合手機友善排版、同類分排、分頁置底與 Discord 5 列上限規則。"""
 
     def _assert_valid_discord_rows(self, view) -> dict[int, list]:
         rows: dict[int, list] = {}
@@ -1214,32 +1214,6 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
             else:
                 self.assertLessEqual(len(items), 5, f"{type(view).__name__} row {r} 超過 5 顆按鈕")
         return rows
-
-    async def test_company_chart_and_season_report_layouts(self):
-        from acgnbot.company_views import CompanyChartView
-        from acgnbot.season_report import SeasonReportChartView, SeasonReportView
-
-        chart_view = CompanyChartView(company_id="c1", requester_id=1, chart_type="line", timeframe="24h")
-        c_rows = self._assert_valid_discord_rows(chart_view)
-        self.assertEqual([len(c_rows[r]) for r in sorted(c_rows)], [3, 3, 3])
-
-        sr_view = SeasonReportView(
-            season_doc={"_id": "s1"},
-            report={"profit": [{"companyId": "c1", "profit": 100}]},
-            company_names={"c1": "甲"},
-            user_names={},
-        )
-        sr_rows = self._assert_valid_discord_rows(sr_view)
-        self.assertEqual([len(sr_rows[r]) for r in sorted(sr_rows)], [3, 3, 3])
-
-        src_view = SeasonReportChartView(
-            season_doc={"_id": "s1"},
-            report={"profit": [{"companyId": "c1", "profit": 100}]},
-            company_names={"c1": "甲"},
-            user_names={},
-        )
-        src_rows = self._assert_valid_discord_rows(src_view)
-        self.assertEqual([len(src_rows[r]) for r in sorted(src_rows)], [3, 2])
 
     def _collect_decorated_button_rows(self, rel_path: str, class_name: str) -> dict[int, list[str]]:
         import ast
@@ -1269,12 +1243,43 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
                 return rows
         self.fail(f"找不到 {rel_path} 中的 class {class_name}")
 
+    async def test_company_chart_and_season_report_layouts(self):
+        from acgnbot.company_views import CompanyChartView
+        from acgnbot.season_report import SeasonReportChartView, SeasonReportView
+
+        chart_view = CompanyChartView(company_id="c1", requester_id=1, chart_type="line", timeframe="24h")
+        c_rows = self._assert_valid_discord_rows(chart_view)
+        self.assertEqual([len(c_rows[r]) for r in sorted(c_rows)], [3, 3, 3])
+
+        sr_view = SeasonReportView(
+            season_doc={"_id": "s1"},
+            report={"profit": [{"companyId": "c1", "profit": 100}]},
+            company_names={"c1": "甲"},
+            user_names={},
+        )
+        sr_rows = self._assert_valid_discord_rows(sr_view)
+        self.assertEqual([len(sr_rows[r]) for r in sorted(sr_rows)], [3, 2, 1, 3])
+        self.assertEqual([b.label for b in sr_rows[2]], ["📊 Top 10 圖表"])
+        self.assertEqual(sr_rows[max(sr_rows)][0].label, "◀️ 上一頁")
+
+        src_view = SeasonReportChartView(
+            season_doc={"_id": "s1"},
+            report={"profit": [{"companyId": "c1", "profit": 100}]},
+            company_names={"c1": "甲"},
+            user_names={},
+        )
+        src_rows = self._assert_valid_discord_rows(src_view)
+        self.assertEqual([len(src_rows[r]) for r in sorted(src_rows)], [3, 2])
+
     async def test_vip_holdings_bind_and_status_layouts(self):
         from acgnbot.company_views import HoldingsActionView
+        from acgnbot.subscriptions_view import UnsubscribeView
         from storage import SavedUser
 
         vip_rows = self._collect_decorated_button_rows("acgnbot/vip.py", "VipPlanView")
-        self.assertEqual([len(vip_rows[r]) for r in sorted(vip_rows)], [2, 2, 2, 1])
+        self.assertEqual([len(vip_rows[r]) for r in sorted(vip_rows)], [2, 2, 1, 2])
+        self.assertEqual(vip_rows[2], ["📊 消費額度分佈圖"])
+        self.assertEqual(vip_rows[3], ["◀️ 上一頁", "下一頁 ▶️"])
 
         h_dec_rows = self._collect_decorated_button_rows("acgnbot/company_views.py", "HoldingsActionView")
         self.assertEqual([len(h_dec_rows[r]) for r in sorted(h_dec_rows)], [2, 2])
@@ -1288,13 +1293,30 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(selects[0].row, 2)
 
         b_rows = self._collect_decorated_button_rows("acgnbot/bind_view.py", "BindVerifyView")
-        self.assertEqual([len(b_rows[r]) for r in sorted(b_rows)], [2, 1])
+        self.assertEqual(b_rows[0], ["📋 單獨顯示驗證碼", "✅ 我已貼上，立即驗證"])
+        self.assertEqual(b_rows[1], ["❌ 取消驗證"])
 
         sl_rows = self._collect_decorated_button_rows("acgnbot/status_panel.py", "StatusLogView")
         self.assertEqual([len(sl_rows[r]) for r in sorted(sl_rows)], [2, 1])
 
         st_rows = self._collect_decorated_button_rows("bot.py", "StatusRefreshView")
-        self.assertEqual([len(st_rows[r]) for r in sorted(st_rows)], [2, 2, 2])
+        self.assertEqual(st_rows[0], ["🔄 重新整理倒數與狀態", "📜 查看最近日誌"])
+        self.assertEqual(st_rows[1], ["🔔 開啟此頻道系統監控通知", "📥 立即背景預熱"])
+        self.assertEqual(st_rows[2], ["🧹 清除記憶體快取", "🗑️ 清空本地博物館快取"])
+
+        bl_rows = self._collect_decorated_button_rows("bot.py", "BlacklistManageView")
+        self.assertEqual(bl_rows[0], ["✏️ 修改原因", "✅ 移出黑名單"])
+
+        fu_rows = self._collect_decorated_button_rows("bot.py", "ForceUnbindConfirmView")
+        self.assertEqual(fu_rows[0], ["❌ 取消", "🔓 確認強制解綁"])
+
+        # UnsubscribeView：管理員選單在分頁按鈕之上，分頁列置最底
+        opts = [discord.SelectOption(label=f"訂閱{i}", value=f"v{i}") for i in range(30)]
+        mod_opts = [discord.SelectOption(label="成員甲", value="123")]
+        u_view = UnsubscribeView(owner_id=1, channel_id=10, options=opts, mod_member_options=mod_opts)
+        u_rows = self._assert_valid_discord_rows(u_view)
+        self.assertEqual([len(u_rows[r]) for r in sorted(u_rows)], [1, 1, 3])
+        self.assertEqual(u_rows[max(u_rows)][0].label, "⬅️ 上一頁")
 
     async def test_company_dashboard_dynamic_row_packing(self):
         from acgnbot.company_views import CompanyDashboardView
@@ -1302,27 +1324,31 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
         fuzzy = [{"_id": "c1", "companyName": "甲", "lastPrice": 10}, {"_id": "c2", "companyName": "乙", "lastPrice": 20}]
         dir_opts = [discord.SelectOption(label="股東1", value="u1")]
 
-        # 1) 一般頁面無模糊選單：3+2 分頁 + 3+2 功能（共 4 列）
+        # 1) 一般頁面無模糊選單：3+2 分頁 + 2 行情圖表 + 3 持股／股權（共 4 列）
         v1 = CompanyDashboardView("c1", requester_id=1, active_tab="overview")
         r1 = self._assert_valid_discord_rows(v1)
-        self.assertEqual([len(r1[k]) for k in sorted(r1)], [3, 2, 3, 2])
+        self.assertEqual([len(r1[k]) for k in sorted(r1)], [3, 2, 2, 3])
+        self.assertEqual([b.label for b in r1[2]], ["📈 走勢與K線", "📊 買賣盤深度"])
+        self.assertEqual([b.label for b in r1[3]], ["🔒 我的持股", "🍩 股權分佈", "👑 VIP 競爭線"])
 
-        # 2) 一般頁面含模糊選單：3+2 分頁 + Select + 3+2 功能（共 5 列）
+        # 2) 一般頁面含模糊選單：3+2 分頁 + 選單 + 2 行情圖表 + 3 持股／股權（共 5 列）
         v2 = CompanyDashboardView("c1", requester_id=1, active_tab="overview", fuzzy_candidates=fuzzy)
         r2 = self._assert_valid_discord_rows(v2)
-        self.assertEqual([len(r2[k]) for k in sorted(r2)], [3, 2, 1, 3, 2])
+        self.assertEqual([len(r2[k]) for k in sorted(r2)], [3, 2, 1, 2, 3])
 
-        # 3) 股東排行頁無模糊選單：5 分頁 + Select + 3 翻頁 + 3+2 功能（共 5 列）
+        # 3) 股東排行頁無模糊選單：5 分頁 + Select + 2 行情圖表 + 3 持股／股權 + 3 翻頁置最底（共 5 列）
         v3 = CompanyDashboardView("c1", requester_id=1, active_tab="directors", director_options=dir_opts)
         r3 = self._assert_valid_discord_rows(v3)
-        self.assertEqual([len(r3[k]) for k in sorted(r3)], [5, 1, 3, 3, 2])
+        self.assertEqual([len(r3[k]) for k in sorted(r3)], [5, 1, 2, 3, 3])
+        self.assertEqual(r3[max(r3)][0].label, "◀️ 上一頁")
 
-        # 4) 最滿狀態（股東排行 + 股東選單 + 模糊選單）：壓縮為 5 列不爆表
+        # 4) 最滿狀態（股東排行 + 股東選單 + 模糊選單）：翻頁仍置最底且嚴守 5 列
         v4 = CompanyDashboardView(
             "c1", requester_id=1, active_tab="directors", director_options=dir_opts, fuzzy_candidates=fuzzy
         )
         r4 = self._assert_valid_discord_rows(v4)
-        self.assertEqual([len(r4[k]) for k in sorted(r4)], [5, 1, 3, 1, 5])
+        self.assertEqual([len(r4[k]) for k in sorted(r4)], [5, 1, 1, 5, 3])
+        self.assertEqual(r4[max(r4)][0].label, "◀️ 上一頁")
 
     async def test_museum_views_layouts_including_worst_case(self):
         from acgnbot.museum import MuseumPlayerView, MuseumStockView, MuseumTop3View
@@ -1343,7 +1369,10 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
             directors_total_pages=3,
         )
         ms_rows = self._assert_valid_discord_rows(ms_worst)
-        self.assertEqual([len(ms_rows[r]) for r in sorted(ms_rows)], [3, 2, 1, 3, 1])
+        self.assertEqual([len(ms_rows[r]) for r in sorted(ms_rows)], [3, 1, 1, 3, 2])
+        self.assertEqual([b.label for b in ms_rows[0]], ["公司總覽", "👥 股東排行", "角色簡介"])
+        self.assertEqual([b.label for b in ms_rows[1]], ["📈 跨賽季走勢圖"])
+        self.assertEqual([b.label for b in ms_rows[max(ms_rows)]], ["◀️ 上頁", "下頁 ▶️"])
 
         many_players = [(rinfo, f"u{i}", f"玩家{i}") for i in range(30)]
         mp_simple = MuseumPlayerView(
@@ -1358,6 +1387,7 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
         )
         mps_rows = self._assert_valid_discord_rows(mp_simple)
         self.assertEqual([len(mps_rows[r]) for r in sorted(mps_rows)], [2, 2])
+        self.assertEqual([b.label for b in mps_rows[1]], ["📈 跨賽季財富曲線", "📊 查詢本賽季資料"])
 
         mp_worst = MuseumPlayerView(
             rinfo,
@@ -1370,7 +1400,8 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
             total_pages=3,
         )
         mpw_rows = self._assert_valid_discord_rows(mp_worst)
-        self.assertEqual([len(mpw_rows[r]) for r in sorted(mpw_rows)], [2, 2, 2, 1, 3])
+        self.assertEqual([len(mpw_rows[r]) for r in sorted(mpw_rows)], [2, 2, 1, 3, 2])
+        self.assertEqual([b.label for b in mpw_rows[max(mpw_rows)]], ["◀️ 上一頁", "下一頁 ▶️"])
 
 if __name__ == "__main__":
     unittest.main()

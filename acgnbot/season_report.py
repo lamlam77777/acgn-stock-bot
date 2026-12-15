@@ -171,7 +171,7 @@ class SeasonReportView(discord.ui.View):
         self.total_pages = max(1, (total_rows + page_size - 1) // page_size)
         self.page = max(0, min(page, self.total_pages - 1))
 
-        # Row 0–1：五張排行榜切換按鈕（3+2）＋ Top 10 圖表（補齊第 2 列為 3+3）
+        # Row 0–1：五張排行榜切換按鈕（同類分頁集中 3+2）
         btn_specs = [
             ("profit", "營利排行"),
             ("price", "熱門排行"),
@@ -188,20 +188,21 @@ class SeasonReportView(discord.ui.View):
             btn.callback = self._make_tab_callback(key)
             self.add_item(btn)
 
+        # Row 2：圖表功能獨立一列
         btn_chart = discord.ui.Button(
             label="📊 Top 10 圖表",
             style=discord.ButtonStyle.primary,
-            row=1,
+            row=2,
         )
         btn_chart.callback = self._on_top10_chart
         self.add_item(btn_chart)
 
-        # Row 2：上下頁翻閱後續排名按鈕（3 顆整齊置於獨立列）
+        # Row 3：上下頁分頁按鈕統一置於最底
         btn_prev = discord.ui.Button(
             label="◀️ 上一頁",
             style=discord.ButtonStyle.secondary,
             disabled=(self.page <= 0),
-            row=2,
+            row=3,
         )
         btn_prev.callback = self._make_page_callback(self.page - 1)
         self.add_item(btn_prev)
@@ -210,7 +211,7 @@ class SeasonReportView(discord.ui.View):
             label=f"第 {self.page + 1} / {self.total_pages} 頁",
             style=discord.ButtonStyle.secondary,
             disabled=True,
-            row=2,
+            row=3,
         )
         self.add_item(btn_indicator)
 
@@ -218,7 +219,7 @@ class SeasonReportView(discord.ui.View):
             label="下一頁 ▶️",
             style=discord.ButtonStyle.secondary,
             disabled=(self.page >= self.total_pages - 1),
-            row=2,
+            row=3,
         )
         btn_next.callback = self._make_page_callback(self.page + 1)
         self.add_item(btn_next)

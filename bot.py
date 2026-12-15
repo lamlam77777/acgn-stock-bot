@@ -6491,70 +6491,23 @@ class StatusRefreshView(discord.ui.View):
             return
         await interaction.edit_original_response(embed=await build_status_embed(), view=self)
 
-    @discord.ui.button(label="🧹 清除記憶體快取", style=discord.ButtonStyle.secondary, row=1)
-    async def clear_museum_cache_btn(
+    @discord.ui.button(label="📜 查看最近日誌", style=discord.ButtonStyle.secondary, row=0)
+    async def view_logs_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        await interaction.response.defer()
         if not await bot.is_bot_owner(interaction.user.id):
-            await interaction.followup.send(
-                "⛔ 僅限 Bot 擁有者可清除快取。", ephemeral=True
+            await interaction.response.send_message(
+                "⛔ 僅限 Bot 擁有者可查看系統日誌。", ephemeral=True
             )
             return
-        removed = bot.api.clear_museum_cache(include_disk=False)
-        gc.collect()
-        await interaction.edit_original_response(embed=await build_status_embed(), view=self)
-        await interaction.followup.send(
-            f"已清除 `{removed}` 筆博物館記憶體快取並執行記憶體回收（本地磁碟快取保留）。",
+        view = StatusLogView(warnings_only=False)
+        await interaction.response.send_message(
+            embed=build_status_log_embed(warnings_only=False),
+            view=view,
             ephemeral=True,
         )
 
-    @discord.ui.button(label="🗑️ 清空本地博物館快取", style=discord.ButtonStyle.danger, row=1)
-    async def clear_museum_disk_cache_btn(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        await interaction.response.defer()
-        if not await bot.is_bot_owner(interaction.user.id):
-            await interaction.followup.send(
-                "⛔ 僅限 Bot 擁有者可清除快取。", ephemeral=True
-            )
-            return
-        if bot._museum_prefetch_task and not bot._museum_prefetch_task.done():
-            bot._museum_prefetch_task.cancel()
-        mem_removed = bot.api.clear_museum_cache(include_disk=False)
-        disk_removed = await asyncio.to_thread(bot.api.clear_museum_disk_cache)
-        bot._museum_prefetch_state = "已清空（可點「立即背景預熱」重建）"
-        gc.collect()
-        await interaction.edit_original_response(embed=await build_status_embed(), view=self)
-        await interaction.followup.send(
-            f"已清除 `{mem_removed}` 筆記憶體快取與 `{disk_removed}` 個本地博物館快取檔案，並執行記憶體回收。",
-            ephemeral=True,
-        )
-
-    @discord.ui.button(label="📥 立即背景預熱", style=discord.ButtonStyle.primary, row=2)
-    async def start_museum_prefetch_btn(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        await interaction.response.defer()
-        if not await bot.is_bot_owner(interaction.user.id):
-            await interaction.followup.send(
-                "⛔ 僅限 Bot 擁有者可啟動背景預熱。", ephemeral=True
-            )
-            return
-        started = bot.start_museum_prefetch(initial_delay=1.0)
-        await interaction.edit_original_response(embed=await build_status_embed(), view=self)
-        if started:
-            await interaction.followup.send(
-                "已啟動博物館本地快取背景預熱（自動跳過已存在的賽季檔案，低速限流不影響正常指令）。",
-                ephemeral=True,
-            )
-        else:
-            await interaction.followup.send(
-                f"博物館本地快取背景預熱目前已在執行中：{bot._museum_prefetch_state}",
-                ephemeral=True,
-            )
-
-    @discord.ui.button(label="🔔 開啟此頻道系統監控通知", style=discord.ButtonStyle.success, row=2)
+    @discord.ui.button(label="🔔 開啟此頻道系統監控通知", style=discord.ButtonStyle.success, row=1)
     async def toggle_sys_notify_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
@@ -6582,22 +6535,68 @@ class StatusRefreshView(discord.ui.View):
         await interaction.edit_original_response(embed=await build_status_embed(), view=self)
         await interaction.followup.send(msg, ephemeral=True)
 
-    @discord.ui.button(label="📜 查看最近日誌", style=discord.ButtonStyle.secondary, row=0)
-    async def view_logs_btn(
+    @discord.ui.button(label="📥 立即背景預熱", style=discord.ButtonStyle.primary, row=1)
+    async def start_museum_prefetch_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        await interaction.response.defer()
         if not await bot.is_bot_owner(interaction.user.id):
-            await interaction.response.send_message(
-                "⛔ 僅限 Bot 擁有者可查看系統日誌。", ephemeral=True
+            await interaction.followup.send(
+                "⛔ 僅限 Bot 擁有者可啟動背景預熱。", ephemeral=True
             )
             return
-        view = StatusLogView(warnings_only=False)
-        await interaction.response.send_message(
-            embed=build_status_log_embed(warnings_only=False),
-            view=view,
+        started = bot.start_museum_prefetch(initial_delay=1.0)
+        await interaction.edit_original_response(embed=await build_status_embed(), view=self)
+        if started:
+            await interaction.followup.send(
+                "已啟動博物館本地快取背景預熱（自動跳過已存在的賽季檔案，低速限流不影響正常指令）。",
+                ephemeral=True,
+            )
+        else:
+            await interaction.followup.send(
+                f"博物館本地快取背景預熱目前已在執行中：{bot._museum_prefetch_state}",
+                ephemeral=True,
+            )
+
+    @discord.ui.button(label="🧹 清除記憶體快取", style=discord.ButtonStyle.secondary, row=2)
+    async def clear_museum_cache_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await interaction.response.defer()
+        if not await bot.is_bot_owner(interaction.user.id):
+            await interaction.followup.send(
+                "⛔ 僅限 Bot 擁有者可清除快取。", ephemeral=True
+            )
+            return
+        removed = bot.api.clear_museum_cache(include_disk=False)
+        gc.collect()
+        await interaction.edit_original_response(embed=await build_status_embed(), view=self)
+        await interaction.followup.send(
+            f"已清除 `{removed}` 筆博物館記憶體快取並執行記憶體回收（本地磁碟快取保留）。",
             ephemeral=True,
         )
 
+    @discord.ui.button(label="🗑️ 清空本地博物館快取", style=discord.ButtonStyle.danger, row=2)
+    async def clear_museum_disk_cache_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await interaction.response.defer()
+        if not await bot.is_bot_owner(interaction.user.id):
+            await interaction.followup.send(
+                "⛔ 僅限 Bot 擁有者可清除快取。", ephemeral=True
+            )
+            return
+        if bot._museum_prefetch_task and not bot._museum_prefetch_task.done():
+            bot._museum_prefetch_task.cancel()
+        mem_removed = bot.api.clear_museum_cache(include_disk=False)
+        disk_removed = await asyncio.to_thread(bot.api.clear_museum_disk_cache)
+        bot._museum_prefetch_state = "已清空（可點「立即背景預熱」重建）"
+        gc.collect()
+        await interaction.edit_original_response(embed=await build_status_embed(), view=self)
+        await interaction.followup.send(
+            f"已清除 `{mem_removed}` 筆記憶體快取與 `{disk_removed}` 個本地博物館快取檔案，並執行記憶體回收。",
+            ephemeral=True,
+        )
 
 @bot.tree.command(name="status", description="查看 Bot 連線狀態、記憶體、背景排程健康度與資料庫統計（限 Bot 擁有者）")
 @app_commands.allowed_installs(guilds=True, users=True)
@@ -7591,7 +7590,27 @@ class BlacklistManageView(discord.ui.View):
         self.target = target
         self.current_reason = current_reason
 
-    @discord.ui.button(label="✅ 移出黑名單", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="✏️ 修改原因", style=discord.ButtonStyle.secondary, row=0)
+    async def edit_reason_btn(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if not await bot.is_bot_owner(interaction.user.id):
+            await interaction.response.send_message(
+                "⛔ 此功能僅限 Bot 擁有者／管理員使用。",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_modal(
+            BlacklistReasonModal(
+                self.target,
+                is_update=True,
+                current_reason=self.current_reason,
+            )
+        )
+
+    @discord.ui.button(label="✅ 移出黑名單", style=discord.ButtonStyle.success, row=0)
     async def remove_btn(
         self,
         interaction: discord.Interaction,
@@ -7623,27 +7642,6 @@ class BlacklistManageView(discord.ui.View):
             )
         _set_timed_footer(embed)
         await interaction.response.edit_message(embed=embed, view=self)
-
-    @discord.ui.button(label="✏️ 修改原因", style=discord.ButtonStyle.secondary)
-    async def edit_reason_btn(
-        self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button,
-    ) -> None:
-        if not await bot.is_bot_owner(interaction.user.id):
-            await interaction.response.send_message(
-                "⛔ 此功能僅限 Bot 擁有者／管理員使用。",
-                ephemeral=True,
-            )
-            return
-        await interaction.response.send_modal(
-            BlacklistReasonModal(
-                self.target,
-                is_update=True,
-                current_reason=self.current_reason,
-            )
-        )
-
 
 @bot.tree.context_menu(name="管理 Bot 黑名單")
 @app_commands.allowed_installs(guilds=True, users=True)
@@ -7712,7 +7710,26 @@ class ForceUnbindConfirmView(discord.ui.View):
             if hasattr(child, "disabled"):
                 child.disabled = True
 
-    @discord.ui.button(label="🔓 確認強制解綁", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="❌ 取消", style=discord.ButtonStyle.secondary, row=0)
+    async def cancel_btn(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if not await bot.is_bot_owner(interaction.user.id):
+            await interaction.response.send_message(
+                "⛔ 此功能僅限 Bot 擁有者／管理員使用。",
+                ephemeral=True,
+            )
+            return
+        self._disable_all()
+        await interaction.response.edit_message(
+            content="已取消強制解綁操作。",
+            embed=None,
+            view=self,
+        )
+
+    @discord.ui.button(label="🔓 確認強制解綁", style=discord.ButtonStyle.danger, row=0)
     async def confirm_btn(
         self,
         interaction: discord.Interaction,
@@ -7744,26 +7761,6 @@ class ForceUnbindConfirmView(discord.ui.View):
             )
         _set_timed_footer(embed)
         await interaction.response.edit_message(embed=embed, view=self)
-
-    @discord.ui.button(label="❌ 取消", style=discord.ButtonStyle.secondary)
-    async def cancel_btn(
-        self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button,
-    ) -> None:
-        if not await bot.is_bot_owner(interaction.user.id):
-            await interaction.response.send_message(
-                "⛔ 此功能僅限 Bot 擁有者／管理員使用。",
-                ephemeral=True,
-            )
-            return
-        self._disable_all()
-        await interaction.response.edit_message(
-            content="已取消強制解綁操作。",
-            embed=None,
-            view=self,
-        )
-
 
 @bot.tree.context_menu(name="強制解除 ACGN 綁定")
 @app_commands.allowed_installs(guilds=True, users=True)

@@ -613,14 +613,6 @@ class MuseumStockView(discord.ui.View):
         btn_overview.callback = self._on_overview
         self.add_item(btn_overview)
 
-        btn_profile = discord.ui.Button(
-            label="角色簡介",
-            style=discord.ButtonStyle.primary if active_tab == "profile" else discord.ButtonStyle.secondary,
-            row=0,
-        )
-        btn_profile.callback = self._on_profile
-        self.add_item(btn_profile)
-
         btn_directors = discord.ui.Button(
             label="👥 股東排行",
             style=discord.ButtonStyle.primary if active_tab == "directors" else discord.ButtonStyle.secondary,
@@ -629,26 +621,23 @@ class MuseumStockView(discord.ui.View):
         btn_directors.callback = self._on_directors
         self.add_item(btn_directors)
 
-        next_row = 1
-        if active_tab == "directors" and self.directors_total_pages > 1:
-            btn_dprev = discord.ui.Button(
-                label="◀️ 上頁",
-                style=discord.ButtonStyle.secondary,
-                disabled=(self.directors_page <= 0),
-                row=next_row,
-            )
-            btn_dprev.callback = self._on_directors_prev
-            self.add_item(btn_dprev)
+        btn_profile = discord.ui.Button(
+            label="角色簡介",
+            style=discord.ButtonStyle.primary if active_tab == "profile" else discord.ButtonStyle.secondary,
+            row=0,
+        )
+        btn_profile.callback = self._on_profile
+        self.add_item(btn_profile)
 
-            btn_dnext = discord.ui.Button(
-                label="下頁 ▶️",
-                style=discord.ButtonStyle.secondary,
-                disabled=(self.directors_page >= self.directors_total_pages - 1),
-                row=next_row,
-            )
-            btn_dnext.callback = self._on_directors_next
-            self.add_item(btn_dnext)
-            next_row += 1
+        btn_trend = discord.ui.Button(
+            label="📈 跨賽季走勢圖",
+            style=discord.ButtonStyle.primary,
+            row=1,
+        )
+        btn_trend.callback = self._on_cross_season_trend
+        self.add_item(btn_trend)
+
+        next_row = 2
 
         if len(self.matches) > 1:
             round_keys = {
@@ -733,13 +722,24 @@ class MuseumStockView(discord.ui.View):
                     self.add_item(btn_mnext)
                     next_row += 1
 
-        btn_trend = discord.ui.Button(
-            label="📈 跨賽季走勢圖",
-            style=discord.ButtonStyle.primary,
-            row=next_row,
-        )
-        btn_trend.callback = self._on_cross_season_trend
-        self.add_item(btn_trend)
+        if active_tab == "directors" and self.directors_total_pages > 1:
+            btn_dprev = discord.ui.Button(
+                label="◀️ 上頁",
+                style=discord.ButtonStyle.secondary,
+                disabled=(self.directors_page <= 0),
+                row=next_row,
+            )
+            btn_dprev.callback = self._on_directors_prev
+            self.add_item(btn_dprev)
+
+            btn_dnext = discord.ui.Button(
+                label="下頁 ▶️",
+                style=discord.ButtonStyle.secondary,
+                disabled=(self.directors_page >= self.directors_total_pages - 1),
+                row=next_row,
+            )
+            btn_dnext.callback = self._on_directors_next
+            self.add_item(btn_dnext)
 
     async def _on_cross_season_trend(self, interaction: discord.Interaction) -> None:
         found = self._find_match(self.selected_key)
@@ -1330,14 +1330,6 @@ class MuseumPlayerView(discord.ui.View):
         btn_stocks.callback = self._on_stocks
         self.add_item(btn_stocks)
 
-        btn_current_season = discord.ui.Button(
-            label="📊 查詢本賽季資料",
-            style=discord.ButtonStyle.secondary,
-            row=1,
-        )
-        btn_current_season.callback = self._on_current_season
-        self.add_item(btn_current_season)
-
         btn_player_trend = discord.ui.Button(
             label="📈 跨賽季財富曲線",
             style=discord.ButtonStyle.primary,
@@ -1346,26 +1338,15 @@ class MuseumPlayerView(discord.ui.View):
         btn_player_trend.callback = self._on_cross_season_wealth_trend
         self.add_item(btn_player_trend)
 
-        next_row = 2
-        if self.total_pages > 1:
-            btn_prev = discord.ui.Button(
-                label="◀️ 上一頁",
-                style=discord.ButtonStyle.secondary,
-                disabled=(self.page <= 0),
-                row=next_row,
-            )
-            btn_prev.callback = self._on_prev
-            self.add_item(btn_prev)
+        btn_current_season = discord.ui.Button(
+            label="📊 查詢本賽季資料",
+            style=discord.ButtonStyle.secondary,
+            row=1,
+        )
+        btn_current_season.callback = self._on_current_season
+        self.add_item(btn_current_season)
 
-            btn_next = discord.ui.Button(
-                label="下一頁 ▶️",
-                style=discord.ButtonStyle.secondary,
-                disabled=(self.page >= self.total_pages - 1),
-                row=next_row,
-            )
-            btn_next.callback = self._on_next
-            self.add_item(btn_next)
-            next_row += 1
+        next_row = 2
 
         if len(self.matches) > 1:
             round_keys = {rinfo["round"] for rinfo, _, _ in self.matches}
@@ -1442,6 +1423,26 @@ class MuseumPlayerView(discord.ui.View):
                     )
                     btn_mnext.callback = self._on_matches_next
                     self.add_item(btn_mnext)
+                    next_row += 1
+
+        if self.total_pages > 1:
+            btn_prev = discord.ui.Button(
+                label="◀️ 上一頁",
+                style=discord.ButtonStyle.secondary,
+                disabled=(self.page <= 0),
+                row=next_row,
+            )
+            btn_prev.callback = self._on_prev
+            self.add_item(btn_prev)
+
+            btn_next = discord.ui.Button(
+                label="下一頁 ▶️",
+                style=discord.ButtonStyle.secondary,
+                disabled=(self.page >= self.total_pages - 1),
+                row=next_row,
+            )
+            btn_next.callback = self._on_next
+            self.add_item(btn_next)
 
     async def _on_cross_season_wealth_trend(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(thinking=True, ephemeral=self.ephemeral)

@@ -671,6 +671,7 @@ class CompanyDashboardView(discord.ui.View):
 
         next_row = 2 if split_tabs else 1
 
+        # 同類下拉選單集中排於分頁之後
         if has_dir_select:
             select = discord.ui.Select(
                 placeholder="點此選取本頁股東直接查看其資產與持股…",
@@ -683,6 +684,34 @@ class CompanyDashboardView(discord.ui.View):
             self.add_item(select)
             next_row += 1
 
+        if has_fuzzy:
+            fuzzy_select = discord.ui.Select(
+                placeholder="切換其他模糊搜尋符合的公司…",
+                min_values=1,
+                max_values=1,
+                options=f_opts,
+                row=next_row,
+            )
+            fuzzy_select.callback = self._on_select_fuzzy_company
+            self.add_item(fuzzy_select)
+            next_row += 1
+
+        # 同類功能分排：行情圖表（走勢與K線／買賣盤深度）一排、持股與股權（我的持股／股權分佈／VIP 競爭線）一排
+        action_specs = [
+            ("📈 走勢與K線", discord.ButtonStyle.primary, self._on_chart),
+            ("📊 買賣盤深度", discord.ButtonStyle.secondary, self._on_depth_chart),
+            ("🔒 我的持股", discord.ButtonStyle.success, self._on_my_holding),
+            ("🍩 股權分佈", discord.ButtonStyle.secondary, self._on_ownership_chart),
+            ("👑 VIP 競爭線", discord.ButtonStyle.secondary, self._on_vip_lv5_chart),
+        ]
+        for idx, (label, style, cb) in enumerate(action_specs):
+            act_row = (next_row if idx < 2 else next_row + 1) if split_actions else next_row
+            btn = discord.ui.Button(label=label, style=style, row=act_row)
+            btn.callback = cb
+            self.add_item(btn)
+        next_row += 2 if split_actions else 1
+
+        # 分頁按鈕統一置於最底
         if has_dir_nav:
             prev_btn = discord.ui.Button(
                 label="◀️ 上一頁",
@@ -709,32 +738,6 @@ class CompanyDashboardView(discord.ui.View):
             )
             next_btn.callback = self._on_directors_next
             self.add_item(next_btn)
-            next_row += 1
-
-        if has_fuzzy:
-            fuzzy_select = discord.ui.Select(
-                placeholder="切換其他模糊搜尋符合的公司…",
-                min_values=1,
-                max_values=1,
-                options=f_opts,
-                row=next_row,
-            )
-            fuzzy_select.callback = self._on_select_fuzzy_company
-            self.add_item(fuzzy_select)
-            next_row += 1
-
-        action_specs = [
-            ("🔒 我的持股", discord.ButtonStyle.success, self._on_my_holding),
-            ("📈 走勢與K線", discord.ButtonStyle.primary, self._on_chart),
-            ("📊 買賣盤深度", discord.ButtonStyle.secondary, self._on_depth_chart),
-            ("🍩 股權分佈", discord.ButtonStyle.secondary, self._on_ownership_chart),
-            ("👑 VIP 競爭線", discord.ButtonStyle.secondary, self._on_vip_lv5_chart),
-        ]
-        for idx, (label, style, cb) in enumerate(action_specs):
-            act_row = (next_row if idx < 3 else next_row + 1) if split_actions else next_row
-            btn = discord.ui.Button(label=label, style=style, row=act_row)
-            btn.callback = cb
-            self.add_item(btn)
 
     async def _on_chart(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
