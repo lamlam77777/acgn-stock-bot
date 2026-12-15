@@ -750,6 +750,22 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertEqual(rows4[2]["observed_ts_ms"], fresh_official_ts)
         self.assertEqual(rows4[2]["source"], "official")
 
+        # 反向時序：較新官方日 K 寫入後，若再收到較舊的 60 秒快取官方日 K（含不同開盤價與極值），
+        # 應完全略過（0 列寫入），不得覆蓋開盤價或降級來源
+        self.assertEqual(
+            self.store.record_company_daily_bars(
+                "c1",
+                [{"time_ms": day2_start, "fetched_ts_ms": day2_t2, "open": 99, "high": 120, "low": 90, "close": 115}],
+            ),
+            0,
+        )
+        rows4b = self.store.get_company_daily_prices("c1")
+        self.assertEqual(rows4b[2]["open"], 105.0)
+        self.assertEqual(rows4b[2]["high"], 130.0)
+        self.assertEqual(rows4b[2]["low"], 102.0)
+        self.assertEqual(rows4b[2]["close"], 128.0)
+        self.assertEqual(rows4b[2]["source"], "official")
+
         # 延遲抵達的較舊快照（ts_ms 早於 official observed_ts_ms）不應破壞或降級純 official 列
         self.assertEqual(
             self.store.record_company_prices_batch([("c1", 140)], ts_ms=day2_t2),
@@ -765,6 +781,16 @@ class TestSubscriptionStore(unittest.TestCase):
         rows5 = self.store.get_company_daily_prices("c1")
         self.assertEqual(rows5[2]["high"], 135.0)
         self.assertEqual(rows5[2]["source"], "mixed")
+
+        # mixed 列若再收到更舊的官方快取（含不同開盤價），亦不得覆蓋既有官方開盤價
+        self.assertEqual(
+            self.store.record_company_daily_bars(
+                "c1",
+                [{"time_ms": day2_start, "fetched_ts_ms": day2_t2, "open": 108, "high": 120, "low": 102, "close": 118}],
+            ),
+            0,
+        )
+        self.assertEqual(self.store.get_company_daily_prices("c1")[2]["open"], 105.0)
 
         # begin_ms 範圍過濾
         filtered = self.store.get_company_daily_prices("c1", begin_ms=day1_t1)

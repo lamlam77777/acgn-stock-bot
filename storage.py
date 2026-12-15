@@ -761,7 +761,12 @@ class SubscriptionStore:
                     (company_id, day_ms, open_price, high_price, low_price, close_price, last_ts_ms, observed_ts_ms, source)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'official')
                 ON CONFLICT(company_id, day_ms) DO UPDATE SET
-                    open_price = excluded.open_price,
+                    open_price = CASE
+                        WHEN excluded.observed_ts_ms >= company_daily_prices.observed_ts_ms
+                          OR company_daily_prices.source = 'snapshot'
+                            THEN excluded.open_price
+                        ELSE company_daily_prices.open_price
+                    END,
                     high_price = CASE
                         WHEN company_daily_prices.observed_ts_ms > excluded.observed_ts_ms
                             THEN MAX(company_daily_prices.high_price, excluded.high_price)
@@ -787,7 +792,12 @@ class SubscriptionStore:
                          ) THEN 'mixed'
                         ELSE 'official'
                     END
-                WHERE company_daily_prices.source != CASE
+                WHERE (
+                    company_daily_prices.source != 'official'
+                    OR excluded.observed_ts_ms >= company_daily_prices.observed_ts_ms
+                )
+                  AND (
+                    company_daily_prices.source != CASE
                         WHEN company_daily_prices.observed_ts_ms > excluded.observed_ts_ms
                          AND (
                              company_daily_prices.high_price > excluded.high_price
@@ -796,22 +806,29 @@ class SubscriptionStore:
                          ) THEN 'mixed'
                         ELSE 'official'
                     END
-                   OR excluded.open_price != company_daily_prices.open_price
-                   OR (
-                       excluded.observed_ts_ms >= company_daily_prices.observed_ts_ms
-                       AND (
-                           excluded.high_price != company_daily_prices.high_price
-                           OR excluded.low_price != company_daily_prices.low_price
-                           OR excluded.close_price != company_daily_prices.close_price
-                       )
-                   )
-                   OR (
-                       company_daily_prices.observed_ts_ms > excluded.observed_ts_ms
-                       AND (
-                           excluded.high_price > company_daily_prices.high_price
-                           OR excluded.low_price < company_daily_prices.low_price
-                       )
-                   )
+                    OR (
+                        (
+                            excluded.observed_ts_ms >= company_daily_prices.observed_ts_ms
+                            OR company_daily_prices.source = 'snapshot'
+                        )
+                        AND excluded.open_price != company_daily_prices.open_price
+                    )
+                    OR (
+                        excluded.observed_ts_ms >= company_daily_prices.observed_ts_ms
+                        AND (
+                            excluded.high_price != company_daily_prices.high_price
+                            OR excluded.low_price != company_daily_prices.low_price
+                            OR excluded.close_price != company_daily_prices.close_price
+                        )
+                    )
+                    OR (
+                        company_daily_prices.observed_ts_ms > excluded.observed_ts_ms
+                        AND (
+                            excluded.high_price > company_daily_prices.high_price
+                            OR excluded.low_price < company_daily_prices.low_price
+                        )
+                    )
+                )
                 """,
                 rows,
             )
