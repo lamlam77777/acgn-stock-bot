@@ -611,8 +611,21 @@ class FoundationInvestSetupView(discord.ui.View):
                 auto_follow_types=self.selected_types,
             )
             invest_snap = [dict(i) for i in (fdoc.get("invest") or []) if isinstance(i, dict)]
+            if not self.is_existing and hasattr(bot, "_record_foundation_invest_sub_baseline"):
+                await bot._run_db(
+                    bot._record_foundation_invest_sub_baseline,
+                    self.foundation_id,
+                    self.channel_id,
+                    self.owner_id,
+                    invest_snap,
+                )
             if hasattr(bot, "_update_foundation_invest_snapshot"):
-                await bot._run_db(bot._update_foundation_invest_snapshot, self.foundation_id, invest_snap)
+                await bot._run_db(
+                    bot._update_foundation_invest_snapshot,
+                    self.foundation_id,
+                    invest_snap,
+                    only_if_missing=True,
+                )
             if (
                 hasattr(bot, "realtime")
                 and bot.realtime is not None

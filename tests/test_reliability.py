@@ -11017,5 +11017,345 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(delivered), 1)
         self.assertEqual(delivered[0]["ch_id"], 9404)
 
+    async def test_reconnect_sync_new_subscriber_skips_pre_subscription_invest_changes(self):
+        """P2 回歸：DDP 重連同步（已保存舊快照、尚未 READY）期間新加入的訂閱者不得收到訂閱前異動，既有訂閱者仍完整補發。"""
+        from unittest.mock import AsyncMock
+        import acgnbot.foundations as f_mod
+
+        # 既有訂閱者 A (ch 9501, user 101)
+        self.store.upsert_foundation_invest_alert(9501, 101, "fid_rsync", "重連競態新創", ("price",))
+        self.store.upsert_foundation_invest_alert(9503, 103, "fid_rsync_mid", "重連續投新創", ("price",))
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._meta_json_lock = threading.Lock()
+        bot_inst.is_blacklisted = lambda _uid: False
+        bot_inst._foundation_invest_lock_stripes = [asyncio.Lock() for _ in range(4)]
+        bot_inst._settled_foundation_ids = set()
+        bot_inst._in_flight_events = set()
+        bot_inst.fsc_member_ids = set()
+        bot_inst.user_roles_map = {}
+        bot_inst._run_db = AsyncMock(side_effect=lambda fn, *a, **kw: fn(*a, **kw))
+        bot_inst.schedule_foundation_end_check_async = AsyncMock(return_value=1_900_000_000)
+
+        delivered: list[dict] = []
+
+        async def _fake_deliver(event_key, ch_id, *, content=None, embed=None, allowed_mentions=None, recipient_user_ids=None):
+            delivered.append(
+                {
+                    "event_key": event_key,
+                    "ch_id": ch_id,
+                    "uids": list(recipient_user_ids or []),
+                    "desc": str(getattr(embed, "description", "") or ""),
+                    "fields": [(f["name"] if isinstance(f, dict) else f.name, f["value"] if isinstance(f, dict) else f.value) for f in getattr(embed, "fields", [])],
+                }
+            )
+            return types.SimpleNamespace(id=1), "ok"
+
+        bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[method-assign]
+
+        watcher = bot_mod.DDPRealtimeWatcher(on_foundation_changed=bot_inst._on_realtime_foundation_changed)
+        watcher._connected = True
+        watcher._ws = types.SimpleNamespace(send=AsyncMock())
+        watcher._desired_subs["foundations"] = ("foundationPlan", [])
+        # 斷線前 docs["foundations"] 已有舊快照 (u1=1000)
+        watcher.docs["foundations"]["fid_rsync"] = {
+            "_id": "fid_rsync",
+            "companyName": "重連競態新創",
+            "invest": [{"userId": "u1", "amount": 1000}],
+        }
+        watcher.docs["foundations"]["fid_rsync_mid"] = {
+            "_id": "fid_rsync_mid",
+            "companyName": "重連續投新創",
+            "invest": [{"userId": "u1", "amount": 1000}],
+        }
+        bot_inst.realtime = watcher
+
+        # 觸發重連：_resubscribe_all() 將舊快照移入 _foundation_prev_invest 並清空 docs["foundations"]，此時尚未收到 ready
+        await watcher._resubscribe_all()
+        sub_id = watcher._active_subs["foundations"]
+        self.assertIn("fid_rsync", watcher._foundation_prev_invest)
+        self.assertNotIn("foundations", watcher._ready_keys)
+
+        fdoc_b_confirm = {
+            "_id": "fid_rsync",
+            "companyName": "重連競態新創",
+            "invest": [{"userId": "u1", "amount": 1000}, {"userId": "u2", "amount": 2000}],
+        }
+        fdoc_mid_confirm = {
+            "_id": "fid_rsync_mid",
+            "companyName": "重連續投新創",
+            "invest": [{"userId": "u1", "amount": 1000}, {"userId": "u2", "amount": 2000}],
+        }
+
+        orig_bot = f_mod.bot
+        orig_cached = f_mod._get_cached_active_foundation
+        orig_resolve = f_mod._resolve_active_foundation
+        orig_names = f_mod._resolve_foundation_user_names
+        orig_bot_names = bot_mod._resolve_foundation_user_names
+
+        async def _fake_names(uids):
+            return {u: f"玩家_{u}" for u in uids}
+
+        async def _fake_resolve(fid):
+            return fdoc_b_confirm if fid == "fid_rsync" else fdoc_mid_confirm
+
+        f_mod.bot = bot_inst  # type: ignore[assignment]
+        f_mod._get_cached_active_foundation = lambda _fid: None  # type: ignore[assignment]
+        f_mod._resolve_active_foundation = _fake_resolve  # type: ignore[assignment]
+        f_mod._resolve_foundation_user_names = _fake_names  # type: ignore[assignment]
+        bot_mod._resolve_foundation_user_names = _fake_names  # type: ignore[assignment]
+        try:
+            # 在尚未 READY 期間，新使用者 B (ch 9502) 與 D (ch 9504) 透過互動面板確認新訂閱
+            view_b = f_mod.FoundationInvestSetupView(
+                channel_id=9502,
+                owner_id=202,
+                foundation_id="fid_rsync",
+                company_name="重連競態新創",
+                foundation=fdoc_b_confirm,
+                current_auto_follow=("price",),
+                is_existing=False,
+            )
+            view_d = f_mod.FoundationInvestSetupView(
+                channel_id=9504,
+                owner_id=204,
+                foundation_id="fid_rsync_mid",
+                company_name="重連續投新創",
+                foundation=fdoc_mid_confirm,
+                current_auto_follow=("price",),
+                is_existing=False,
+            )
+            fake_ix_b = types.SimpleNamespace(
+                user=types.SimpleNamespace(id=202),
+                response=types.SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock(), send_message=AsyncMock()),
+                edit_original_response=AsyncMock(),
+            )
+            fake_ix_d = types.SimpleNamespace(
+                user=types.SimpleNamespace(id=204),
+                response=types.SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock(), send_message=AsyncMock()),
+                edit_original_response=AsyncMock(),
+            )
+            await view_b._on_confirm(fake_ix_b)
+            await view_d._on_confirm(fake_ix_d)
+
+            # 收到重連後的 added + ready：
+            # - fid_rsync 停在 u1+u2（B 訂閱後無新投資）
+            # - fid_rsync_mid 在 D 訂閱後又多了 u3=3000
+            await watcher._handle_message(
+                {
+                    "msg": "added",
+                    "collection": "foundations",
+                    "id": "fid_rsync",
+                    "fields": {
+                        "companyName": "重連競態新創",
+                        "invest": [{"userId": "u1", "amount": 1000}, {"userId": "u2", "amount": 2000}],
+                    },
+                }
+            )
+            await watcher._handle_message(
+                {
+                    "msg": "added",
+                    "collection": "foundations",
+                    "id": "fid_rsync_mid",
+                    "fields": {
+                        "companyName": "重連續投新創",
+                        "invest": [
+                            {"userId": "u1", "amount": 1000},
+                            {"userId": "u2", "amount": 2000},
+                            {"userId": "u3", "amount": 3000},
+                        ],
+                    },
+                }
+            )
+            await watcher._handle_message({"msg": "ready", "subs": [sub_id]})
+            await watcher._callback_queue.join()
+
+            # 驗證 fid_rsync：僅既有訂閱者 A (9501) 收到 u2 補發；新訂閱者 B (9502) 不得收到
+            rsync_chs = [d["ch_id"] for d in delivered if d["ch_id"] in (9501, 9502)]
+            self.assertEqual(rsync_chs, [9501])
+
+            # 驗證 fid_rsync_mid：A (9503) 收到 u2+u3；D (9504) 僅收到訂閱後的 u3（不含 u2）
+            d_9503 = [d for d in delivered if d["ch_id"] == 9503]
+            d_9504 = [d for d in delivered if d["ch_id"] == 9504]
+            self.assertEqual(len(d_9503), 1)
+            self.assertEqual(len(d_9504), 1)
+            txt_9503 = d_9503[0]["desc"] + " ".join(v for _, v in d_9503[0]["fields"])
+            txt_9504 = d_9504[0]["desc"] + " ".join(v for _, v in d_9504[0]["fields"])
+            self.assertIn("玩家_u2", txt_9503)
+            self.assertIn("玩家_u3", txt_9503)
+            self.assertNotIn("玩家_u2", txt_9504)
+            self.assertIn("玩家_u3", txt_9504)
+
+            # 後續即時新投資 u4=4000 進來時，A (9501) 與 B (9502) 皆應正常收到
+            delivered.clear()
+            await watcher._handle_message(
+                {
+                    "msg": "changed",
+                    "collection": "foundations",
+                    "id": "fid_rsync",
+                    "fields": {
+                        "invest": [
+                            {"userId": "u1", "amount": 1000},
+                            {"userId": "u2", "amount": 2000},
+                            {"userId": "u4", "amount": 4000},
+                        ],
+                    },
+                }
+            )
+            await watcher._callback_queue.join()
+            self.assertEqual(sorted(d["ch_id"] for d in delivered), [9501, 9502])
+        finally:
+            f_mod.bot = orig_bot  # type: ignore[assignment]
+            f_mod._get_cached_active_foundation = orig_cached  # type: ignore[assignment]
+            f_mod._resolve_active_foundation = orig_resolve  # type: ignore[assignment]
+            f_mod._resolve_foundation_user_names = orig_names  # type: ignore[assignment]
+            bot_mod._resolve_foundation_user_names = orig_bot_names  # type: ignore[assignment]
+            await watcher.stop()
+
+    async def test_foundation_invest_snapshot_write_failure_retries_and_persists(self):
+        """P2 回歸：新創投資基準快照寫入 SQLite 暫時失敗時，應標記 dirty 並由背景重試成功落盤。"""
+        from unittest.mock import AsyncMock
+        import sqlite3
+
+        self.store.upsert_foundation_invest_alert(9506, 506, "fid_wfail", "寫入重試新創", ("price",))
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._meta_json_lock = threading.Lock()
+        bot_inst._run_db = AsyncMock(side_effect=lambda fn, *a, **kw: fn(*a, **kw))
+
+        orig_set_meta = self.store.set_meta
+        fail_writes = {"locked": True}
+
+        def _flaky_set_meta(key: str, value: str) -> None:
+            if fail_writes["locked"] and key in ("foundation_invest_snapshots", "foundation_invest_sub_baselines"):
+                raise sqlite3.OperationalError("database is locked")
+            orig_set_meta(key, value)
+
+        self.store.set_meta = _flaky_set_meta  # type: ignore[method-assign]
+        try:
+            ok1 = bot_inst._update_foundation_invest_snapshot("fid_wfail", [{"userId": "u1", "amount": 1000}])
+            self.assertFalse(ok1)
+            self.assertTrue(bot_inst._foundation_snapshots_dirty)
+            self.assertEqual(
+                bot_inst._foundation_snapshots_pending_upserts.get("fid_wfail"),
+                [{"userId": "u1", "amount": 1000}],
+            )
+            # 鎖定尚未解除時重試應保持 dirty
+            self.assertFalse(await bot_inst._retry_foundation_invest_snapshots_if_needed())
+            self.assertTrue(bot_inst._foundation_snapshots_dirty)
+
+            # SQLite 恢復後背景補寫應成功並清除 dirty
+            fail_writes["locked"] = False
+            self.assertTrue(await bot_inst._retry_foundation_invest_snapshots_if_needed())
+            self.assertFalse(bot_inst._foundation_snapshots_dirty)
+            self.assertEqual(bot_inst._foundation_snapshots_pending_upserts, {})
+
+            # 驗證磁碟已實際落盤，可供後續完整重啟還原
+            restored = bot_inst._restore_foundation_invest_snapshots_for_realtime()
+            self.assertEqual(restored.get("fid_wfail"), [{"userId": "u1", "amount": 1000}])
+        finally:
+            self.store.set_meta = orig_set_meta  # type: ignore[method-assign]
+
+    async def test_foundation_invest_snapshot_startup_restore_failure_retries_and_catches_up_after_ready(self):
+        """P2 回歸：啟動讀取持久化投資快照因 SQLite 暫時鎖定失敗，即使 DDP foundations 已先 ready，恢復後仍應補載並補發停機期間異動。"""
+        from unittest.mock import AsyncMock
+        import sqlite3
+        import acgnbot.foundations as f_mod
+
+        self.store.upsert_foundation_invest_alert(9507, 507, "fid_rfail", "重試補載新創", ("price",))
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._meta_json_lock = threading.Lock()
+        bot_inst.is_blacklisted = lambda _uid: False
+        bot_inst._foundation_invest_lock_stripes = [asyncio.Lock() for _ in range(4)]
+        bot_inst._settled_foundation_ids = set()
+        bot_inst._in_flight_events = set()
+        bot_inst.fsc_member_ids = set()
+        bot_inst.user_roles_map = {}
+        bot_inst._run_db = AsyncMock(side_effect=lambda fn, *a, **kw: fn(*a, **kw))
+        bot_inst.schedule_foundation_end_check_async = AsyncMock(return_value=1_900_000_000)
+
+        # 停機前已持久化基準快照 (u1=1000)
+        self.assertTrue(bot_inst._update_foundation_invest_snapshot("fid_rfail", [{"userId": "u1", "amount": 1000}]))
+
+        delivered: list[dict] = []
+
+        async def _fake_deliver(event_key, ch_id, *, content=None, embed=None, allowed_mentions=None, recipient_user_ids=None):
+            delivered.append({"event_key": event_key, "ch_id": ch_id})
+            return types.SimpleNamespace(id=1), "ok"
+
+        bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[method-assign]
+
+        watcher = bot_mod.DDPRealtimeWatcher(on_foundation_changed=bot_inst._on_realtime_foundation_changed)
+        watcher._connected = True
+        watcher._ws = types.SimpleNamespace(send=AsyncMock())
+        watcher._desired_subs["foundations"] = ("foundationPlan", [])
+        bot_inst.realtime = watcher
+
+        # 模擬啟動時 SQLite 鎖定導致首次還原失敗 -> 標記 restore-pending
+        bot_inst._foundation_snapshots_restore_pending = True
+
+        orig_get_meta = self.store.get_meta
+        fail_reads = {"locked": True}
+
+        def _flaky_get_meta(key: str):
+            if fail_reads["locked"] and key == "foundation_invest_snapshots":
+                raise sqlite3.OperationalError("database is locked")
+            return orig_get_meta(key)
+
+        self.store.get_meta = _flaky_get_meta  # type: ignore[method-assign]
+
+        orig_names = f_mod._resolve_foundation_user_names
+        orig_bot_names = bot_mod._resolve_foundation_user_names
+
+        async def _fake_names(uids):
+            return {u: f"玩家_{u}" for u in uids}
+
+        f_mod._resolve_foundation_user_names = _fake_names  # type: ignore[assignment]
+        bot_mod._resolve_foundation_user_names = _fake_names  # type: ignore[assignment]
+        try:
+            # DDP 在 SQLite 恢復前就先完成 added + ready（停機期間 u1 加碼至 2500 且新增 u2=500）
+            await watcher._resubscribe_all()
+            sub_id = watcher._active_subs["foundations"]
+            await watcher._handle_message(
+                {
+                    "msg": "added",
+                    "collection": "foundations",
+                    "id": "fid_rfail",
+                    "fields": {
+                        "companyName": "重試補載新創",
+                        "invest": [{"userId": "u1", "amount": 2500}, {"userId": "u2", "amount": 500}],
+                    },
+                }
+            )
+            await watcher._handle_message({"msg": "ready", "subs": [sub_id]})
+            await watcher._callback_queue.join()
+            self.assertIn("foundations", watcher._ready_keys)
+            self.assertEqual(delivered, [])
+
+            # SQLite 仍鎖定時重試必須維持 restore-pending
+            self.assertFalse(await bot_inst._retry_foundation_invest_snapshots_if_needed())
+            self.assertTrue(bot_inst._foundation_snapshots_restore_pending)
+
+            # SQLite 恢復後背景重試應補載快照、比對已 ready 的記憶體文件並補發停機期間異動
+            fail_reads["locked"] = False
+            self.assertTrue(await bot_inst._retry_foundation_invest_snapshots_if_needed())
+            self.assertFalse(bot_inst._foundation_snapshots_restore_pending)
+            self.assertEqual(len(delivered), 1)
+            self.assertEqual(delivered[0]["ch_id"], 9507)
+
+            # 確認磁碟快照已更新為最新狀態
+            self.assertEqual(
+                bot_inst._load_foundation_invest_snapshots().get("fid_rfail"),
+                [{"userId": "u1", "amount": 2500}, {"userId": "u2", "amount": 500}],
+            )
+        finally:
+            self.store.get_meta = orig_get_meta  # type: ignore[method-assign]
+            f_mod._resolve_foundation_user_names = orig_names  # type: ignore[assignment]
+            bot_mod._resolve_foundation_user_names = orig_bot_names  # type: ignore[assignment]
+            await watcher.stop()
+
 if __name__ == "__main__":
     unittest.main()

@@ -343,6 +343,11 @@ class ACGNStockBot(discord.Client):
         self._foundation_invest_lock_stripes: tuple[asyncio.Lock, ...] = tuple(asyncio.Lock() for _ in range(64))
         self._settled_foundation_ids: set[str] = set()
         self._watchers_sync_dirty: bool = False
+        self._foundation_snapshots_dirty: bool = False
+        self._foundation_snapshots_restore_pending: bool = False
+        self._foundation_snapshots_pending_upserts: dict[str, list[dict]] = {}
+        self._foundation_snapshots_pending_removals: set[str] = set()
+        self._foundation_sub_baselines: dict[str, dict[str, list[dict]]] = {}
         self._health_file: str = os.getenv("HEALTH_FILE", "bot_health.json")
         self._discord_ready: bool = False
         self._market_window_tasks: dict[tuple[str, int], asyncio.Task] = {}
@@ -658,8 +663,10 @@ class ACGNStockBot(discord.Client):
             persisted_snaps = await self._run_db(self._restore_foundation_invest_snapshots_for_realtime)
             if persisted_snaps and hasattr(self.realtime, "seed_foundation_invest_snapshots"):
                 self.realtime.seed_foundation_invest_snapshots(persisted_snaps)
+            self._foundation_snapshots_restore_pending = False
         except Exception as snap_exc:
-            log.warning("啟動載入持久化新創投資快照失敗: %s", snap_exc)
+            self._foundation_snapshots_restore_pending = True
+            log.warning("啟動載入持久化新創投資快照失敗，已標記背景重試: %s", snap_exc)
         self.realtime.start()
         self.refresh_company_catalog_loop.start()
         self.refresh_rank_users_loop.start()
@@ -1857,6 +1864,7 @@ class ACGNStockBot(discord.Client):
         """固定 30 秒週期監察 DDP 批次訂閱同步與健康狀態，不受 /set_intervals 推播週期影響。"""
         try:
             await self._retry_dirty_realtime_watchers_if_needed()
+            await self._retry_foundation_invest_snapshots_if_needed()
             self._write_health_status()
             await self._check_ddp_sync_watchdog()
         except Exception as exc:
@@ -3680,10 +3688,36 @@ class ACGNStockBot(discord.Client):
                 user_id,
                 foundation_id,
             )
+            if removed:
+                await self._run_db(
+                    self._prune_foundation_invest_sub_baselines,
+                    foundation_id,
+                    [f"{int(channel_id)}:{int(user_id)}"],
+                )
             already_settled = (not removed) and (
                 foundation_id in getattr(self, "_settled_foundation_ids", set())
             )
             return bool(removed), bool(already_settled)
+
+    @staticmethod
+    def _clean_foundation_invest_list(invest_list: list[dict] | None) -> list[dict]:
+        return [
+            {"userId": str(i.get("userId") or ""), "amount": int(i.get("amount") or 0)}
+            for i in (invest_list or [])
+            if isinstance(i, dict) and str(i.get("userId") or "").strip()
+        ]
+
+    def _ensure_foundation_snapshot_state(self) -> None:
+        if not hasattr(self, "_foundation_snapshots_dirty"):
+            self._foundation_snapshots_dirty = False
+        if not hasattr(self, "_foundation_snapshots_restore_pending"):
+            self._foundation_snapshots_restore_pending = False
+        if not hasattr(self, "_foundation_snapshots_pending_upserts"):
+            self._foundation_snapshots_pending_upserts = {}
+        if not hasattr(self, "_foundation_snapshots_pending_removals"):
+            self._foundation_snapshots_pending_removals = set()
+        if not hasattr(self, "_foundation_sub_baselines"):
+            self._foundation_sub_baselines = {}
 
     def _load_foundation_invest_snapshots(self) -> dict[str, list[dict]]:
         raw = self.store.get_meta("foundation_invest_snapshots")
@@ -3701,52 +3735,274 @@ class ACGNStockBot(discord.Client):
         except Exception:
             return {}
 
-    def _save_foundation_invest_snapshots(self, snapshots: dict[str, list[dict]]) -> None:
+    def _save_foundation_invest_snapshots(self, snapshots: dict[str, list[dict]]) -> bool:
+        self._ensure_foundation_snapshot_state()
         try:
             self.store.set_meta(
                 "foundation_invest_snapshots",
                 json.dumps(snapshots, ensure_ascii=False, separators=(",", ":")),
             )
+            return True
         except Exception as exc:
-            log.warning("儲存新創投資基準快照失敗: %s", exc)
+            self._foundation_snapshots_dirty = True
+            log.warning("儲存新創投資基準快照失敗，已標記背景重試: %s", exc)
+            return False
 
-    def _update_foundation_invest_snapshot(self, fid: str, invest_list: list[dict] | None) -> None:
+    def _load_foundation_invest_sub_baselines_from_db(self) -> dict[str, dict[str, list[dict]]]:
+        raw = self.store.get_meta("foundation_invest_sub_baselines")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                return {}
+            out: dict[str, dict[str, list[dict]]] = {}
+            for fid, sub_map in data.items():
+                if not fid or not isinstance(sub_map, dict):
+                    continue
+                cleaned_map: dict[str, list[dict]] = {}
+                for sk, inv in sub_map.items():
+                    if sk and isinstance(inv, list):
+                        cleaned_map[str(sk)] = self._clean_foundation_invest_list(inv)
+                if cleaned_map:
+                    out[str(fid)] = cleaned_map
+            return out
+        except Exception:
+            return {}
+
+    def _save_foundation_invest_sub_baselines_to_db(self, baselines: dict[str, dict[str, list[dict]]]) -> bool:
+        self._ensure_foundation_snapshot_state()
+        try:
+            self.store.set_meta(
+                "foundation_invest_sub_baselines",
+                json.dumps(baselines, ensure_ascii=False, separators=(",", ":")),
+            )
+            return True
+        except Exception as exc:
+            self._foundation_snapshots_dirty = True
+            log.warning("儲存個別訂閱新創投資基準失敗，已標記背景重試: %s", exc)
+            return False
+
+    def _record_foundation_invest_sub_baseline(
+        self,
+        fid: str,
+        channel_id: int,
+        user_id: int,
+        invest_list: list[dict] | None,
+    ) -> bool:
+        """為新加入的投資追蹤訂閱者記錄獨立起始快照，避免 DDP 重連同步期間收到訂閱前的異動。"""
         fid_str = str(fid or "").strip()
         if not fid_str:
-            return
-        clean = [
-            {"userId": str(i.get("userId") or ""), "amount": int(i.get("amount") or 0)}
-            for i in (invest_list or [])
-            if isinstance(i, dict) and str(i.get("userId") or "").strip()
-        ]
+            return False
+        self._ensure_foundation_snapshot_state()
+        clean = self._clean_foundation_invest_list(invest_list)
+        sub_key = f"{int(channel_id)}:{int(user_id)}"
         with self._get_meta_json_lock():
-            snaps = self._load_foundation_invest_snapshots()
+            self._foundation_sub_baselines.setdefault(fid_str, {})[sub_key] = clean
+            return self._save_foundation_invest_sub_baselines_to_db(self._foundation_sub_baselines)
+
+    def _prune_foundation_invest_sub_baselines(self, fid: str, sub_keys: list[str]) -> bool:
+        fid_str = str(fid or "").strip()
+        if not fid_str or not sub_keys:
+            return True
+        self._ensure_foundation_snapshot_state()
+        with self._get_meta_json_lock():
+            sub_map = self._foundation_sub_baselines.get(fid_str)
+            if not sub_map:
+                return True
+            changed = False
+            for sk in sub_keys:
+                if sk in sub_map:
+                    sub_map.pop(sk, None)
+                    changed = True
+            if not sub_map:
+                self._foundation_sub_baselines.pop(fid_str, None)
+            if not changed:
+                return True
+            return self._save_foundation_invest_sub_baselines_to_db(self._foundation_sub_baselines)
+
+    def _get_foundation_invest_sub_baselines(self, fid: str) -> dict[str, list[dict]]:
+        self._ensure_foundation_snapshot_state()
+        with self._get_meta_json_lock():
+            sub_map = self._foundation_sub_baselines.get(str(fid or "").strip())
+            if not sub_map:
+                return {}
+            return {k: [dict(i) for i in v] for k, v in sub_map.items()}
+
+    def _update_foundation_invest_snapshot(
+        self,
+        fid: str,
+        invest_list: list[dict] | None,
+        *,
+        only_if_missing: bool = False,
+    ) -> bool:
+        fid_str = str(fid or "").strip()
+        if not fid_str:
+            return False
+        self._ensure_foundation_snapshot_state()
+        clean = self._clean_foundation_invest_list(invest_list)
+        with self._get_meta_json_lock():
+            if self._foundation_snapshots_restore_pending:
+                # 啟動載入尚未成功前不覆寫磁碟舊快照，先暫存待還原完成後補寫
+                if not (only_if_missing and fid_str in self._foundation_snapshots_pending_upserts):
+                    self._foundation_snapshots_pending_removals.discard(fid_str)
+                    self._foundation_snapshots_pending_upserts[fid_str] = clean
+                self._foundation_snapshots_dirty = True
+                return False
+            try:
+                snaps = self._load_foundation_invest_snapshots()
+            except Exception as exc:
+                self._foundation_snapshots_pending_removals.discard(fid_str)
+                if not (only_if_missing and fid_str in self._foundation_snapshots_pending_upserts):
+                    self._foundation_snapshots_pending_upserts[fid_str] = clean
+                self._foundation_snapshots_dirty = True
+                log.warning("讀取新創投資基準快照失敗，已排程背景重寫: %s", exc)
+                return False
+            if only_if_missing and fid_str in snaps:
+                return True
             snaps[fid_str] = clean
-            self._save_foundation_invest_snapshots(snaps)
+            if not self._save_foundation_invest_snapshots(snaps):
+                self._foundation_snapshots_pending_removals.discard(fid_str)
+                self._foundation_snapshots_pending_upserts[fid_str] = clean
+                return False
+            self._foundation_snapshots_pending_upserts.pop(fid_str, None)
+            self._foundation_snapshots_pending_removals.discard(fid_str)
+            return True
 
-    def _remove_foundation_invest_snapshot(self, fid: str) -> None:
+    def _remove_foundation_invest_snapshot(self, fid: str) -> bool:
         fid_str = str(fid or "").strip()
         if not fid_str:
-            return
+            return True
+        self._ensure_foundation_snapshot_state()
         with self._get_meta_json_lock():
-            snaps = self._load_foundation_invest_snapshots()
+            had_sub = fid_str in self._foundation_sub_baselines
+            if had_sub:
+                self._foundation_sub_baselines.pop(fid_str, None)
+                self._save_foundation_invest_sub_baselines_to_db(self._foundation_sub_baselines)
+            if self._foundation_snapshots_restore_pending:
+                self._foundation_snapshots_pending_upserts.pop(fid_str, None)
+                self._foundation_snapshots_pending_removals.add(fid_str)
+                self._foundation_snapshots_dirty = True
+                return False
+            try:
+                snaps = self._load_foundation_invest_snapshots()
+            except Exception as exc:
+                self._foundation_snapshots_pending_upserts.pop(fid_str, None)
+                self._foundation_snapshots_pending_removals.add(fid_str)
+                self._foundation_snapshots_dirty = True
+                log.warning("讀取新創投資基準快照以移除失敗，已排程背景重試: %s", exc)
+                return False
             if fid_str in snaps:
                 snaps.pop(fid_str, None)
-                self._save_foundation_invest_snapshots(snaps)
+                if not self._save_foundation_invest_snapshots(snaps):
+                    self._foundation_snapshots_pending_upserts.pop(fid_str, None)
+                    self._foundation_snapshots_pending_removals.add(fid_str)
+                    return False
+            self._foundation_snapshots_pending_upserts.pop(fid_str, None)
+            self._foundation_snapshots_pending_removals.discard(fid_str)
+            return True
+
+    def _flush_dirty_foundation_invest_snapshots(self) -> bool:
+        """將先前 SQLite 寫入失敗而暫存於記憶體的投資基準快照與個別訂閱基準補寫回磁碟。"""
+        self._ensure_foundation_snapshot_state()
+        if not self._foundation_snapshots_dirty:
+            return True
+        with self._get_meta_json_lock():
+            try:
+                snaps = self._load_foundation_invest_snapshots()
+            except Exception as exc:
+                log.warning("背景補寫前讀取新創投資基準快照仍失敗: %s", exc)
+                return False
+            for rem_fid in list(self._foundation_snapshots_pending_removals):
+                snaps.pop(rem_fid, None)
+            for up_fid, inv in list(self._foundation_snapshots_pending_upserts.items()):
+                snaps[up_fid] = [dict(i) for i in inv]
+            ok_snaps = self._save_foundation_invest_snapshots(snaps)
+            ok_subs = self._save_foundation_invest_sub_baselines_to_db(self._foundation_sub_baselines)
+            if ok_snaps and ok_subs:
+                self._foundation_snapshots_pending_upserts.clear()
+                self._foundation_snapshots_pending_removals.clear()
+                self._foundation_snapshots_dirty = False
+                return True
+            self._foundation_snapshots_dirty = True
+            return False
 
     def _restore_foundation_invest_snapshots_for_realtime(self) -> dict[str, list[dict]]:
-        """啟動時讀取仍有投資追蹤訂閱的新創基準快照，並順便清理已無訂閱者的過期快照。"""
+        """啟動時讀取仍有投資追蹤訂閱的新創基準快照與個別訂閱基準，並順便清理已無訂閱者的過期快照。"""
+        self._ensure_foundation_snapshot_state()
+        alerts = self.store.list_all_foundation_invest_alerts()
         active_fids = {
             str(s.foundation_id)
-            for s in self.store.list_all_foundation_invest_alerts()
+            for s in alerts
             if getattr(s, "foundation_id", None)
         }
+        active_sub_keys_by_fid: dict[str, set[str]] = defaultdict(set)
+        for s in alerts:
+            if getattr(s, "foundation_id", None):
+                active_sub_keys_by_fid[str(s.foundation_id)].add(f"{s.channel_id}:{s.user_id}")
         with self._get_meta_json_lock():
             snaps = self._load_foundation_invest_snapshots()
             pruned = {fid: inv for fid, inv in snaps.items() if fid in active_fids}
             if len(pruned) != len(snaps):
                 self._save_foundation_invest_snapshots(pruned)
+            db_baselines = self._load_foundation_invest_sub_baselines_from_db()
+            merged_baselines: dict[str, dict[str, list[dict]]] = {}
+            for fid, sub_map in db_baselines.items():
+                valid_keys = active_sub_keys_by_fid.get(fid)
+                if not valid_keys:
+                    continue
+                kept = {k: v for k, v in sub_map.items() if k in valid_keys}
+                if kept:
+                    merged_baselines[fid] = kept
+            # 保留啟動後、還原前於記憶體新記錄的個別訂閱基準
+            for fid, sub_map in self._foundation_sub_baselines.items():
+                valid_keys = active_sub_keys_by_fid.get(fid)
+                if not valid_keys:
+                    continue
+                for k, v in sub_map.items():
+                    if k in valid_keys:
+                        merged_baselines.setdefault(fid, {})[k] = v
+            self._foundation_sub_baselines = merged_baselines
+            if merged_baselines != db_baselines:
+                self._save_foundation_invest_sub_baselines_to_db(merged_baselines)
             return pruned
+
+    async def _retry_foundation_invest_snapshots_if_needed(self) -> bool:
+        """背景重試啟動載入失敗或寫入失敗的新創投資基準快照，確保完整重啟補發能力不遺失。"""
+        self._ensure_foundation_snapshot_state()
+        did_work = False
+        if self._foundation_snapshots_restore_pending:
+            try:
+                persisted_snaps = await self._run_db(self._restore_foundation_invest_snapshots_for_realtime)
+            except Exception as exc:
+                log.warning("背景重試載入持久化新創投資快照仍失敗，將於下輪排程重試: %s", exc)
+                return False
+            has_rt = hasattr(self, "realtime") and self.realtime is not None
+            ready_keys = getattr(self.realtime, "_ready_keys", set()) if has_rt else set()
+            docs_map = (getattr(self.realtime, "docs", {}) or {}).get("foundations", {}) if has_rt else {}
+            self._foundation_snapshots_restore_pending = False
+            if persisted_snaps and has_rt:
+                if "foundations" in ready_keys:
+                    # DDP foundations 已在還原成功前完成 ready，逐一對照現有記憶體文件補發停機期間異動
+                    for fid, old_invest in persisted_snaps.items():
+                        cur_doc = docs_map.get(fid)
+                        if isinstance(cur_doc, dict):
+                            snap = dict(cur_doc)
+                            snap["invest"] = [dict(i) for i in (cur_doc.get("invest") or []) if isinstance(i, dict)]
+                            await self._on_realtime_foundation_changed(snap, old_invest)
+                        elif hasattr(self.realtime, "seed_foundation_invest_snapshots"):
+                            self.realtime.seed_foundation_invest_snapshots({fid: old_invest}, only_if_unready=True)
+                elif hasattr(self.realtime, "seed_foundation_invest_snapshots"):
+                    self.realtime.seed_foundation_invest_snapshots(persisted_snaps, only_if_unready=True)
+            did_work = True
+            log.info("背景補載持久化新創投資快照成功，已清除 restore-pending 旗標。")
+
+        if self._foundation_snapshots_dirty:
+            flushed = await self._run_db(self._flush_dirty_foundation_invest_snapshots)
+            if flushed:
+                did_work = True
+                log.info("背景補寫新創投資基準快照成功，已清除 dirty 旗標。")
+        return did_work
 
     async def _on_realtime_foundation_changed(
         self,
@@ -3758,8 +4014,8 @@ class ACGNStockBot(discord.Client):
         if not fid:
             return
         new_invest = [i for i in (foundation.get("invest") or []) if isinstance(i, dict)]
-        changes = diff_foundation_investments(old_invest, new_invest)
-        if not changes:
+        global_changes = diff_foundation_investments(old_invest, new_invest)
+        if not global_changes:
             return
 
         # 必須於任何 await 之前取得此新創 ID 對應的鎖，確保多 worker 消費時仍按 DDP 接收順序處理
@@ -3769,54 +4025,85 @@ class ACGNStockBot(discord.Client):
                 if not subs:
                     return
 
-                end_ts = await self.schedule_foundation_end_check_async(foundation)
-                display_uids = {str(ch["userId"]) for ch in changes[:10] if ch.get("userId")}
-                name_map = await _resolve_foundation_user_names(display_uids)
-                embed = build_foundation_invest_alert_embed(
-                    foundation,
-                    changes,
-                    name_map,
-                    end_ts=end_ts,
-                )
+                sub_baselines = self._get_foundation_invest_sub_baselines(fid)
+                new_investors_list, _, _ = summarize_foundation_investors(new_invest)
+                new_totals = dict(new_investors_list)
+                caught_up_keys: list[str] = []
+                # 依 changes 簽章與頻道分群，讓重連同步期間新加入的訂閱者只收到自己訂閱後的異動
+                by_sig: dict[str, tuple[list[dict], dict[int, list]]] = {}
+                for s in subs:
+                    sub_key = f"{s.channel_id}:{s.user_id}"
+                    base_invest = sub_baselines.get(sub_key)
+                    if base_invest is not None:
+                        sub_changes = diff_foundation_investments(base_invest, new_invest)
+                        base_investors_list, _, _ = summarize_foundation_investors(base_invest)
+                        if all(new_totals.get(u, 0) >= amt for u, amt in base_investors_list):
+                            caught_up_keys.append(sub_key)
+                    else:
+                        sub_changes = global_changes
+                    if not sub_changes:
+                        continue
+                    sig = json.dumps(
+                        [(c["userId"], c["delta"], c["new_amount"]) for c in sub_changes],
+                        separators=(",", ":"),
+                    )
+                    if sig not in by_sig:
+                        by_sig[sig] = (sub_changes, defaultdict(list))
+                    by_sig[sig][1][s.channel_id].append(s)
 
-                _, investor_count, total_invest = summarize_foundation_investors(new_invest)
-                payload_str = json.dumps(
-                    {
-                        "fid": fid,
-                        "total": total_invest,
-                        "cnt": investor_count,
-                        "changes": [(c["userId"], c["delta"], c["new_amount"]) for c in changes],
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                )
-                digest = hashlib.sha256(payload_str.encode("utf-8")).hexdigest()[:16]
-                event_key = f"foundation_invest:{fid}:{digest}"
-                if event_key in self._in_flight_events:
-                    return
-                self._in_flight_events.add(event_key)
-                try:
-                    already_done_chs = await self._run_db(self.store.get_delivered_channel_ids, event_key)
-                    by_channel: dict[int, list] = defaultdict(list)
-                    for s in subs:
-                        by_channel[s.channel_id].append(s)
+                if by_sig:
+                    end_ts = await self.schedule_foundation_end_check_async(foundation)
+                    display_uids: set[str] = set()
+                    for sub_changes, _ in by_sig.values():
+                        for ch in sub_changes[:10]:
+                            if ch.get("userId"):
+                                display_uids.add(str(ch["userId"]))
+                    name_map = await _resolve_foundation_user_names(display_uids)
+                    _, investor_count, total_invest = summarize_foundation_investors(new_invest)
 
-                    for ch_id, ch_subs in by_channel.items():
-                        if ch_id in already_done_chs:
-                            continue
-                        mentions = format_mentions([s.user_id for s in ch_subs])
-                        _, send_status = await self._deliver_to_channel(
-                            event_key,
-                            ch_id,
-                            content=_build_push_content(embed, mentions),
-                            embed=embed,
-                            allowed_mentions=discord.AllowedMentions(users=True),
-                            recipient_user_ids=[s.user_id for s in ch_subs],
+                    for sub_changes, by_channel in by_sig.values():
+                        embed = build_foundation_invest_alert_embed(
+                            foundation,
+                            sub_changes,
+                            name_map,
+                            end_ts=end_ts,
                         )
-                        if send_status == "permanent":
-                            log.warning("新創投資異動通知頻道 %s 無法存取（已刪除或無權限）(%s)", ch_id, fid)
-                finally:
-                    self._in_flight_events.discard(event_key)
+                        payload_str = json.dumps(
+                            {
+                                "fid": fid,
+                                "total": total_invest,
+                                "cnt": investor_count,
+                                "changes": [(c["userId"], c["delta"], c["new_amount"]) for c in sub_changes],
+                            },
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        )
+                        digest = hashlib.sha256(payload_str.encode("utf-8")).hexdigest()[:16]
+                        event_key = f"foundation_invest:{fid}:{digest}"
+                        if event_key in self._in_flight_events:
+                            continue
+                        self._in_flight_events.add(event_key)
+                        try:
+                            already_done_chs = await self._run_db(self.store.get_delivered_channel_ids, event_key)
+                            for ch_id, ch_subs in by_channel.items():
+                                if ch_id in already_done_chs:
+                                    continue
+                                mentions = format_mentions([s.user_id for s in ch_subs])
+                                _, send_status = await self._deliver_to_channel(
+                                    event_key,
+                                    ch_id,
+                                    content=_build_push_content(embed, mentions),
+                                    embed=embed,
+                                    allowed_mentions=discord.AllowedMentions(users=True),
+                                    recipient_user_ids=[s.user_id for s in ch_subs],
+                                )
+                                if send_status == "permanent":
+                                    log.warning("新創投資異動通知頻道 %s 無法存取（已刪除或無權限）(%s)", ch_id, fid)
+                        finally:
+                            self._in_flight_events.discard(event_key)
+
+                if caught_up_keys:
+                    await self._run_db(self._prune_foundation_invest_sub_baselines, fid, caught_up_keys)
                 await self._run_db(self._update_foundation_invest_snapshot, fid, new_invest)
             except Exception as exc:
                 log.warning("處理即時新創投資異動事件失敗 (%s): %s", fid, exc)
