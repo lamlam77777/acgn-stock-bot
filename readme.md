@@ -16,7 +16,7 @@
 
 * **帳號綁定與分紅試算**：透過 `/bind` 綁定 ACGN 帳號後，可在 `/stock` 公開公司卡片點擊「🔒 我的持股」私密查看個人持股、VIP 等級與本季預估分紅，並可用 `/dividends` 與 `/vip_plan`（預設私密回覆）統計本季總分紅與消費規劃。
 
-* **DDP WebSocket 即時推播與斷線自動補回**：使用單一持久 WebSocket 長連線即時監聽股價變動、目標價觸發、新掛買賣單、實際成交紀錄、系統市場事件，以及新創發起與 12 小時到期結算，所有通知皆自動 `@mention` 訂閱者；若遭伺服器限流／重啟／斷線恢復後自動補發遺漏通知（6 小時內有限補發，每家公司每類事件上限 8 筆，避免重連洗版）。
+* **DDP WebSocket 即時推播與斷線自動補回**：使用單一持久 WebSocket 長連線即時監聽股價變動、目標價觸發、新掛買賣單、實際成交紀錄、系統市場事件，以及新創發起、即時投資異動追蹤與 12 小時到期結算（上市成功後可自動轉為正式公司訂閱），所有通知皆自動 `@mention` 訂閱者；若遭伺服器限流／重啟／斷線恢復後自動補發遺漏通知（6 小時內有限補發，每家公司每類事件上限 8 筆，避免重連洗版）。
 
 * **商業季報與歷史博物館**：`/season_report` 支援五大排行榜（營利、熱門、市值、資本額、大富翁）即時切換與前後翻頁；`/museum_top3` 以多卡片呈現各賽季前三名的角色圖像、股價、董事長與經理；`/museum_stock` 與 `/museum_player` 跨賽季搜尋並支援多頁互動選單切換。
 
@@ -35,7 +35,7 @@
 | `/dividends` | 一次統計所有持股公司的本季預估總分紅（含各公司個人 VIP 加權） | 
 | `/vip_plan` | 查看本季產品已購明細（消費券／現金分拆與最近紀錄）、單季 10% 剩餘購買額度、VIP 超額／缺額與下季消費預估（支援保級／升下一級／逐階升級試算 Lv.1～5（含 Lv.5 實時前 7 名競爭線）／購買明細四頁切換；有 VIP 時仍併計其他 `Lv.0` 持股公司，亦可指定 `company` 查單一公司全門檻） | 
 | `/player` | 模糊搜尋或從選單選取玩家，查詢上季度財富、帳號餘額、剩餘消費券、渡假狀態與持股清單（含董事長／經理標註） | 
-| `/foundations` | 查看目前所有進行中的新創計畫清單與 12 小時截止倒數（支援模糊篩選） | 
+| `/foundations` | 查看目前所有進行中的新創計畫清單、12 小時截止倒數與達標人數進度（支援模糊篩選，詳情卡片與新創連結預覽皆附「🔔 追蹤此新創投資」快速按鈕） | 
 | `/market_events` | 查看目前股價更新、高價釋股、低量釋股區間倒數與高低價門檻 | 
 | 右鍵「解析 ACGN 連結」 / `@Bot + 網址` | 解析訊息中的 `acgn-stock.com`（公司／玩家／新創）與 `museum.acgn-stock.com`（歷史公司／歷史玩家／賽季季報）連結並即時回覆互動預覽卡片；`@Bot` 未附相關連結時回覆 Bot 使用說明（支援個人與伺服器安裝） | 
 
@@ -59,7 +59,8 @@
 | `/sub_orders` / `/unsub_orders` | 訂閱或取消公司新掛出的買單／賣單即時通知 | 
 | `/sub_trades` / `/unsub_trades` | 訂閱或取消公司即時成交紀錄追蹤（可設最低成交金額門檻） | 
 | `/sub_market_events` / `/unsub_market_events` | 訂閱或取消股價更新、高價釋股與低量釋股通知（支援剛觸發＋進區間提早 0～60 分鐘預警） |
-| `/sub_foundation` / `/unsub_foundation` | 訂閱或取消新創計畫發起與結果通知 | 
+| `/sub_foundation` / `/unsub_foundation` | 訂閱或取消新創計畫發起與結果通知 |
+| `/sub_foundation_invest` / `/unsub_foundation_invest` | 訂閱或取消指定新創計畫的即時投資異動追蹤（新投資人加入或既有投資人加碼皆即時通知），並可透過互動多選選單設定上市成功後自動轉追蹤的正式公司通知（股價／掛單／成交／VIP，可選 0～4 項；結算後自動清理新創追蹤紀錄） | 
 | `/sub_vip` / `/unsub_vip` | 訂閱或取消 VIP 監察通知（支援 `all_vip` 全部 VIP 公司、`all_holdings` 全部持股公司與 `company` 單一公司；通知個人實際升級與 Lv.5 降級、公司整體 Lv.5 名單進出，以及僅在本人位於 Lv.5 第 7 名時啟用的全數 Lv.4 威脅提醒） | 
 | `/subscriptions` | 列出本頻道所有訂閱，並附互動選單可直接取消自己的訂閱 | 
 | `/unsubscribe` | 開啟互動多選選單，一次勾選取消你在本頻道的各項訂閱（Discord 管理人員可額外選取取消非管理成員的訂閱） | 
@@ -92,7 +93,7 @@
 │   ├── vip.py                      # VIP 分紅加權、Lv.0→Lv.5 逐階升級試算、Lv.5 競爭線與 VipPlanView
 │   ├── vip_alerts.py               # VIP 升級／Lv.5 降級、公司 Lv.5 名單異動與第 7 名專屬全數 Lv.4 威脅監察輪詢與 Embed
 │   ├── museum.py                   # 歷史博物館 Top 3、公司／玩家跨賽季查詢、自動補全與互動分頁 Views
-│   ├── foundations.py              # 新創計畫清單／詳情／連結預覽 Embed、FoundationBrowserView 與自動補全
+│   ├── foundations.py              # 新創計畫清單／詳情／連結預覽／即時投資異動 Embed、FoundationBrowserView、FoundationInvestSetupView 與自動補全
 │   ├── season_report.py            # 商業季度五大排行榜 Embed 與 SeasonReportView 分頁面板
 │   ├── status_panel.py             # /status 運行狀態、賽季倒數與即時日誌檢視／下載面板（StatusLogView）
 │   ├── company_views.py            # /stock 五頁公司儀表板（CompanyDashboardView）、分紅統計與玩家持股面板（HoldingsActionView）
@@ -165,6 +166,9 @@ SCHEDULE_CHECK_SECONDS=30
 CATALOG_REFRESH_MINUTES=15
 RANK_SYNC_HOURS=6
 VIP_WATCH_MINUTES=15
+
+# 選填：新創創立最低投資人數門檻（預設為 5）
+FOUNDATION_NEED_USERS=5
 ```
 
 ### 4. 啟動 Bot

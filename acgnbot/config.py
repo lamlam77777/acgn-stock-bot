@@ -21,6 +21,23 @@ try:
 except ValueError:
     MUSEUM_PREFETCH_DELAY_SEC = 2.0
 FOUNDATION_EXPIRE_SECONDS = 43200  # 官方 config.js foundExpireTime = 43,200,000 ms（12 小時）
+try:
+    FOUNDATION_NEED_USERS = max(1, int(os.getenv("FOUNDATION_NEED_USERS", "5")))  # 官方新創成立最低投資人數門檻
+except ValueError:
+    FOUNDATION_NEED_USERS = 5
+FOUNDATION_AUTO_FOLLOW_ORDER = ("price", "order", "trade", "vip")
+FOUNDATION_AUTO_FOLLOW_LABEL = {
+    "price": "📈 股價更新通知",
+    "order": "📋 新買賣單追蹤（買/賣）",
+    "trade": "🤝 即時成交追蹤（全部成交）",
+    "vip": "👑 VIP 監察通知（單一公司）",
+}
+FOUNDATION_AUTO_FOLLOW_SHORT = {
+    "price": "股價",
+    "order": "買賣單",
+    "trade": "成交",
+    "vip": "VIP",
+}
 
 PRICE_FIELD_LABEL = {
     "lastPrice": "最後價格",

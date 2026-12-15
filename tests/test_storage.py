@@ -181,7 +181,7 @@ class TestSubscriptionStore(unittest.TestCase):
         real = self.store.optimize_database(dead_channel_ids={999}, dry_run=False)
         self.assertEqual(real["integrity"], "ok")
         self.assertEqual(real["deleted_orphan_roster_prefs"], 2)
-        self.assertEqual(real["indexes_ensured"], 9)
+        self.assertEqual(real["indexes_ensured"], 11)
 
         second = self.store.optimize_database(dead_channel_ids={999}, dry_run=False)
         self.assertEqual(second["deleted_triggered_targets"], 0)
@@ -542,6 +542,94 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertEqual(len(replaced), 1)
         self.assertFalse(self.store.has_pending_delivery("vip:lv5:comp_broad_only:h1:100"))
         self.assertTrue(self.store.has_pending_delivery("vip:lv5:comp_explicit:h2:100"))
+
+
+    def test_foundation_invest_alerts_crud_pruning_and_lifecycle(self) -> None:
+        self.store.upsert_foundation_invest_alert(
+            channel_id=7001,
+            user_id=101,
+            foundation_id="fid_alpha",
+            company_name="新創 Alpha",
+            auto_follow_types=["vip", "price", "invalid_type", "price"],
+        )
+        self.store.upsert_foundation_invest_alert(
+            channel_id=7001,
+            user_id=102,
+            foundation_id="fid_alpha",
+            company_name="新創 Alpha",
+            auto_follow_types=[],
+        )
+        self.store.upsert_foundation_invest_alert(
+            channel_id=7002,
+            user_id=101,
+            foundation_id="fid_beta",
+            company_name="新創 Beta",
+            auto_follow_types=["order", "trade"],
+        )
+
+        sub1 = self.store.get_foundation_invest_alert(7001, 101, "fid_alpha")
+        self.assertIsNotNone(sub1)
+        assert sub1 is not None
+        self.assertEqual(sub1.auto_follow_types, ("price", "vip"))
+
+        sub2 = self.store.get_foundation_invest_alert(7001, 102, "fid_alpha")
+        self.assertIsNotNone(sub2)
+        assert sub2 is not None
+        self.assertEqual(sub2.auto_follow_types, ())
+
+        # 狀態面板與訂閱頻道清單均須納入 foundation_invest_alerts
+        counts = self.store.get_status_db_counts()
+        self.assertEqual(counts["foundation_invest_alerts"], 3)
+        self.assertIn(7001, self.store.list_all_subscribed_channel_ids())
+        self.assertIn(7002, self.store.list_all_subscribed_channel_ids())
+
+        # filter_active_recipients_for_event 複查特定新創投資訂閱
+        active = self.store.filter_active_recipients_for_event(
+            "foundation_invest:fid_alpha:deadbeef",
+            7001,
+            [101, 102, 999],
+        )
+        self.assertEqual(active, [101, 102])
+
+        # 模擬 pending 通知：退訂 102 後應僅從 fid_alpha pending 移除 102
+        self.store.mark_notification_delivery(
+            "foundation_invest:fid_alpha:ev1",
+            7001,
+            "pending",
+            payload_json='{"content": "<@101> <@102>", "recipient_user_ids": [101, 102]}',
+            retry_delay_sec=0.0,
+        )
+        self.store.mark_notification_delivery(
+            "foundation_invest:fid_beta:ev2",
+            7002,
+            "pending",
+            payload_json='{"content": "<@101>", "recipient_user_ids": [101]}',
+            retry_delay_sec=0.0,
+        )
+        self.assertTrue(self.store.remove_foundation_invest_alert(7001, 102, "fid_alpha"))
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event(
+                "foundation_invest:fid_alpha:ev1", 7001, [101, 102]
+            ),
+            [101],
+        )
+        self.assertTrue(self.store.has_pending_delivery("foundation_invest:fid_alpha:ev1"))
+
+        # 結算清理 fid_alpha：應刪除所有 fid_alpha 訂閱與待重試投資異動，但不影響 fid_beta
+        deleted = self.store.remove_foundation_invest_alerts_by_foundation("fid_alpha")
+        self.assertEqual(deleted, 1)
+        self.assertEqual(self.store.list_foundation_invest_alerts_by_foundation("fid_alpha"), [])
+        self.assertFalse(self.store.has_pending_delivery("foundation_invest:fid_alpha:ev1"))
+        self.assertTrue(self.store.has_pending_delivery("foundation_invest:fid_beta:ev2"))
+
+        # remove_all_user_subscriptions 與 reset_season_data 皆須正確清除
+        self.assertEqual(self.store.remove_all_user_subscriptions(101), 1)
+        self.assertEqual(self.store.list_all_foundation_invest_alerts(), [])
+
+        self.store.upsert_foundation_invest_alert(7003, 201, "fid_gamma", "新創 Gamma", ["price"])
+        stats = self.store.cleanup_for_new_round()
+        self.assertEqual(stats["deleted_foundation_invest_alerts"], 1)
+        self.assertEqual(self.store.list_all_foundation_invest_alerts(), [])
 
 
 if __name__ == "__main__":

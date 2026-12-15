@@ -23,6 +23,7 @@ from acgnbot.formatting import (
     fmt_num,
     truncate_label,
 )
+from acgnbot.foundations import _escape_foundation_md, format_auto_follow_summary
 from acgnbot.logsetup import log
 from storage import SubscriptionStore
 
@@ -62,6 +63,10 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
         store.list_channel_foundation_alerts(channel_id),
         key=lambda f: f.user_id,
     )
+    found_invest_subs = sorted(
+        store.list_channel_foundation_invest_alerts(channel_id),
+        key=lambda fi: (fi.company_name, fi.foundation_id, fi.user_id),
+    )
     market_subs = sorted(
         store.list_channel_market_event_alerts(channel_id),
         key=lambda m: (
@@ -95,7 +100,7 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
     short_dir = {"above": "≥", "below": "≤"}
     short_order = {"both": "買/賣", "buy": "買單", "sell": "賣單"}
 
-    total_count = len(alerts) + len(targets) + len(order_subs) + len(trade_subs) + len(sched) + len(market_subs) + len(found_subs) + len(vip_subs)
+    total_count = len(alerts) + len(targets) + len(order_subs) + len(trade_subs) + len(sched) + len(market_subs) + len(found_subs) + len(found_invest_subs) + len(vip_subs)
     embed = discord.Embed(
         title=f"📋 本頻道訂閱清單（共 {total_count} 筆）",
         color=discord.Color.blurple(),
@@ -202,6 +207,16 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
         else []
     )
 
+    # 7b) 新創投資即時追蹤：同新創與同自動轉追蹤設定合併 @提及
+    fi_groups: dict[tuple[str, str, tuple[str, ...]], list] = {}
+    for fi in found_invest_subs:
+        fi_groups.setdefault((fi.foundation_id, fi.company_name, fi.auto_follow_types), []).append(fi)
+    found_invest_lines = [
+        f"• **{_escape_foundation_md(grp[0].company_name)}**｜{format_auto_follow_summary(grp[0].auto_follow_types, short=True)}"
+        f"{fmt_users([x.user_id for x in grp])}"
+        for grp in fi_groups.values()
+    ]
+
     # 8) VIP 監察通知：同範圍與同公司合併 @提及
     vip_groups: dict[tuple[str, str, str], list] = {}
     for v in vip_subs:
@@ -223,6 +238,7 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
         (f"⏰ 定時推播通知（{len(sched)}）", sched_lines),
         (f"⚡ 系統市場事件（{len(market_subs)}）", market_lines),
         (f"🌱 新創計畫通知（{len(found_subs)}）", found_lines),
+        (f"💰 新創投資追蹤（{len(found_invest_subs)}）", found_invest_lines),
         (f"👑 VIP 監察通知（{len(vip_subs)}）", vip_lines),
     ]
 
@@ -345,6 +361,22 @@ def build_unsubscribe_options(
                 )
             )
 
+    if category in ("all", "foundation_invest"):
+        fi_subs = sorted(
+            store.list_channel_foundation_invest_alerts(channel_id, user_id=user_id),
+            key=lambda fi: (fi.company_name, fi.foundation_id),
+        )
+        for fi in fi_subs:
+            af_short = format_auto_follow_summary(fi.auto_follow_types, short=True)
+            desc = f"上市自動轉追蹤：{af_short}" if fi.auto_follow_types else "僅追蹤新創投資異動（不自動轉追蹤）"
+            options.append(
+                discord.SelectOption(
+                    label=truncate_label(f"[新創投資] {fi.company_name}"),
+                    description=truncate_label(desc),
+                    value=f"finvest:{fi.foundation_id}"[:100],
+                )
+            )
+
     if category in ("all", "vip"):
         vip_subs = sorted(
             store.list_channel_vip_alerts(channel_id, user_id=user_id),
@@ -370,7 +402,7 @@ def build_unsubscribe_options(
                 )
             )
 
-    return options[:25]
+    return options
 
 
 def _is_discord_moderator(member: discord.Member | discord.User | None) -> bool:
@@ -419,6 +451,7 @@ def _list_channel_subscriber_ids(store: SubscriptionStore, channel_id: int) -> l
         + list(store.list_channel_scheduled_subs(channel_id))
         + list(store.list_channel_market_event_alerts(channel_id))
         + list(store.list_channel_foundation_alerts(channel_id))
+        + list(store.list_channel_foundation_invest_alerts(channel_id))
         + list(store.list_channel_vip_alerts(channel_id))
     )
     for row in all_rows:
@@ -462,6 +495,8 @@ async def build_mod_non_admin_member_options(
 
 
 class UnsubscribeView(discord.ui.View):
+    PAGE_SIZE = 25
+
     def __init__(
         self,
         channel_id: int,
@@ -472,6 +507,7 @@ class UnsubscribeView(discord.ui.View):
         target_user_id: int | None = None,
         target_label: str | None = None,
         mod_member_options: list[discord.SelectOption] | None = None,
+        page: int = 0,
     ) -> None:
         super().__init__(timeout=180)
         self.channel_id = channel_id
@@ -481,8 +517,12 @@ class UnsubscribeView(discord.ui.View):
         self.category = category
         self.refresh_channel_embed = refresh_channel_embed
         self.mod_member_options = list(mod_member_options or [])
+        self.all_options = list(options)
+        self.total_pages = max(1, (len(self.all_options) + self.PAGE_SIZE - 1) // self.PAGE_SIZE) if self.all_options else 0
+        self.page = max(0, min(int(page), self.total_pages - 1)) if self.total_pages else 0
 
-        if options:
+        next_row = 0
+        if self.all_options:
             if self.target_user_id != self.owner_id:
                 placeholder = f"選取要替 {truncate_label(self.target_label or str(self.target_user_id), 25)} 取消的訂閱（可多選）…"
             else:
@@ -494,29 +534,89 @@ class UnsubscribeView(discord.ui.View):
                     "order": "選取要取消的新買賣單追蹤通知（可多選）…",
                     "trade": "選取要取消的即時成交追蹤通知（可多選）…",
                     "market": "選取要取消的系統市場事件通知（可多選）…",
+                    "foundation_invest": "選取要取消的新創投資追蹤（可多選）…",
                     "vip": "選取要取消的 VIP 監察通知（可多選）…",
                 }
                 placeholder = placeholder_map.get(category, "選取要取消的訂閱（可多選）…")
+            if self.total_pages > 1:
+                placeholder = f"{placeholder}（第 {self.page + 1}/{self.total_pages} 頁）"
+            start = self.page * self.PAGE_SIZE
+            safe_options = self.all_options[start : start + self.PAGE_SIZE]
             select = discord.ui.Select(
                 placeholder=truncate_label(placeholder, 150),
                 min_values=1,
-                max_values=len(options),
-                options=options,
+                max_values=len(safe_options),
+                options=safe_options,
                 row=0,
             )
             select.callback = self._on_select
             self.add_item(select)
+            next_row = 1
+
+            if self.total_pages > 1:
+                prev_btn = discord.ui.Button(
+                    label="⬅️ 上一頁",
+                    style=discord.ButtonStyle.secondary,
+                    disabled=(self.page <= 0),
+                    row=1,
+                )
+                prev_btn.callback = self._on_prev_page
+                self.add_item(prev_btn)
+
+                page_btn = discord.ui.Button(
+                    label=f"第 {self.page + 1} / {self.total_pages} 頁（共 {len(self.all_options)} 項）",
+                    style=discord.ButtonStyle.secondary,
+                    disabled=True,
+                    row=1,
+                )
+                self.add_item(page_btn)
+
+                next_btn = discord.ui.Button(
+                    label="下一頁 ➡️",
+                    style=discord.ButtonStyle.secondary,
+                    disabled=(self.page >= self.total_pages - 1),
+                    row=1,
+                )
+                next_btn.callback = self._on_next_page
+                self.add_item(next_btn)
+                next_row = 2
 
         if self.mod_member_options:
             mod_select = discord.ui.Select(
                 placeholder="🛡️ 管理人員：選取要管理訂閱的非管理成員…",
                 min_values=1,
                 max_values=1,
-                options=self.mod_member_options,
-                row=1 if options else 0,
+                options=self.mod_member_options[:25],
+                row=next_row,
             )
             mod_select.callback = self._on_mod_select_member
             self.add_item(mod_select)
+
+    async def _switch_page(self, interaction: discord.Interaction, new_page: int) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "這個選單僅限發起指令的操作者使用。",
+                ephemeral=True,
+            )
+            return
+        new_view = UnsubscribeView(
+            self.channel_id,
+            self.owner_id,
+            self.all_options,
+            category=self.category,
+            refresh_channel_embed=self.refresh_channel_embed,
+            target_user_id=self.target_user_id,
+            target_label=self.target_label,
+            mod_member_options=self.mod_member_options,
+            page=new_page,
+        )
+        await interaction.response.edit_message(view=new_view)
+
+    async def _on_prev_page(self, interaction: discord.Interaction) -> None:
+        await self._switch_page(interaction, self.page - 1)
+
+    async def _on_next_page(self, interaction: discord.Interaction) -> None:
+        await self._switch_page(interaction, self.page + 1)
 
     async def _on_mod_select_member(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.owner_id:
@@ -608,6 +708,16 @@ class UnsubscribeView(discord.ui.View):
 
         selected_values: list[str] = interaction.data["values"]  # type: ignore[index]
         removed_count = 0
+        settled_finvest_count = 0
+        deferred = False
+        if hasattr(bot, "_get_foundation_invest_lock"):
+            for val in selected_values:
+                if val.startswith("finvest:"):
+                    _, fkey = val.split(":", 1)
+                    if bot._get_foundation_invest_lock(fkey).locked():
+                        await interaction.response.defer()
+                        deferred = True
+                        break
 
         for val in selected_values:
             kind, key = val.split(":", 1)
@@ -631,6 +741,19 @@ class UnsubscribeView(discord.ui.View):
                     removed_count += 1
             elif kind == "foundation":
                 if await bot._run_db(bot.store.remove_foundation_alert, self.channel_id, self.target_user_id):
+                    removed_count += 1
+            elif kind == "finvest":
+                if hasattr(bot, "remove_foundation_invest_alert_locked"):
+                    removed_fi, settled_fi = await bot.remove_foundation_invest_alert_locked(
+                        self.channel_id,
+                        self.target_user_id,
+                        key,
+                    )
+                    if removed_fi:
+                        removed_count += 1
+                    elif settled_fi:
+                        settled_finvest_count += 1
+                elif await bot._run_db(bot.store.remove_foundation_invest_alert, self.channel_id, self.target_user_id, key):
                     removed_count += 1
             elif kind == "vip":
                 sub_scope, sub_cid = key.split(":", 1) if ":" in key else (key, "")
@@ -669,30 +792,44 @@ class UnsubscribeView(discord.ui.View):
                 target_user_id=self.target_user_id,
                 target_label=self.target_label,
                 mod_member_options=refreshed_mod_opts,
+                page=self.page,
             )
             if (remaining_options or refreshed_mod_opts)
             else None
         )
 
+        settled_note = (
+            f"（另有 **{settled_finvest_count}** 筆新創剛剛已完成結算，請以 `/subscriptions` 確認自動轉追蹤項目）"
+            if settled_finvest_count > 0
+            else ""
+        )
         if self.refresh_channel_embed:
             embed = await asyncio.to_thread(build_subscriptions_embed, bot.store, self.channel_id)
-            await interaction.response.edit_message(
-                content=f"已為 {interaction.user.mention} 取消 **{removed_count}** 筆訂閱。",
-                embed=embed,
-                view=new_view,
-            )
+            content_txt = f"已為 {interaction.user.mention} 取消 **{removed_count}** 筆訂閱。{settled_note}"
+            if deferred:
+                await interaction.edit_original_response(content=content_txt, embed=embed, view=new_view)
+            else:
+                await interaction.response.edit_message(content=content_txt, embed=embed, view=new_view)
         elif is_mod_action:
             msg = (
                 f"🛡️ 管理人員已取消 <@{self.target_user_id}> 的 **{removed_count}** 筆訂閱。"
+                + settled_note
                 + ("（該成員在本頻道已無其他訂閱）" if not remaining_options else "（可繼續勾選取消該成員其他項目）")
             )
-            await interaction.response.edit_message(content=msg, view=new_view)
+            if deferred:
+                await interaction.edit_original_response(content=msg, view=new_view)
+            else:
+                await interaction.response.edit_message(content=msg, view=new_view)
         else:
             msg = (
                 f"已取消 **{removed_count}** 筆訂閱。"
+                + settled_note
                 + ("（你在此分類已無其他訂閱）" if not remaining_options else "（可繼續勾選取消其他項目）")
             )
-            await interaction.response.edit_message(content=msg, view=new_view)
+            if deferred:
+                await interaction.edit_original_response(content=msg, view=new_view)
+            else:
+                await interaction.response.edit_message(content=msg, view=new_view)
 
 
 async def channel_schedule_autocomplete(

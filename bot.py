@@ -31,6 +31,7 @@ VIP 加權分紅試算、VIP 產品消費規劃與本季購買明細（含超額
 - /sub_orders / /unsub_orders         : 新掛出買單／賣單雙軌即時追蹤（companyOrders＋companyLog 去重互補）
 - /sub_trades / /unsub_trades         : 實際成交紀錄即時追蹤（支援最低成交額門檻）
 - /sub_foundation / /unsub_foundation : 新創發起與 12 小時到期結算結果通知（成功上市自動補查新股快取）
+- /sub_foundation_invest / /unsub_foundation_invest : 追蹤特定新創即時投資異動，並可設定上市後自動轉追蹤（股價／買賣單／成交／VIP）
 - /sub_market_events / /unsub_market_events : 股價更新／高價釋股／低量釋股通知（支援剛觸發＋提早 0～60 分鐘進區間預警）
 - /sub_vip / /unsub_vip               : VIP 升級／Lv.5 降級、公司 Lv.5 名單異動與第 7 名專屬全數 Lv.4 威脅提醒（支援全部 VIP／全部持股／單一公司）
 - /subscriptions / /unsubscribe       : 查看本頻道所有訂閱並透過互動多選選單一鍵取消
@@ -46,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import hashlib
 import json
 import logging  # noqa: F401  # 保留供 tests 透過 bot_mod.logging 存取
 import math
@@ -87,7 +89,11 @@ from acgnbot.config import (  # noqa: E402
     CATCHUP_MAX_AGE_SEC,
     CATCHUP_MAX_ITEMS_PER_COMPANY,
     DIRECTION_LABEL,
+    FOUNDATION_AUTO_FOLLOW_LABEL,
+    FOUNDATION_AUTO_FOLLOW_ORDER,
+    FOUNDATION_AUTO_FOLLOW_SHORT,
     FOUNDATION_EXPIRE_SECONDS,
+    FOUNDATION_NEED_USERS,
     MARKET_BEGIN_KEY_TO_EVENT,
     MARKET_EVENT_META,
     MARKET_EVENT_ORDER,
@@ -177,12 +183,22 @@ from acgnbot.museum import (  # noqa: E402
 import acgnbot.foundations as _foundations_mod  # noqa: E402
 from acgnbot.foundations import (  # noqa: E402
     FoundationBrowserView,
+    FoundationInvestSetupView,
+    FoundationPreviewActionView,
     _build_foundations_list_embed,
+    _format_foundation_threshold_status,
     _format_foundation_user_link,
+    _join_foundation_lines_within_limit,
     _resolve_foundation_user_names,
     build_foundation_detail_embed,
+    build_foundation_invest_alert_embed,
     build_foundation_preview_embed,
+    channel_foundation_invest_autocomplete,
+    diff_foundation_investments,
+    format_auto_follow_summary,
     foundation_autocomplete,
+    open_foundation_invest_setup,
+    summarize_foundation_investors,
 )
 import acgnbot.season_report as _season_mod  # noqa: E402
 from acgnbot.season_report import (  # noqa: E402
@@ -323,6 +339,15 @@ class ACGNStockBot(discord.Client):
         # 統一即時推播與背景補發的 (event_key, channel_id) 鎖定，避免兩邊同時發送同一通知
         self._delivery_lock_stripes: tuple[asyncio.Lock, ...] = tuple(asyncio.Lock() for _ in range(256))
         self._user_delivery_lock_stripes: tuple[asyncio.Lock, ...] = tuple(asyncio.Lock() for _ in range(64))
+        # 依新創 ID 串行化投資異動回呼，確保同一新創的通知按 DDP 接收順序送出
+        self._foundation_invest_lock_stripes: tuple[asyncio.Lock, ...] = tuple(asyncio.Lock() for _ in range(64))
+        self._settled_foundation_ids: set[str] = set()
+        self._watchers_sync_dirty: bool = False
+        self._foundation_snapshots_dirty: bool = False
+        self._foundation_snapshots_restore_pending: bool = False
+        self._foundation_snapshots_pending_upserts: dict[str, list[dict]] = {}
+        self._foundation_snapshots_pending_removals: set[str] = set()
+        self._foundation_sub_baselines: dict[str, dict[str, list[dict]]] = {}
         self._health_file: str = os.getenv("HEALTH_FILE", "bot_health.json")
         self._discord_ready: bool = False
         self._market_window_tasks: dict[tuple[str, int], asyncio.Task] = {}
@@ -348,6 +373,7 @@ class ACGNStockBot(discord.Client):
             on_company_changed=self._on_realtime_company_changed,
             on_order_added=self._on_realtime_order_added,
             on_foundation_added=self._on_realtime_foundation_added,
+            on_foundation_changed=self._on_realtime_foundation_changed,
             on_trade_added=self._on_realtime_trade_added,
             on_variable_changed=self._on_realtime_variable_changed,
             on_log_ready=self._on_realtime_log_ready,
@@ -586,29 +612,46 @@ class ACGNStockBot(discord.Client):
 
     async def sync_realtime_watchers(self) -> None:
         """從 SQLite 彙整所有訂閱項目並同步到單一常駐 DDP 長連線。"""
-        company_ids: set[str] = set()
-        for a in await self._run_db(self.store.list_all_price_alerts):
-            company_ids.add(a.company_id)
-        for t in await self._run_db(self.store.list_all_target_price_alerts):
-            company_ids.add(t.company_id)
-        for s in await self._run_db(self.store.list_due_scheduled_subs, now_ts=time.time() + 86400 * 365):
-            company_ids.add(s.company_id)
+        try:
+            company_ids: set[str] = set()
+            for a in await self._run_db(self.store.list_all_price_alerts):
+                company_ids.add(a.company_id)
+            for t in await self._run_db(self.store.list_all_target_price_alerts):
+                company_ids.add(t.company_id)
+            for s in await self._run_db(self.store.list_due_scheduled_subs, now_ts=time.time() + 86400 * 365):
+                company_ids.add(s.company_id)
 
-        order_watches: dict[str, set[str]] = defaultdict(set)
-        for o in await self._run_db(self.store.list_all_order_alerts):
-            if o.watch_type in ("both", "buy"):
-                order_watches[o.company_id].add("buy")
-            if o.watch_type in ("both", "sell"):
-                order_watches[o.company_id].add("sell")
+            order_watches: dict[str, set[str]] = defaultdict(set)
+            for o in await self._run_db(self.store.list_all_order_alerts):
+                if o.watch_type in ("both", "buy"):
+                    order_watches[o.company_id].add("buy")
+                if o.watch_type in ("both", "sell"):
+                    order_watches[o.company_id].add("sell")
 
-        watch_foundations = True  # 常駐監聽新創計畫以自動排定 12 小時結算與新股快取補查（單一長連線，0 次/分）
-        trade_company_ids = {t.company_id for t in await self._run_db(self.store.list_all_trade_alerts)}
-        await self.realtime.sync_subscriptions(
-            company_ids=company_ids,
-            order_watches=order_watches,
-            watch_foundations=watch_foundations,
-            trade_company_ids=trade_company_ids,
-        )
+            watch_foundations = True  # 常駐監聽新創計畫以自動排定 12 小時結算與新股快取補查（單一長連線，0 次/分）
+            trade_company_ids = {t.company_id for t in await self._run_db(self.store.list_all_trade_alerts)}
+            await self.realtime.sync_subscriptions(
+                company_ids=company_ids,
+                order_watches=order_watches,
+                watch_foundations=watch_foundations,
+                trade_company_ids=trade_company_ids,
+            )
+            self._watchers_sync_dirty = False
+        except Exception:
+            self._watchers_sync_dirty = True
+            raise
+
+    async def _retry_dirty_realtime_watchers_if_needed(self) -> bool:
+        """若先前 sync_realtime_watchers 失敗（_watchers_sync_dirty=True），由背景排程補跑直到同步成功。"""
+        if not getattr(self, "_watchers_sync_dirty", False):
+            return False
+        try:
+            await self.sync_realtime_watchers()
+            log.info("背景補同步 DDP 即時訂閱成功，已清除 _watchers_sync_dirty 旗標。")
+            return True
+        except Exception as exc:
+            log.warning("背景補同步 DDP 即時訂閱仍失敗，將於下輪排程重試: %s", exc)
+            return False
 
     async def setup_hook(self) -> None:
         # 先快照上一個進程留下的最後存活時間，避免 scheduled_push_loop 啟動後搶先覆寫 last_alive_ts
@@ -616,6 +659,14 @@ class ACGNStockBot(discord.Client):
         await self.tree.sync()
         cfg = await self._run_db(self.apply_intervals)
         await self.sync_realtime_watchers()
+        try:
+            persisted_snaps = await self._run_db(self._restore_foundation_invest_snapshots_for_realtime)
+            if persisted_snaps and hasattr(self.realtime, "seed_foundation_invest_snapshots"):
+                self.realtime.seed_foundation_invest_snapshots(persisted_snaps)
+            self._foundation_snapshots_restore_pending = False
+        except Exception as snap_exc:
+            self._foundation_snapshots_restore_pending = True
+            log.warning("啟動載入持久化新創投資快照失敗，已標記背景重試: %s", snap_exc)
         self.realtime.start()
         self.refresh_company_catalog_loop.start()
         self.refresh_rank_users_loop.start()
@@ -1510,6 +1561,7 @@ class ACGNStockBot(discord.Client):
         due_ts = int((begin_sec or time.time()) + 30 * 86400)
         await self._run_db(self.store.set_meta, "museum_refresh_due_ts", str(due_ts))
         self.company_catalog = []
+        self._settled_foundation_ids.clear()
         if await self._run_db(self._save_json_meta, "cache_company_catalog", []):
             self._persisted_company_catalog = []
         else:
@@ -1548,6 +1600,7 @@ class ACGNStockBot(discord.Client):
                 f"• 新買賣單追蹤：`{stats.get('deleted_order_alerts', 0)}` 筆\n"
                 f"• 即時成交追蹤：`{stats.get('deleted_trade_alerts', 0)}` 筆\n"
                 f"• VIP 監察通知：`{stats.get('deleted_vip_alerts', 0)}` 筆（並清空舊賽季 VIP 快照）\n"
+                f"• 新創投資追蹤：`{stats.get('deleted_foundation_invest_alerts', 0)}` 筆\n"
                 f"• 一般玩家名冊：`{stats['deleted_users']}` 筆（並重置舊排行榜名次）"
             ),
             inline=False,
@@ -1810,6 +1863,8 @@ class ACGNStockBot(discord.Client):
     async def ddp_sync_watchdog_loop(self) -> None:
         """固定 30 秒週期監察 DDP 批次訂閱同步與健康狀態，不受 /set_intervals 推播週期影響。"""
         try:
+            await self._retry_dirty_realtime_watchers_if_needed()
+            await self._retry_foundation_invest_snapshots_if_needed()
             self._write_health_status()
             await self._check_ddp_sync_watchdog()
         except Exception as exc:
@@ -2056,8 +2111,125 @@ class ACGNStockBot(discord.Client):
                 if doc_id not in seen:
                     seen.append(doc_id)
                 entry["seen_ids"] = seen[-40:]
+            if advance_ms:
+                # 僅清理明顯早於公司共用水位（超過 5 分鐘緩衝）的個別訂閱起始水位，避免延遲抵達的即時事件繞過保護
+                cur_ms = int(entry.get("last_order_ms" if kind == "order" else "last_trade_ms") or 0)
+                prune_before = cur_ms - 300_000
+                sub_key = "order_sub_starts" if kind == "order" else "trade_sub_starts"
+                sub_map = entry.get(sub_key)
+                if isinstance(sub_map, dict) and prune_before > 0:
+                    pruned_map: dict[str, Any] = {}
+                    for k, v in sub_map.items():
+                        if isinstance(v, dict):
+                            if kind == "order":
+                                kept_sides = {
+                                    s: int(ts)
+                                    for s, ts in v.items()
+                                    if int(ts or 0) > prune_before
+                                }
+                                if kept_sides:
+                                    pruned_map[k] = kept_sides
+                            else:
+                                if int(v.get("start_ms") or 0) > prune_before:
+                                    pruned_map[k] = v
+                        elif int(v or 0) > prune_before:
+                            pruned_map[k] = int(v)
+                    if pruned_map:
+                        entry[sub_key] = pruned_map
+                    else:
+                        entry.pop(sub_key, None)
             wm[cid] = entry
             self._save_log_watermarks(wm)
+
+    def _record_subscriber_start_watermarks(
+        self,
+        cid: str,
+        kind: str,  # "order" | "trade"
+        rules: dict[tuple[int, int], Any],
+        start_ms: int,
+        *,
+        advance_company_if_empty: bool = False,
+    ) -> None:
+        """記錄個別訂閱者 (channel_id, user_id) 的訂閱／範圍擴大起始水位，避免覆寫公司共用水位。"""
+        if not cid or not rules:
+            return
+        ts_ms = int(start_ms or 0) or int(time.time() * 1000)
+        map_key = "order_sub_starts" if kind == "order" else "trade_sub_starts"
+        comp_key = "last_order_ms" if kind == "order" else "last_trade_ms"
+        with self._get_meta_json_lock():
+            wm = self._load_log_watermarks()
+            entry = wm.get(cid)
+            if not isinstance(entry, dict):
+                entry = {"last_order_ms": 0, "last_trade_ms": 0, "seen_ids": []}
+            sub_map = entry.get(map_key)
+            if not isinstance(sub_map, dict):
+                sub_map = {}
+            for (ch_id, uid), rule in rules.items():
+                k = f"{int(ch_id)}:{int(uid)}"
+                if kind == "order" and isinstance(rule, dict):
+                    existing = sub_map.get(k)
+                    merged = dict(existing) if isinstance(existing, dict) else (
+                        {"buy": int(existing), "sell": int(existing)} if existing else {}
+                    )
+                    for side, side_ts in rule.items():
+                        if int(side_ts) > int(merged.get(side) or 0):
+                            merged[side] = int(side_ts)
+                    sub_map[k] = merged
+                elif kind == "trade" and isinstance(rule, dict):
+                    sub_map[k] = {
+                        "start_ms": int(rule.get("start_ms") or ts_ms),
+                        "prev_min_total": rule.get("prev_min_total"),
+                    }
+                else:
+                    prev_val = int(sub_map.get(k) or 0) if not isinstance(sub_map.get(k), dict) else 0
+                    if ts_ms > prev_val:
+                        sub_map[k] = ts_ms
+            entry[map_key] = sub_map
+            if advance_company_if_empty and ts_ms > int(entry.get(comp_key) or 0):
+                entry[comp_key] = ts_ms
+            wm[cid] = entry
+            self._save_log_watermarks(wm)
+
+    @staticmethod
+    def _order_passes_sub_start_watermark(
+        order_sub_starts: dict[str, Any],
+        channel_id: int,
+        user_id: int,
+        order_side: str,
+        order_created_ms: int,
+    ) -> bool:
+        if not order_sub_starts or order_created_ms <= 0:
+            return True
+        rule = order_sub_starts.get(f"{channel_id}:{user_id}")
+        if rule is None:
+            return True
+        if isinstance(rule, dict):
+            cutoff = int(rule.get(order_side) or 0)
+        else:
+            cutoff = int(rule or 0)
+        return cutoff <= 0 or order_created_ms > cutoff
+
+    @staticmethod
+    def _trade_passes_sub_start_watermark(
+        trade_sub_starts: dict[str, Any],
+        channel_id: int,
+        user_id: int,
+        total_money: int,
+        trade_created_ms: int,
+    ) -> bool:
+        if not trade_sub_starts or trade_created_ms <= 0:
+            return True
+        rule = trade_sub_starts.get(f"{channel_id}:{user_id}")
+        if rule is None:
+            return True
+        if isinstance(rule, dict):
+            start_ms = int(rule.get("start_ms") or 0)
+            prev_min = rule.get("prev_min_total")
+            if start_ms <= 0 or trade_created_ms > start_ms:
+                return True
+            return prev_min is not None and total_money >= int(prev_min)
+        cutoff = int(rule or 0)
+        return cutoff <= 0 or trade_created_ms > cutoff
 
     def _load_market_begins(self) -> dict[str, int]:
         raw = self.store.get_meta("catchup_market_begins")
@@ -2623,12 +2795,21 @@ class ACGNStockBot(discord.Client):
         self._recent_order_fingerprints.append(fp_entry)
 
         try:
+            order_sub_starts: dict[str, Any] = {}
+            if order_created_ms > 0:
+                wm_entry = (await self._run_db(self._load_log_watermarks)).get(cid) or {}
+                raw_starts = wm_entry.get("order_sub_starts") if isinstance(wm_entry, dict) else None
+                if isinstance(raw_starts, dict):
+                    order_sub_starts = raw_starts
             subs = [
                 s
                 for s in await self._run_db(self.store.list_all_order_alerts)
                 if s.company_id == cid
                 and s.watch_type in ("both", t_key)
                 and oid not in set(s.seen_order_ids)
+                and self._order_passes_sub_start_watermark(
+                    order_sub_starts, s.channel_id, s.user_id, t_key, order_created_ms
+                )
             ]
             if not subs:
                 fp_entry["done"] = True
@@ -2861,14 +3042,31 @@ class ACGNStockBot(discord.Client):
         return fid, end_ts, record
 
     def _prune_expired_tracked_foundations(self, now_ts: float) -> list[dict]:
-        """在鎖內原子清理超過 24 小時的過期新創紀錄並回傳仍有效的追蹤清單。"""
+        """在鎖內原子清理超過 24 小時的過期新創紀錄；仍有投資追蹤或查詢失敗時採 fail-closed 保留紀錄以便繼續覆查。"""
+        active_invest_fids: set[str] = set()
+        invest_query_ok = True
+        store = getattr(self, "store", None)
+        if store is not None and hasattr(store, "list_all_foundation_invest_alerts"):
+            try:
+                active_invest_fids = {
+                    str(s.foundation_id)
+                    for s in store.list_all_foundation_invest_alerts()
+                    if getattr(s, "foundation_id", None)
+                }
+            except Exception as exc:
+                invest_query_ok = False
+                log.warning("啟動清理查詢新創投資追蹤失敗，採 fail-closed 保留所有追蹤紀錄: %s", exc)
+
         with self._get_meta_json_lock():
             tracked = self._load_tracked_foundations()
+            if not invest_query_ok:
+                return [dict(info) for info in tracked.values()]
             pruned = False
             active: list[dict] = []
             for fid, info in list(tracked.items()):
                 end_ts = int(info.get("end_ts") or 0)
-                if not end_ts or (now_ts - end_ts) > 86400:
+                has_invest_subs = fid in active_invest_fids
+                if (not end_ts or (now_ts - end_ts) > 86400) and not has_invest_subs:
                     tracked.pop(fid, None)
                     pruned = True
                 else:
@@ -2895,6 +3093,13 @@ class ACGNStockBot(discord.Client):
             self._wait_and_check_foundation_result(fid, record)
         )
         return end_ts
+
+    def _reschedule_foundation_end_check(self, fid: str, next_info: dict) -> asyncio.Task | None:
+        """當新創延遲結算或 API 暫時異常時，排程下一輪背景覆查任務。"""
+        if self.is_closed():
+            return None
+        self._ensure_foundation_end_task(fid, int(next_info.get("end_ts") or 0), next_info)
+        return self._foundation_end_tasks.get(fid)
 
     def schedule_foundation_end_check(self, foundation: dict) -> int | None:
         """依據新創發起時間（createdAt + 12 小時）排定到期結果檢查任務。"""
@@ -2940,9 +3145,29 @@ class ACGNStockBot(discord.Client):
 
     async def _wait_and_check_foundation_result(self, fid: str, info: dict) -> None:
         """休眠至新創結束時間（+20 秒緩衝），檢查是否成功上市並通知訂閱者與補查公司快取。"""
+        outcome = "unknown"  # "success" | "failed" | "unknown"
+        reschedule_info: dict | None = None
+        settlement_completed = False
+        retry_round = max(0, int(info.get("retry_round") or 0))
+        cname = str(info.get("companyName") or fid)
+
+        def _build_reschedule_info() -> tuple[dict, int, int]:
+            next_round = retry_round + 1
+            delay_sec = min(300 * (2 ** min(retry_round, 3)), 1800) if retry_round < 12 else 3600
+            return (
+                {
+                    **info,
+                    "retry_round": next_round,
+                    "next_check_ts": int(time.time()) + delay_sec,
+                },
+                delay_sec,
+                next_round,
+            )
+
         try:
             end_ts = int(info.get("end_ts") or 0)
-            target_ts = float(end_ts) + 20.0
+            next_check_ts = float(info.get("next_check_ts") or 0.0)
+            target_ts = max(float(end_ts) + 20.0, next_check_ts)
             while not self.is_closed():
                 rem = target_ts - time.time()
                 if rem <= 0:
@@ -2955,47 +3180,80 @@ class ACGNStockBot(discord.Client):
             founder_uid = str(info.get("founder") or "")
             picture = str(info.get("picture") or "")
 
-            # 最多檢查 4 次（間隔 90 秒），避免官方結算排程略有延遲時誤判
+            # 最多檢查 4 次（間隔 90 秒），區分 success / failed / unknown，避免 API 例外誤判為募資失敗
             company: dict | None = None
             still_in_foundation = False
             for attempt in range(4):
+                company = None
+                company_query_ok = False
                 try:
                     company = await self.api.get_company_detail(fid, use_cache=False)
+                    company_query_ok = True
                 except Exception as exc:
                     log.debug("檢查新創 %s 上市狀態失敗 (第 %d 次): %s", fid, attempt + 1, exc)
                     company = None
 
                 if company and str(company.get("_id") or "") == fid:
+                    outcome = "success"
                     break
 
                 # 尚未出現在 companies，確認是否仍滯留在 foundations 等待官方結算
+                foundation_list_ok = False
+                still_in_foundation = False
                 try:
                     active_foundations = await self.api.get_foundation_list(keyword="", offset=0, use_cache=False)
-                    still_in_foundation = any(str(f.get("_id") or "") == fid for f in active_foundations)
-                except Exception:
+                    if isinstance(active_foundations, list):
+                        foundation_list_ok = True
+                        still_in_foundation = any(str(f.get("_id") or "") == fid for f in active_foundations)
+                except Exception as exc:
+                    log.debug("檢查新創 %s 是否仍在盤面失敗 (第 %d 次): %s", fid, attempt + 1, exc)
+                    foundation_list_ok = False
                     still_in_foundation = False
 
-                if not still_in_foundation:
+                # 僅在兩次查詢皆成功且確認未上市、亦已自進行中清單下架時，才可判定為正式未成立
+                if company_query_ok and foundation_list_ok and not still_in_foundation:
+                    outcome = "failed"
                     break
+
                 if attempt < 3:
                     await asyncio.sleep(90.0)
 
-            succeeded = bool(company and str(company.get("_id") or "") == fid)
+            succeeded = (outcome == "success") and bool(company and str(company.get("_id") or "") == fid)
 
             # 若新創成功上市：立即寫入新股並觸發一次完整公司選單快取補查
-            if succeeded and company:
+            if outcome == "success" and company:
                 await self._run_db(self._upsert_company_in_catalog, company)
                 try:
                     await self._refresh_company_catalog_once()
                 except Exception as c_exc:
                     log.warning("新創成功後補查公司選單快取失敗: %s", c_exc)
                 log.info("新創計畫 %s (%s) 已成功上市，完成公司選單快取補查。", cname, fid)
-            elif still_in_foundation:
-                # 多次重試後仍在盤面，不誤發失敗通知
-                log.info("新創計畫 %s (%s) 到期後仍在盤面等待官方結算，本次略過判定。", cname, fid)
+            elif outcome == "unknown":
+                reschedule_info, delay_sec, next_round = _build_reschedule_info()
+                if still_in_foundation:
+                    log.info(
+                        "新創計畫 %s (%s) 到期後仍在盤面等待官方結算，已排程 %d 秒後第 %d 輪覆查並保留追蹤訂閱。",
+                        cname, fid, delay_sec, next_round,
+                    )
+                else:
+                    log.warning(
+                        "新創計畫 %s (%s) 結算查詢因 API 異常或資料不完整無法確認結果，已排程 %d 秒後第 %d 輪覆查並保留追蹤訂閱。",
+                        cname, fid, delay_sec, next_round,
+                    )
                 return
             else:
                 log.info("新創計畫 %s (%s) 未成立（募資不足或已撤回）。", cname, fid)
+
+            # 處理特定新創投資追蹤的上市自動轉追蹤與結算清理
+            await self._handle_foundation_invest_settlement(
+                fid,
+                cname=cname,
+                outcome=outcome,
+                company=company,
+                picture=picture,
+                end_ts=end_ts,
+            )
+            settlement_completed = True
 
             # 通知所有訂閱新創的頻道與用戶（@mention）
             subs = await self._run_db(self.store.list_all_foundation_alerts)
@@ -3061,9 +3319,20 @@ class ACGNStockBot(discord.Client):
             raise
         except Exception as exc:
             log.warning("新創到期結果檢查任務異常 (%s): %s", fid, exc)
+            if not settlement_completed and reschedule_info is None:
+                reschedule_info, delay_sec, next_round = _build_reschedule_info()
+                log.warning(
+                    "新創計畫 %s (%s) 結算處理未完成，保留追蹤排程並於 %d 秒後進行第 %d 輪重試。",
+                    cname, fid, delay_sec, next_round,
+                )
         finally:
-            self._foundation_end_tasks.pop(fid, None)
-            await self._run_db(self._remove_tracked_foundation, fid)
+            cur_task = asyncio.current_task()
+            if self._foundation_end_tasks.get(fid) is cur_task:
+                self._foundation_end_tasks.pop(fid, None)
+            if outcome in ("success", "failed") and settlement_completed:
+                await self._run_db(self._remove_tracked_foundation, fid)
+            elif reschedule_info is not None and not self.is_closed():
+                self._reschedule_foundation_end_check(fid, reschedule_info)
 
     async def _on_realtime_foundation_added(self, foundation: dict) -> None:
         fid = str(foundation.get("_id") or "")
@@ -3090,7 +3359,7 @@ class ACGNStockBot(discord.Client):
 
             cname = foundation.get("companyName") or fid
             invest_list = foundation.get("invest") or []
-            total_invest = sum(int(i.get("amount") or 0) for i in invest_list)
+            _, investor_count, total_invest = summarize_foundation_investors(invest_list)
             tags = ", ".join(foundation.get("tags") or []) or "無"
             desc = (foundation.get("description") or "").strip()
             if len(desc) > 200:
@@ -3109,7 +3378,7 @@ class ACGNStockBot(discord.Client):
             if thumb_url:
                 embed.set_thumbnail(url=thumb_url)
             embed.add_field(name="創立人", value=founder_name, inline=True)
-            embed.add_field(name="投資人數", value=f"`{len(invest_list)}` 人", inline=True)
+            embed.add_field(name="投資人數", value=f"`{investor_count}` 人（{_format_foundation_threshold_status(investor_count)}）", inline=True)
             embed.add_field(name="目前募資金額", value=f"`${fmt_num(total_invest)}`", inline=True)
             embed.add_field(name="標籤", value=truncate_label(tags, 200), inline=False)
             embed.add_field(name="發起時間", value=created_txt, inline=True)
@@ -3160,6 +3429,720 @@ class ACGNStockBot(discord.Client):
         except Exception as exc:
             log.warning("處理即時新創事件失敗 (%s): %s", fid, exc)
 
+    async def _handle_foundation_invest_settlement(
+        self,
+        fid: str,
+        *,
+        cname: str,
+        outcome: str = "unknown",
+        company: dict | None = None,
+        picture: str = "",
+        end_ts: int = 0,
+    ) -> None:
+        """新創結算時處理特定新創投資追蹤：以新創 ID 共用鎖防競態，僅於確認 success 或 failed 時轉換與清理。"""
+        if outcome not in ("success", "failed"):
+            return
+        if outcome == "success" and not company:
+            return
+
+        converted_by_channel: dict[int, list[tuple[int, list[str]]]] = defaultdict(list)
+        failed_by_channel: dict[int, list[int]] = defaultdict(list)
+        need_watcher_sync = False
+        cname_final = str((company or {}).get("companyName") or cname or fid)
+
+        async with self._get_foundation_invest_lock(fid):
+            invest_subs = await self._run_db(self.store.list_foundation_invest_alerts_by_foundation, fid)
+            if not invest_subs:
+                if not hasattr(self, "_settled_foundation_ids"):
+                    self._settled_foundation_ids = set()
+                self._settled_foundation_ids.add(fid)
+                return
+
+            if outcome == "success" and company:
+                init_last = int(company.get("lastPrice") or company.get("listPrice") or 0)
+                init_list = int(company.get("listPrice") or company.get("lastPrice") or 0)
+
+                active_subs = [s for s in invest_subs if not self.is_blacklisted(s.user_id)]
+                need_order_sub = any("order" in s.auto_follow_types for s in active_subs)
+                need_trade_sub = any("trade" in s.auto_follow_types for s in active_subs)
+                existing_order_map: dict[tuple[int, int], str] = {}
+                if need_order_sub:
+                    existing_order_map = {
+                        (o.channel_id, o.user_id): str(o.watch_type or "both")
+                        for o in await self._run_db(self.store.list_all_order_alerts)
+                        if o.company_id == fid
+                    }
+                existing_trade_map: dict[tuple[int, int], int] = {}
+                if need_trade_sub:
+                    existing_trade_map = {
+                        (t.channel_id, t.user_id): int(t.min_total or 0)
+                        for t in await self._run_db(self.store.list_all_trade_alerts)
+                        if t.company_id == fid
+                    }
+
+                # 在寫入新訂閱或擴大既有訂閱範圍之前先持久化個別起始水位，保護延遲抵達的即時事件與補發事件
+                now_ms = int(time.time() * 1000)
+                order_start_rules: dict[tuple[int, int], dict[str, int]] = {}
+                trade_start_rules: dict[tuple[int, int], dict[str, Any]] = {}
+                for sub in active_subs:
+                    key = (sub.channel_id, sub.user_id)
+                    if "order" in sub.auto_follow_types:
+                        prev_wt = existing_order_map.get(key)
+                        if prev_wt is None:
+                            order_start_rules[key] = {"buy": now_ms, "sell": now_ms}
+                        elif prev_wt == "buy":
+                            order_start_rules[key] = {"sell": now_ms}
+                        elif prev_wt == "sell":
+                            order_start_rules[key] = {"buy": now_ms}
+                    if "trade" in sub.auto_follow_types:
+                        prev_min = existing_trade_map.get(key)
+                        if prev_min is None:
+                            trade_start_rules[key] = {"start_ms": now_ms, "prev_min_total": None}
+                        elif prev_min > 0:
+                            trade_start_rules[key] = {"start_ms": now_ms, "prev_min_total": prev_min}
+
+                if order_start_rules:
+                    await self._run_db(
+                        self._record_subscriber_start_watermarks,
+                        fid,
+                        "order",
+                        order_start_rules,
+                        now_ms,
+                        advance_company_if_empty=(not existing_order_map),
+                    )
+                if trade_start_rules:
+                    await self._run_db(
+                        self._record_subscriber_start_watermarks,
+                        fid,
+                        "trade",
+                        trade_start_rules,
+                        now_ms,
+                        advance_company_if_empty=(not existing_trade_map),
+                    )
+
+                # 若有人勾選 order 自動轉追蹤，比照手動 /sub_orders 取得目前掛單作為基準快照
+                seen_order_ids: list[str] = []
+                if need_order_sub and getattr(self, "api", None) is not None and hasattr(self.api, "get_company_orders"):
+                    try:
+                        buy_orders, sell_orders = await asyncio.gather(
+                            self.api.get_company_orders(fid, "buy", offset=0, use_cache=False),
+                            self.api.get_company_orders(fid, "sell", offset=0, use_cache=False),
+                        )
+                        seen_order_ids = [
+                            str(o["_id"])
+                            for o in (list(buy_orders or []) + list(sell_orders or []))
+                            if isinstance(o, dict) and o.get("_id")
+                        ]
+                    except Exception:
+                        seen_order_ids = []
+
+                for sub in active_subs:
+                    applied: list[str] = []
+                    for ft in sub.auto_follow_types:
+                        if ft == "price":
+                            await self._run_db(
+                                self.store.upsert_price_alert,
+                                sub.channel_id,
+                                sub.user_id,
+                                fid,
+                                cname_final,
+                                init_last,
+                                init_list,
+                            )
+                            need_watcher_sync = True
+                            applied.append(ft)
+                        elif ft == "order":
+                            await self._run_db(
+                                self.store.upsert_order_alert,
+                                sub.channel_id,
+                                sub.user_id,
+                                fid,
+                                cname_final,
+                                "both",
+                                seen_order_ids,
+                            )
+                            need_watcher_sync = True
+                            applied.append(ft)
+                        elif ft == "trade":
+                            await self._run_db(
+                                self.store.upsert_trade_alert,
+                                sub.channel_id,
+                                sub.user_id,
+                                fid,
+                                cname_final,
+                                0,
+                            )
+                            need_watcher_sync = True
+                            applied.append(ft)
+                        elif ft == "vip":
+                            await self._run_db(
+                                self.store.upsert_vip_alert,
+                                sub.channel_id,
+                                sub.user_id,
+                                "company",
+                                fid,
+                                cname_final,
+                            )
+                            applied.append(ft)
+                    converted_by_channel[sub.channel_id].append((sub.user_id, applied))
+
+                await self._run_db(self.store.remove_foundation_invest_alerts_by_foundation, fid)
+                await self._run_db(self._remove_foundation_invest_snapshot, fid)
+            else:
+                await self._run_db(self.store.remove_foundation_invest_alerts_by_foundation, fid)
+                await self._run_db(self._remove_foundation_invest_snapshot, fid)
+                for sub in invest_subs:
+                    if not self.is_blacklisted(sub.user_id):
+                        failed_by_channel[sub.channel_id].append(sub.user_id)
+
+            if not hasattr(self, "_settled_foundation_ids"):
+                self._settled_foundation_ids = set()
+            self._settled_foundation_ids.add(fid)
+
+        if outcome == "success" and company:
+            if need_watcher_sync:
+                try:
+                    await self.sync_realtime_watchers()
+                except Exception as w_exc:
+                    self._watchers_sync_dirty = True
+                    log.warning("自動轉追蹤後同步即時監控失敗 (%s)，已標記背景重試: %s", fid, w_exc)
+
+            thumb_url = company.get("pictureSmall") or company.get("pictureBig") or picture
+            event_key = f"foundation_autofollow:{fid}:success"
+            for ch_id, entries in converted_by_channel.items():
+                uids = [uid for uid, _ in entries]
+                lines = [
+                    f"• <@{uid}>：{format_auto_follow_summary(applied, short=False)}"
+                    for uid, applied in entries
+                ]
+                embed = discord.Embed(
+                    title=f"🎉 [新創上市・自動轉追蹤] {cname_final}",
+                    url=f"{BASE_URL}/company/detail/{fid}",
+                    description="你追蹤的新創計畫已正式上市！已依個人設定完成自動轉追蹤，並自動清理原新創投資追蹤。",
+                    color=discord.Color.green(),
+                )
+                if thumb_url:
+                    embed.set_thumbnail(url=thumb_url)
+                embed.add_field(
+                    name="📋 自動轉追蹤結果",
+                    value=_join_foundation_lines_within_limit(
+                        lines,
+                        total_count=len(lines),
+                        overflow_fmt="…其餘尚有 `{rem}` 位訂閱者",
+                        max_chars=1000,
+                    ),
+                    inline=False,
+                )
+                _set_timed_footer(embed, f"Company ID: {fid}｜可使用 /subscriptions 管理訂閱")
+                mentions = format_mentions(uids)
+                await self._deliver_to_channel(
+                    event_key,
+                    ch_id,
+                    content=_build_push_content(embed, mentions),
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                    recipient_user_ids=uids,
+                )
+        else:
+            event_key = f"foundation_autofollow:{fid}:failed"
+            for ch_id, uids in failed_by_channel.items():
+                embed = discord.Embed(
+                    title=f"❌ [新創投資追蹤結束] {cname}",
+                    description="你追蹤的新創計畫已達截止時間且未能成立，已自動清理本頻道的投資追蹤紀錄。",
+                    color=discord.Color.red(),
+                )
+                if picture:
+                    embed.set_thumbnail(url=picture)
+                if end_ts:
+                    embed.add_field(name="原定截止時間", value=f"<t:{end_ts}:d> <t:{end_ts}:T>", inline=True)
+                _set_timed_footer(embed, f"Foundation ID: {fid}")
+                mentions = format_mentions(uids)
+                await self._deliver_to_channel(
+                    event_key,
+                    ch_id,
+                    content=_build_push_content(embed, mentions),
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                    recipient_user_ids=uids,
+                )
+
+    def _get_foundation_invest_lock(self, fid: str) -> asyncio.Lock:
+        stripes = getattr(self, "_foundation_invest_lock_stripes", None)
+        if not stripes:
+            stripes = tuple(asyncio.Lock() for _ in range(64))
+            self._foundation_invest_lock_stripes = stripes
+        idx = hashlib.sha256(fid.encode("utf-8")).digest()[0] % len(stripes)
+        return stripes[idx]
+
+    async def remove_foundation_invest_alert_locked(
+        self,
+        channel_id: int,
+        user_id: int,
+        foundation_id: str,
+    ) -> tuple[bool, bool]:
+        """以新創專屬鎖保護取消新創投資追蹤，回傳 (removed, already_settled) 避免與結算自動轉追蹤競態。"""
+        async with self._get_foundation_invest_lock(foundation_id):
+            removed = await self._run_db(
+                self.store.remove_foundation_invest_alert,
+                channel_id,
+                user_id,
+                foundation_id,
+            )
+            if removed:
+                await self._run_db(
+                    self._prune_foundation_invest_sub_baselines,
+                    foundation_id,
+                    [f"{int(channel_id)}:{int(user_id)}"],
+                )
+            already_settled = (not removed) and (
+                foundation_id in getattr(self, "_settled_foundation_ids", set())
+            )
+            return bool(removed), bool(already_settled)
+
+    @staticmethod
+    def _clean_foundation_invest_list(invest_list: list[dict] | None) -> list[dict]:
+        return [
+            {"userId": str(i.get("userId") or ""), "amount": int(i.get("amount") or 0)}
+            for i in (invest_list or [])
+            if isinstance(i, dict) and str(i.get("userId") or "").strip()
+        ]
+
+    def _ensure_foundation_snapshot_state(self) -> None:
+        if not hasattr(self, "_foundation_snapshots_dirty"):
+            self._foundation_snapshots_dirty = False
+        if not hasattr(self, "_foundation_snapshots_restore_pending"):
+            self._foundation_snapshots_restore_pending = False
+        if not hasattr(self, "_foundation_snapshots_pending_upserts"):
+            self._foundation_snapshots_pending_upserts = {}
+        if not hasattr(self, "_foundation_snapshots_pending_removals"):
+            self._foundation_snapshots_pending_removals = set()
+        if not hasattr(self, "_foundation_sub_baselines"):
+            self._foundation_sub_baselines = {}
+
+    def _load_foundation_invest_snapshots(self) -> dict[str, list[dict]]:
+        raw = self.store.get_meta("foundation_invest_snapshots")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                return {}
+            return {
+                str(fid): [dict(i) for i in inv if isinstance(i, dict)]
+                for fid, inv in data.items()
+                if fid and isinstance(inv, list)
+            }
+        except Exception:
+            return {}
+
+    def _save_foundation_invest_snapshots(self, snapshots: dict[str, list[dict]]) -> bool:
+        self._ensure_foundation_snapshot_state()
+        try:
+            self.store.set_meta(
+                "foundation_invest_snapshots",
+                json.dumps(snapshots, ensure_ascii=False, separators=(",", ":")),
+            )
+            return True
+        except Exception as exc:
+            self._foundation_snapshots_dirty = True
+            log.warning("儲存新創投資基準快照失敗，已標記背景重試: %s", exc)
+            return False
+
+    def _load_foundation_invest_sub_baselines_from_db(self) -> dict[str, dict[str, list[dict]]]:
+        raw = self.store.get_meta("foundation_invest_sub_baselines")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                return {}
+            out: dict[str, dict[str, list[dict]]] = {}
+            for fid, sub_map in data.items():
+                if not fid or not isinstance(sub_map, dict):
+                    continue
+                cleaned_map: dict[str, list[dict]] = {}
+                for sk, inv in sub_map.items():
+                    if sk and isinstance(inv, list):
+                        cleaned_map[str(sk)] = self._clean_foundation_invest_list(inv)
+                if cleaned_map:
+                    out[str(fid)] = cleaned_map
+            return out
+        except Exception:
+            return {}
+
+    def _save_foundation_invest_sub_baselines_to_db(self, baselines: dict[str, dict[str, list[dict]]]) -> bool:
+        self._ensure_foundation_snapshot_state()
+        try:
+            self.store.set_meta(
+                "foundation_invest_sub_baselines",
+                json.dumps(baselines, ensure_ascii=False, separators=(",", ":")),
+            )
+            return True
+        except Exception as exc:
+            self._foundation_snapshots_dirty = True
+            log.warning("儲存個別訂閱新創投資基準失敗，已標記背景重試: %s", exc)
+            return False
+
+    def _upsert_foundation_invest_alert_with_baseline(
+        self,
+        *,
+        channel_id: int,
+        user_id: int,
+        foundation_id: str,
+        company_name: str,
+        auto_follow_types: tuple[str, ...] | list[str] | None = None,
+        initial_sub_baseline: list[dict] | None = None,
+    ) -> bool:
+        """在 _meta_json_lock 協調下，於單一 SQLite 交易原子寫入投資追蹤訂閱；僅新建訂閱時記錄起始基準，避免舊面板覆寫。"""
+        fid_str = str(foundation_id or "").strip()
+        if not fid_str:
+            return False
+        self._ensure_foundation_snapshot_state()
+        clean_base = (
+            self._clean_foundation_invest_list(initial_sub_baseline)
+            if initial_sub_baseline is not None
+            else None
+        )
+        with self._get_meta_json_lock():
+            created = self.store.upsert_foundation_invest_alert(
+                channel_id=channel_id,
+                user_id=user_id,
+                foundation_id=fid_str,
+                company_name=company_name,
+                auto_follow_types=auto_follow_types,
+                initial_sub_baseline=clean_base,
+            )
+            if created and clean_base is not None:
+                self._foundation_sub_baselines.setdefault(fid_str, {})[
+                    f"{int(channel_id)}:{int(user_id)}"
+                ] = clean_base
+            return bool(created)
+
+    def _record_foundation_invest_sub_baseline(
+        self,
+        fid: str,
+        channel_id: int,
+        user_id: int,
+        invest_list: list[dict] | None,
+    ) -> bool:
+        """為新加入的投資追蹤訂閱者記錄獨立起始快照，避免 DDP 重連同步期間收到訂閱前的異動。"""
+        fid_str = str(fid or "").strip()
+        if not fid_str:
+            return False
+        self._ensure_foundation_snapshot_state()
+        clean = self._clean_foundation_invest_list(invest_list)
+        sub_key = f"{int(channel_id)}:{int(user_id)}"
+        with self._get_meta_json_lock():
+            self._foundation_sub_baselines.setdefault(fid_str, {})[sub_key] = clean
+            return self._save_foundation_invest_sub_baselines_to_db(self._foundation_sub_baselines)
+
+    def _prune_foundation_invest_sub_baselines(self, fid: str, sub_keys: list[str]) -> bool:
+        fid_str = str(fid or "").strip()
+        if not fid_str or not sub_keys:
+            return True
+        self._ensure_foundation_snapshot_state()
+        with self._get_meta_json_lock():
+            sub_map = self._foundation_sub_baselines.get(fid_str)
+            if not sub_map:
+                return True
+            changed = False
+            for sk in sub_keys:
+                if sk in sub_map:
+                    sub_map.pop(sk, None)
+                    changed = True
+            if not sub_map:
+                self._foundation_sub_baselines.pop(fid_str, None)
+            if not changed:
+                return True
+            return self._save_foundation_invest_sub_baselines_to_db(self._foundation_sub_baselines)
+
+    def _get_foundation_invest_sub_baselines(self, fid: str) -> dict[str, list[dict]]:
+        self._ensure_foundation_snapshot_state()
+        with self._get_meta_json_lock():
+            sub_map = self._foundation_sub_baselines.get(str(fid or "").strip())
+            if not sub_map:
+                return {}
+            return {k: [dict(i) for i in v] for k, v in sub_map.items()}
+
+    def _update_foundation_invest_snapshot(
+        self,
+        fid: str,
+        invest_list: list[dict] | None,
+        *,
+        only_if_missing: bool = False,
+    ) -> bool:
+        fid_str = str(fid or "").strip()
+        if not fid_str:
+            return False
+        self._ensure_foundation_snapshot_state()
+        clean = self._clean_foundation_invest_list(invest_list)
+        with self._get_meta_json_lock():
+            if self._foundation_snapshots_restore_pending:
+                # 啟動載入尚未成功前不覆寫磁碟舊快照，先暫存待還原完成後補寫
+                if not (only_if_missing and fid_str in self._foundation_snapshots_pending_upserts):
+                    self._foundation_snapshots_pending_removals.discard(fid_str)
+                    self._foundation_snapshots_pending_upserts[fid_str] = clean
+                self._foundation_snapshots_dirty = True
+                return False
+            try:
+                snaps = self._load_foundation_invest_snapshots()
+            except Exception as exc:
+                self._foundation_snapshots_pending_removals.discard(fid_str)
+                if not (only_if_missing and fid_str in self._foundation_snapshots_pending_upserts):
+                    self._foundation_snapshots_pending_upserts[fid_str] = clean
+                self._foundation_snapshots_dirty = True
+                log.warning("讀取新創投資基準快照失敗，已排程背景重寫: %s", exc)
+                return False
+            if only_if_missing and fid_str in snaps:
+                return True
+            snaps[fid_str] = clean
+            if not self._save_foundation_invest_snapshots(snaps):
+                self._foundation_snapshots_pending_removals.discard(fid_str)
+                self._foundation_snapshots_pending_upserts[fid_str] = clean
+                return False
+            self._foundation_snapshots_pending_upserts.pop(fid_str, None)
+            self._foundation_snapshots_pending_removals.discard(fid_str)
+            return True
+
+    def _remove_foundation_invest_snapshot(self, fid: str) -> bool:
+        fid_str = str(fid or "").strip()
+        if not fid_str:
+            return True
+        self._ensure_foundation_snapshot_state()
+        with self._get_meta_json_lock():
+            had_sub = fid_str in self._foundation_sub_baselines
+            if had_sub:
+                self._foundation_sub_baselines.pop(fid_str, None)
+                self._save_foundation_invest_sub_baselines_to_db(self._foundation_sub_baselines)
+            if self._foundation_snapshots_restore_pending:
+                self._foundation_snapshots_pending_upserts.pop(fid_str, None)
+                self._foundation_snapshots_pending_removals.add(fid_str)
+                self._foundation_snapshots_dirty = True
+                return False
+            try:
+                snaps = self._load_foundation_invest_snapshots()
+            except Exception as exc:
+                self._foundation_snapshots_pending_upserts.pop(fid_str, None)
+                self._foundation_snapshots_pending_removals.add(fid_str)
+                self._foundation_snapshots_dirty = True
+                log.warning("讀取新創投資基準快照以移除失敗，已排程背景重試: %s", exc)
+                return False
+            if fid_str in snaps:
+                snaps.pop(fid_str, None)
+                if not self._save_foundation_invest_snapshots(snaps):
+                    self._foundation_snapshots_pending_upserts.pop(fid_str, None)
+                    self._foundation_snapshots_pending_removals.add(fid_str)
+                    return False
+            self._foundation_snapshots_pending_upserts.pop(fid_str, None)
+            self._foundation_snapshots_pending_removals.discard(fid_str)
+            return True
+
+    def _flush_dirty_foundation_invest_snapshots(self) -> bool:
+        """將先前 SQLite 寫入失敗而暫存於記憶體的投資基準快照與個別訂閱基準補寫回磁碟。"""
+        self._ensure_foundation_snapshot_state()
+        if not self._foundation_snapshots_dirty:
+            return True
+        with self._get_meta_json_lock():
+            try:
+                snaps = self._load_foundation_invest_snapshots()
+            except Exception as exc:
+                log.warning("背景補寫前讀取新創投資基準快照仍失敗: %s", exc)
+                return False
+            for rem_fid in list(self._foundation_snapshots_pending_removals):
+                snaps.pop(rem_fid, None)
+            for up_fid, inv in list(self._foundation_snapshots_pending_upserts.items()):
+                snaps[up_fid] = [dict(i) for i in inv]
+            ok_snaps = self._save_foundation_invest_snapshots(snaps)
+            ok_subs = self._save_foundation_invest_sub_baselines_to_db(self._foundation_sub_baselines)
+            if ok_snaps and ok_subs:
+                self._foundation_snapshots_pending_upserts.clear()
+                self._foundation_snapshots_pending_removals.clear()
+                self._foundation_snapshots_dirty = False
+                return True
+            self._foundation_snapshots_dirty = True
+            return False
+
+    def _restore_foundation_invest_snapshots_for_realtime(self) -> dict[str, list[dict]]:
+        """啟動時於 _meta_json_lock 協調下讀取有效投資追蹤訂閱、基準快照與個別訂閱基準，並清理過期項目。"""
+        self._ensure_foundation_snapshot_state()
+        with self._get_meta_json_lock():
+            alerts = self.store.list_all_foundation_invest_alerts()
+            active_fids = {
+                str(s.foundation_id)
+                for s in alerts
+                if getattr(s, "foundation_id", None)
+            }
+            active_sub_keys_by_fid: dict[str, set[str]] = defaultdict(set)
+            for s in alerts:
+                if getattr(s, "foundation_id", None):
+                    active_sub_keys_by_fid[str(s.foundation_id)].add(f"{s.channel_id}:{s.user_id}")
+            snaps = self._load_foundation_invest_snapshots()
+            pruned = {fid: inv for fid, inv in snaps.items() if fid in active_fids}
+            if len(pruned) != len(snaps):
+                self._save_foundation_invest_snapshots(pruned)
+            db_baselines = self._load_foundation_invest_sub_baselines_from_db()
+            merged_baselines: dict[str, dict[str, list[dict]]] = {}
+            for fid, sub_map in db_baselines.items():
+                valid_keys = active_sub_keys_by_fid.get(fid)
+                if not valid_keys:
+                    continue
+                kept = {k: v for k, v in sub_map.items() if k in valid_keys}
+                if kept:
+                    merged_baselines[fid] = kept
+            # 保留啟動後、還原前於記憶體新記錄的個別訂閱基準
+            for fid, sub_map in self._foundation_sub_baselines.items():
+                valid_keys = active_sub_keys_by_fid.get(fid)
+                if not valid_keys:
+                    continue
+                for k, v in sub_map.items():
+                    if k in valid_keys:
+                        merged_baselines.setdefault(fid, {})[k] = v
+            self._foundation_sub_baselines = merged_baselines
+            if merged_baselines != db_baselines:
+                self._save_foundation_invest_sub_baselines_to_db(merged_baselines)
+            return pruned
+
+    async def _retry_foundation_invest_snapshots_if_needed(self) -> bool:
+        """背景重試啟動載入失敗或寫入失敗的新創投資基準快照，確保完整重啟補發能力不遺失。"""
+        self._ensure_foundation_snapshot_state()
+        did_work = False
+        if self._foundation_snapshots_restore_pending:
+            try:
+                persisted_snaps = await self._run_db(self._restore_foundation_invest_snapshots_for_realtime)
+            except Exception as exc:
+                log.warning("背景重試載入持久化新創投資快照仍失敗，將於下輪排程重試: %s", exc)
+                return False
+            has_rt = hasattr(self, "realtime") and self.realtime is not None
+            ready_keys = getattr(self.realtime, "_ready_keys", set()) if has_rt else set()
+            docs_map = (getattr(self.realtime, "docs", {}) or {}).get("foundations", {}) if has_rt else {}
+            self._foundation_snapshots_restore_pending = False
+            if persisted_snaps and has_rt:
+                if "foundations" in ready_keys:
+                    # DDP foundations 已在還原成功前完成 ready，逐一對照現有記憶體文件補發停機期間異動
+                    for fid, old_invest in persisted_snaps.items():
+                        cur_doc = docs_map.get(fid)
+                        if isinstance(cur_doc, dict):
+                            snap = dict(cur_doc)
+                            snap["invest"] = [dict(i) for i in (cur_doc.get("invest") or []) if isinstance(i, dict)]
+                            await self._on_realtime_foundation_changed(snap, old_invest)
+                        elif hasattr(self.realtime, "seed_foundation_invest_snapshots"):
+                            self.realtime.seed_foundation_invest_snapshots({fid: old_invest}, only_if_unready=True)
+                elif hasattr(self.realtime, "seed_foundation_invest_snapshots"):
+                    self.realtime.seed_foundation_invest_snapshots(persisted_snaps, only_if_unready=True)
+            did_work = True
+            log.info("背景補載持久化新創投資快照成功，已清除 restore-pending 旗標。")
+
+        if self._foundation_snapshots_dirty:
+            flushed = await self._run_db(self._flush_dirty_foundation_invest_snapshots)
+            if flushed:
+                did_work = True
+                log.info("背景補寫新創投資基準快照成功，已清除 dirty 旗標。")
+        return did_work
+
+    async def _on_realtime_foundation_changed(
+        self,
+        foundation: dict,
+        old_invest: list[dict],
+    ) -> None:
+        """即時監聽新創計畫 invest 陣列變動，依新創 ID 串行化發送新投資／加碼異動通知。"""
+        fid = str(foundation.get("_id") or "").strip()
+        if not fid:
+            return
+        new_invest = [i for i in (foundation.get("invest") or []) if isinstance(i, dict)]
+        global_changes = diff_foundation_investments(old_invest, new_invest)
+        if not global_changes:
+            return
+
+        # 必須於任何 await 之前取得此新創 ID 對應的鎖，確保多 worker 消費時仍按 DDP 接收順序處理
+        async with self._get_foundation_invest_lock(fid):
+            try:
+                subs = await self._run_db(self.store.list_foundation_invest_alerts_by_foundation, fid)
+                if not subs:
+                    return
+
+                sub_baselines = self._get_foundation_invest_sub_baselines(fid)
+                new_investors_list, _, _ = summarize_foundation_investors(new_invest)
+                new_totals = dict(new_investors_list)
+                caught_up_keys: list[str] = []
+                # 依 changes 簽章與頻道分群，讓重連同步期間新加入的訂閱者只收到自己訂閱後的異動
+                by_sig: dict[str, tuple[list[dict], dict[int, list]]] = {}
+                for s in subs:
+                    sub_key = f"{s.channel_id}:{s.user_id}"
+                    base_invest = sub_baselines.get(sub_key)
+                    if base_invest is not None:
+                        sub_changes = diff_foundation_investments(base_invest, new_invest)
+                        base_investors_list, _, _ = summarize_foundation_investors(base_invest)
+                        if all(new_totals.get(u, 0) >= amt for u, amt in base_investors_list):
+                            caught_up_keys.append(sub_key)
+                    else:
+                        sub_changes = global_changes
+                    if not sub_changes:
+                        continue
+                    sig = json.dumps(
+                        [(c["userId"], c["delta"], c["new_amount"]) for c in sub_changes],
+                        separators=(",", ":"),
+                    )
+                    if sig not in by_sig:
+                        by_sig[sig] = (sub_changes, defaultdict(list))
+                    by_sig[sig][1][s.channel_id].append(s)
+
+                if by_sig:
+                    end_ts = await self.schedule_foundation_end_check_async(foundation)
+                    display_uids: set[str] = set()
+                    for sub_changes, _ in by_sig.values():
+                        for ch in sub_changes[:10]:
+                            if ch.get("userId"):
+                                display_uids.add(str(ch["userId"]))
+                    name_map = await _resolve_foundation_user_names(display_uids)
+                    _, investor_count, total_invest = summarize_foundation_investors(new_invest)
+
+                    for sub_changes, by_channel in by_sig.values():
+                        embed = build_foundation_invest_alert_embed(
+                            foundation,
+                            sub_changes,
+                            name_map,
+                            end_ts=end_ts,
+                        )
+                        payload_str = json.dumps(
+                            {
+                                "fid": fid,
+                                "total": total_invest,
+                                "cnt": investor_count,
+                                "changes": [(c["userId"], c["delta"], c["new_amount"]) for c in sub_changes],
+                            },
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        )
+                        digest = hashlib.sha256(payload_str.encode("utf-8")).hexdigest()[:16]
+                        event_key = f"foundation_invest:{fid}:{digest}"
+                        if event_key in self._in_flight_events:
+                            continue
+                        self._in_flight_events.add(event_key)
+                        try:
+                            already_done_chs = await self._run_db(self.store.get_delivered_channel_ids, event_key)
+                            for ch_id, ch_subs in by_channel.items():
+                                if ch_id in already_done_chs:
+                                    continue
+                                mentions = format_mentions([s.user_id for s in ch_subs])
+                                _, send_status = await self._deliver_to_channel(
+                                    event_key,
+                                    ch_id,
+                                    content=_build_push_content(embed, mentions),
+                                    embed=embed,
+                                    allowed_mentions=discord.AllowedMentions(users=True),
+                                    recipient_user_ids=[s.user_id for s in ch_subs],
+                                )
+                                if send_status == "permanent":
+                                    log.warning("新創投資異動通知頻道 %s 無法存取（已刪除或無權限）(%s)", ch_id, fid)
+                        finally:
+                            self._in_flight_events.discard(event_key)
+
+                if caught_up_keys:
+                    await self._run_db(self._prune_foundation_invest_sub_baselines, fid, caught_up_keys)
+                await self._run_db(self._update_foundation_invest_snapshot, fid, new_invest)
+            except Exception as exc:
+                log.warning("處理即時新創投資異動事件失敗 (%s): %s", fid, exc)
+
 
     # ---------- 即時長連線回呼 4：即時成交交易追蹤 ----------
     async def _on_realtime_trade_added(self, trade_log: dict) -> bool:
@@ -3187,10 +4170,21 @@ class ACGNStockBot(discord.Client):
             if price <= 0 or amount <= 0:
                 return True
 
+            trade_created_ms = _ejson_unix_ms(trade_log.get("createdAt"))
+            trade_sub_starts: dict[str, Any] = {}
+            if trade_created_ms > 0:
+                wm_entry_t = (await self._run_db(self._load_log_watermarks)).get(cid) or {}
+                raw_t_starts = wm_entry_t.get("trade_sub_starts") if isinstance(wm_entry_t, dict) else None
+                if isinstance(raw_t_starts, dict):
+                    trade_sub_starts = raw_t_starts
             subs = [
                 s
                 for s in await self._run_db(self.store.list_all_trade_alerts)
-                if s.company_id == cid and total_money >= s.min_total
+                if s.company_id == cid
+                and total_money >= s.min_total
+                and self._trade_passes_sub_start_watermark(
+                    trade_sub_starts, s.channel_id, s.user_id, total_money, trade_created_ms
+                )
             ]
             if not subs:
                 return True
@@ -4663,6 +5657,161 @@ async def cmd_unsub_foundation(interaction: discord.Interaction) -> None:
         await interaction.response.send_message("已取消你在本頻道的新創計畫通知。")
     else:
         await interaction.response.send_message("你在本頻道尚未訂閱新創計畫通知。", ephemeral=True)
+
+
+@bot.tree.command(
+    name="sub_foundation_invest",
+    description="追蹤特定新創計畫的即時投資異動，並可設定上市後自動轉追蹤（股價／買賣單／成交／VIP）",
+)
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+@app_commands.describe(
+    foundation="從下拉選單選取進行中的新創計畫（支援模糊搜尋名稱／標籤、ID 或網址）",
+)
+@app_commands.autocomplete(foundation=foundation_autocomplete)
+async def cmd_sub_foundation_invest(
+    interaction: discord.Interaction,
+    foundation: str,
+) -> None:
+    await interaction.response.defer(ephemeral=True)
+    try:
+        items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=False)
+    except Exception as exc:
+        await interaction.followup.send(_format_safe_error("查詢新創計畫", exc), ephemeral=True)
+        return
+
+    raw_q = foundation.strip()
+    links = extract_acgn_links(raw_q)
+    q = links[0][1] if links else raw_q
+
+    scored: list[tuple[float, int, dict]] = []
+    for f in items:
+        sc = _score_museum_company_match(f, q)
+        if sc > 0:
+            total_inv = sum(int(i.get("amount") or 0) for i in (f.get("invest") or []))
+            scored.append((sc, total_inv, f))
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    if not scored:
+        try:
+            comp = await bot.api.get_company_detail(q, use_cache=True)
+        except Exception:
+            comp = None
+        if comp:
+            cname = comp.get("companyName") or q
+            await interaction.followup.send(
+                f"新創計畫 **{cname}** 已成功上市！請改用 `/sub_price`、`/sub_orders`、`/sub_trades` 或 `/sub_vip` 訂閱該公司。",
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(
+            f"目前進行中的新創計畫中找不到符合「{raw_q}」的項目。",
+            ephemeral=True,
+        )
+        return
+
+    target = scored[0][2]
+    fid = str(target.get("_id") or "")
+    cname = str(target.get("companyName") or fid)
+    await open_foundation_invest_setup(
+        interaction,
+        fid=fid,
+        cname=cname,
+        foundation=target,
+        use_followup=True,
+    )
+
+
+@bot.tree.command(
+    name="unsub_foundation_invest",
+    description="取消本頻道的新創投資即時追蹤（可指定特定新創，或留空開啟多選取消選單）",
+)
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+@app_commands.describe(
+    foundation="選填：指定要取消追蹤的新創；留空則開啟本頻道的多選取消選單",
+)
+@app_commands.autocomplete(foundation=channel_foundation_invest_autocomplete)
+async def cmd_unsub_foundation_invest(
+    interaction: discord.Interaction,
+    foundation: str | None = None,
+) -> None:
+    if foundation and foundation.strip():
+        raw_q = foundation.strip()
+        links = extract_acgn_links(raw_q)
+        q = links[0][1] if links else raw_q
+        deferred = False
+        if bot._get_foundation_invest_lock(q).locked():
+            await interaction.response.defer(ephemeral=True)
+            deferred = True
+        removed, already_settled = await bot.remove_foundation_invest_alert_locked(
+            interaction.channel_id,
+            interaction.user.id,
+            q,
+        )
+        if not removed and not already_settled:
+            subs = await bot._run_db(
+                bot.store.list_channel_foundation_invest_alerts,
+                interaction.channel_id,
+                user_id=interaction.user.id,
+            )
+            matched = next(
+                (s for s in subs if q.lower() in s.company_name.lower() or s.foundation_id == q),
+                None,
+            )
+            if matched:
+                if not deferred and bot._get_foundation_invest_lock(matched.foundation_id).locked():
+                    await interaction.response.defer(ephemeral=True)
+                    deferred = True
+                removed, already_settled = await bot.remove_foundation_invest_alert_locked(
+                    interaction.channel_id,
+                    interaction.user.id,
+                    matched.foundation_id,
+                )
+        if removed:
+            msg = "已取消你在本頻道的該項新創投資即時追蹤。"
+            if deferred:
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg)
+        elif already_settled:
+            msg = "⚠️ 該新創剛剛已完成結算；若先前有勾選上市自動轉追蹤，請使用 `/subscriptions` 或 `/unsubscribe` 管理轉換後的訂閱。"
+            if deferred:
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+        else:
+            msg = "你在本頻道尚未追蹤該新創的投資異動。"
+            if deferred:
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+        return
+
+    options = await asyncio.to_thread(
+        build_unsubscribe_options,
+        bot.store,
+        interaction.channel_id,
+        interaction.user.id,
+        category="foundation_invest",
+    )
+    if not options:
+        await interaction.response.send_message(
+            "你在本頻道目前沒有任何新創投資即時追蹤訂閱。",
+            ephemeral=True,
+        )
+        return
+    view = UnsubscribeView(
+        interaction.channel_id,
+        interaction.user.id,
+        options,
+        category="foundation_invest",
+    )
+    await interaction.response.send_message(
+        "請勾選要取消的新創投資追蹤（支援多選）：",
+        view=view,
+        ephemeral=True,
+    )
 
 
 @bot.tree.command(name="sub_trades", description="從選單選取公司，即時追蹤每一筆實際成交紀錄（會 @通知你）")

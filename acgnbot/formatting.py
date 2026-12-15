@@ -250,7 +250,7 @@ def build_bot_help_embed(bot_user: discord.ClientUser | None = None) -> discord.
         name="🔔 頻道即時推播訂閱（僅限伺服器）",
         value=(
             "• `/sub_schedule` `/sub_price` `/sub_target` `/sub_orders` `/sub_trades`\n"
-            "• `/sub_foundation` `/sub_market_events` `/sub_vip`｜管理：`/subscriptions` `/unsubscribe`"
+            "• `/sub_foundation` `/sub_foundation_invest` `/sub_market_events` `/sub_vip`｜管理：`/subscriptions` `/unsubscribe`"
         ),
         inline=False,
     )
