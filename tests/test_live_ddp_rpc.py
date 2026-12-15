@@ -268,6 +268,69 @@ class TestLiveContractHelpers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempts, [1, 2, 3])
         self.assertEqual(slept, [1.0, 1.0])
 
+    async def test_real_websockets_connect_paces_http_302_redirect(self) -> None:
+        try:
+            import websockets  # type: ignore[import-not-found]
+        except ImportError:
+            self.skipTest("離線零依賴環境未安裝 websockets，略過真實 WebSocket redirect 整合測試")
+
+        now = 400.0
+        slept: list[float] = []
+
+        def fake_clock() -> float:
+            return now
+
+        async def fake_sleep(sec: float) -> None:
+            nonlocal now
+            slept.append(round(sec, 4))
+            now += sec
+
+        async def _ws_target_handler(websocket: Any) -> None:
+            await websocket.send("ok")
+
+        async with websockets.serve(_ws_target_handler, "127.0.0.1", 0) as ws_server:
+            target_port = ws_server.sockets[0].getsockname()[1]
+
+            async def _redirect_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                nonlocal now
+                try:
+                    await reader.readuntil(b"\r\n\r\n")
+                    now += 0.2
+                    writer.write(
+                        (
+                            "HTTP/1.1 302 Found\r\n"
+                            f"Location: ws://127.0.0.1:{target_port}/ws\r\n"
+                            "Content-Length: 0\r\n"
+                            "Connection: close\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    await writer.drain()
+                finally:
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+
+            redirect_server = await asyncio.start_server(_redirect_handler, "127.0.0.1", 0)
+            redirect_port = redirect_server.sockets[0].getsockname()[1]
+            pacer = _RequestPacer(1.5, clock=fake_clock, sleeper=fake_sleep)
+            try:
+                async with _PacedWebSocketConnect(
+                    pacer,
+                    websockets.connect,
+                    (f"ws://127.0.0.1:{redirect_port}/start",),
+                    {"open_timeout": 5.0},
+                ) as ws:
+                    msg = await ws.recv()
+                    self.assertEqual(msg, "ok")
+            finally:
+                redirect_server.close()
+                await redirect_server.wait_closed()
+
+        # 驗證初始連線與 302 自動重導向連線各自觸發節流（共 1 次間隔等待 1.3s）
+        self.assertEqual(slept, [1.3])
+
     async def test_http_trace_hooks_pace_redirects_and_internal_retries(self) -> None:
         now = 200.0
         slept: list[float] = []
