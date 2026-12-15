@@ -136,6 +136,47 @@ def format_mentions(user_ids: list[int]) -> str | None:
     return " ".join(unique) if unique else None
 
 
+def chunk_mention_user_ids(
+    user_ids: list[int],
+    *,
+    title: str = "",
+    max_content_len: int = 2000,
+    max_users_per_batch: int = 80,
+) -> list[list[int]]:
+    """將去重後的 Discord User IDs 依訊息字數上限與單則提及人數上限分批，避免 @提及 被截斷。"""
+    unique_ids: list[int] = []
+    seen: set[int] = set()
+    for uid in user_ids:
+        uid_int = int(uid or 0)
+        if uid_int > 0 and uid_int not in seen:
+            unique_ids.append(uid_int)
+            seen.add(uid_int)
+    if not unique_ids:
+        return []
+
+    title_str = str(title or "").strip()
+    prefix_len = (len(title_str) + 1) if title_str else 0
+    budget = max(32, int(max_content_len) - prefix_len)
+    user_cap = max(1, int(max_users_per_batch))
+
+    batches: list[list[int]] = []
+    current: list[int] = []
+    current_len = 0
+    for uid_int in unique_ids:
+        token_len = len(f"<@{uid_int}>")
+        sep_len = 1 if current else 0
+        if current and (len(current) >= user_cap or current_len + sep_len + token_len > budget):
+            batches.append(current)
+            current = [uid_int]
+            current_len = token_len
+        else:
+            current.append(uid_int)
+            current_len += sep_len + token_len
+    if current:
+        batches.append(current)
+    return batches
+
+
 def _build_push_content(embed: discord.Embed, mentions: str | None) -> str | None:
     """組合推播訊息本文（摘要標題置前＋@mention），讓手機端彈出通知時直接辨識通知類型與對象。"""
     title = str(embed.title or "").strip()

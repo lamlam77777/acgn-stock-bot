@@ -162,6 +162,33 @@ class TestSubscriptionStore(unittest.TestCase):
             },
         )
 
+    def test_cleanup_for_new_round_persists_outbox_and_recovers_without_clobbering(self) -> None:
+        self.store.add_blacklisted_user(9999, reason="blocked")
+        self.store.upsert_scheduled_sub(201, 1001, "c1", "Co1", 60)
+        self.store.upsert_price_alert(201, 1002, "c1", "Co1", 100, 100)
+        self.store.upsert_trade_alert(201, 9999, "c1", "Co1")
+        self.store.upsert_foundation_invest_alert(202, 1003, "f1", "Found1", ("price",))
+
+        self.store.cleanup_for_new_round("r_old", "r_new", "2026-01-01 ～ 2026-04-01")
+        outbox = self.store.get_pending_new_round_unsub_notice()
+        self.assertIsNotNone(outbox)
+        self.assertEqual(outbox["old_round_id"], "r_old")
+        self.assertEqual(outbox["new_round_id"], "r_new")
+        self.assertEqual(outbox["channels"]["201"]["user_ids"], [1001, 1002])
+        self.assertEqual(outbox["channels"]["201"]["counts"], {"scheduled": 1, "price": 1})
+        self.assertEqual(outbox["channels"]["202"]["user_ids"], [1003])
+        self.assertEqual(outbox["channels"]["202"]["counts"], {"foundation_invest": 1})
+
+        # 同賽季空表重跑不得覆蓋尚未送完的 outbox
+        self.store.cleanup_for_new_round("r_old", "r_new", "2026-01-01 ～ 2026-04-01")
+        self.assertEqual(set(self.store.get_pending_new_round_unsub_notice()["channels"].keys()), {"201", "202"})
+
+        # 逐頻道標記完成後自動清除 outbox
+        self.assertTrue(self.store.mark_new_round_unsub_channel_handled("r_new", 201))
+        self.assertEqual(set(self.store.get_pending_new_round_unsub_notice()["channels"].keys()), {"202"})
+        self.assertTrue(self.store.mark_new_round_unsub_channel_handled("r_new", 202))
+        self.assertIsNone(self.store.get_pending_new_round_unsub_notice())
+
     def test_blacklist_and_remove_all_user_subscriptions(self) -> None:
         self.store.upsert_scheduled_sub(100, 5001, "c1", "Co1", 60)
         self.store.upsert_price_alert(100, 5001, "c1", "Co1", 100, 100)

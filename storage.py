@@ -597,10 +597,18 @@ class SubscriptionStore:
                 (key, str(value)),
             )
 
-    def cleanup_for_new_round(self) -> dict[str, Any]:
+    _META_PENDING_NEW_ROUND_UNSUB = "pending_new_round_unsub_notice"
+
+    def cleanup_for_new_round(
+        self,
+        old_round_id: str = "",
+        new_round_id: str = "",
+        period_txt: str = "",
+    ) -> dict[str, Any]:
         """
         新賽季自動清理：
-        - 刪除前於同一交易內彙整各頻道受影響的非黑名單使用者與各類型清除筆數（affected_channels）
+        - 刪除前於同一交易內彙整各頻道受影響的非黑名單使用者與各類型清除筆數（affected_channels），
+          若提供 new_round_id 則於同一交易將待發通知快照寫入 bot_meta（outbox），確保崩潰或中途例外後仍可補發
         - 清空 scheduled_subs、price_alerts、target_price_alerts、order_alerts、trade_alerts、
           vip_alerts、foundation_invest_alerts 與舊賽季快照／送達紀錄
         - 保留 user_bindings（帳號綁定）與 foundation_alerts／market_event_alerts
@@ -617,6 +625,9 @@ class SubscriptionStore:
             ("foundation_invest", "foundation_invest_alerts"),
         )
         affected_channels: dict[int, dict[int, dict[str, int]]] = {}
+        new_rid = str(new_round_id or "").strip()
+        old_rid = str(old_round_id or "").strip()
+        p_txt = str(period_txt or "").strip() or "已開始"
         with self._connect() as conn:
             for kind, table_name in cleared_tables:
                 rows = conn.execute(
@@ -663,6 +674,59 @@ class SubscriptionStore:
             conn.execute("DELETE FROM order_source_links")
             del_daily_prices = conn.execute("DELETE FROM company_daily_prices").rowcount
 
+            if new_rid:
+                outbox_channels: dict[str, dict[str, Any]] = {}
+                for ch_id, users_map in sorted(affected_channels.items()):
+                    user_ids = sorted(int(uid) for uid in users_map.keys() if int(uid) > 0)
+                    if not user_ids:
+                        continue
+                    counts: dict[str, int] = {}
+                    for u_counts in users_map.values():
+                        for kind, cnt in u_counts.items():
+                            c_int = int(cnt or 0)
+                            if c_int > 0:
+                                counts[kind] = counts.get(kind, 0) + c_int
+                    outbox_channels[str(int(ch_id))] = {
+                        "user_ids": user_ids,
+                        "counts": counts,
+                    }
+
+                if outbox_channels:
+                    outbox_payload = json.dumps(
+                        {
+                            "old_round_id": old_rid,
+                            "new_round_id": new_rid,
+                            "period_txt": p_txt,
+                            "channels": outbox_channels,
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO bot_meta (key, value)
+                        VALUES (?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                        """,
+                        (self._META_PENDING_NEW_ROUND_UNSUB, outbox_payload),
+                    )
+                else:
+                    # 僅清除屬於舊賽季的殘留 outbox，避免同賽季崩潰重跑時覆蓋尚未送完的快照
+                    prev_row = conn.execute(
+                        "SELECT value FROM bot_meta WHERE key = ?",
+                        (self._META_PENDING_NEW_ROUND_UNSUB,),
+                    ).fetchone()
+                    if prev_row and prev_row["value"]:
+                        try:
+                            prev_data = json.loads(str(prev_row["value"]))
+                        except Exception:
+                            prev_data = None
+                        if not isinstance(prev_data, dict) or str(prev_data.get("new_round_id") or "") != new_rid:
+                            conn.execute(
+                                "DELETE FROM bot_meta WHERE key = ?",
+                                (self._META_PENDING_NEW_ROUND_UNSUB,),
+                            )
+
             kept_bindings = conn.execute("SELECT COUNT(*) AS c FROM user_bindings").fetchone()["c"]
             kept_users = conn.execute("SELECT COUNT(*) AS c FROM saved_users").fetchone()["c"]
 
@@ -680,6 +744,65 @@ class SubscriptionStore:
             "kept_users": int(kept_users),
             "affected_channels": affected_channels,
         }
+
+    def get_pending_new_round_unsub_notice(self) -> dict[str, Any] | None:
+        """讀取尚未送畢的換季訂閱解除通知 outbox 快照。"""
+        raw = self.get_meta(self._META_PENDING_NEW_ROUND_UNSUB)
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        new_rid = str(data.get("new_round_id") or "").strip()
+        channels = data.get("channels")
+        if not new_rid or not isinstance(channels, dict) or not channels:
+            return None
+        return data
+
+    def mark_new_round_unsub_channel_handled(self, new_round_id: str, channel_id: int) -> bool:
+        """於單一頻道完成送達或轉入 pending 佇列後，自換季通知 outbox 移除該頻道；全數完成時清除 outbox。"""
+        target_rid = str(new_round_id or "").strip()
+        ch_key = str(int(channel_id))
+        if not target_rid:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM bot_meta WHERE key = ?",
+                (self._META_PENDING_NEW_ROUND_UNSUB,),
+            ).fetchone()
+            if not row or not row["value"]:
+                return False
+            try:
+                data = json.loads(str(row["value"]))
+            except Exception:
+                return False
+            if not isinstance(data, dict) or str(data.get("new_round_id") or "").strip() != target_rid:
+                return False
+            channels = data.get("channels")
+            if not isinstance(channels, dict) or ch_key not in channels:
+                return False
+            channels.pop(ch_key, None)
+            if not channels:
+                conn.execute(
+                    "DELETE FROM bot_meta WHERE key = ?",
+                    (self._META_PENDING_NEW_ROUND_UNSUB,),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO bot_meta (key, value)
+                    VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (
+                        self._META_PENDING_NEW_ROUND_UNSUB,
+                        json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                    ),
+                )
+        return True
 
     # ---------- 本機每日股價歷史（供 30 天／全賽季圖表補齊） ----------
     _TW_OFFSET_MS = 8 * 3600 * 1000
