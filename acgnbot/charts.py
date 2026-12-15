@@ -40,6 +40,7 @@ CHART_TIMEFRAME_PRESETS: dict[str, dict[str, Any]] = {
     "24h": {"label": "24 小時", "hours": 24, "unit_time_sec": 3600, "count": 24, "candle_label": "1小時K"},
     "7d": {"label": "7 天", "hours": 168, "unit_time_sec": 14400, "count": 42, "candle_label": "4小時K"},
     "30d": {"label": "30 天", "hours": 720, "unit_time_sec": 86400, "count": 30, "candle_label": "日K"},
+    "season": {"label": "全賽季", "hours": 24 * 120, "unit_time_sec": 86400, "count": 120, "candle_label": "全賽季日K"},
 }
 
 _FONT_CONFIGURED = False
@@ -343,11 +344,30 @@ async def build_company_chart_message(
         mode_title = f"K 線圖（{preset['candle_label']}）"
         filename = f"chart_{cid}_candle_{timeframe}.png"
     else:
-        points = await api.get_company_price_history(
-            cid,
-            hours=int(preset["hours"]),
-            use_cache=use_cache,
-        )
+        begin_ms: int | None = None
+        if timeframe == "season" and hasattr(api, "get_current_round"):
+            try:
+                cur_round = await api.get_current_round(use_cache=True)
+                b_raw = (cur_round or {}).get("beginDate")
+                if isinstance(b_raw, dict) and "$date" in b_raw:
+                    begin_ms = int(b_raw["$date"])
+                elif isinstance(b_raw, (int, float)) and b_raw > 0:
+                    begin_ms = int(b_raw * 1000) if b_raw < 10_000_000_000 else int(b_raw)
+            except Exception:
+                begin_ms = None
+        if begin_ms is not None:
+            points = await api.get_company_price_history(
+                cid,
+                begin_ms=begin_ms,
+                hours=int(preset["hours"]),
+                use_cache=use_cache,
+            )
+        else:
+            points = await api.get_company_price_history(
+                cid,
+                hours=int(preset["hours"]),
+                use_cache=use_cache,
+            )
         if not points:
             raise ValueError(f"**{cname}** 在最近 {preset['label']} 暫無成交股價紀錄。")
         png_bytes = await asyncio.to_thread(

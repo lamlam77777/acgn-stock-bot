@@ -1155,9 +1155,9 @@ class ACGNStockClient:
         cid = str(company_id or "").strip()
         if not cid:
             return []
-        norm_hours = max(1, min(24 * 30, int(hours)))
-        cache_key = f"stocksPrice:{cid}:{norm_hours}"
-        if use_cache and begin_ms is None:
+        norm_hours = max(1, min(24 * 120, int(hours)))
+        cache_key = f"stocksPrice:{cid}:{norm_hours}:{int(begin_ms) if begin_ms is not None else 0}"
+        if use_cache:
             cached = self._get_cached(cache_key)
             if cached is not None:
                 return list(cached)
@@ -1179,7 +1179,7 @@ class ACGNStockClient:
                 if t_ms > 0 and p_val is not None:
                     points.append({"time_ms": t_ms, "price": float(p_val)})
         points.sort(key=lambda x: x["time_ms"])
-        if use_cache and begin_ms is None:
+        if use_cache:
             self._set_cached(cache_key, points, ttl=60.0)
         return points
 

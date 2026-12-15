@@ -511,5 +511,35 @@ class TestAnalyticsCharts(unittest.IsolatedAsyncioTestCase):
         fq.close()
 
 
+    async def test_full_season_timeframe_uses_round_begin_and_valid_rows(self):
+        api = SimpleNamespace(
+            get_current_round=AsyncMock(return_value={"beginDate": {"$date": 1_760_000_000_000}}),
+            get_company_price_history=AsyncMock(
+                return_value=[
+                    {"time_ms": 1_760_000_000_000, "price": 100.0},
+                    {"time_ms": 1_765_000_000_000, "price": 180.0},
+                ]
+            ),
+        )
+        comp = {"_id": "c_sea", "companyName": "全季測試", "lastPrice": 180, "listPrice": 100}
+        emb, f = await build_company_chart_message(api, comp, chart_type="line", timeframe="season")
+        self.assertIn("全賽季", emb.title)
+        api.get_company_price_history.assert_awaited_once_with(
+            "c_sea",
+            begin_ms=1_760_000_000_000,
+            hours=24 * 120,
+            use_cache=True,
+        )
+        f.close()
+
+        view = CompanyChartView(company_id="c_sea", requester_id=42, chart_type="line", timeframe="season")
+        row_counts: dict[int, int] = {}
+        for child in view.children:
+            r = int(getattr(child, "row", 0) or 0)
+            row_counts[r] = row_counts.get(r, 0) + 1
+        for r, cnt in row_counts.items():
+            self.assertLessEqual(cnt, 5, f"Row {r} exceeds Discord 5-item limit")
+
+
 if __name__ == "__main__":
     unittest.main()

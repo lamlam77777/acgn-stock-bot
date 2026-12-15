@@ -1519,11 +1519,11 @@ class CompanyChartView(discord.ui.View):
         btn_candle.callback = self._make_switch_cb(chart_type="candlestick", timeframe=self.timeframe)
         self.add_item(btn_candle)
 
-        for tf_key, preset in CHART_TIMEFRAME_PRESETS.items():
+        for idx, (tf_key, preset) in enumerate(CHART_TIMEFRAME_PRESETS.items()):
             tf_btn = discord.ui.Button(
                 label=str(preset["label"]),
                 style=discord.ButtonStyle.primary if self.timeframe == tf_key else discord.ButtonStyle.secondary,
-                row=1,
+                row=1 if idx < 5 else 2,
             )
             tf_btn.callback = self._make_switch_cb(chart_type=self.chart_type, timeframe=tf_key)
             self.add_item(tf_btn)

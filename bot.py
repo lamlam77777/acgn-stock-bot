@@ -4720,6 +4720,7 @@ async def user_autocomplete(
         app_commands.Choice(name="24 小時 (1小時K)", value="24h"),
         app_commands.Choice(name="7 天 (4小時K)", value="7d"),
         app_commands.Choice(name="30 天 (日K)", value="30d"),
+        app_commands.Choice(name="全賽季 (日K)", value="season"),
     ],
 )
 @app_commands.autocomplete(company=company_autocomplete)
