@@ -18,7 +18,7 @@
     RUN_LIVE_ACGN_API=1 python3 -m unittest tests/test_live_ddp_rpc.py -v
 - 選填環境變數：
     LIVE_ACGN_COMPANY_ID=<公司 _id>（未設定時自動從市值前段活躍公司挑選有成交紀錄者）
-    LIVE_ACGN_REQUEST_DELAY=<秒數>（正式服底層網路請求間隔，預設 1.0 秒，上限 10.0 秒，避免觸發限流）
+    LIVE_ACGN_REQUEST_DELAY=<秒數>（跨測試共用之底層 WebSocket／HTTP 請求間隔，預設 1.0 秒，上限 10.0 秒）
 """
 
 from __future__ import annotations
@@ -28,7 +28,9 @@ import math
 import os
 import time
 import unittest
+import weakref
 from typing import Any
+from unittest import mock
 
 _RUN_LIVE = os.getenv("RUN_LIVE_ACGN_API", "").strip() == "1"
 
@@ -67,7 +69,7 @@ def _has_settled_season(seasons: list[dict[str, Any]], now_ms: int) -> bool:
 
 
 class _RequestPacer:
-    """串行化並限制連續底層網路請求的最短間隔，避免觸發正式服限流。"""
+    """跨測試案例與事件迴圈共用之底層網路請求節流器。"""
 
     def __init__(
         self,
@@ -79,19 +81,60 @@ class _RequestPacer:
         self.delay_sec = max(0.0, float(delay_sec))
         self._clock = clock
         self._sleeper = sleeper
-        self._lock = asyncio.Lock()
+        self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
         self._last_ts = 0.0
+
+    def _get_loop_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[loop] = lock
+        return lock
 
     async def wait(self) -> None:
         if self.delay_sec <= 0.0:
             return
-        async with self._lock:
+        async with self._get_loop_lock():
             now = self._clock()
             if self._last_ts > 0.0:
                 wait_sec = self.delay_sec - (now - self._last_ts)
                 if wait_sec > 0.0:
                     await self._sleeper(wait_sec)
             self._last_ts = self._clock()
+
+
+class _PacedAsyncContextManager:
+    """包裝 websockets.connect / aiohttp session.get，每次實際連線（含重試與 redirect）前皆節流。"""
+
+    def __init__(self, pacer: _RequestPacer, factory: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        self._pacer = pacer
+        self._factory = factory
+        self._args = args
+        self._kwargs = kwargs
+        self._inner: Any = None
+
+    async def __aenter__(self) -> Any:
+        await self._pacer.wait()
+        self._inner = self._factory(*self._args, **self._kwargs)
+        return await self._inner.__aenter__()
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        if self._inner is None:
+            return False
+        return await self._inner.__aexit__(exc_type, exc, tb)
+
+
+_SHARED_LIVE_PACER: _RequestPacer | None = None
+
+
+def _get_shared_live_pacer() -> _RequestPacer:
+    """回傳整個測試執行期間共用的節流器，確保跨測試案例仍維持最短間隔。"""
+    global _SHARED_LIVE_PACER
+    delay = _parse_request_delay(os.getenv("LIVE_ACGN_REQUEST_DELAY"), default=1.0)
+    if _SHARED_LIVE_PACER is None or _SHARED_LIVE_PACER.delay_sec != delay:
+        _SHARED_LIVE_PACER = _RequestPacer(delay)
+    return _SHARED_LIVE_PACER
 
 
 class TestLiveContractHelpers(unittest.IsolatedAsyncioTestCase):
@@ -118,7 +161,7 @@ class TestLiveContractHelpers(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(_has_settled_season([{"_id": "s1", "endDate": {"$date": now_ms - 1_000}}], now_ms))
         self.assertTrue(_has_settled_season([{"_id": "s2"}, {"_id": "s1"}], now_ms))
 
-    async def test_request_pacer_enforces_interval(self) -> None:
+    def test_request_pacer_enforces_interval_across_event_loops(self) -> None:
         now = 100.0
         slept: list[float] = []
 
@@ -131,12 +174,60 @@ class TestLiveContractHelpers(unittest.IsolatedAsyncioTestCase):
             now += sec
 
         pacer = _RequestPacer(1.5, clock=fake_clock, sleeper=fake_sleep)
-        await pacer.wait()
+        # 模擬兩個獨立測試案例（不同 asyncio event loop）共用同一個節流器
+        asyncio.run(pacer.wait())
         now += 0.4
-        await pacer.wait()
+        asyncio.run(pacer.wait())
         now += 2.0
-        await pacer.wait()
+        asyncio.run(pacer.wait())
         self.assertEqual(slept, [1.1])
+
+    async def test_paced_context_manager_paces_retries_and_redirects(self) -> None:
+        now = 50.0
+        slept: list[float] = []
+        opened_urls: list[str] = []
+
+        def fake_clock() -> float:
+            return now
+
+        async def fake_sleep(sec: float) -> None:
+            nonlocal now
+            slept.append(round(sec, 4))
+            now += sec
+
+        class _FakeConn:
+            def __init__(self, target: str) -> None:
+                self.target = target
+
+            async def __aenter__(self) -> str:
+                opened_urls.append(self.target)
+                return self.target
+
+            async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+                return False
+
+        pacer = _RequestPacer(1.2, clock=fake_clock, sleeper=fake_sleep)
+
+        def paced_open(target: str) -> _PacedAsyncContextManager:
+            return _PacedAsyncContextManager(pacer, _FakeConn, (target,), {})
+
+        # 模擬初始請求 + 重試／HTTP redirect 連續 3 次底層連線
+        async with paced_open("https://museum.acgn-stock.com/round1"):
+            now += 0.2
+        async with paced_open("https://museum.acgn-stock.com/round1/"):
+            now += 0.3
+        async with paced_open("wss://acgn-stock.com/websocket"):
+            pass
+
+        self.assertEqual(
+            opened_urls,
+            [
+                "https://museum.acgn-stock.com/round1",
+                "https://museum.acgn-stock.com/round1/",
+                "wss://acgn-stock.com/websocket",
+            ],
+        )
+        self.assertEqual(slept, [1.0, 0.9])
 
 
 @unittest.skipUnless(_RUN_LIVE, "需設定 RUN_LIVE_ACGN_API=1 才執行正式服 Meteor DDP RPC 整合測試")
@@ -144,32 +235,34 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
     """對正式服 acgn-stock.com 與歷史博物館驗證 API 契約與端到端圖表渲染。"""
 
     async def asyncSetUp(self) -> None:
+        import ddp_client
         from ddp_client import ACGNStockClient
 
-        pacer = _RequestPacer(_parse_request_delay(os.getenv("LIVE_ACGN_REQUEST_DELAY"), default=1.0))
+        pacer = _get_shared_live_pacer()
+        raw_ws_connect = ddp_client.websockets.connect
+
+        def _paced_ws_connect(*args: Any, **kwargs: Any) -> _PacedAsyncContextManager:
+            return _PacedAsyncContextManager(pacer, raw_ws_connect, args, kwargs)
+
+        # 攔截底層 websockets.connect，確保包含重試在內的每一次 WebSocket 連線皆遵守節流
+        ws_patcher = mock.patch.object(ddp_client.websockets, "connect", side_effect=_paced_ws_connect)
+        ws_patcher.start()
+        self.addCleanup(ws_patcher.stop)
 
         class _PacedACGNStockClient(ACGNStockClient):
-            """在所有底層 DDP／HTTP 網路請求前統一套用節流，涵蓋封裝函式內部呼叫。"""
+            """在底層 HTTP session.get 統一套用節流，涵蓋所有 HTTP 查詢與 redirect hop。"""
 
-            async def _ddp_subscribe(self, *args: Any, **kwargs: Any) -> Any:
-                await pacer.wait()
-                return await super()._ddp_subscribe(*args, **kwargs)
+            async def _get_http(self) -> Any:
+                session = await super()._get_http()
+                if not getattr(session, "_acgn_live_paced", False):
+                    raw_get = session.get
 
-            async def _ddp_call(self, *args: Any, **kwargs: Any) -> Any:
-                await pacer.wait()
-                return await super()._ddp_call(*args, **kwargs)
+                    def _paced_get(*args: Any, **kwargs: Any) -> _PacedAsyncContextManager:
+                        return _PacedAsyncContextManager(pacer, raw_get, args, kwargs)
 
-            async def _fetch_museum_text_safe(self, *args: Any, **kwargs: Any) -> Any:
-                await pacer.wait()
-                return await super()._fetch_museum_text_safe(*args, **kwargs)
-
-            async def get_user_info_http(self, *args: Any, **kwargs: Any) -> Any:
-                await pacer.wait()
-                return await super().get_user_info_http(*args, **kwargs)
-
-            async def get_company_info_http(self, *args: Any, **kwargs: Any) -> Any:
-                await pacer.wait()
-                return await super().get_company_info_http(*args, **kwargs)
+                    session.get = _paced_get
+                    setattr(session, "_acgn_live_paced", True)
+                return session
 
         self.client = _PacedACGNStockClient(timeout=20.0)
 
