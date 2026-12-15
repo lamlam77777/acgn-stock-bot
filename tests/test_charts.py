@@ -201,9 +201,9 @@ class TestDDPChartRPC(unittest.IsolatedAsyncioTestCase):
         client = ACGNStockClient(timeout=5.0)
         mock_call = AsyncMock(
             return_value=[
-                {"time": {"$date": 1_765_003_600_000}, "price": 120},
+                {"x": 1_765_003_600_000, "y": 120},  # 正式服 Meteor queryStocksPrice 格式
                 {"createdAt": 1_765_000_000, "price": 100},  # Unix 秒自動轉毫秒
-                {"time": 1_765_007_200_000, "price": 135},
+                {"time": {"$date": 1_765_007_200_000}, "price": 135},
                 {"time": None, "price": 999},  # 無效資料忽略
             ]
         )
@@ -246,6 +246,13 @@ class TestDDPChartRPC(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(bars), 4)
         self.assertEqual(bars[0]["open"], 106.0)
         self.assertEqual(bars[-1]["open"], 109.0)
+        # 確認正式服 Meteor 規格：unitTime 為毫秒且包含 count
+        call_method, call_params = mock_call.await_args.args
+        self.assertEqual(call_method, "queryStocksCandlestick")
+        self.assertEqual(call_params[0], "cid_k")
+        self.assertEqual(call_params[1]["unitTime"], 3600 * 1000)
+        self.assertEqual(call_params[1]["count"], 4)
+        self.assertIsInstance(call_params[1]["lastTime"], int)
 
         # 再查一次命中快取
         bars2 = await client.get_company_candlesticks(

@@ -1169,13 +1169,15 @@ class ACGNStockClient:
             for item in raw:
                 if not isinstance(item, dict):
                     continue
-                t_val = item.get("time") if item.get("time") is not None else item.get("createdAt")
+                t_val = item.get("x")
+                if t_val is None:
+                    t_val = item.get("time") if item.get("time") is not None else item.get("createdAt")
                 t_ms = _ejson_date_ms(t_val)
                 if t_ms <= 0 and isinstance(t_val, (int, float)):
                     t_ms = int(t_val)
                 if 0 < t_ms < 10_000_000_000:
                     t_ms *= 1000
-                p_val = item.get("price")
+                p_val = item.get("y") if item.get("y") is not None else item.get("price")
                 if t_ms > 0 and p_val is not None:
                     points.append({"time_ms": t_ms, "price": float(p_val)})
         points.sort(key=lambda x: x["time_ms"])
@@ -1207,7 +1209,10 @@ class ACGNStockClient:
                 return list(cached)
 
         end_ms = int(last_time_ms) if last_time_ms is not None else int(time.time() * 1000)
-        raw = await self._ddp_call("queryStocksCandlestick", [cid, {"lastTime": end_ms, "unitTime": unit_sec}])
+        raw = await self._ddp_call(
+            "queryStocksCandlestick",
+            [cid, {"lastTime": end_ms, "unitTime": unit_sec * 1000, "count": bar_count}],
+        )
         bars: list[dict[str, Any]] = []
         if isinstance(raw, list):
             for item in raw:

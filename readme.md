@@ -195,7 +195,7 @@ python -W error::ResourceWarning -m unittest discover -s tests -v
 
 ```powershell
 # Windows PowerShell（選填 LIVE_ACGN_COMPANY_ID 指定公司 _id）
-$env:RUN_LIVE_ACGN_API="1"; .\.venv\Scripts\python.exe -m unittest tests/test_live_ddp_rpc.py -v; Remove-Item Env:RUN_LIVE_ACGN_API
+$env:RUN_LIVE_ACGN_API="1"; .\venv\Scripts\python.exe -m unittest tests/test_live_ddp_rpc.py -v; Remove-Item Env:RUN_LIVE_ACGN_API
 ```
 
 ```bash
