@@ -3152,6 +3152,17 @@ class DDPRealtimeWatcher:
                 self._pending_retry_counts.pop(key, None)
             self._prune_generation_if_idle(key)
 
+    def seed_foundation_invest_snapshots(self, snapshots: dict[str, list[dict]]) -> None:
+        """啟動時預載持久化於 SQLite 的新創投資快照，供初次 foundations ready 比對補發停機期間異動。"""
+        for fid, invest_list in (snapshots or {}).items():
+            fid_str = str(fid or "").strip()
+            if not fid_str or not isinstance(invest_list, list):
+                continue
+            self._foundation_prev_invest.setdefault(
+                fid_str,
+                [dict(i) for i in invest_list if isinstance(i, dict)],
+            )
+
     async def _resubscribe_all(self) -> None:
         async with self._sub_sync_lock:
             self._active_subs.clear()

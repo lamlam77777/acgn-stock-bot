@@ -10474,5 +10474,178 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         diffs = bot_mod.diff_foundation_investments(old_invest, snap["invest"])
         self.assertEqual({d["userId"] for d in diffs}, {"u2", "u3"})
 
+    async def test_auto_follow_preserves_existing_subscriber_catchup_watermark(self):
+        """P2 回歸：已有訂閱者 A 遇 DDP 斷線時，新創結算讓新使用者 B 自動轉追蹤不得覆寫公司共用水位，重連後 A 仍收到補發、B 不收舊紀錄。"""
+        from unittest.mock import AsyncMock
+
+        now_ms = int(bot_mod.time.time() * 1000)
+        t0_ms = now_ms - 60_000
+        t1_ms = now_ms - 30_000
+
+        # 既有訂閱者 A（頻道 9401）已追蹤公司 fid_shared 的掛單與成交
+        self.store.upsert_order_alert(9401, 1001, "fid_shared", "共用新創", "both", [])
+        self.store.upsert_trade_alert(9401, 1001, "fid_shared", "共用新創", 0)
+        # 新使用者 B（頻道 9402）設定新創上市自動轉追蹤 order + trade
+        self.store.upsert_foundation_invest_alert(9402, 2002, "fid_shared", "共用新創", ("order", "trade"))
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._meta_json_lock = threading.Lock()
+        bot_inst.is_blacklisted = lambda _uid: False
+        bot_inst._foundation_invest_lock_stripes = [asyncio.Lock() for _ in range(4)]
+        bot_inst._settled_foundation_ids = set()
+        bot_inst._watchers_sync_dirty = False
+        bot_inst._in_flight_events = set()
+        bot_inst._recent_order_fingerprints = []
+        bot_inst.fsc_member_ids = set()
+        bot_inst.user_roles_map = {}
+        bot_inst._run_db = AsyncMock(side_effect=lambda fn, *a, **kw: fn(*a, **kw))
+        bot_inst.sync_realtime_watchers = AsyncMock()
+        bot_inst.realtime = types.SimpleNamespace(docs={"companies": {}, "orders": {}})
+        bot_inst.api = types.SimpleNamespace(
+            get_company_orders=AsyncMock(return_value=[]),
+            get_user_info_http=AsyncMock(return_value={"name": "玩家甲"}),
+            get_company_logs_page=AsyncMock(return_value=[]),
+        )
+
+        # 斷線前公司共用水位為 t0_ms
+        bot_inst._record_log_watermark("fid_shared", "order", created_ms=t0_ms)
+        bot_inst._record_log_watermark("fid_shared", "trade", created_ms=t0_ms)
+
+        delivered: list[tuple[str, int, list[int]]] = []
+
+        async def _fake_deliver(event_key, ch_id, *, content=None, embed=None, allowed_mentions=None, recipient_user_ids=None):
+            delivered.append((str(event_key), int(ch_id), list(recipient_user_ids or [])))
+            return types.SimpleNamespace(id=1), "ok"
+
+        bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[method-assign]
+
+        # 結算觸發 B 自動轉追蹤
+        await bot_inst._handle_foundation_invest_settlement(
+            "fid_shared",
+            cname="共用新創",
+            outcome="success",
+            company={"_id": "fid_shared", "companyName": "共用新創", "lastPrice": 200, "listPrice": 200},
+        )
+
+        # 公司共用水位必須維持 t0_ms，不可被 B 覆寫成 now_ms
+        wm_after = bot_inst._load_log_watermarks().get("fid_shared") or {}
+        self.assertEqual(int(wm_after.get("last_order_ms") or 0), t0_ms)
+        self.assertEqual(int(wm_after.get("last_trade_ms") or 0), t0_ms)
+        self.assertGreater(int((wm_after.get("order_sub_starts") or {}).get("9402:2002") or 0), t1_ms)
+        self.assertGreater(int((wm_after.get("trade_sub_starts") or {}).get("9402:2002") or 0), t1_ms)
+
+        delivered.clear()
+
+        # DDP 重連就緒，回播斷線期間 (t1_ms) 發生的 1 筆買單與 1 筆成交
+        await bot_inst._on_realtime_log_ready(
+            "fid_shared",
+            [
+                {
+                    "_id": "log_ord_t1",
+                    "companyId": "fid_shared",
+                    "logType": "購買下單",
+                    "userId": ["u_buyer"],
+                    "data": {"price": 200, "amount": 5},
+                    "createdAt": {"$date": t1_ms},
+                },
+                {
+                    "_id": "log_trd_t1",
+                    "companyId": "fid_shared",
+                    "logType": "交易紀錄",
+                    "userId": ["u_buyer", "u_seller"],
+                    "data": {"price": 200, "amount": 5},
+                    "createdAt": {"$date": t1_ms},
+                },
+            ],
+        )
+
+        # 驗證：既有訂閱者 A（頻道 9401）收到買單與成交補發；新訂閱者 B（頻道 9402）均不應收到
+        order_chs = [ch for k, ch, _ in delivered if k.startswith("order:fid_shared:")]
+        trade_chs = [ch for k, ch, _ in delivered if k.startswith("trade:fid_shared:")]
+        self.assertEqual(order_chs, [9401])
+        self.assertEqual(trade_chs, [9401])
+
+    async def test_full_restart_restores_persisted_foundation_invest_snapshot_and_catches_up(self):
+        """P2 回歸：Bot 完整重啟後，全新 DDP watcher 載入 SQLite 持久化投資快照，初次 ready 須補發停機期間的新增／加碼異動並更新快照。"""
+        from unittest.mock import AsyncMock
+
+        self.store.upsert_foundation_invest_alert(9403, 3003, "fid_restart", "重啟新創", ("price",))
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._meta_json_lock = threading.Lock()
+        bot_inst.is_blacklisted = lambda _uid: False
+        bot_inst._foundation_invest_lock_stripes = [asyncio.Lock() for _ in range(4)]
+        bot_inst._in_flight_events = set()
+        bot_inst.fsc_member_ids = set()
+        bot_inst.user_roles_map = {}
+        bot_inst._run_db = AsyncMock(side_effect=lambda fn, *a, **kw: fn(*a, **kw))
+        bot_inst.schedule_foundation_end_check_async = AsyncMock(return_value=1_900_000_000)
+
+        # 模擬停機前已持久化基準快照（僅 u1=1000）
+        bot_inst._update_foundation_invest_snapshot("fid_restart", [{"userId": "u1", "amount": 1000}])
+
+        delivered: list[dict] = []
+
+        async def _fake_deliver(event_key, ch_id, *, content=None, embed=None, allowed_mentions=None, recipient_user_ids=None):
+            delivered.append({"event_key": event_key, "ch_id": ch_id, "embed": embed})
+            return types.SimpleNamespace(id=1), "ok"
+
+        bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[method-assign]
+
+        # 建立全新 DDPRealtimeWatcher（模擬完整行程重啟，docs["foundations"] 初始為空）
+        watcher = bot_mod.DDPRealtimeWatcher(on_foundation_changed=bot_inst._on_realtime_foundation_changed)
+        watcher._connected = True
+        watcher._ws = types.SimpleNamespace(send=AsyncMock())
+        watcher._desired_subs["foundations"] = ("foundationPlan", [])
+
+        # 啟動階段還原持久化快照並注入全新 watcher
+        persisted = bot_inst._restore_foundation_invest_snapshots_for_realtime()
+        watcher.seed_foundation_invest_snapshots(persisted)
+
+        import acgnbot.foundations as f_mod
+
+        orig_resolve = f_mod._resolve_foundation_user_names
+        orig_bot_resolve = bot_mod._resolve_foundation_user_names
+        async def _fake_names(uids):
+            return {u: f"玩家_{u}" for u in uids}
+        f_mod._resolve_foundation_user_names = _fake_names  # type: ignore[assignment]
+        bot_mod._resolve_foundation_user_names = _fake_names  # type: ignore[assignment]
+        try:
+            await watcher._resubscribe_all()
+            sub_id = watcher._active_subs["foundations"]
+
+            # 停機期間 u1 加碼至 2500 且新增投資人 u2=500
+            await watcher._handle_message(
+                {
+                    "msg": "added",
+                    "collection": "foundations",
+                    "id": "fid_restart",
+                    "fields": {
+                        "companyName": "重啟新創",
+                        "invest": [
+                            {"userId": "u1", "amount": 2500},
+                            {"userId": "u2", "amount": 500},
+                        ],
+                    },
+                }
+            )
+            await watcher._handle_message({"msg": "ready", "subs": [sub_id]})
+            await watcher._callback_queue.join()
+        finally:
+            f_mod._resolve_foundation_user_names = orig_resolve  # type: ignore[assignment]
+            bot_mod._resolve_foundation_user_names = orig_bot_resolve  # type: ignore[assignment]
+            await watcher.stop()
+
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual(delivered[0]["ch_id"], 9403)
+        # 驗證持久化基準快照已更新為最新投資餘額
+        updated_snaps = bot_inst._load_foundation_invest_snapshots()
+        self.assertEqual(
+            updated_snaps.get("fid_restart"),
+            [{"userId": "u1", "amount": 2500}, {"userId": "u2", "amount": 500}],
+        )
+
 if __name__ == "__main__":
     unittest.main()

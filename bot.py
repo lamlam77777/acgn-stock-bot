@@ -654,6 +654,12 @@ class ACGNStockBot(discord.Client):
         await self.tree.sync()
         cfg = await self._run_db(self.apply_intervals)
         await self.sync_realtime_watchers()
+        try:
+            persisted_snaps = await self._run_db(self._restore_foundation_invest_snapshots_for_realtime)
+            if persisted_snaps and hasattr(self.realtime, "seed_foundation_invest_snapshots"):
+                self.realtime.seed_foundation_invest_snapshots(persisted_snaps)
+        except Exception as snap_exc:
+            log.warning("啟動載入持久化新創投資快照失敗: %s", snap_exc)
         self.realtime.start()
         self.refresh_company_catalog_loop.start()
         self.refresh_rank_users_loop.start()
@@ -2097,6 +2103,50 @@ class ACGNStockBot(discord.Client):
                 if doc_id not in seen:
                     seen.append(doc_id)
                 entry["seen_ids"] = seen[-40:]
+            if advance_ms:
+                # 公司共用水位推進後，順便清理已早於共用水位的個別訂閱起始水位
+                cur_ms = int(entry.get("last_order_ms" if kind == "order" else "last_trade_ms") or 0)
+                sub_key = "order_sub_starts" if kind == "order" else "trade_sub_starts"
+                sub_map = entry.get(sub_key)
+                if isinstance(sub_map, dict) and cur_ms > 0:
+                    pruned_map = {k: int(v) for k, v in sub_map.items() if int(v or 0) > cur_ms}
+                    if pruned_map:
+                        entry[sub_key] = pruned_map
+                    else:
+                        entry.pop(sub_key, None)
+            wm[cid] = entry
+            self._save_log_watermarks(wm)
+
+    def _record_subscriber_start_watermarks(
+        self,
+        cid: str,
+        kind: str,  # "order" | "trade"
+        sub_keys: list[tuple[int, int]],
+        start_ms: int,
+        *,
+        advance_company_if_empty: bool = False,
+    ) -> None:
+        """記錄個別訂閱者 (channel_id, user_id) 的訂閱起始水位，避免覆寫公司共用水位而影響既有訂閱者補發。"""
+        if not cid or not sub_keys:
+            return
+        ts_ms = int(start_ms or 0) or int(time.time() * 1000)
+        map_key = "order_sub_starts" if kind == "order" else "trade_sub_starts"
+        comp_key = "last_order_ms" if kind == "order" else "last_trade_ms"
+        with self._get_meta_json_lock():
+            wm = self._load_log_watermarks()
+            entry = wm.get(cid)
+            if not isinstance(entry, dict):
+                entry = {"last_order_ms": 0, "last_trade_ms": 0, "seen_ids": []}
+            sub_map = entry.get(map_key)
+            if not isinstance(sub_map, dict):
+                sub_map = {}
+            for ch_id, uid in sub_keys:
+                k = f"{int(ch_id)}:{int(uid)}"
+                if ts_ms > int(sub_map.get(k) or 0):
+                    sub_map[k] = ts_ms
+            entry[map_key] = sub_map
+            if advance_company_if_empty and ts_ms > int(entry.get(comp_key) or 0):
+                entry[comp_key] = ts_ms
             wm[cid] = entry
             self._save_log_watermarks(wm)
 
@@ -2664,12 +2714,22 @@ class ACGNStockBot(discord.Client):
         self._recent_order_fingerprints.append(fp_entry)
 
         try:
+            order_sub_starts: dict[str, int] = {}
+            if order.get("_catchup") and order_created_ms > 0:
+                wm_entry = (await self._run_db(self._load_log_watermarks)).get(cid) or {}
+                raw_starts = wm_entry.get("order_sub_starts") if isinstance(wm_entry, dict) else None
+                if isinstance(raw_starts, dict):
+                    order_sub_starts = {str(k): int(v or 0) for k, v in raw_starts.items()}
             subs = [
                 s
                 for s in await self._run_db(self.store.list_all_order_alerts)
                 if s.company_id == cid
                 and s.watch_type in ("both", t_key)
                 and oid not in set(s.seen_order_ids)
+                and (
+                    not order_sub_starts
+                    or order_created_ms > order_sub_starts.get(f"{s.channel_id}:{s.user_id}", 0)
+                )
             ]
             if not subs:
                 fp_entry["done"] = True
@@ -3325,6 +3385,22 @@ class ACGNStockBot(discord.Client):
                 active_subs = [s for s in invest_subs if not self.is_blacklisted(s.user_id)]
                 need_order_sub = any("order" in s.auto_follow_types for s in active_subs)
                 need_trade_sub = any("trade" in s.auto_follow_types for s in active_subs)
+                existing_order_keys: set[tuple[int, int]] = set()
+                if need_order_sub:
+                    existing_order_keys = {
+                        (o.channel_id, o.user_id)
+                        for o in await self._run_db(self.store.list_all_order_alerts)
+                        if o.company_id == fid
+                    }
+                existing_trade_keys: set[tuple[int, int]] = set()
+                if need_trade_sub:
+                    existing_trade_keys = {
+                        (t.channel_id, t.user_id)
+                        for t in await self._run_db(self.store.list_all_trade_alerts)
+                        if t.company_id == fid
+                    }
+                new_order_sub_keys: list[tuple[int, int]] = []
+                new_trade_sub_keys: list[tuple[int, int]] = []
 
                 # 若有人勾選 order 自動轉追蹤，比照手動 /sub_orders 取得目前掛單作為基準快照
                 seen_order_ids: list[str] = []
@@ -3367,6 +3443,8 @@ class ACGNStockBot(discord.Client):
                                 "both",
                                 seen_order_ids,
                             )
+                            if (sub.channel_id, sub.user_id) not in existing_order_keys:
+                                new_order_sub_keys.append((sub.channel_id, sub.user_id))
                             need_watcher_sync = True
                             applied.append(ft)
                         elif ft == "trade":
@@ -3378,6 +3456,8 @@ class ACGNStockBot(discord.Client):
                                 cname_final,
                                 0,
                             )
+                            if (sub.channel_id, sub.user_id) not in existing_trade_keys:
+                                new_trade_sub_keys.append((sub.channel_id, sub.user_id))
                             need_watcher_sync = True
                             applied.append(ft)
                         elif ft == "vip":
@@ -3392,16 +3472,32 @@ class ACGNStockBot(discord.Client):
                             applied.append(ft)
                     converted_by_channel[sub.channel_id].append((sub.user_id, applied))
 
-                # 比照手動 /sub_orders 與 /sub_trades 推進 log 水位，避免收到訂閱前已發生的舊紀錄
+                # 僅為新轉入的訂閱者記錄個別起始水位；若公司原本已有其他訂閱者，不覆寫公司共用水位以免影響既有訂閱者補發
                 now_ms = int(time.time() * 1000)
-                if need_order_sub:
-                    await self._run_db(self._record_log_watermark, fid, "order", created_ms=now_ms)
-                if need_trade_sub:
-                    await self._run_db(self._record_log_watermark, fid, "trade", created_ms=now_ms)
+                if new_order_sub_keys:
+                    await self._run_db(
+                        self._record_subscriber_start_watermarks,
+                        fid,
+                        "order",
+                        new_order_sub_keys,
+                        now_ms,
+                        advance_company_if_empty=(not existing_order_keys),
+                    )
+                if new_trade_sub_keys:
+                    await self._run_db(
+                        self._record_subscriber_start_watermarks,
+                        fid,
+                        "trade",
+                        new_trade_sub_keys,
+                        now_ms,
+                        advance_company_if_empty=(not existing_trade_keys),
+                    )
 
                 await self._run_db(self.store.remove_foundation_invest_alerts_by_foundation, fid)
+                await self._run_db(self._remove_foundation_invest_snapshot, fid)
             else:
                 await self._run_db(self.store.remove_foundation_invest_alerts_by_foundation, fid)
+                await self._run_db(self._remove_foundation_invest_snapshot, fid)
                 for sub in invest_subs:
                     if not self.is_blacklisted(sub.user_id):
                         failed_by_channel[sub.channel_id].append(sub.user_id)
@@ -3504,6 +3600,69 @@ class ACGNStockBot(discord.Client):
             )
             return bool(removed), bool(already_settled)
 
+    def _load_foundation_invest_snapshots(self) -> dict[str, list[dict]]:
+        raw = self.store.get_meta("foundation_invest_snapshots")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                return {}
+            return {
+                str(fid): [dict(i) for i in inv if isinstance(i, dict)]
+                for fid, inv in data.items()
+                if fid and isinstance(inv, list)
+            }
+        except Exception:
+            return {}
+
+    def _save_foundation_invest_snapshots(self, snapshots: dict[str, list[dict]]) -> None:
+        try:
+            self.store.set_meta(
+                "foundation_invest_snapshots",
+                json.dumps(snapshots, ensure_ascii=False, separators=(",", ":")),
+            )
+        except Exception as exc:
+            log.warning("儲存新創投資基準快照失敗: %s", exc)
+
+    def _update_foundation_invest_snapshot(self, fid: str, invest_list: list[dict] | None) -> None:
+        fid_str = str(fid or "").strip()
+        if not fid_str:
+            return
+        clean = [
+            {"userId": str(i.get("userId") or ""), "amount": int(i.get("amount") or 0)}
+            for i in (invest_list or [])
+            if isinstance(i, dict) and str(i.get("userId") or "").strip()
+        ]
+        with self._get_meta_json_lock():
+            snaps = self._load_foundation_invest_snapshots()
+            snaps[fid_str] = clean
+            self._save_foundation_invest_snapshots(snaps)
+
+    def _remove_foundation_invest_snapshot(self, fid: str) -> None:
+        fid_str = str(fid or "").strip()
+        if not fid_str:
+            return
+        with self._get_meta_json_lock():
+            snaps = self._load_foundation_invest_snapshots()
+            if fid_str in snaps:
+                snaps.pop(fid_str, None)
+                self._save_foundation_invest_snapshots(snaps)
+
+    def _restore_foundation_invest_snapshots_for_realtime(self) -> dict[str, list[dict]]:
+        """啟動時讀取仍有投資追蹤訂閱的新創基準快照，並順便清理已無訂閱者的過期快照。"""
+        active_fids = {
+            str(s.foundation_id)
+            for s in self.store.list_all_foundation_invest_alerts()
+            if getattr(s, "foundation_id", None)
+        }
+        with self._get_meta_json_lock():
+            snaps = self._load_foundation_invest_snapshots()
+            pruned = {fid: inv for fid, inv in snaps.items() if fid in active_fids}
+            if len(pruned) != len(snaps):
+                self._save_foundation_invest_snapshots(pruned)
+            return pruned
+
     async def _on_realtime_foundation_changed(
         self,
         foundation: dict,
@@ -3573,6 +3732,7 @@ class ACGNStockBot(discord.Client):
                             log.warning("新創投資異動通知頻道 %s 無法存取（已刪除或無權限）(%s)", ch_id, fid)
                 finally:
                     self._in_flight_events.discard(event_key)
+                await self._run_db(self._update_foundation_invest_snapshot, fid, new_invest)
             except Exception as exc:
                 log.warning("處理即時新創投資異動事件失敗 (%s): %s", fid, exc)
 
@@ -3603,10 +3763,22 @@ class ACGNStockBot(discord.Client):
             if price <= 0 or amount <= 0:
                 return True
 
+            trade_created_ms = _ejson_unix_ms(trade_log.get("createdAt"))
+            trade_sub_starts: dict[str, int] = {}
+            if trade_log.get("_catchup") and trade_created_ms > 0:
+                wm_entry_t = (await self._run_db(self._load_log_watermarks)).get(cid) or {}
+                raw_t_starts = wm_entry_t.get("trade_sub_starts") if isinstance(wm_entry_t, dict) else None
+                if isinstance(raw_t_starts, dict):
+                    trade_sub_starts = {str(k): int(v or 0) for k, v in raw_t_starts.items()}
             subs = [
                 s
                 for s in await self._run_db(self.store.list_all_trade_alerts)
-                if s.company_id == cid and total_money >= s.min_total
+                if s.company_id == cid
+                and total_money >= s.min_total
+                and (
+                    not trade_sub_starts
+                    or trade_created_ms > trade_sub_starts.get(f"{s.channel_id}:{s.user_id}", 0)
+                )
             ]
             if not subs:
                 return True

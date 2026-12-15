@@ -610,6 +610,8 @@ class FoundationInvestSetupView(discord.ui.View):
                 company_name=cname_final,
                 auto_follow_types=self.selected_types,
             )
+            if hasattr(bot, "_update_foundation_invest_snapshot"):
+                await bot._run_db(bot._update_foundation_invest_snapshot, self.foundation_id, fdoc.get("invest") or [])
             await bot.schedule_foundation_end_check_async(fdoc)
         summary = format_auto_follow_summary(self.selected_types)
         action_txt = "已更新" if self.is_existing else "已訂閱"
