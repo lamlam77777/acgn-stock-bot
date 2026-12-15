@@ -302,6 +302,8 @@ class ACGNStockBot(discord.Client):
     _ddp_disconnect_started_mono: float = 0.0
     _ddp_disconnect_latest_reason: str = ""
     _ddp_disconnect_latest_retry_sec: float = 0.0
+    _ddp_disconnect_in_flight_future: asyncio.Future[bool] | None = None
+    _ddp_recovery_tasks: set[asyncio.Task] | None = None
 
     def __init__(self) -> None:
         super().__init__(intents=discord.Intents.default())
@@ -374,6 +376,8 @@ class ACGNStockBot(discord.Client):
         self._ddp_disconnect_started_mono: float = 0.0
         self._ddp_disconnect_latest_reason: str = ""
         self._ddp_disconnect_latest_retry_sec: float = 0.0
+        self._ddp_disconnect_in_flight_future: asyncio.Future[bool] | None = None
+        self._ddp_recovery_tasks: set[asyncio.Task] = set()
         self._last_ddp_partial_failure_notice_ts: float = 0.0
         self._ddp_sync_pending_since_mono: float = 0.0
         self._ddp_sync_stalled_alerted: bool = False
@@ -1018,8 +1022,14 @@ class ACGNStockBot(discord.Client):
             return
         if state == "connected":
             self._cancel_ddp_disconnect_grace_task()
+            if self._ddp_recovery_tasks:
+                for rt in list(self._ddp_recovery_tasks):
+                    if not rt.done():
+                        rt.cancel()
+                self._ddp_recovery_tasks.clear()
             self._ddp_disconnect_generation = int(getattr(self, "_ddp_disconnect_generation", 0)) + 1
             self._ddp_disconnect_in_flight_gen = None
+            self._ddp_disconnect_in_flight_future = None
             self._last_ddp_disconnect_notice_ts = 0.0
             self._last_ddp_disconnect_retry_ts = 0.0
             self._ddp_disconnect_started_mono = 0.0
@@ -1028,30 +1038,31 @@ class ACGNStockBot(discord.Client):
             return
         if state == "reconnected":
             prev_gen = int(getattr(self, "_ddp_disconnect_generation", 0))
-            had_alerted = bool(
-                float(getattr(self, "_last_ddp_disconnect_notice_ts", 0.0)) > 0.0
-                or getattr(self, "_ddp_disconnect_in_flight_gen", None) == prev_gen
+            already_alerted = float(getattr(self, "_last_ddp_disconnect_notice_ts", 0.0)) > 0.0
+            in_flight_fut = (
+                self._ddp_disconnect_in_flight_future
+                if getattr(self, "_ddp_disconnect_in_flight_gen", None) == prev_gen
+                else None
             )
             # 無論系統通知目前是否啟用，重連恢復時皆須先取消寬限計時、遞增世代並重置斷線去重狀態
             self._cancel_ddp_disconnect_grace_task()
             self._ddp_disconnect_generation = prev_gen + 1
             self._ddp_disconnect_in_flight_gen = None
+            self._ddp_disconnect_in_flight_future = None
             self._last_ddp_disconnect_notice_ts = 0.0
             self._last_ddp_disconnect_retry_ts = 0.0
             self._ddp_disconnect_started_mono = 0.0
-            if not had_alerted:
-                return
-            if not (await self._run_db(self.get_system_notify_config)):
-                return
-            embed = discord.Embed(
-                title="✅ [系統恢復] DDP 即時長連線已恢復",
-                color=discord.Color.green(),
-                description="已重新連線至 ACGN Stock，正在背景恢復即時訂閱並觸發斷線期間通知補回檢查。",
-            )
-            embed.add_field(name="斷線持續時間", value=f"`{_fmt_uptime(metric_sec)}`", inline=True)
-            embed.add_field(name="目標訂閱數", value=f"`{len(self.realtime._desired_subs)}` 項", inline=True)
-            _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
-            await self._send_system_status_notice(embed)
+            if already_alerted:
+                await self._send_ddp_recovery_notice(metric_sec)
+            elif in_flight_fut is not None:
+                # 斷線警報尚在發送中：待該次發送確認成功後再決定是否補發恢復通知，避免警報失敗卻誤發恢復
+                task = asyncio.create_task(
+                    self._send_deferred_ddp_recovery_notice(in_flight_fut, metric_sec)
+                )
+                if self._ddp_recovery_tasks is None:
+                    self._ddp_recovery_tasks = set()
+                self._ddp_recovery_tasks.add(task)
+                task.add_done_callback(self._ddp_recovery_tasks.discard)
             return
         if state == "disconnected":
             gen = int(getattr(self, "_ddp_disconnect_generation", 0))
@@ -1127,13 +1138,66 @@ class ACGNStockBot(discord.Client):
         self._ddp_disconnect_grace_task = None
         self._ddp_disconnect_grace_gen = None
 
+    def reschedule_ddp_disconnect_grace_timer(self, grace_sec: int) -> bool:
+        """寬限期設定即時變更時，重新計算剩餘秒數並重建待執行的寬限計時任務。"""
+        task = self._ddp_disconnect_grace_task
+        gen = int(getattr(self, "_ddp_disconnect_generation", 0))
+        if (
+            task is None
+            or task.done()
+            or getattr(self, "_ddp_disconnect_grace_gen", None) != gen
+            or float(getattr(self, "_ddp_disconnect_started_mono", 0.0)) <= 0.0
+            or float(getattr(self, "_last_ddp_disconnect_notice_ts", 0.0)) > 0.0
+        ):
+            return False
+        elapsed = max(0.0, time.monotonic() - float(self._ddp_disconnect_started_mono))
+        remaining = max(0.0, float(max(0, min(300, int(grace_sec)))) - elapsed)
+        self._cancel_ddp_disconnect_grace_task()
+        self._ddp_disconnect_grace_gen = gen
+        self._ddp_disconnect_grace_task = asyncio.create_task(
+            self._ddp_disconnect_grace_worker(gen, remaining)
+        )
+        return True
+
+    async def _send_ddp_recovery_notice(self, metric_sec: float) -> None:
+        if not (await self._run_db(self.get_system_notify_config)):
+            return
+        embed = discord.Embed(
+            title="✅ [系統恢復] DDP 即時長連線已恢復",
+            color=discord.Color.green(),
+            description="已重新連線至 ACGN Stock，正在背景恢復即時訂閱並觸發斷線期間通知補回檢查。",
+        )
+        embed.add_field(name="斷線持續時間", value=f"`{_fmt_uptime(metric_sec)}`", inline=True)
+        embed.add_field(name="目標訂閱數", value=f"`{len(self.realtime._desired_subs)}` 項", inline=True)
+        _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
+        await self._send_system_status_notice(embed)
+
+    async def _send_deferred_ddp_recovery_notice(
+        self,
+        in_flight_fut: asyncio.Future[bool],
+        metric_sec: float,
+    ) -> None:
+        try:
+            sent = bool(await in_flight_fut)
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+        if not sent:
+            return
+        try:
+            await self._send_ddp_recovery_notice(metric_sec)
+        except Exception as exc:
+            log.warning("延後發送 DDP 恢復通知異常: %s", exc)
+
     async def _ddp_disconnect_grace_worker(self, gen: int, delay_sec: float) -> None:
         try:
-            await asyncio.sleep(max(0.0, delay_sec))
+            if delay_sec > 0.0:
+                await asyncio.sleep(delay_sec)
         except asyncio.CancelledError:
             return
         finally:
-            if getattr(self, "_ddp_disconnect_grace_gen", None) == gen:
+            if self._ddp_disconnect_grace_task is asyncio.current_task():
                 self._ddp_disconnect_grace_task = None
                 self._ddp_disconnect_grace_gen = None
         if int(getattr(self, "_ddp_disconnect_generation", 0)) != gen:
@@ -1174,12 +1238,18 @@ class ACGNStockBot(discord.Client):
         embed.add_field(name="斷線原因", value=f"`{short_reason}`", inline=False)
         embed.add_field(name="預計重連", value=f"約 `{int(round(retry_sec))}` 秒後重試", inline=True)
         _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
+        send_fut: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
         self._ddp_disconnect_in_flight_gen = gen
+        self._ddp_disconnect_in_flight_future = send_fut
+        sent = False
         try:
-            sent = await self._send_system_status_notice(embed)
+            sent = bool(await self._send_system_status_notice(embed))
         finally:
+            if not send_fut.done():
+                send_fut.set_result(sent)
             if getattr(self, "_ddp_disconnect_in_flight_gen", None) == gen:
                 self._ddp_disconnect_in_flight_gen = None
+                self._ddp_disconnect_in_flight_future = None
         # 僅於世代未變時寫回成功／重試狀態，防止已恢復前的舊回呼重新鎖定新世代
         if int(getattr(self, "_ddp_disconnect_generation", 0)) == gen:
             if sent:
@@ -1378,6 +1448,11 @@ class ACGNStockBot(discord.Client):
         if self._museum_prefetch_task and not self._museum_prefetch_task.done():
             self._museum_prefetch_task.cancel()
         self._cancel_ddp_disconnect_grace_task()
+        if self._ddp_recovery_tasks:
+            for rt in list(self._ddp_recovery_tasks):
+                if not rt.done():
+                    rt.cancel()
+            self._ddp_recovery_tasks.clear()
         for t in list(self._foundation_end_tasks.values()):
             if not t.done():
                 t.cancel()
@@ -6602,6 +6677,8 @@ async def cmd_set_intervals(
             vip_watch_min=vip_watch_min,
             ddp_disconnect_grace_sec=ddp_disconnect_grace_sec,
         )
+        if ddp_disconnect_grace_sec is not None:
+            bot.reschedule_ddp_disconnect_grace_timer(cfg["ddp_disconnect_grace_sec"])
         title = "✅ 已即時更新背景排程週期"
         color = discord.Color.green()
     else:
