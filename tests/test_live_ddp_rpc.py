@@ -238,54 +238,75 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
             prev_t = b["time_ms"]
 
     async def test_live_end_to_end_chart_rendering(self) -> None:
-        from acgnbot.charts import build_company_chart_message
+        from acgnbot.charts import CHART_TIMEFRAME_PRESETS, build_company_chart_message
+
+        await self._pace()
+        cur_round = await self.client.get_current_round(use_cache=False)
+        begin_ms = _extract_begin_ms(cur_round)
+        season_begin = begin_ms if begin_ms > 0 else None
+        preset = CHART_TIMEFRAME_PRESETS["season"]
 
         candidates = await self._resolve_candidate_companies()
-        line_ok = False
-        candle_ok = False
+        line_comp: dict[str, Any] | None = None
+        candle_comp: dict[str, Any] | None = None
 
+        # 先確認候選公司是否確實有正式服股價／K 線資料，區分「合法無成交」與「API／渲染故障」
         for comp in candidates:
-            if not line_ok:
-                for tf in ("7d", "season"):
-                    await self._pace()
-                    try:
-                        emb, f = await build_company_chart_message(
-                            self.client, comp, chart_type="line", timeframe=tf, use_cache=False
-                        )
-                    except ValueError:
-                        continue
-                    try:
-                        png = f.fp.read()
-                        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
-                        self.assertTrue(bool(emb.title))
-                        line_ok = True
-                        break
-                    finally:
-                        f.close()
+            cid = str(comp["_id"])
+            if line_comp is None:
+                await self._pace()
+                pts = await self.client.get_company_price_history(
+                    cid,
+                    begin_ms=season_begin,
+                    hours=int(preset["hours"]),
+                    use_cache=False,
+                )
+                if pts:
+                    line_comp = comp
 
-            if not candle_ok:
-                for tf in ("7d", "season"):
-                    await self._pace()
-                    try:
-                        emb, f = await build_company_chart_message(
-                            self.client, comp, chart_type="candlestick", timeframe=tf, use_cache=False
-                        )
-                    except ValueError:
-                        continue
-                    try:
-                        png = f.fp.read()
-                        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
-                        self.assertTrue(bool(emb.title))
-                        candle_ok = True
-                        break
-                    finally:
-                        f.close()
+            if candle_comp is None:
+                await self._pace()
+                bars = await self.client.get_company_candlesticks(
+                    cid,
+                    unit_time_sec=int(preset["unit_time_sec"]),
+                    begin_ms=season_begin,
+                    count=int(preset["count"]),
+                    use_cache=False,
+                )
+                if bars:
+                    candle_comp = comp
 
-            if line_ok and candle_ok:
+            if line_comp is not None and candle_comp is not None:
                 break
 
-        self.assertTrue(line_ok, "正式服候選活躍公司皆未成功渲染任何折線圖")
-        self.assertTrue(candle_ok, "正式服候選活躍公司皆未成功渲染任何 K 線圖")
+        if line_comp is not None:
+            emb, f = await build_company_chart_message(
+                self.client, line_comp, chart_type="line", timeframe="season", use_cache=True
+            )
+            try:
+                png = f.fp.read()
+                self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+                self.assertTrue(bool(emb.title))
+            finally:
+                f.close()
+
+        if candle_comp is not None:
+            emb, f = await build_company_chart_message(
+                self.client, candle_comp, chart_type="candlestick", timeframe="season", use_cache=True
+            )
+            try:
+                png = f.fp.read()
+                self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+                self.assertTrue(bool(emb.title))
+            finally:
+                f.close()
+
+        if line_comp is None and candle_comp is None:
+            self.skipTest("候選活躍公司在本季目前均無可用股價與 K 線資料，略過圖表端到端渲染驗證")
+        if line_comp is None:
+            self.skipTest("候選活躍公司在本季目前無可用股價資料（K 線圖渲染已通過）")
+        if candle_comp is None:
+            self.skipTest("候選活躍公司在本季目前無可用 K 線資料（折線圖渲染已通過）")
 
     async def test_live_season_report_contract(self) -> None:
         await self._pace()
