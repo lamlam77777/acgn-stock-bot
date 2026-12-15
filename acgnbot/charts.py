@@ -650,18 +650,27 @@ def render_season_report_bar_chart(
     *,
     subtitle: str = "",
     bar_color: str = _LINE_COLOR,
+    value_labels: list[str] | None = None,
+    is_percent: bool = False,
 ) -> bytes:
     """將商業季報 Top 10 資料渲染為 Discord 深色主題橫向長條圖 PNG。"""
-    clean = [
-        (str(name or "未知"), float(val))
-        for name, val in (entries or [])[:10]
-        if val is not None
-    ]
+    raw_pairs = list(entries or [])[:10]
+    clean: list[tuple[str, float, str | None]] = []
+    for idx, (name, val) in enumerate(raw_pairs):
+        if val is None:
+            continue
+        v_lbl = (
+            str(value_labels[idx])
+            if value_labels is not None and idx < len(value_labels)
+            else None
+        )
+        clean.append((str(name or "未知"), float(val), v_lbl))
     if not clean:
         raise ValueError("本排行榜暫無可繪製的資料。")
 
-    labels = [f"#{i + 1} {_truncate_chart_label(name, 14)}" for i, (name, _) in enumerate(clean)]
-    values = [val for _, val in clean]
+    labels = [f"#{i + 1} {_truncate_chart_label(name, 14)}" for i, (name, _, _) in enumerate(clean)]
+    values = [val for _, val, _ in clean]
+    custom_val_labels = [lbl for _, _, lbl in clean]
     colors = [
         _MEDAL_BAR_COLORS[i] if i < len(_MEDAL_BAR_COLORS) else bar_color
         for i in range(len(clean))
@@ -685,9 +694,11 @@ def render_season_report_bar_chart(
             ax.set_yticks(ys)
             ax.set_yticklabels(labels, color=_TEXT_PRIMARY, fontsize=9.5)
 
+            has_custom_labels = any(lbl is not None for lbl in custom_val_labels)
+            right_pad = 0.34 if has_custom_labels else 0.24
             if min_v < 0.0 < max_v:
                 span = max(max_v - min_v, 1.0)
-                ax.set_xlim(min_v - span * 0.24, max_v + span * 0.24)
+                ax.set_xlim(min_v - span * 0.24, max_v + span * right_pad)
                 ax.axvline(0.0, color=_TEXT_MUTED, linewidth=1.0, alpha=0.75, zorder=2)
             elif max_v <= 0.0:
                 span = max(abs(min_v), 1.0)
@@ -695,21 +706,31 @@ def render_season_report_bar_chart(
                 ax.axvline(0.0, color=_TEXT_MUTED, linewidth=1.0, alpha=0.75, zorder=2)
             else:
                 span = max(max_v, 1.0)
-                ax.set_xlim(0.0, span * 1.24)
-            ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
+                ax.set_xlim(0.0, span * (1.0 + right_pad))
+            if is_percent:
+                ax.xaxis.set_major_formatter(
+                    plt.FuncFormatter(lambda v, _: f"{v:.1f}%" if span < 5.0 else f"{v:.0f}%")
+                )
+            else:
+                ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
 
             offset = span * 0.015
-            for bar, val in zip(bars, values):
+            for bar, val, custom_lbl in zip(bars, values, custom_val_labels):
                 if val < 0.0:
                     tx = val - offset
                     ha = "right"
                 else:
                     tx = val + offset
                     ha = "left"
+                txt = (
+                    custom_lbl
+                    if custom_lbl is not None
+                    else (f"{val:.1f}%" if is_percent else _fmt_compact_money(val))
+                )
                 ax.text(
                     tx,
                     bar.get_y() + bar.get_height() / 2.0,
-                    _fmt_compact_money(val),
+                    txt,
                     va="center",
                     ha=ha,
                     color=_TEXT_PRIMARY,
@@ -762,6 +783,9 @@ async def build_season_report_chart_message(
         raise ValueError(f"本季度「{board_title}」尚無資料可繪製。")
 
     entries: list[tuple[str, float]] = []
+    value_labels: list[str] | None = None
+    is_percent = False
+    top_profit_for_sub: float | None = None
     if tab_key == "wealth":
         for r in rows:
             uid = str(r.get("userId") or "")
@@ -769,10 +793,26 @@ async def build_season_report_chart_message(
             total = int(r.get("money") or 0) + int(r.get("stocksValue") or 0)
             entries.append((name, float(total)))
     elif tab_key == "profit":
-        for r in rows:
-            cid = str(r.get("companyId") or "")
-            name = company_names.get(cid) or cid[:8]
-            entries.append((name, float(r.get("profit") or 0)))
+        # 官方公司營利排行係依「益本比（priceToEarn）」由高到低排序；有提供時以益本比作長條長度並附註總營利
+        has_p2e = any(r.get("priceToEarn") is not None for r in rows)
+        if has_p2e:
+            is_percent = True
+            value_labels = []
+            board_title = "公司營利排行 Top 10（依益本比）"
+            for r in rows:
+                cid = str(r.get("companyId") or "")
+                name = company_names.get(cid) or cid[:8]
+                p2e_pct = float(r.get("priceToEarn") or 0) * 100.0
+                prof = float(r.get("profit") or 0)
+                if top_profit_for_sub is None:
+                    top_profit_for_sub = prof
+                entries.append((name, p2e_pct))
+                value_labels.append(f"{p2e_pct:.1f}%（{_fmt_compact_money(prof)}）")
+        else:
+            for r in rows:
+                cid = str(r.get("companyId") or "")
+                name = company_names.get(cid) or cid[:8]
+                entries.append((name, float(r.get("profit") or 0)))
     elif tab_key == "price":
         for r in rows:
             cid = str(r.get("companyId") or "")
@@ -794,13 +834,19 @@ async def build_season_report_chart_message(
             entries.append((name, float(r.get("capital") or 0)))
 
     top_name, top_val = entries[0]
-    subtitle = f"第 1 名：{top_name}（{_fmt_compact_money(top_val)}）  |  顯示前 {len(entries)} 名"
+    if is_percent:
+        prof_note = f"｜營利 {_fmt_compact_money(top_profit_for_sub)}" if top_profit_for_sub is not None else ""
+        subtitle = f"第 1 名：{top_name}（益本比 {top_val:.1f}%{prof_note}）  |  顯示前 {len(entries)} 名"
+    else:
+        subtitle = f"第 1 名：{top_name}（{_fmt_compact_money(top_val)}）  |  顯示前 {len(entries)} 名"
     png_bytes = await asyncio.to_thread(
         render_season_report_bar_chart,
         board_title,
         entries,
         subtitle=subtitle,
         bar_color=bar_color,
+        value_labels=value_labels,
+        is_percent=is_percent,
     )
     filename = f"season_report_{sid or 'latest'}_{tab_key}_top10.png"
     file = discord.File(io.BytesIO(png_bytes), filename=filename)

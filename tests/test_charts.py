@@ -462,6 +462,33 @@ class TestAnalyticsCharts(unittest.IsolatedAsyncioTestCase):
         self.assertIn("玩家財富排行", emb_w.title)
         fw.close()
 
+        # 含 priceToEarn 時，營利排行應以益本比（%）作為長條長度以符合官方名次順序
+        report_p2e = {
+            "profit": [
+                {"companyId": "c1", "profit": 361_012, "priceToEarn": 0.558},
+                {"companyId": "c2", "profit": 796_268, "priceToEarn": 0.556},
+            ]
+        }
+        captured_args: dict = {}
+        orig_render = charts_mod.render_season_report_bar_chart
+
+        def _spy_render(board_title, entries, **kwargs):
+            captured_args["board_title"] = board_title
+            captured_args["entries"] = entries
+            captured_args["kwargs"] = kwargs
+            return orig_render(board_title, entries, **kwargs)
+
+        with patch.object(charts_mod, "render_season_report_bar_chart", side_effect=_spy_render):
+            emb_p2e, fp2e = await build_season_report_chart_message(
+                season_doc, report_p2e, {"c1": "春日野穹", "c2": "黑貓"}, {}, tab="profit"
+            )
+            fp2e.close()
+        self.assertIn("依益本比", emb_p2e.title)
+        self.assertTrue(captured_args["kwargs"]["is_percent"])
+        self.assertGreater(captured_args["entries"][0][1], captured_args["entries"][1][1])
+        self.assertIn("55.8%", captured_args["kwargs"]["value_labels"][0])
+        self.assertIn("$361.0K", captured_args["kwargs"]["value_labels"][0])
+
     async def test_museum_company_and_player_trend_messages(self):
         rounds = [
             {"round": "round2", "num": 2, "title": "第 2 期"},
