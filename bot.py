@@ -1945,15 +1945,8 @@ class ACGNStockBot(discord.Client):
             self._new_round_unsub_flush_lock = flush_lock
 
         async with flush_lock:
-            outbox = await self._run_db(self.store.get_pending_new_round_unsub_notice)
-            if not outbox:
-                return
-
-            old_round_id = str(outbox.get("old_round_id") or "").strip()
-            new_round_id = str(outbox.get("new_round_id") or "").strip()
-            period_txt = str(outbox.get("period_txt") or "").strip() or "已開始"
-            raw_channels = outbox.get("channels") or {}
-            if not new_round_id or not isinstance(raw_channels, dict):
+            pending_outboxes = await self._run_db(self.store.list_pending_new_round_unsub_notices)
+            if not pending_outboxes:
                 return
 
             kind_labels = (
@@ -1965,132 +1958,142 @@ class ACGNStockBot(discord.Client):
                 ("vip", "VIP 監察通知"),
                 ("foundation_invest", "新創投資追蹤"),
             )
-            base_event_key = f"new_round_unsub:{new_round_id}"
             base_title = "🔔 新賽季開始 — 舊賽季訂閱已自動解除"
+            total_rounds = len(pending_outboxes)
 
-            channel_items: list[tuple[int, dict[str, Any]]] = []
-            for ch_key, ch_entry in raw_channels.items():
-                try:
-                    ch_id = int(ch_key)
-                except (TypeError, ValueError):
-                    continue
-                if ch_id > 0 and isinstance(ch_entry, dict):
-                    channel_items.append((ch_id, ch_entry))
-            channel_items.sort(key=lambda item: item[0])
-            total_channels = len(channel_items)
-
-            for idx, (ch_id, ch_entry) in enumerate(channel_items):
-                target_user_ids = sorted(
-                    {int(uid) for uid in (ch_entry.get("user_ids") or []) if int(uid or 0) > 0}
-                )
-                if not target_user_ids:
-                    await self._run_db(self.store.mark_new_round_unsub_channel_handled, new_round_id, ch_id)
+            for r_idx, outbox in enumerate(pending_outboxes):
+                old_round_id = str(outbox.get("old_round_id") or "").strip()
+                new_round_id = str(outbox.get("new_round_id") or "").strip()
+                period_txt = str(outbox.get("period_txt") or "").strip() or "已開始"
+                raw_channels = outbox.get("channels") or {}
+                if not new_round_id or not isinstance(raw_channels, dict):
                     continue
 
-                raw_counts = ch_entry.get("counts") or {}
-                channel_counts = {
-                    str(k): int(v or 0)
-                    for k, v in raw_counts.items()
-                    if int(v or 0) > 0
-                }
-                total_cleared = sum(channel_counts.values())
-                cleared_lines = [
-                    f"• {label}：`{channel_counts[kind]}` 筆"
-                    for kind, label in kind_labels
-                    if channel_counts.get(kind, 0) > 0
-                ]
+                base_event_key = f"new_round_unsub:{new_round_id}"
+                channel_items: list[tuple[int, dict[str, Any]]] = []
+                for ch_key, ch_entry in raw_channels.items():
+                    try:
+                        ch_id = int(ch_key)
+                    except (TypeError, ValueError):
+                        continue
+                    if ch_id > 0 and isinstance(ch_entry, dict):
+                        channel_items.append((ch_id, ch_entry))
+                channel_items.sort(key=lambda item: item[0])
+                total_channels = len(channel_items)
 
-                batches = chunk_mention_user_ids(
-                    target_user_ids,
-                    title=base_title,
-                    max_content_len=2000,
-                    max_users_per_batch=80,
-                )
-                if len(batches) > 1:
+                for idx, (ch_id, ch_entry) in enumerate(channel_items):
+                    target_user_ids = sorted(
+                        {int(uid) for uid in (ch_entry.get("user_ids") or []) if int(uid or 0) > 0}
+                    )
+                    if not target_user_ids:
+                        await self._run_db(self.store.mark_new_round_unsub_channel_handled, new_round_id, ch_id)
+                        continue
+
+                    raw_counts = ch_entry.get("counts") or {}
+                    channel_counts = {
+                        str(k): int(v or 0)
+                        for k, v in raw_counts.items()
+                        if int(v or 0) > 0
+                    }
+                    total_cleared = sum(channel_counts.values())
+                    cleared_lines = [
+                        f"• {label}：`{channel_counts[kind]}` 筆"
+                        for kind, label in kind_labels
+                        if channel_counts.get(kind, 0) > 0
+                    ]
+
                     batches = chunk_mention_user_ids(
                         target_user_ids,
-                        title=f"{base_title}（第 999/999 批）",
+                        title=base_title,
                         max_content_len=2000,
                         max_users_per_batch=80,
                     )
-                total_batches = len(batches)
-                channel_handled = True
-
-                for b_idx, batch_uids in enumerate(batches):
-                    batch_title = (
-                        base_title
-                        if total_batches == 1
-                        else f"{base_title}（第 {b_idx + 1}/{total_batches} 批）"
-                    )
-                    batch_event_key = (
-                        base_event_key
-                        if total_batches == 1
-                        else f"{base_event_key}:b{b_idx + 1}"
-                    )
-                    embed = discord.Embed(
-                        title=batch_title,
-                        description=(
-                            f"偵測到賽季切換：`{old_round_id}` → **`{new_round_id}`**\n"
-                            f"賽季時間：{period_txt}\n"
-                            f"本頻道共 `{len(target_user_ids)}` 位使用者的 `{total_cleared}` 筆舊賽季訂閱已隨換季自動解除。"
-                        ),
-                        color=discord.Color.blue(),
-                    )
-                    embed.add_field(
-                        name="本頻道已解除項目",
-                        value="\n".join(cleared_lines) or "• 舊賽季公司／新創訂閱已清空",
-                        inline=False,
-                    )
-                    embed.add_field(
-                        name="已自動保留項目（無需重新設定）",
-                        value=(
-                            "• 帳號綁定（`/bind`）與已釘選／自訂別稱玩家名冊\n"
-                            "• 新創開辦通知（`/sub_foundation`）與市場事件通知（`/sub_market_events`）"
-                        ),
-                        inline=False,
-                    )
-                    _set_timed_footer(
-                        embed,
-                        "新賽季公司上市後，歡迎使用 /sub、/sub_price、/sub_target 等指令重新訂閱。",
-                    )
-
-                    mentions = format_mentions(batch_uids)
-                    try:
-                        _, send_status = await self._deliver_to_channel(
-                            batch_event_key,
-                            ch_id,
-                            content=_build_push_content(embed, mentions),
-                            embed=embed,
-                            allowed_mentions=discord.AllowedMentions(users=True),
-                            recipient_user_ids=batch_uids,
-                            skip_subscription_recheck=True,
+                    if len(batches) > 1:
+                        batches = chunk_mention_user_ids(
+                            target_user_ids,
+                            title=f"{base_title}（第 999/999 批）",
+                            max_content_len=2000,
+                            max_users_per_batch=80,
                         )
-                        if send_status == "permanent":
-                            log.warning("換季訂閱解除通知頻道 %s 無法存取（已刪除或無權限）", ch_id)
+                    total_batches = len(batches)
+                    channel_handled = True
+
+                    for b_idx, batch_uids in enumerate(batches):
+                        batch_title = (
+                            base_title
+                            if total_batches == 1
+                            else f"{base_title}（第 {b_idx + 1}/{total_batches} 批）"
+                        )
+                        batch_event_key = (
+                            base_event_key
+                            if total_batches == 1
+                            else f"{base_event_key}:b{b_idx + 1}"
+                        )
+                        embed = discord.Embed(
+                            title=batch_title,
+                            description=(
+                                f"偵測到賽季切換：`{old_round_id}` → **`{new_round_id}`**\n"
+                                f"賽季時間：{period_txt}\n"
+                                f"本頻道共 `{len(target_user_ids)}` 位使用者的 `{total_cleared}` 筆舊賽季訂閱已隨換季自動解除。"
+                            ),
+                            color=discord.Color.blue(),
+                        )
+                        embed.add_field(
+                            name="本頻道已解除項目",
+                            value="\n".join(cleared_lines) or "• 舊賽季公司／新創訂閱已清空",
+                            inline=False,
+                        )
+                        embed.add_field(
+                            name="已自動保留項目（無需重新設定）",
+                            value=(
+                                "• 帳號綁定（`/bind`）與已釘選／自訂別稱玩家名冊\n"
+                                "• 新創開辦通知（`/sub_foundation`）與市場事件通知（`/sub_market_events`）"
+                            ),
+                            inline=False,
+                        )
+                        _set_timed_footer(
+                            embed,
+                            "新賽季公司上市後，歡迎使用 /sub、/sub_price、/sub_target 等指令重新訂閱。",
+                        )
+
+                        mentions = format_mentions(batch_uids)
+                        try:
+                            _, send_status = await self._deliver_to_channel(
+                                batch_event_key,
+                                ch_id,
+                                content=_build_push_content(embed, mentions),
+                                embed=embed,
+                                allowed_mentions=discord.AllowedMentions(users=True),
+                                recipient_user_ids=batch_uids,
+                                skip_subscription_recheck=True,
+                            )
+                            if send_status == "permanent":
+                                log.warning("換季訂閱解除通知頻道 %s 無法存取（已刪除或無權限）", ch_id)
+                                break
+                        except Exception as exc:
+                            channel_handled = False
+                            log.warning(
+                                "發送換季訂閱解除通知至頻道 %s（賽季 %s 第 %d/%d 批）失敗，保留 outbox 待重試: %s",
+                                ch_id,
+                                new_round_id,
+                                b_idx + 1,
+                                total_batches,
+                                exc,
+                            )
                             break
-                    except Exception as exc:
-                        channel_handled = False
-                        log.warning(
-                            "發送換季訂閱解除通知至頻道 %s（第 %d/%d 批）失敗，保留 outbox 待重試: %s",
+
+                        if b_idx + 1 < total_batches:
+                            await asyncio.sleep(0.3)
+
+                    if channel_handled:
+                        await self._run_db(
+                            self.store.mark_new_round_unsub_channel_handled,
+                            new_round_id,
                             ch_id,
-                            b_idx + 1,
-                            total_batches,
-                            exc,
                         )
-                        break
 
-                    if b_idx + 1 < total_batches:
+                    if idx + 1 < total_channels or r_idx + 1 < total_rounds:
                         await asyncio.sleep(0.3)
-
-                if channel_handled:
-                    await self._run_db(
-                        self.store.mark_new_round_unsub_channel_handled,
-                        new_round_id,
-                        ch_id,
-                    )
-
-                if idx + 1 < total_channels:
-                    await asyncio.sleep(0.3)
 
     async def _run_round_scheduler(self) -> None:
         """依官方伺服器記錄的賽季起訖時間自動排程喚醒，平時零額外輪詢。"""

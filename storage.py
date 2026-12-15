@@ -692,40 +692,31 @@ class SubscriptionStore:
                     }
 
                 if outbox_channels:
-                    outbox_payload = json.dumps(
-                        {
-                            "old_round_id": old_rid,
-                            "new_round_id": new_rid,
-                            "period_txt": p_txt,
-                            "channels": outbox_channels,
-                        },
-                        ensure_ascii=False,
-                        separators=(",", ":"),
+                    prev_row = conn.execute(
+                        "SELECT value FROM bot_meta WHERE key = ?",
+                        (self._META_PENDING_NEW_ROUND_UNSUB,),
+                    ).fetchone()
+                    outbox_map = self._parse_pending_new_round_unsub_map(
+                        str(prev_row["value"]) if (prev_row and prev_row["value"]) else None
                     )
+                    outbox_map[new_rid] = {
+                        "old_round_id": old_rid,
+                        "new_round_id": new_rid,
+                        "period_txt": p_txt,
+                        "created_at": time.time(),
+                        "channels": outbox_channels,
+                    }
                     conn.execute(
                         """
                         INSERT INTO bot_meta (key, value)
                         VALUES (?, ?)
                         ON CONFLICT(key) DO UPDATE SET value = excluded.value
                         """,
-                        (self._META_PENDING_NEW_ROUND_UNSUB, outbox_payload),
+                        (
+                            self._META_PENDING_NEW_ROUND_UNSUB,
+                            json.dumps(outbox_map, ensure_ascii=False, separators=(",", ":")),
+                        ),
                     )
-                else:
-                    # 僅清除屬於舊賽季的殘留 outbox，避免同賽季崩潰重跑時覆蓋尚未送完的快照
-                    prev_row = conn.execute(
-                        "SELECT value FROM bot_meta WHERE key = ?",
-                        (self._META_PENDING_NEW_ROUND_UNSUB,),
-                    ).fetchone()
-                    if prev_row and prev_row["value"]:
-                        try:
-                            prev_data = json.loads(str(prev_row["value"]))
-                        except Exception:
-                            prev_data = None
-                        if not isinstance(prev_data, dict) or str(prev_data.get("new_round_id") or "") != new_rid:
-                            conn.execute(
-                                "DELETE FROM bot_meta WHERE key = ?",
-                                (self._META_PENDING_NEW_ROUND_UNSUB,),
-                            )
 
             kept_bindings = conn.execute("SELECT COUNT(*) AS c FROM user_bindings").fetchone()["c"]
             kept_users = conn.execute("SELECT COUNT(*) AS c FROM saved_users").fetchone()["c"]
@@ -745,25 +736,55 @@ class SubscriptionStore:
             "affected_channels": affected_channels,
         }
 
-    def get_pending_new_round_unsub_notice(self) -> dict[str, Any] | None:
-        """讀取尚未送畢的換季訂閱解除通知 outbox 快照。"""
-        raw = self.get_meta(self._META_PENDING_NEW_ROUND_UNSUB)
+    @staticmethod
+    def _parse_pending_new_round_unsub_map(raw: str | None) -> dict[str, dict[str, Any]]:
+        """解析多賽季換季通知 outbox 佇列（相容舊版單賽季 JSON 格式）。"""
         if not raw:
-            return None
+            return {}
         try:
-            data = json.loads(raw)
+            parsed = json.loads(raw)
         except Exception:
-            return None
-        if not isinstance(data, dict):
-            return None
-        new_rid = str(data.get("new_round_id") or "").strip()
-        channels = data.get("channels")
-        if not new_rid or not isinstance(channels, dict) or not channels:
-            return None
-        return data
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        # 相容舊版單一事件格式：{"new_round_id": ..., "channels": {...}}
+        if "new_round_id" in parsed and isinstance(parsed.get("channels"), dict):
+            rid = str(parsed.get("new_round_id") or "").strip()
+            channels = parsed.get("channels")
+            if rid and channels:
+                return {rid: parsed}
+            return {}
+        result: dict[str, dict[str, Any]] = {}
+        for k, entry in parsed.items():
+            if not isinstance(entry, dict):
+                continue
+            rid = str(entry.get("new_round_id") or k or "").strip()
+            channels = entry.get("channels")
+            if rid and isinstance(channels, dict) and channels:
+                result[rid] = entry
+        return result
+
+    def list_pending_new_round_unsub_notices(self) -> list[dict[str, Any]]:
+        """依建立時間排序讀取所有尚未送畢的換季訂閱解除通知 outbox 快照。"""
+        outbox_map = self._parse_pending_new_round_unsub_map(
+            self.get_meta(self._META_PENDING_NEW_ROUND_UNSUB)
+        )
+        entries = list(outbox_map.values())
+        entries.sort(
+            key=lambda item: (
+                float(item.get("created_at") or 0.0),
+                str(item.get("new_round_id") or ""),
+            )
+        )
+        return entries
+
+    def get_pending_new_round_unsub_notice(self) -> dict[str, Any] | None:
+        """讀取最早一筆尚未送畢的換季訂閱解除通知 outbox 快照。"""
+        entries = self.list_pending_new_round_unsub_notices()
+        return entries[0] if entries else None
 
     def mark_new_round_unsub_channel_handled(self, new_round_id: str, channel_id: int) -> bool:
-        """於單一頻道完成送達或轉入 pending 佇列後，自換季通知 outbox 移除該頻道；全數完成時清除 outbox。"""
+        """於單一頻道完成送達或轉入 pending 佇列後，自對應賽季的 outbox 移除該頻道；所有賽季皆完成時清除 key。"""
         target_rid = str(new_round_id or "").strip()
         ch_key = str(int(channel_id))
         if not target_rid:
@@ -775,17 +796,17 @@ class SubscriptionStore:
             ).fetchone()
             if not row or not row["value"]:
                 return False
-            try:
-                data = json.loads(str(row["value"]))
-            except Exception:
+            outbox_map = self._parse_pending_new_round_unsub_map(str(row["value"]))
+            entry = outbox_map.get(target_rid)
+            if not isinstance(entry, dict):
                 return False
-            if not isinstance(data, dict) or str(data.get("new_round_id") or "").strip() != target_rid:
-                return False
-            channels = data.get("channels")
+            channels = entry.get("channels")
             if not isinstance(channels, dict) or ch_key not in channels:
                 return False
             channels.pop(ch_key, None)
             if not channels:
+                outbox_map.pop(target_rid, None)
+            if not outbox_map:
                 conn.execute(
                     "DELETE FROM bot_meta WHERE key = ?",
                     (self._META_PENDING_NEW_ROUND_UNSUB,),
@@ -799,7 +820,7 @@ class SubscriptionStore:
                     """,
                     (
                         self._META_PENDING_NEW_ROUND_UNSUB,
-                        json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                        json.dumps(outbox_map, ensure_ascii=False, separators=(",", ":")),
                     ),
                 )
         return True

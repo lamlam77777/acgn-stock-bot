@@ -12525,5 +12525,90 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(covered_uids, set(user_ids))
         self.assertIsNone(self.store.get_pending_new_round_unsub_notice())
 
+    async def test_new_round_unsub_multi_round_outbox_survives_next_round_and_flushes_both(self):
+        """P2 回歸：舊賽季 outbox 尚有未處理頻道時若已進入下一賽季，兩季 outbox 須同時保留並在恢復後依序全數送達。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        self.store.set_meta("current_round_id", "round_0")
+        self.store.upsert_scheduled_sub(8401, 401, "c1", "第一季公司", 60)
+
+        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._check_and_run_museum_refresh = AsyncMock()
+        bot_inst._send_system_status_notice = AsyncMock()
+        bot_inst.sync_realtime_watchers = AsyncMock()
+
+        current_round_box = {
+            "doc": {
+                "_id": "round_1",
+                "beginDate": {"$date": 1700000000000},
+                "endDate": {"$date": 1707776000000},
+            }
+        }
+        bot_inst.api = SimpleNamespace(
+            _cache={},
+            get_current_round=AsyncMock(side_effect=lambda use_cache=False: current_round_box["doc"]),
+        )
+
+        # 模擬送達通道暫時拋錯，使 round_1 的頻道 8401 保留於 outbox
+        sent_calls: list[dict] = []
+        fail_deliver = {"active": True}
+
+        async def fake_send(
+            channel_id,
+            *,
+            content=None,
+            embed=None,
+            allowed_mentions=None,
+            recipient_user_ids=None,
+            content_without_mentions=None,
+        ):
+            if fail_deliver["active"]:
+                raise RuntimeError("temporary delivery outage")
+            sent_calls.append(
+                {
+                    "channel_id": channel_id,
+                    "content": content or "",
+                    "desc": embed.description if embed else "",
+                    "recipient_user_ids": list(recipient_user_ids or []),
+                }
+            )
+            return (SimpleNamespace(id=8000 + len(sent_calls)), "ok")
+
+        bot_inst._send_channel_notification = fake_send  # type: ignore[method-assign]
+
+        # 1) 切換至 round_1：8401 發送拋錯，outbox 保留 round_1
+        await bot_inst._sync_round_state_once()
+        self.assertEqual([x["new_round_id"] for x in self.store.list_pending_new_round_unsub_notices()], ["round_1"])
+
+        # 2) round_1 尚未送出前，新賽季 round_2 開始且有新訂閱者（8402）
+        self.store.upsert_price_alert(8402, 402, "c2", "第二季公司", 100, 100)
+        current_round_box["doc"] = {
+            "_id": "round_2",
+            "beginDate": {"$date": 1707776000000},
+            "endDate": {"$date": 1715552000000},
+        }
+        await bot_inst._sync_round_state_once()
+
+        # 兩季 outbox 必須同時保留，不得互相覆蓋
+        pending_after_r2 = self.store.list_pending_new_round_unsub_notices()
+        self.assertEqual([x["new_round_id"] for x in pending_after_r2], ["round_1", "round_2"])
+        self.assertEqual(sent_calls, [])
+
+        # 3) 恢復正常後再次執行排程：應依序補發 round_1 (8401) 與 round_2 (8402)，並清空 outbox
+        fail_deliver["active"] = False
+        await bot_inst._sync_round_state_once()
+
+        self.assertEqual(len(sent_calls), 2)
+        self.assertEqual(sent_calls[0]["channel_id"], 8401)
+        self.assertIn("round_1", sent_calls[0]["desc"])
+        self.assertIn("<@401>", sent_calls[0]["content"])
+        self.assertEqual(sent_calls[1]["channel_id"], 8402)
+        self.assertIn("round_2", sent_calls[1]["desc"])
+        self.assertIn("<@402>", sent_calls[1]["content"])
+        self.assertEqual(self.store.list_pending_new_round_unsub_notices(), [])
+
 if __name__ == "__main__":
     unittest.main()
