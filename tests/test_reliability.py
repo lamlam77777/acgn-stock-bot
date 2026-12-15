@@ -8324,5 +8324,88 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rank7_events_3[0]["recipient_user_ids"], [4202])
 
 
+    async def test_vip_holdings_failure_syncs_successful_scope_baselines(self) -> None:
+        """同時訂閱 all_holdings 與 company 時，若持股查詢失敗：已由 company 通知的升級應推進快照不重發，僅靠 all_holdings 的公司則保留舊基線待恢復後補報。"""
+        from unittest.mock import AsyncMock, patch
+
+        import acgnbot.vip_alerts as va_mod
+
+        self.store.bind_account(4301, "u_mix", "混合訂閱玩家")
+        self.store.upsert_vip_alert(6301, 4301, "company", "comp_watched", "單一監察公司")
+        self.store.upsert_vip_alert(6301, 4301, "all_holdings")
+
+        state = {
+            "holdings_fail": False,
+            "vip_rows": [
+                {"companyId": "comp_watched", "level": 2, "score": 100.0},
+                {"companyId": "comp_held_only", "level": 1, "score": 50.0},
+            ],
+        }
+
+        async def _fake_titles(uid: str, max_pages: int = 5, use_cache: bool = True):
+            return list(state["vip_rows"])
+
+        async def _fake_holdings(uid: str, offset: int = 0, limit: int = 500, include_seal: bool = False, use_cache: bool = True):
+            if state["holdings_fail"]:
+                raise asyncio.TimeoutError("holdings timeout")
+            if offset > 0:
+                return []
+            return [{"companyId": "comp_watched"}, {"companyId": "comp_held_only"}]
+
+        async def _fake_vips(cid: str, level: int | None = None, offset: int = 0, use_cache: bool = True):
+            return []
+
+        api = bot_mod.ACGNStockClient.__new__(bot_mod.ACGNStockClient)
+        api.get_user_vip_titles = _fake_titles  # type: ignore[method-assign]
+        api.get_account_own_stocks = _fake_holdings  # type: ignore[method-assign]
+        api.get_company_vips = _fake_vips  # type: ignore[method-assign]
+        api.get_company_detail = AsyncMock(side_effect=lambda cid, use_cache=True: {"_id": cid, "companyName": cid, "capital": 500_000})  # type: ignore[method-assign]
+        api.get_user_info_http = AsyncMock(return_value={"name": "混合訂閱玩家"})  # type: ignore[method-assign]
+
+        delivered: list[dict] = []
+
+        async def _fake_deliver(event_key: str, ch_id: int, **kwargs):
+            delivered.append({"event_key": event_key, "channel_id": ch_id, **kwargs})
+            return (object(), "ok")
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.api = api
+        bot_inst.realtime = None
+        bot_inst.company_catalog = []
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[method-assign]
+
+        with patch.object(va_mod, "bot", bot_inst):
+            # 第 1 輪：正常建立兩家公司初始基線
+            await va_mod.run_vip_watch_cycle()
+            self.assertEqual(delivered, [])
+
+            # 第 2 輪：兩家公司同時升級，但持股查詢失敗 -> 僅 comp_watched 發通知並推進快照，comp_held_only 保留舊基線
+            state["holdings_fail"] = True
+            state["vip_rows"] = [
+                {"companyId": "comp_watched", "level": 3, "score": 250.0},
+                {"companyId": "comp_held_only", "level": 2, "score": 120.0},
+            ]
+            await va_mod.run_vip_watch_cycle()
+            lvl_events_r2 = [d["event_key"] for d in delivered if d["event_key"].startswith("vip:level:")]
+            self.assertEqual(len(lvl_events_r2), 1)
+            self.assertTrue(lvl_events_r2[0].startswith("vip:level:comp_watched:u_mix:2:3:"))
+            _, snap_r2 = self.store.get_vip_user_snapshot("u_mix")
+            self.assertEqual(snap_r2.get("comp_watched"), (3, 250.0))
+            self.assertEqual(snap_r2.get("comp_held_only"), (1, 50.0))
+
+            # 第 3 輪：持股查詢恢復 -> comp_watched 不得重發，comp_held_only 應正常補發升級通知
+            delivered.clear()
+            state["holdings_fail"] = False
+            await va_mod.run_vip_watch_cycle()
+            lvl_events_r3 = [d["event_key"] for d in delivered if d["event_key"].startswith("vip:level:")]
+            self.assertEqual(len(lvl_events_r3), 1)
+            self.assertTrue(lvl_events_r3[0].startswith("vip:level:comp_held_only:u_mix:1:2:"))
+            _, snap_r3 = self.store.get_vip_user_snapshot("u_mix")
+            self.assertEqual(snap_r3.get("comp_watched"), (3, 250.0))
+            self.assertEqual(snap_r3.get("comp_held_only"), (2, 120.0))
+
+
 if __name__ == "__main__":
     unittest.main()

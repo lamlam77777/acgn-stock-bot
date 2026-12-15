@@ -980,8 +980,24 @@ async def run_vip_watch_cycle() -> dict[str, int]:
                     if send_status == "ok":
                         stats["personal_alerts_sent"] += 1
 
-            # 若該玩家有 all_holdings 訂閱且本輪持股查詢失敗，暫不覆寫個人快照以免下輪漏報持股公司升級
+            # 若該玩家有 all_holdings 訂閱且本輪持股查詢失敗：
+            # 僅針對已由成功 scope（all_vip / company）監察過的公司推進快照，避免下輪重複通知，
+            # 同時保留未覆蓋持股公司的舊基線，待下輪持股查詢恢復時再補報升級。
             if acgn_uid in holdings_needed_users and acgn_uid in user_holdings_failed:
+                monitored_cids = {
+                    cid
+                    for cid, watchers in company_bound_watchers.items()
+                    if acgn_uid in watchers
+                }
+                if not monitored_cids:
+                    continue
+                merged_map = dict(old_map)
+                for cid in monitored_cids:
+                    if cid in new_map:
+                        merged_map[cid] = new_map[cid]
+                    else:
+                        merged_map.pop(cid, None)
+                await bot._run_db(bot.store.replace_vip_user_snapshot, acgn_uid, merged_map)
                 continue
             await bot._run_db(bot.store.replace_vip_user_snapshot, acgn_uid, new_map)
 
