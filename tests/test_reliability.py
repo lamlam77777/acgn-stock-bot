@@ -8913,5 +8913,57 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempts, [False, True])
 
 
+    async def test_ddp_stale_inflight_disconnect_does_not_relatch_after_recovery(self) -> None:
+        """舊斷線警報尚在 await 發送期間若已恢復連線，舊回呼完成後不得重新鎖定狀態，亦不得阻擋新一輪斷線告警。"""
+        from types import SimpleNamespace
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._last_ddp_disconnect_notice_ts = 0.0
+        bot_inst._last_ddp_disconnect_retry_ts = 0.0
+        bot_inst._ddp_disconnect_generation = 0
+        bot_inst._ddp_disconnect_in_flight_gen = None
+        bot_inst._last_ddp_partial_failure_notice_ts = 0.0
+        bot_inst._ddp_sync_stalled_alerted = False
+        bot_inst._ddp_sync_pending_since_mono = 0.0
+        bot_inst._write_health_status = lambda **kwargs: None  # type: ignore[method-assign]
+        bot_inst.get_system_notify_config = lambda: {"channel_id": 9001, "owner_id": 123, "enabled": True}  # type: ignore[method-assign]
+        bot_inst.realtime = SimpleNamespace(_desired_subs={"c1": ("companyDetail", ["c1"])})
+
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        sent_titles: list[str] = []
+
+        async def _fake_send(embed):
+            title = str(embed.title)
+            if title == "⚠️ [系統警報] DDP 即時長連線中斷" and not first_started.is_set():
+                first_started.set()
+                await release_first.wait()
+            sent_titles.append(title)
+            return True
+
+        bot_inst._send_system_status_notice = _fake_send  # type: ignore[method-assign]
+
+        # 1. 第一輪斷線開始發送警報並暫停在 await
+        t1 = asyncio.create_task(
+            bot_inst._on_realtime_connection_state("disconnected", "outage 1", 1.0)
+        )
+        await first_started.wait()
+
+        # 2. 尚未完成前即已恢復連線 -> 遞增世代並重置狀態
+        await bot_inst._on_realtime_connection_state("reconnected", None, 2.0)
+        self.assertEqual(bot_inst._last_ddp_disconnect_notice_ts, 0.0)
+
+        # 3. 釋放第一輪過期回呼 -> 不得重新鎖定新世代的 _last_ddp_disconnect_notice_ts
+        release_first.set()
+        await t1
+        self.assertEqual(bot_inst._last_ddp_disconnect_notice_ts, 0.0)
+
+        # 4. 第二輪新斷線 -> 必須正常發送警報並鎖定
+        await bot_inst._on_realtime_connection_state("disconnected", "outage 2", 1.0)
+        self.assertGreater(bot_inst._last_ddp_disconnect_notice_ts, 0.0)
+        self.assertEqual(sent_titles.count("⚠️ [系統警報] DDP 即時長連線中斷"), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
