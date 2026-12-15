@@ -12282,5 +12282,489 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             f_mod._resolve_foundation_user_names = orig_names  # type: ignore[assignment]
             bot_mod._resolve_foundation_user_names = orig_bot_names  # type: ignore[assignment]
 
+    async def test_new_round_notifies_cleared_subscribers_per_channel_and_retries_pending(self):
+        """換季時即使未開啟系統監控頻道，也應按頻道彙整通知非黑名單受影響訂閱者，並支援暫時失敗後 pending 重試。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        self.store.set_meta("current_round_id", "round_old")
+        self.store.add_blacklisted_user(999, reason="blocked")
+
+        # 頻道 8101：u1（定時 + 股價）、u2（指定價位）、999（黑名單，不應出現在通知中）
+        self.store.upsert_scheduled_sub(8101, 101, "c1", "測試公司A", 60)
+        self.store.upsert_price_alert(8101, 101, "c1", "測試公司A", 100, 100)
+        self.store.add_target_price_alert(8101, 102, "c1", "測試公司A", "last", "above", 100)
+        self.store.upsert_trade_alert(8101, 999, "c1", "測試公司A")
+
+        # 頻道 8102：u3（新創投資追蹤），首次模擬暫時失敗進入 pending，後續重試應成功送出
+        self.store.upsert_foundation_invest_alert(8102, 103, "f1", "測試新創A", ("price",))
+
+        # 頻道 8103：僅有保留項目（新創開辦與市場事件），不應收到訂閱解除通知
+        self.store.upsert_foundation_alert(8103, 104)
+        self.store.upsert_market_event_alert(8103, 104, "high_price")
+
+        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = {999}
+        bot_inst.api = SimpleNamespace(
+            _cache={},
+            get_current_round=AsyncMock(
+                return_value={
+                    "_id": "round_new",
+                    "beginDate": {"$date": 1700000000000},
+                    "endDate": {"$date": 1707776000000},
+                }
+            ),
+        )
+        bot_inst._check_and_run_museum_refresh = AsyncMock()
+        bot_inst.sync_realtime_watchers = AsyncMock()
+        bot_inst._send_system_status_notice = AsyncMock()
+
+        sent_calls: list[dict] = []
+        fail_first_8102 = {"done": False}
+
+        async def fake_send(
+            channel_id,
+            *,
+            content=None,
+            embed=None,
+            allowed_mentions=None,
+            recipient_user_ids=None,
+            content_without_mentions=None,
+        ):
+            if channel_id == 8102 and not fail_first_8102["done"]:
+                fail_first_8102["done"] = True
+                return (None, "transient")
+            sent_calls.append(
+                {
+                    "channel_id": channel_id,
+                    "content": content or "",
+                    "title": embed.title if embed else "",
+                    "desc": embed.description if embed else "",
+                    "fields": [(f["name"], f["value"]) if isinstance(f, dict) else (f.name, f.value) for f in (embed.fields if embed else [])],
+                    "recipient_user_ids": list(recipient_user_ids or []),
+                }
+            )
+            return (SimpleNamespace(id=5000 + len(sent_calls)), "ok")
+
+        bot_inst._send_channel_notification = fake_send  # type: ignore[method-assign]
+
+        # 系統監控頻道刻意維持關閉（預設未設定）
+        self.assertIsNone(bot_inst.get_system_notify_config())
+
+        await bot_inst._sync_round_state_once()
+
+        # 系統公告略過，但頻道 8101 應立即送達、8102 應寫入 pending、8103 不應被通知
+        bot_inst._send_system_status_notice.assert_not_awaited()
+        self.assertEqual(len(sent_calls), 1)
+        first = sent_calls[0]
+        self.assertEqual(first["channel_id"], 8101)
+        self.assertEqual(first["recipient_user_ids"], [101, 102])
+        self.assertIn("<@101>", first["content"])
+        self.assertIn("<@102>", first["content"])
+        self.assertNotIn("<@999>", first["content"])
+        field_text = " ".join(v for _, v in first["fields"])
+        self.assertIn("定時推播訂閱：`1` 筆", field_text)
+        self.assertIn("股價變動通知：`1` 筆", field_text)
+        self.assertIn("指定價位通知：`1` 筆", field_text)
+        self.assertNotIn("即時成交追蹤", field_text)
+        self.assertIn("/sub_foundation", field_text)
+
+        # 檢查 8102 已落地為 pending 且帶有 skip_subscription_recheck=True
+        with self.store._connect() as conn:
+            conn.execute(
+                "UPDATE notification_deliveries SET next_retry_at = 0 WHERE event_key = ?",
+                ("new_round_unsub:round_new",),
+            )
+        pending = self.store.list_due_pending_deliveries()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["event_key"], "new_round_unsub:round_new")
+        self.assertEqual(pending[0]["channel_id"], 8102)
+        payload = json.loads(pending[0]["payload_json"])
+        self.assertTrue(payload.get("skip_subscription_recheck"))
+        self.assertEqual(payload.get("recipient_user_ids"), [103])
+
+        # 執行 pending 重試：即使訂閱表已被清空，因 skip_subscription_recheck=True 仍應補發成功
+        await bot_inst._retry_pending_deliveries()
+        self.assertEqual(len(sent_calls), 2)
+        second = sent_calls[1]
+        self.assertEqual(second["channel_id"], 8102)
+        self.assertEqual(second["recipient_user_ids"], [103])
+        self.assertIn("<@103>", second["content"])
+        self.assertEqual(self.store.list_due_pending_deliveries(), [])
+
+    async def test_new_round_unsub_outbox_recovers_after_watcher_sync_failure(self):
+        """P2 回歸：cleanup_for_new_round 提交並更新 current_round_id 後若 sync_realtime_watchers 拋錯，下一輪同賽季排程仍須從持久化 outbox 補發通知。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        self.store.set_meta("current_round_id", "round_old")
+        self.store.upsert_scheduled_sub(8201, 201, "c1", "測試公司A", 60)
+        self.store.upsert_price_alert(8202, 202, "c2", "測試公司B", 100, 100)
+
+        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst.api = SimpleNamespace(
+            _cache={},
+            get_current_round=AsyncMock(
+                return_value={
+                    "_id": "round_new",
+                    "beginDate": {"$date": 1700000000000},
+                    "endDate": {"$date": 1707776000000},
+                }
+            ),
+        )
+        bot_inst._check_and_run_museum_refresh = AsyncMock()
+        bot_inst._send_system_status_notice = AsyncMock()
+        bot_inst.sync_realtime_watchers = AsyncMock(side_effect=RuntimeError("ddp watcher sync failed"))
+
+        sent_calls: list[dict] = []
+
+        async def fake_send(
+            channel_id,
+            *,
+            content=None,
+            embed=None,
+            allowed_mentions=None,
+            recipient_user_ids=None,
+            content_without_mentions=None,
+        ):
+            sent_calls.append(
+                {
+                    "channel_id": channel_id,
+                    "content": content or "",
+                    "recipient_user_ids": list(recipient_user_ids or []),
+                }
+            )
+            return (SimpleNamespace(id=6000 + len(sent_calls)), "ok")
+
+        bot_inst._send_channel_notification = fake_send  # type: ignore[method-assign]
+
+        # 第一次執行：清理與 current_round_id 已寫入，但在 sync_realtime_watchers 處失敗中止
+        with self.assertRaises(RuntimeError):
+            await bot_inst._sync_round_state_once()
+
+        self.assertEqual(self.store.get_meta("current_round_id"), "round_new")
+        self.assertEqual(sent_calls, [])
+        self.assertIsNotNone(self.store.get_pending_new_round_unsub_notice())
+
+        # 第二次執行（模擬 5 分鐘後重試或程序重啟）：即使 new_round_id == saved_round_id，也應從持久化 outbox 補發完畢
+        bot_inst.sync_realtime_watchers = AsyncMock()
+        await bot_inst._sync_round_state_once()
+
+        self.assertEqual(len(sent_calls), 2)
+        self.assertEqual([c["channel_id"] for c in sent_calls], [8201, 8202])
+        self.assertIn("<@201>", sent_calls[0]["content"])
+        self.assertIn("<@202>", sent_calls[1]["content"])
+        self.assertIsNone(self.store.get_pending_new_round_unsub_notice())
+
+    async def test_new_round_unsub_notice_batches_large_mention_lists_without_truncation(self):
+        """P3 回歸：單一頻道大量受影響使用者（超過 2000 字元與單批上限）時，應自動分批發送且每位使用者提及皆完整無截斷。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        self.store.set_meta("current_round_id", "round_old")
+        # 130 位 18 位數 Discord Snowflake ID，單批完整提及字串 > 2800 字元
+        user_ids = [100_000_000_000_000_000 + i for i in range(130)]
+        for uid in user_ids:
+            self.store.upsert_scheduled_sub(8301, uid, "c1", "熱門公司", 60)
+
+        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst.api = SimpleNamespace(
+            _cache={},
+            get_current_round=AsyncMock(
+                return_value={
+                    "_id": "round_big",
+                    "beginDate": {"$date": 1700000000000},
+                    "endDate": {"$date": 1707776000000},
+                }
+            ),
+        )
+        bot_inst._check_and_run_museum_refresh = AsyncMock()
+        bot_inst._send_system_status_notice = AsyncMock()
+        bot_inst.sync_realtime_watchers = AsyncMock()
+
+        sent_batches: list[dict] = []
+
+        async def fake_send(
+            channel_id,
+            *,
+            content=None,
+            embed=None,
+            allowed_mentions=None,
+            recipient_user_ids=None,
+            content_without_mentions=None,
+        ):
+            sent_batches.append(
+                {
+                    "channel_id": channel_id,
+                    "content": content or "",
+                    "title": embed.title if embed else "",
+                    "recipient_user_ids": list(recipient_user_ids or []),
+                }
+            )
+            return (SimpleNamespace(id=7000 + len(sent_batches)), "ok")
+
+        bot_inst._send_channel_notification = fake_send  # type: ignore[method-assign]
+
+        await bot_inst._sync_round_state_once()
+
+        self.assertGreaterEqual(len(sent_batches), 2)
+        covered_uids: set[int] = set()
+        for b_idx, batch in enumerate(sent_batches, start=1):
+            self.assertEqual(batch["channel_id"], 8301)
+            self.assertLessEqual(len(batch["content"]), 2000)
+            self.assertIn(f"第 {b_idx}/{len(sent_batches)} 批", batch["title"])
+            self.assertLessEqual(len(batch["recipient_user_ids"]), 80)
+            for uid in batch["recipient_user_ids"]:
+                self.assertIn(f"<@{uid}>", batch["content"])
+                covered_uids.add(uid)
+
+        self.assertEqual(covered_uids, set(user_ids))
+        self.assertIsNone(self.store.get_pending_new_round_unsub_notice())
+
+    async def test_new_round_unsub_multi_round_outbox_survives_next_round_and_flushes_both(self):
+        """P2 回歸：舊賽季 outbox 尚有未處理頻道時若已進入下一賽季，兩季 outbox 須同時保留並在恢復後依序全數送達。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        self.store.set_meta("current_round_id", "round_0")
+        self.store.upsert_scheduled_sub(8401, 401, "c1", "第一季公司", 60)
+
+        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._check_and_run_museum_refresh = AsyncMock()
+        bot_inst._send_system_status_notice = AsyncMock()
+        bot_inst.sync_realtime_watchers = AsyncMock()
+
+        current_round_box = {
+            "doc": {
+                "_id": "round_1",
+                "beginDate": {"$date": 1700000000000},
+                "endDate": {"$date": 1707776000000},
+            }
+        }
+        bot_inst.api = SimpleNamespace(
+            _cache={},
+            get_current_round=AsyncMock(side_effect=lambda use_cache=False: current_round_box["doc"]),
+        )
+
+        # 模擬送達通道暫時拋錯，使 round_1 的頻道 8401 保留於 outbox
+        sent_calls: list[dict] = []
+        fail_deliver = {"active": True}
+
+        async def fake_send(
+            channel_id,
+            *,
+            content=None,
+            embed=None,
+            allowed_mentions=None,
+            recipient_user_ids=None,
+            content_without_mentions=None,
+        ):
+            if fail_deliver["active"]:
+                raise RuntimeError("temporary delivery outage")
+            sent_calls.append(
+                {
+                    "channel_id": channel_id,
+                    "content": content or "",
+                    "desc": embed.description if embed else "",
+                    "recipient_user_ids": list(recipient_user_ids or []),
+                }
+            )
+            return (SimpleNamespace(id=8000 + len(sent_calls)), "ok")
+
+        bot_inst._send_channel_notification = fake_send  # type: ignore[method-assign]
+
+        # 1) 切換至 round_1：8401 發送拋錯，outbox 保留 round_1
+        await bot_inst._sync_round_state_once()
+        self.assertEqual([x["new_round_id"] for x in self.store.list_pending_new_round_unsub_notices()], ["round_1"])
+
+        # 2) round_1 尚未送出前，新賽季 round_2 開始且有新訂閱者（8402）
+        self.store.upsert_price_alert(8402, 402, "c2", "第二季公司", 100, 100)
+        current_round_box["doc"] = {
+            "_id": "round_2",
+            "beginDate": {"$date": 1707776000000},
+            "endDate": {"$date": 1715552000000},
+        }
+        await bot_inst._sync_round_state_once()
+
+        # 兩季 outbox 必須同時保留，不得互相覆蓋
+        pending_after_r2 = self.store.list_pending_new_round_unsub_notices()
+        self.assertEqual([x["new_round_id"] for x in pending_after_r2], ["round_1", "round_2"])
+        self.assertEqual(sent_calls, [])
+
+        # 3) 恢復正常後再次執行排程：應依序補發 round_1 (8401) 與 round_2 (8402)，並清空 outbox
+        fail_deliver["active"] = False
+        await bot_inst._sync_round_state_once()
+
+        self.assertEqual(len(sent_calls), 2)
+        self.assertEqual(sent_calls[0]["channel_id"], 8401)
+        self.assertIn("round_1", sent_calls[0]["desc"])
+        self.assertIn("<@401>", sent_calls[0]["content"])
+        self.assertEqual(sent_calls[1]["channel_id"], 8402)
+        self.assertIn("round_2", sent_calls[1]["desc"])
+        self.assertIn("<@402>", sent_calls[1]["content"])
+        self.assertEqual(self.store.list_pending_new_round_unsub_notices(), [])
+
+    async def test_new_round_unsub_outbox_survives_transient_past_6h_dead_letter_window(self):
+        """P2 回歸：換季通知遇到 transient 失敗後，即使超過 6 小時使一般 pending 轉為 dead_letter，outbox 仍保留並由排程補發成功。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        self.store.set_meta("current_round_id", "round_old")
+        self.store.upsert_scheduled_sub(8501, 501, "c1", "長斷線測試公司", 60)
+
+        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst.api = SimpleNamespace(
+            _cache={},
+            get_current_round=AsyncMock(
+                return_value={
+                    "_id": "round_outage",
+                    "beginDate": {"$date": 1700000000000},
+                    "endDate": {"$date": 1707776000000},
+                }
+            ),
+        )
+        bot_inst._check_and_run_museum_refresh = AsyncMock()
+        bot_inst._send_system_status_notice = AsyncMock()
+        bot_inst.sync_realtime_watchers = AsyncMock()
+
+        transient_fail = {"active": True}
+        sent_calls: list[dict] = []
+
+        async def fake_send(
+            channel_id,
+            *,
+            content=None,
+            embed=None,
+            allowed_mentions=None,
+            recipient_user_ids=None,
+            content_without_mentions=None,
+        ):
+            if transient_fail["active"]:
+                return (None, "transient")
+            sent_calls.append(
+                {
+                    "channel_id": channel_id,
+                    "content": content or "",
+                    "recipient_user_ids": list(recipient_user_ids or []),
+                }
+            )
+            return (SimpleNamespace(id=9000 + len(sent_calls)), "ok")
+
+        bot_inst._send_channel_notification = fake_send  # type: ignore[method-assign]
+
+        # 1) 換季首次發送遭遇 transient：outbox 必須保留，且排程下次喚醒應縮短至 300 秒重試
+        await bot_inst._sync_round_state_once()
+        self.assertEqual(sent_calls, [])
+        self.assertEqual(
+            [x["new_round_id"] for x in self.store.list_pending_new_round_unsub_notices()],
+            ["round_outage"],
+        )
+        wake_ts, wake_label = bot_inst._compute_next_round_wake(1707776000, now_ts=1700000100.0)
+        self.assertEqual(wake_ts, 1700000400.0)
+        self.assertIn("補發", wake_label)
+
+        # 2) 模擬持續故障超過 6 小時：一般 notification_deliveries pending 逾期轉 dead_letter
+        with self.store._connect() as conn:
+            conn.execute(
+                "UPDATE notification_deliveries SET updated_at = 1 WHERE event_key = ?",
+                ("new_round_unsub:round_outage",),
+            )
+        expired_cnt = self.store.expire_stale_pending_deliveries(max_age_sec=6 * 3600)
+        self.assertEqual(expired_cnt, 1)
+
+        # 3) 8 小時後 Discord 恢復正常，排程再次執行 _sync_round_state_once()：應從持久化 outbox 補發成功並清除 outbox
+        transient_fail["active"] = False
+        await bot_inst._sync_round_state_once()
+        self.assertEqual(len(sent_calls), 1)
+        self.assertEqual(sent_calls[0]["channel_id"], 8501)
+        self.assertIn("<@501>", sent_calls[0]["content"])
+        self.assertEqual(self.store.list_pending_new_round_unsub_notices(), [])
+
+    async def test_new_round_unsub_notifies_legacy_channel_wide_user_zero_subscriptions(self):
+        """P3 回歸：僅有舊式全頻道訂閱（user_id=0）的頻道應發送無 @提及 的頻道公告，混合頻道亦須計入舊式訂閱筆數。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        self.store.set_meta("current_round_id", "round_old")
+        # 8601：僅有舊式 user_id=0 訂閱
+        self.store.upsert_scheduled_sub(8601, 0, "c1", "舊式公司A", 60)
+        self.store.upsert_price_alert(8601, 0, "c1", "舊式公司A", 100, 100)
+        # 8602：舊式 user_id=0 與新式 user_id=602 混合
+        self.store.upsert_price_alert(8602, 0, "c2", "混合公司B", 100, 100)
+        self.store.upsert_price_alert(8602, 602, "c2", "混合公司B", 100, 100)
+
+        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst.api = SimpleNamespace(
+            _cache={},
+            get_current_round=AsyncMock(
+                return_value={
+                    "_id": "round_legacy",
+                    "beginDate": {"$date": 1700000000000},
+                    "endDate": {"$date": 1707776000000},
+                }
+            ),
+        )
+        bot_inst._check_and_run_museum_refresh = AsyncMock()
+        bot_inst._send_system_status_notice = AsyncMock()
+        bot_inst.sync_realtime_watchers = AsyncMock()
+
+        sent_calls: list[dict] = []
+
+        async def fake_send(
+            channel_id,
+            *,
+            content=None,
+            embed=None,
+            allowed_mentions=None,
+            recipient_user_ids=None,
+            content_without_mentions=None,
+        ):
+            sent_calls.append(
+                {
+                    "channel_id": channel_id,
+                    "content": content or "",
+                    "desc": embed.description if embed else "",
+                    "fields": [
+                        (f["name"], f["value"]) if isinstance(f, dict) else (f.name, f.value)
+                        for f in (embed.fields if embed else [])
+                    ],
+                    "recipient_user_ids": recipient_user_ids,
+                }
+            )
+            return (SimpleNamespace(id=9500 + len(sent_calls)), "ok")
+
+        bot_inst._send_channel_notification = fake_send  # type: ignore[method-assign]
+
+        await bot_inst._sync_round_state_once()
+
+        self.assertEqual(len(sent_calls), 2)
+        ch_legacy = sent_calls[0]
+        self.assertEqual(ch_legacy["channel_id"], 8601)
+        self.assertIsNone(ch_legacy["recipient_user_ids"])
+        self.assertNotIn("<@", ch_legacy["content"])
+        self.assertIn("`2` 筆舊賽季訂閱", ch_legacy["desc"])
+        legacy_fields = " ".join(v for _, v in ch_legacy["fields"])
+        self.assertIn("定時推播訂閱：`1` 筆", legacy_fields)
+        self.assertIn("股價變動通知：`1` 筆", legacy_fields)
+
+        ch_mixed = sent_calls[1]
+        self.assertEqual(ch_mixed["channel_id"], 8602)
+        self.assertEqual(ch_mixed["recipient_user_ids"], [602])
+        self.assertIn("<@602>", ch_mixed["content"])
+        self.assertIn("`2` 筆舊賽季訂閱", ch_mixed["desc"])
+        mixed_fields = " ".join(v for _, v in ch_mixed["fields"])
+        self.assertIn("股價變動通知：`2` 筆", mixed_fields)
+        self.assertEqual(self.store.list_pending_new_round_unsub_notices(), [])
+
 if __name__ == "__main__":
     unittest.main()

@@ -597,15 +597,57 @@ class SubscriptionStore:
                 (key, str(value)),
             )
 
-    def cleanup_for_new_round(self) -> dict[str, int]:
+    _META_PENDING_NEW_ROUND_UNSUB = "pending_new_round_unsub_notice"
+
+    def cleanup_for_new_round(
+        self,
+        old_round_id: str = "",
+        new_round_id: str = "",
+        period_txt: str = "",
+    ) -> dict[str, Any]:
         """
         新賽季自動清理：
-        - 清空 scheduled_subs、price_alerts、target_price_alerts
-        - 保留 user_bindings（帳號綁定）
+        - 刪除前於同一交易內彙整各頻道受影響的非黑名單使用者與各類型清除筆數（affected_channels），
+          若提供 new_round_id 則於同一交易將待發通知快照寫入 bot_meta（outbox），確保崩潰或中途例外後仍可補發
+        - 清空 scheduled_subs、price_alerts、target_price_alerts、order_alerts、trade_alerts、
+          vip_alerts、foundation_invest_alerts 與舊賽季快照／送達紀錄
+        - 保留 user_bindings（帳號綁定）與 foundation_alerts／market_event_alerts
         - 保留 saved_users 中已被任何使用者於 user_roster_prefs 釘選／設定別稱，或已綁定帳號的紀錄，
           僅清除其過期排行榜名次/財富，其餘一般名冊紀錄全數刪除。
         """
+        cleared_tables = (
+            ("scheduled", "scheduled_subs"),
+            ("price", "price_alerts"),
+            ("target", "target_price_alerts"),
+            ("order", "order_alerts"),
+            ("trade", "trade_alerts"),
+            ("vip", "vip_alerts"),
+            ("foundation_invest", "foundation_invest_alerts"),
+        )
+        affected_channels: dict[int, dict[int, dict[str, int]]] = {}
+        new_rid = str(new_round_id or "").strip()
+        old_rid = str(old_round_id or "").strip()
+        p_txt = str(period_txt or "").strip() or "已開始"
         with self._connect() as conn:
+            for kind, table_name in cleared_tables:
+                rows = conn.execute(
+                    f"""
+                    SELECT channel_id, user_id, COUNT(*) AS c
+                    FROM {table_name}
+                    WHERE user_id NOT IN (SELECT user_id FROM blacklisted_users)
+                    GROUP BY channel_id, user_id
+                    """
+                ).fetchall()
+                for r in rows:
+                    ch_id = int(r["channel_id"] or 0)
+                    uid = int(r["user_id"] or 0)
+                    cnt = int(r["c"] or 0)
+                    if ch_id <= 0 or uid < 0 or cnt <= 0:
+                        continue
+                    ch_map = affected_channels.setdefault(ch_id, {})
+                    u_map = ch_map.setdefault(uid, {})
+                    u_map[kind] = u_map.get(kind, 0) + cnt
+
             del_sched = conn.execute("DELETE FROM scheduled_subs").rowcount
             del_price = conn.execute("DELETE FROM price_alerts").rowcount
             del_target = conn.execute("DELETE FROM target_price_alerts").rowcount
@@ -628,9 +670,53 @@ class SubscriptionStore:
             ).rowcount
             conn.execute("UPDATE saved_users SET rank_pos = NULL, rank_wealth = 0")
             conn.execute("UPDATE foundation_alerts SET seen_foundation_ids = '[]'")
-            conn.execute("DELETE FROM notification_deliveries")
+            conn.execute("DELETE FROM notification_deliveries WHERE event_key NOT LIKE 'new_round_unsub:%'")
             conn.execute("DELETE FROM order_source_links")
             del_daily_prices = conn.execute("DELETE FROM company_daily_prices").rowcount
+
+            if new_rid:
+                outbox_channels: dict[str, dict[str, Any]] = {}
+                for ch_id, users_map in sorted(affected_channels.items()):
+                    user_ids = sorted(int(uid) for uid in users_map.keys() if int(uid) > 0)
+                    counts: dict[str, int] = {}
+                    for u_counts in users_map.values():
+                        for kind, cnt in u_counts.items():
+                            c_int = int(cnt or 0)
+                            if c_int > 0:
+                                counts[kind] = counts.get(kind, 0) + c_int
+                    if not user_ids and not counts:
+                        continue
+                    outbox_channels[str(int(ch_id))] = {
+                        "user_ids": user_ids,
+                        "counts": counts,
+                    }
+
+                if outbox_channels:
+                    prev_row = conn.execute(
+                        "SELECT value FROM bot_meta WHERE key = ?",
+                        (self._META_PENDING_NEW_ROUND_UNSUB,),
+                    ).fetchone()
+                    outbox_map = self._parse_pending_new_round_unsub_map(
+                        str(prev_row["value"]) if (prev_row and prev_row["value"]) else None
+                    )
+                    outbox_map[new_rid] = {
+                        "old_round_id": old_rid,
+                        "new_round_id": new_rid,
+                        "period_txt": p_txt,
+                        "created_at": time.time(),
+                        "channels": outbox_channels,
+                    }
+                    conn.execute(
+                        """
+                        INSERT INTO bot_meta (key, value)
+                        VALUES (?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                        """,
+                        (
+                            self._META_PENDING_NEW_ROUND_UNSUB,
+                            json.dumps(outbox_map, ensure_ascii=False, separators=(",", ":")),
+                        ),
+                    )
 
             kept_bindings = conn.execute("SELECT COUNT(*) AS c FROM user_bindings").fetchone()["c"]
             kept_users = conn.execute("SELECT COUNT(*) AS c FROM saved_users").fetchone()["c"]
@@ -647,7 +733,97 @@ class SubscriptionStore:
             "deleted_daily_prices": del_daily_prices,
             "kept_bindings": int(kept_bindings),
             "kept_users": int(kept_users),
+            "affected_channels": affected_channels,
         }
+
+    @staticmethod
+    def _parse_pending_new_round_unsub_map(raw: str | None) -> dict[str, dict[str, Any]]:
+        """解析多賽季換季通知 outbox 佇列（相容舊版單賽季 JSON 格式）。"""
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        # 相容舊版單一事件格式：{"new_round_id": ..., "channels": {...}}
+        if "new_round_id" in parsed and isinstance(parsed.get("channels"), dict):
+            rid = str(parsed.get("new_round_id") or "").strip()
+            channels = parsed.get("channels")
+            if rid and channels:
+                return {rid: parsed}
+            return {}
+        result: dict[str, dict[str, Any]] = {}
+        for k, entry in parsed.items():
+            if not isinstance(entry, dict):
+                continue
+            rid = str(entry.get("new_round_id") or k or "").strip()
+            channels = entry.get("channels")
+            if rid and isinstance(channels, dict) and channels:
+                result[rid] = entry
+        return result
+
+    def list_pending_new_round_unsub_notices(self) -> list[dict[str, Any]]:
+        """依建立時間排序讀取所有尚未送畢的換季訂閱解除通知 outbox 快照。"""
+        outbox_map = self._parse_pending_new_round_unsub_map(
+            self.get_meta(self._META_PENDING_NEW_ROUND_UNSUB)
+        )
+        entries = list(outbox_map.values())
+        entries.sort(
+            key=lambda item: (
+                float(item.get("created_at") or 0.0),
+                str(item.get("new_round_id") or ""),
+            )
+        )
+        return entries
+
+    def get_pending_new_round_unsub_notice(self) -> dict[str, Any] | None:
+        """讀取最早一筆尚未送畢的換季訂閱解除通知 outbox 快照。"""
+        entries = self.list_pending_new_round_unsub_notices()
+        return entries[0] if entries else None
+
+    def mark_new_round_unsub_channel_handled(self, new_round_id: str, channel_id: int) -> bool:
+        """於單一頻道完成送達或轉入 pending 佇列後，自對應賽季的 outbox 移除該頻道；所有賽季皆完成時清除 key。"""
+        target_rid = str(new_round_id or "").strip()
+        ch_key = str(int(channel_id))
+        if not target_rid:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM bot_meta WHERE key = ?",
+                (self._META_PENDING_NEW_ROUND_UNSUB,),
+            ).fetchone()
+            if not row or not row["value"]:
+                return False
+            outbox_map = self._parse_pending_new_round_unsub_map(str(row["value"]))
+            entry = outbox_map.get(target_rid)
+            if not isinstance(entry, dict):
+                return False
+            channels = entry.get("channels")
+            if not isinstance(channels, dict) or ch_key not in channels:
+                return False
+            channels.pop(ch_key, None)
+            if not channels:
+                outbox_map.pop(target_rid, None)
+            if not outbox_map:
+                conn.execute(
+                    "DELETE FROM bot_meta WHERE key = ?",
+                    (self._META_PENDING_NEW_ROUND_UNSUB,),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO bot_meta (key, value)
+                    VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (
+                        self._META_PENDING_NEW_ROUND_UNSUB,
+                        json.dumps(outbox_map, ensure_ascii=False, separators=(",", ":")),
+                    ),
+                )
+        return True
 
     # ---------- 本機每日股價歷史（供 30 天／全賽季圖表補齊） ----------
     _TW_OFFSET_MS = 8 * 3600 * 1000

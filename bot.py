@@ -135,6 +135,7 @@ from acgnbot.formatting import (  # noqa: E402
     _var_unix_sec,
     build_bot_help_embed,
     fmt_num,
+    chunk_mention_user_ids,
     format_mentions,
     format_user_display,
     is_special_account_id,
@@ -1804,6 +1805,9 @@ class ACGNStockBot(discord.Client):
             except ValueError:
                 pass
 
+        if self.store.list_pending_new_round_unsub_notices():
+            candidates.append((now + 300.0, "換季訂閱解除通知補發"))
+
         if end_sec:
             rollover_ts = float(end_sec) + 15.0
             if rollover_ts > now:
@@ -1818,11 +1822,15 @@ class ACGNStockBot(discord.Client):
 
     async def _sync_round_state_once(self) -> tuple[int | None, int | None]:
         """向官方伺服器查詢一次當前賽季，同步起訖時間、執行博物館更新與換季自動清理。"""
-        # 1) 檢查是否已到「新賽季開始一個月後」的博物館自動更新時間
+        # 1) 檢查是否已到「新賽季開始一個月後」的博物館自動更新時間，以及補發未完成的換季訂閱解除通知
         try:
             await self._check_and_run_museum_refresh()
         except Exception as m_exc:
             log.warning("博物館自動更新排程執行失敗: %s", m_exc)
+        try:
+            await self._flush_pending_new_round_unsub_notices()
+        except Exception as u_exc:
+            log.warning("補發換季訂閱解除通知失敗: %s", u_exc)
 
         # 2) 向官方查詢當前賽季紀錄（含 beginDate / endDate）
         round_doc = await self.api.get_current_round(use_cache=False)
@@ -1853,8 +1861,19 @@ class ACGNStockBot(discord.Client):
         if new_round_id == saved_round_id:
             return begin_sec, end_sec
 
-        # 偵測到新賽季：清理非保留資料、更新賽季紀錄，並排定 30 天後自動更新博物館
-        stats = await self._run_db(self.store.cleanup_for_new_round)
+        period_txt = (
+            f"<t:{begin_sec}:d> <t:{begin_sec}:T> ～ <t:{end_sec}:d> <t:{end_sec}:T>"
+            if (begin_sec and end_sec)
+            else "已開始"
+        )
+
+        # 偵測到新賽季：清理非保留資料（同交易持久化通知 outbox）、更新賽季紀錄，並排定 30 天後自動更新博物館
+        stats = await self._run_db(
+            self.store.cleanup_for_new_round,
+            saved_round_id,
+            new_round_id,
+            period_txt,
+        )
         await self._run_db(self.store.set_meta, "current_round_id", new_round_id)
         due_ts = int((begin_sec or time.time()) + 30 * 86400)
         await self._run_db(self.store.set_meta, "museum_refresh_due_ts", str(due_ts))
@@ -1866,18 +1885,15 @@ class ACGNStockBot(discord.Client):
             self._persisted_company_catalog = None
         self.api._cache.clear()
         await self.sync_realtime_watchers()
+        affected_channels: dict[int, dict[int, dict[str, int]]] = stats.get("affected_channels") or {}
+        stats_summary = {k: v for k, v in stats.items() if k != "affected_channels"}
+        stats_summary["affected_channel_count"] = len(affected_channels)
         log.info(
             "偵測到新賽季 (%s -> %s)，已完成自動清理並排定博物館於 %d 自動更新：%s",
             saved_round_id,
             new_round_id,
             due_ts,
-            stats,
-        )
-
-        period_txt = (
-            f"<t:{begin_sec}:d> <t:{begin_sec}:T> ～ <t:{end_sec}:d> <t:{end_sec}:T>"
-            if (begin_sec and end_sec)
-            else "已開始"
+            stats_summary,
         )
 
         embed = discord.Embed(
@@ -1913,11 +1929,192 @@ class ACGNStockBot(discord.Client):
         )
         _set_timed_footer(embed, "請於新賽季公司上市後重新訂閱所需通知。")
 
-        if not (await self._run_db(self.get_system_notify_config)):
-            log.info("未開啟系統監控通知頻道，略過發送換賽季公告")
-            return begin_sec, end_sec
-        await self._send_system_status_notice(embed)
+        if await self._run_db(self.get_system_notify_config):
+            try:
+                await self._send_system_status_notice(embed)
+            except Exception as sys_exc:
+                log.warning("發送換賽季系統公告失敗: %s", sys_exc)
+        else:
+            log.info("未開啟系統監控通知頻道，略過發送換賽季系統公告")
+
+        await self._flush_pending_new_round_unsub_notices()
         return begin_sec, end_sec
+
+    async def _flush_pending_new_round_unsub_notices(self) -> None:
+        """從持久化 outbox 逐頻道補發／發送換季訂閱解除通知，並依字數與提及上限自動分批。"""
+        flush_lock = getattr(self, "_new_round_unsub_flush_lock", None)
+        if flush_lock is None:
+            flush_lock = asyncio.Lock()
+            self._new_round_unsub_flush_lock = flush_lock
+
+        async with flush_lock:
+            pending_outboxes = await self._run_db(self.store.list_pending_new_round_unsub_notices)
+            if not pending_outboxes:
+                return
+
+            kind_labels = (
+                ("scheduled", "定時推播訂閱"),
+                ("price", "股價變動通知"),
+                ("target", "指定價位通知"),
+                ("order", "新買賣單追蹤"),
+                ("trade", "即時成交追蹤"),
+                ("vip", "VIP 監察通知"),
+                ("foundation_invest", "新創投資追蹤"),
+            )
+            base_title = "🔔 新賽季開始 — 舊賽季訂閱已自動解除"
+            total_rounds = len(pending_outboxes)
+
+            for r_idx, outbox in enumerate(pending_outboxes):
+                old_round_id = str(outbox.get("old_round_id") or "").strip()
+                new_round_id = str(outbox.get("new_round_id") or "").strip()
+                period_txt = str(outbox.get("period_txt") or "").strip() or "已開始"
+                raw_channels = outbox.get("channels") or {}
+                if not new_round_id or not isinstance(raw_channels, dict):
+                    continue
+
+                base_event_key = f"new_round_unsub:{new_round_id}"
+                channel_items: list[tuple[int, dict[str, Any]]] = []
+                for ch_key, ch_entry in raw_channels.items():
+                    try:
+                        ch_id = int(ch_key)
+                    except (TypeError, ValueError):
+                        continue
+                    if ch_id > 0 and isinstance(ch_entry, dict):
+                        channel_items.append((ch_id, ch_entry))
+                channel_items.sort(key=lambda item: item[0])
+                total_channels = len(channel_items)
+
+                for idx, (ch_id, ch_entry) in enumerate(channel_items):
+                    target_user_ids = sorted(
+                        {int(uid) for uid in (ch_entry.get("user_ids") or []) if int(uid or 0) > 0}
+                    )
+                    raw_counts = ch_entry.get("counts") or {}
+                    channel_counts = {
+                        str(k): int(v or 0)
+                        for k, v in raw_counts.items()
+                        if int(v or 0) > 0
+                    }
+                    total_cleared = sum(channel_counts.values())
+                    if not target_user_ids and total_cleared <= 0:
+                        await self._run_db(self.store.mark_new_round_unsub_channel_handled, new_round_id, ch_id)
+                        continue
+
+                    cleared_lines = [
+                        f"• {label}：`{channel_counts[kind]}` 筆"
+                        for kind, label in kind_labels
+                        if channel_counts.get(kind, 0) > 0
+                    ]
+
+                    if target_user_ids:
+                        batches = chunk_mention_user_ids(
+                            target_user_ids,
+                            title=base_title,
+                            max_content_len=2000,
+                            max_users_per_batch=80,
+                        )
+                        if len(batches) > 1:
+                            batches = chunk_mention_user_ids(
+                                target_user_ids,
+                                title=f"{base_title}（第 999/999 批）",
+                                max_content_len=2000,
+                                max_users_per_batch=80,
+                            )
+                        summary_line = (
+                            f"本頻道共 `{len(target_user_ids)}` 位使用者的 `{total_cleared}` 筆舊賽季訂閱已隨換季自動解除。"
+                        )
+                    else:
+                        batches = [[]]
+                        summary_line = f"本頻道共 `{total_cleared}` 筆舊賽季訂閱已隨換季自動解除。"
+
+                    total_batches = len(batches)
+                    channel_handled = True
+
+                    for b_idx, batch_uids in enumerate(batches):
+                        batch_title = (
+                            base_title
+                            if total_batches == 1
+                            else f"{base_title}（第 {b_idx + 1}/{total_batches} 批）"
+                        )
+                        batch_event_key = (
+                            base_event_key
+                            if total_batches == 1
+                            else f"{base_event_key}:b{b_idx + 1}"
+                        )
+                        embed = discord.Embed(
+                            title=batch_title,
+                            description=(
+                                f"偵測到賽季切換：`{old_round_id}` → **`{new_round_id}`**\n"
+                                f"賽季時間：{period_txt}\n"
+                                f"{summary_line}"
+                            ),
+                            color=discord.Color.blue(),
+                        )
+                        embed.add_field(
+                            name="本頻道已解除項目",
+                            value="\n".join(cleared_lines) or "• 舊賽季公司／新創訂閱已清空",
+                            inline=False,
+                        )
+                        embed.add_field(
+                            name="已自動保留項目（無需重新設定）",
+                            value=(
+                                "• 帳號綁定（`/bind`）與已釘選／自訂別稱玩家名冊\n"
+                                "• 新創開辦通知（`/sub_foundation`）與市場事件通知（`/sub_market_events`）"
+                            ),
+                            inline=False,
+                        )
+                        _set_timed_footer(
+                            embed,
+                            "新賽季公司上市後，歡迎使用 /sub、/sub_price、/sub_target 等指令重新訂閱。",
+                        )
+
+                        mentions = format_mentions(batch_uids) if batch_uids else None
+                        try:
+                            _, send_status = await self._deliver_to_channel(
+                                batch_event_key,
+                                ch_id,
+                                content=_build_push_content(embed, mentions),
+                                embed=embed,
+                                allowed_mentions=discord.AllowedMentions(users=bool(batch_uids)),
+                                recipient_user_ids=batch_uids if batch_uids else None,
+                                skip_subscription_recheck=True,
+                            )
+                            if send_status == "permanent":
+                                log.warning("換季訂閱解除通知頻道 %s 無法存取（已刪除或無權限）", ch_id)
+                                break
+                            if send_status != "ok":
+                                channel_handled = False
+                                log.warning(
+                                    "換季訂閱解除通知至頻道 %s（賽季 %s 第 %d/%d 批）暫時未送達 (%s)，保留 outbox 待補發",
+                                    ch_id,
+                                    new_round_id,
+                                    b_idx + 1,
+                                    total_batches,
+                                    send_status,
+                                )
+                        except Exception as exc:
+                            channel_handled = False
+                            log.warning(
+                                "發送換季訂閱解除通知至頻道 %s（賽季 %s 第 %d/%d 批）失敗，保留 outbox 待重試: %s",
+                                ch_id,
+                                new_round_id,
+                                b_idx + 1,
+                                total_batches,
+                                exc,
+                            )
+                            break
+
+                        if b_idx + 1 < total_batches:
+                            await asyncio.sleep(0.3)
+
+                    if channel_handled:
+                        await self._run_db(
+                            self.store.mark_new_round_unsub_channel_handled,
+                            new_round_id,
+                            ch_id,
+                        )
+
+                    if idx + 1 < total_channels or r_idx + 1 < total_rounds:
+                        await asyncio.sleep(0.3)
 
     async def _run_round_scheduler(self) -> None:
         """依官方伺服器記錄的賽季起訖時間自動排程喚醒，平時零額外輪詢。"""

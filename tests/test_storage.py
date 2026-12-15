@@ -131,6 +131,109 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertEqual(res["deleted_scheduled"], 1)
         self.assertEqual(res["deleted_users"], 1)
         self.assertEqual(res["kept_users"], 2)
+        self.assertEqual(res["affected_channels"], {100: {1001: {"scheduled": 1}}})
+
+    def test_cleanup_for_new_round_collects_affected_channels_excluding_blacklist(self) -> None:
+        self.store.upsert_scheduled_sub(100, 1001, "c1", "Co1", 60)
+        self.store.upsert_price_alert(100, 1001, "c1", "Co1", 100, 100)
+        self.store.add_target_price_alert(100, 1002, "c2", "Co2", "last", "above", 200)
+        self.store.upsert_order_alert(100, 1002, "c2", "Co2", "both")
+        self.store.upsert_trade_alert(200, 1003, "c3", "Co3", 0)
+        self.store.upsert_vip_alert(200, 1003, "company", "c3", "Co3")
+        self.store.upsert_foundation_invest_alert(200, 1003, "f1", "新創一", ["price"])
+        # 黑名單使用者（不應出現在受影響通知清單中）
+        self.store.add_blacklisted_user(9999, reason="spam", added_by=1)
+        self.store.upsert_price_alert(100, 9999, "c9", "Co9", 50, 50)
+        self.store.upsert_trade_alert(300, 9999, "c9", "Co9", 0)
+
+        res = self.store.cleanup_for_new_round()
+        self.assertEqual(res["deleted_price_alerts"], 2)
+        self.assertEqual(res["deleted_trade_alerts"], 2)
+        self.assertEqual(
+            res["affected_channels"],
+            {
+                100: {
+                    1001: {"scheduled": 1, "price": 1},
+                    1002: {"target": 1, "order": 1},
+                },
+                200: {
+                    1003: {"trade": 1, "vip": 1, "foundation_invest": 1},
+                },
+            },
+        )
+
+    def test_cleanup_for_new_round_persists_outbox_and_recovers_without_clobbering(self) -> None:
+        self.store.add_blacklisted_user(9999, reason="blocked")
+        self.store.upsert_scheduled_sub(201, 1001, "c1", "Co1", 60)
+        self.store.upsert_price_alert(201, 1002, "c1", "Co1", 100, 100)
+        self.store.upsert_trade_alert(201, 9999, "c1", "Co1")
+        self.store.upsert_foundation_invest_alert(202, 1003, "f1", "Found1", ("price",))
+
+        self.store.cleanup_for_new_round("r_old", "r_new", "2026-01-01 ～ 2026-04-01")
+        outbox = self.store.get_pending_new_round_unsub_notice()
+        self.assertIsNotNone(outbox)
+        self.assertEqual(outbox["old_round_id"], "r_old")
+        self.assertEqual(outbox["new_round_id"], "r_new")
+        self.assertEqual(outbox["channels"]["201"]["user_ids"], [1001, 1002])
+        self.assertEqual(outbox["channels"]["201"]["counts"], {"scheduled": 1, "price": 1})
+        self.assertEqual(outbox["channels"]["202"]["user_ids"], [1003])
+        self.assertEqual(outbox["channels"]["202"]["counts"], {"foundation_invest": 1})
+
+        # 同賽季空表重跑不得覆蓋尚未送完的 outbox
+        self.store.cleanup_for_new_round("r_old", "r_new", "2026-01-01 ～ 2026-04-01")
+        self.assertEqual(set(self.store.get_pending_new_round_unsub_notice()["channels"].keys()), {"201", "202"})
+
+        # 逐頻道標記完成後自動清除 outbox
+        self.assertTrue(self.store.mark_new_round_unsub_channel_handled("r_new", 201))
+        self.assertEqual(set(self.store.get_pending_new_round_unsub_notice()["channels"].keys()), {"202"})
+        self.assertTrue(self.store.mark_new_round_unsub_channel_handled("r_new", 202))
+        self.assertIsNone(self.store.get_pending_new_round_unsub_notice())
+
+    def test_cleanup_for_new_round_preserves_multi_round_outbox_queue(self) -> None:
+        # 第一賽季換季產生 201、202 兩個待發頻道，先完成 201 保留 202
+        self.store.upsert_scheduled_sub(201, 1001, "c1", "Co1", 60)
+        self.store.upsert_price_alert(202, 1002, "c2", "Co2", 100, 100)
+        self.store.cleanup_for_new_round("r0", "r1", "P1")
+        self.assertTrue(self.store.mark_new_round_unsub_channel_handled("r1", 201))
+
+        # 第二賽季有新受影響頻道 203：不可覆蓋尚未完成的 r1 (202)
+        self.store.upsert_trade_alert(203, 1003, "c3", "Co3")
+        self.store.cleanup_for_new_round("r1", "r2", "P2")
+        pending = self.store.list_pending_new_round_unsub_notices()
+        self.assertEqual([item["new_round_id"] for item in pending], ["r1", "r2"])
+        self.assertEqual(list(pending[0]["channels"].keys()), ["202"])
+        self.assertEqual(list(pending[1]["channels"].keys()), ["203"])
+
+        # 第三賽季無受影響訂閱者：仍不可刪除 r1 與 r2
+        self.store.cleanup_for_new_round("r2", "r3", "P3")
+        pending_after_empty = self.store.list_pending_new_round_unsub_notices()
+        self.assertEqual([item["new_round_id"] for item in pending_after_empty], ["r1", "r2"])
+
+        # 依序完成 r1 與 r2 後自動清空 outbox key
+        self.assertTrue(self.store.mark_new_round_unsub_channel_handled("r1", 202))
+        self.assertEqual([item["new_round_id"] for item in self.store.list_pending_new_round_unsub_notices()], ["r2"])
+        self.assertTrue(self.store.mark_new_round_unsub_channel_handled("r2", 203))
+        self.assertEqual(self.store.list_pending_new_round_unsub_notices(), [])
+        self.assertIsNone(self.store.get_pending_new_round_unsub_notice())
+
+    def test_cleanup_for_new_round_keeps_legacy_channel_wide_user_zero_and_unsub_deliveries(self) -> None:
+        self.store.upsert_scheduled_sub(301, 0, "c1", "LegacyCo", 60)
+        self.store.upsert_price_alert(302, 0, "c2", "MixedCo", 100, 100)
+        self.store.upsert_price_alert(302, 1005, "c2", "MixedCo", 100, 100)
+        self.store.mark_notification_delivery("new_round_unsub:r0", 301, "delivered")
+        self.store.mark_notification_delivery("trade:c1:t1", 301, "delivered")
+
+        res = self.store.cleanup_for_new_round("r0", "r1", "P1")
+        self.assertEqual(res["affected_channels"][301], {0: {"scheduled": 1}})
+        self.assertEqual(res["affected_channels"][302], {0: {"price": 1}, 1005: {"price": 1}})
+
+        outbox = self.store.get_pending_new_round_unsub_notice()
+        self.assertIsNotNone(outbox)
+        self.assertEqual(outbox["channels"]["301"], {"user_ids": [], "counts": {"scheduled": 1}})
+        self.assertEqual(outbox["channels"]["302"], {"user_ids": [1005], "counts": {"price": 2}})
+        # 一般通知送達紀錄應清除，但換季通知送達紀錄應保留供去重／補發
+        self.assertEqual(self.store.get_delivered_channel_ids("trade:c1:t1"), set())
+        self.assertEqual(self.store.get_delivered_channel_ids("new_round_unsub:r0"), {301})
 
     def test_blacklist_and_remove_all_user_subscriptions(self) -> None:
         self.store.upsert_scheduled_sub(100, 5001, "c1", "Co1", 60)
