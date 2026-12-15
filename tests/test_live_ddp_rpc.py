@@ -7,7 +7,7 @@
 1. get_current_round() 與 search_companies() 可取得當前賽季 beginDate 與活躍公司。
 2. queryStocksPrice 原始 RPC（{x, y}）與 get_company_price_history() 參數／回傳結構吻合，且至少取得 1 筆有效資料。
 3. queryStocksCandlestick 原始 RPC（{lastTime, unitTime(ms), count}）與 get_company_candlesticks() 結構及賽季過濾吻合，且至少取得 1 根有效 K 線。
-4. 端到端呼叫 build_company_chart_message() 同時驗證折線圖與 K 線圖皆可輸出有效 PNG。
+4. 端到端呼叫 build_company_chart_message() 分別驗證折線圖與 K 線圖皆可輸出有效 PNG。
 5. get_recent_seasons() 與 get_latest_season_report() 季報五張排行榜回傳契約吻合。
 6. get_museum_rounds() 與 get_museum_round_companies() 歷史博物館賽季清單與公司資料回傳契約吻合。
 
@@ -18,7 +18,7 @@
     RUN_LIVE_ACGN_API=1 python3 -m unittest tests/test_live_ddp_rpc.py -v
 - 選填環境變數：
     LIVE_ACGN_COMPANY_ID=<公司 _id>（未設定時自動從市值前段活躍公司挑選有成交紀錄者）
-    LIVE_ACGN_REQUEST_DELAY=<秒數>（正式服 API 查詢間隔，預設 1.0 秒，上限 10.0 秒，避免觸發限流）
+    LIVE_ACGN_REQUEST_DELAY=<秒數>（正式服底層網路請求間隔，預設 1.0 秒，上限 10.0 秒，避免觸發限流）
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ from __future__ import annotations
 import asyncio
 import math
 import os
-import re
 import time
 import unittest
 from typing import Any
@@ -67,8 +66,36 @@ def _has_settled_season(seasons: list[dict[str, Any]], now_ms: int) -> bool:
     return any(0 < _extract_date_ms(s.get("endDate")) <= now_ms for s in seasons if isinstance(s, dict))
 
 
-class TestLiveContractHelpers(unittest.TestCase):
-    """離線驗證正式服契約測試的輔助函式（日常 CI 亦會執行）。"""
+class _RequestPacer:
+    """串行化並限制連續底層網路請求的最短間隔，避免觸發正式服限流。"""
+
+    def __init__(
+        self,
+        delay_sec: float,
+        *,
+        clock: Any = time.monotonic,
+        sleeper: Any = asyncio.sleep,
+    ) -> None:
+        self.delay_sec = max(0.0, float(delay_sec))
+        self._clock = clock
+        self._sleeper = sleeper
+        self._lock = asyncio.Lock()
+        self._last_ts = 0.0
+
+    async def wait(self) -> None:
+        if self.delay_sec <= 0.0:
+            return
+        async with self._lock:
+            now = self._clock()
+            if self._last_ts > 0.0:
+                wait_sec = self.delay_sec - (now - self._last_ts)
+                if wait_sec > 0.0:
+                    await self._sleeper(wait_sec)
+            self._last_ts = self._clock()
+
+
+class TestLiveContractHelpers(unittest.IsolatedAsyncioTestCase):
+    """離線驗證正式服契約測試的輔助函式與節流器（日常 CI 亦會執行）。"""
 
     def test_parse_request_delay_bounds_and_fallback(self) -> None:
         self.assertEqual(_parse_request_delay(None), 1.0)
@@ -91,6 +118,26 @@ class TestLiveContractHelpers(unittest.TestCase):
         self.assertTrue(_has_settled_season([{"_id": "s1", "endDate": {"$date": now_ms - 1_000}}], now_ms))
         self.assertTrue(_has_settled_season([{"_id": "s2"}, {"_id": "s1"}], now_ms))
 
+    async def test_request_pacer_enforces_interval(self) -> None:
+        now = 100.0
+        slept: list[float] = []
+
+        def fake_clock() -> float:
+            return now
+
+        async def fake_sleep(sec: float) -> None:
+            nonlocal now
+            slept.append(round(sec, 4))
+            now += sec
+
+        pacer = _RequestPacer(1.5, clock=fake_clock, sleeper=fake_sleep)
+        await pacer.wait()
+        now += 0.4
+        await pacer.wait()
+        now += 2.0
+        await pacer.wait()
+        self.assertEqual(slept, [1.1])
+
 
 @unittest.skipUnless(_RUN_LIVE, "需設定 RUN_LIVE_ACGN_API=1 才執行正式服 Meteor DDP RPC 整合測試")
 class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
@@ -99,36 +146,44 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         from ddp_client import ACGNStockClient
 
-        self.client = ACGNStockClient(timeout=20.0)
-        self._request_delay = _parse_request_delay(os.getenv("LIVE_ACGN_REQUEST_DELAY"), default=1.0)
-        self._last_request_ts = 0.0
+        pacer = _RequestPacer(_parse_request_delay(os.getenv("LIVE_ACGN_REQUEST_DELAY"), default=1.0))
+
+        class _PacedACGNStockClient(ACGNStockClient):
+            """在所有底層 DDP／HTTP 網路請求前統一套用節流，涵蓋封裝函式內部呼叫。"""
+
+            async def _ddp_subscribe(self, *args: Any, **kwargs: Any) -> Any:
+                await pacer.wait()
+                return await super()._ddp_subscribe(*args, **kwargs)
+
+            async def _ddp_call(self, *args: Any, **kwargs: Any) -> Any:
+                await pacer.wait()
+                return await super()._ddp_call(*args, **kwargs)
+
+            async def _fetch_museum_text_safe(self, *args: Any, **kwargs: Any) -> Any:
+                await pacer.wait()
+                return await super()._fetch_museum_text_safe(*args, **kwargs)
+
+            async def get_user_info_http(self, *args: Any, **kwargs: Any) -> Any:
+                await pacer.wait()
+                return await super().get_user_info_http(*args, **kwargs)
+
+            async def get_company_info_http(self, *args: Any, **kwargs: Any) -> Any:
+                await pacer.wait()
+                return await super().get_company_info_http(*args, **kwargs)
+
+        self.client = _PacedACGNStockClient(timeout=20.0)
 
     async def asyncTearDown(self) -> None:
-        close_fn = getattr(self.client, "close", None)
-        if callable(close_fn):
-            await close_fn()
-
-    async def _pace(self) -> None:
-        """在連續正式服 API 查詢之間節流，避免觸發服務端限流。"""
-        if self._request_delay <= 0.0:
-            return
-        now = time.monotonic()
-        if self._last_request_ts > 0.0:
-            wait_sec = self._request_delay - (now - self._last_request_ts)
-            if wait_sec > 0.0:
-                await asyncio.sleep(wait_sec)
-        self._last_request_ts = time.monotonic()
+        await self.client.close()
 
     async def _resolve_candidate_companies(self) -> list[dict[str, Any]]:
         override_cid = os.getenv("LIVE_ACGN_COMPANY_ID", "").strip()
         if override_cid:
-            await self._pace()
             detail = await self.client.get_company_detail(override_cid, use_cache=False)
             self.assertIsInstance(detail, dict, f"查無指定公司 {override_cid}")
             self.assertEqual(str(detail.get("_id") or ""), override_cid)
             return [detail]
 
-        await self._pace()
         companies = await self.client.search_companies("", sort_by="totalValue", offset=0, use_cache=False)
         self.assertIsInstance(companies, list)
         self.assertGreater(len(companies), 0, "正式服 companyList 未回傳任何活躍公司")
@@ -137,7 +192,6 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
         return valid[:5]
 
     async def test_live_current_round_and_company_list(self) -> None:
-        await self._pace()
         cur_round = await self.client.get_current_round(use_cache=False)
         self.assertIsInstance(cur_round, dict)
         begin_ms = _extract_begin_ms(cur_round)
@@ -158,7 +212,6 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(should_record_company_price_snapshot(sample, prev_last_price=lp + 1.0))
 
     async def test_live_query_stocks_price_contract(self) -> None:
-        await self._pace()
         cur_round = await self.client.get_current_round(use_cache=False)
         begin_ms = _extract_begin_ms(cur_round)
         candidates = await self._resolve_candidate_companies()
@@ -169,7 +222,6 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
         raw: list[Any] = []
         for comp in candidates:
             cid = str(comp["_id"])
-            await self._pace()
             res = await self.client._ddp_call("queryStocksPrice", [cid, {"begin": raw_begin}])
             self.assertIsInstance(res, list, f"queryStocksPrice 應回傳 list，實際為 {type(res).__name__}")
             if res:
@@ -189,7 +241,6 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(item["y"], (int, float))
 
         # 2) 驗證封裝方法 get_company_price_history() 至少回傳 1 筆有效資料且嚴格遞增
-        await self._pace()
         pts = await self.client.get_company_price_history(
             picked_cid, begin_ms=raw_begin, hours=24 * 120, use_cache=False
         )
@@ -203,7 +254,6 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
             prev_t = p["time_ms"]
 
     async def test_live_query_stocks_candlestick_contract(self) -> None:
-        await self._pace()
         cur_round = await self.client.get_current_round(use_cache=False)
         begin_ms = _extract_begin_ms(cur_round)
         candidates = await self._resolve_candidate_companies()
@@ -213,7 +263,6 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
         raw: list[Any] = []
         for comp in candidates:
             cid = str(comp["_id"])
-            await self._pace()
             res = await self.client._ddp_call(
                 "queryStocksCandlestick",
                 [cid, {"lastTime": now_ms, "unitTime": 86400 * 1000, "count": 30}],
@@ -234,7 +283,6 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(key, item, f"queryStocksCandlestick 缺少 {key}: {item!r}")
 
         # 2) 驗證封裝方法 get_company_candlesticks() 至少回傳 1 根有效 K 線
-        await self._pace()
         bars = await self.client.get_company_candlesticks(
             picked_cid,
             unit_time_sec=86400,
@@ -253,79 +301,76 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(b["high"], max(b["open"], b["close"]))
             prev_t = b["time_ms"]
 
-    async def test_live_end_to_end_chart_rendering(self) -> None:
+    async def test_live_end_to_end_line_chart_rendering(self) -> None:
         from acgnbot.charts import CHART_TIMEFRAME_PRESETS, build_company_chart_message
 
-        await self._pace()
         cur_round = await self.client.get_current_round(use_cache=False)
         begin_ms = _extract_begin_ms(cur_round)
         season_begin = begin_ms if begin_ms > 0 else None
         preset = CHART_TIMEFRAME_PRESETS["season"]
-
         candidates = await self._resolve_candidate_companies()
+
         line_comp: dict[str, Any] | None = None
-        candle_comp: dict[str, Any] | None = None
-
-        # 先確認候選公司是否確實有正式服股價／K 線資料，區分「合法無成交」與「API／渲染故障」
         for comp in candidates:
-            cid = str(comp["_id"])
-            if line_comp is None:
-                await self._pace()
-                pts = await self.client.get_company_price_history(
-                    cid,
-                    begin_ms=season_begin,
-                    hours=int(preset["hours"]),
-                    use_cache=False,
-                )
-                if pts:
-                    line_comp = comp
-
-            if candle_comp is None:
-                await self._pace()
-                bars = await self.client.get_company_candlesticks(
-                    cid,
-                    unit_time_sec=int(preset["unit_time_sec"]),
-                    begin_ms=season_begin,
-                    count=int(preset["count"]),
-                    use_cache=False,
-                )
-                if bars:
-                    candle_comp = comp
-
-            if line_comp is not None and candle_comp is not None:
+            pts = await self.client.get_company_price_history(
+                str(comp["_id"]),
+                begin_ms=season_begin,
+                hours=int(preset["hours"]),
+                use_cache=False,
+            )
+            if pts:
+                line_comp = comp
                 break
 
-        if line_comp is not None:
-            emb, f = await build_company_chart_message(
-                self.client, line_comp, chart_type="line", timeframe="season", use_cache=True
-            )
-            try:
-                png = f.fp.read()
-                self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
-                self.assertTrue(bool(emb.title))
-            finally:
-                f.close()
-
-        if candle_comp is not None:
-            emb, f = await build_company_chart_message(
-                self.client, candle_comp, chart_type="candlestick", timeframe="season", use_cache=True
-            )
-            try:
-                png = f.fp.read()
-                self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
-                self.assertTrue(bool(emb.title))
-            finally:
-                f.close()
-
-        if line_comp is None and candle_comp is None:
-            self.skipTest("候選活躍公司在本季目前均無可用股價與 K 線資料，略過圖表端到端渲染驗證")
         if line_comp is None:
-            self.skipTest("候選活躍公司在本季目前無可用股價資料（K 線圖渲染已通過）")
+            self.skipTest("候選活躍公司在本季目前均無可用股價資料，略過折線圖渲染驗證")
+
+        emb, f = await build_company_chart_message(
+            self.client, line_comp, chart_type="line", timeframe="season", use_cache=True
+        )
+        try:
+            png = f.fp.read()
+            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertTrue(bool(emb.title))
+        finally:
+            f.close()
+
+    async def test_live_end_to_end_candlestick_chart_rendering(self) -> None:
+        from acgnbot.charts import CHART_TIMEFRAME_PRESETS, build_company_chart_message
+
+        cur_round = await self.client.get_current_round(use_cache=False)
+        begin_ms = _extract_begin_ms(cur_round)
+        season_begin = begin_ms if begin_ms > 0 else None
+        preset = CHART_TIMEFRAME_PRESETS["season"]
+        candidates = await self._resolve_candidate_companies()
+
+        candle_comp: dict[str, Any] | None = None
+        for comp in candidates:
+            bars = await self.client.get_company_candlesticks(
+                str(comp["_id"]),
+                unit_time_sec=int(preset["unit_time_sec"]),
+                begin_ms=season_begin,
+                count=int(preset["count"]),
+                use_cache=False,
+            )
+            if bars:
+                candle_comp = comp
+                break
+
         if candle_comp is None:
-            self.skipTest("候選活躍公司在本季目前無可用 K 線資料（折線圖渲染已通過）")
+            self.skipTest("候選活躍公司在本季目前均無可用 K 線資料，略過 K 線圖渲染驗證")
+
+        emb, f = await build_company_chart_message(
+            self.client, candle_comp, chart_type="candlestick", timeframe="season", use_cache=True
+        )
+        try:
+            png = f.fp.read()
+            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertTrue(bool(emb.title))
+        finally:
+            f.close()
 
     async def test_live_season_report_contract(self) -> None:
-        await self._pace()
         seasons = await self.client.get_recent_seasons(use_cache=False)
         self.assertIsInstance(seasons, list)
         self.assertGreater(len(seasons), 0, "正式服 currentSeason 未回傳任何商業季度")
@@ -335,7 +380,6 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(_extract_begin_ms(first), 1_500_000_000_000, f"無效的季度 beginDate: {first!r}")
 
         # 重用剛取得的 seasons 快取，避免重複訂閱 currentSeason，僅對季報進行實際 DDP 查詢
-        await self._pace()
         season, report = await self.client.get_latest_season_report(use_cache=True)
         self.assertIsInstance(season, dict, "get_latest_season_report() 未回傳有效季度資訊")
         self.assertIsInstance(report, dict)
@@ -366,7 +410,6 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_live_museum_contract(self) -> None:
-        await self._pace()
         rounds = await self.client.get_museum_rounds(use_cache=False)
         self.assertIsInstance(rounds, list)
         self.assertGreater(len(rounds), 0, "歷史博物館 sites.ts 未解析出任何有效賽季")
@@ -378,7 +421,6 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(int(latest.get("num") or 0), 0)
         self.assertTrue(str(latest.get("title") or "").strip())
 
-        await self._pace()
         companies = await self.client.get_museum_round_companies(round_key, use_cache=False)
         self.assertIsInstance(companies, list)
         self.assertGreater(len(companies), 0, f"歷史博物館 {round_key} 未回傳任何公司資料")
