@@ -526,6 +526,58 @@ class TestAnalyticsCharts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fp.filename, "museum_player_trend.png")
         fp.close()
 
+        # 未入大富翁前 100 名但有參賽之賽季應補查 accountInfo 估算總資產；未參賽賽季不應多發 detail 請求
+        rounds_ext = [
+            {"round": "round1", "num": 1, "title": "第 1 期"},
+            {"round": "round2", "num": 2, "title": "第 2 期"},
+            {"round": "round3", "num": 3, "title": "第 3 期"},
+        ]
+        detail_mock = AsyncMock(
+            return_value={
+                "wealth": {"money": 25_000},
+                "stocks": [{"companyId": "c1", "stocks": 100, "isSeal": False}],
+            }
+        )
+        api_ext = SimpleNamespace(
+            get_museum_round_wealth_rank=AsyncMock(
+                side_effect=lambda rkey, use_cache=True: (
+                    {"rows": [{"userId": "u_a", "name": "玩家A", "totalWealth": 500_000}]}
+                    if rkey == "round1"
+                    else {"rows": [{"userId": "u_other", "name": "玩家B", "totalWealth": 900_000}]}
+                )
+            ),
+            get_museum_round_users=AsyncMock(
+                side_effect=lambda rkey, use_cache=True: (
+                    {"u_a": "玩家A"} if rkey in ("round1", "round2") else {"u_other": "玩家B"}
+                )
+            ),
+            get_museum_player_detail=detail_mock,
+            get_museum_round_companies=AsyncMock(
+                return_value=[{"_id": "c1", "lastPrice": 200, "isSeal": False}]
+            ),
+        )
+        emb_ext, f_ext = await build_museum_player_trend_message(
+            api_ext, rounds_ext, "u_a", player_name="玩家A"
+        )
+        f_ext.close()
+        detail_mock.assert_awaited_once_with("round2", "u_a", use_cache=True)
+        ft = emb_ext.footer["text"] if isinstance(emb_ext.footer, dict) else (getattr(emb_ext.footer, "text", None) or "")
+        self.assertIn("大富翁入榜 1 屆、未入榜補查 1 屆", ft)
+
+        # 全程未入榜玩家仍可單獨繪製總財富曲線，下圖顯示無入榜提示
+        api_unranked_only = SimpleNamespace(
+            get_museum_round_wealth_rank=AsyncMock(return_value={"rows": []}),
+            get_museum_round_users=AsyncMock(return_value={"u_c": "休閒玩家"}),
+            get_museum_player_detail=AsyncMock(
+                return_value={"wealth": {"money": 10_000}, "stocks": []}
+            ),
+            get_museum_round_companies=AsyncMock(return_value=[]),
+        )
+        emb_u, f_u = await build_museum_player_trend_message(
+            api_unranked_only, [{"round": "round2", "num": 2, "title": "第 2 期"}], "u_c", player_name="休閒玩家"
+        )
+        f_u.close()
+
     async def test_orderbook_ownership_and_vip_lv5_charts(self):
         comp = {"_id": "c_demo", "companyName": "演示公司", "lastPrice": 150, "listPrice": 140, "totalRelease": 1000, "capital": 500_000}
         api = SimpleNamespace(

@@ -1054,7 +1054,7 @@ async def collect_museum_player_history(
     user_id: str,
     player_name: str = "",
 ) -> list[dict[str, Any]]:
-    """跨歷史賽季彙整玩家最終季報總財富與大富翁排名紀錄（由舊到新排序）。"""
+    """跨歷史賽季彙整玩家最終季報總財富與大富翁排名紀錄（未進前 100 名時自動補查 accountInfo 估算結算資產）。"""
     uid_target = str(user_id or "").strip()
     name_norm = str(player_name or "").strip().casefold()
     if (not uid_target and not name_norm) or not rounds:
@@ -1066,11 +1066,16 @@ async def collect_museum_player_history(
         rkey = str(rinfo.get("round") or "")
         if not rkey:
             return None
+        num = int(rinfo.get("num") or 0)
+        label = f"R{num}" if num > 0 else rkey
+        title = str(rinfo.get("title") or rkey)
+
         async with sem:
             try:
                 wealth_data = await api.get_museum_round_wealth_rank(rkey, use_cache=True)
             except Exception:
-                return None
+                wealth_data = None
+
         rows = (wealth_data or {}).get("rows") or []
         hit_idx: int | None = None
         hit_row: dict[str, Any] | None = None
@@ -1089,22 +1094,101 @@ async def collect_museum_player_history(
                     hit_idx = idx
                     hit_row = row
                     break
-        if hit_row is None or hit_idx is None:
+
+        if hit_row is not None and hit_idx is not None:
+            total_w = float(
+                hit_row.get("totalWealth")
+                if hit_row.get("totalWealth") is not None
+                else (float(hit_row.get("money") or 0) + float(hit_row.get("stocksValue") or 0))
+            )
+            return {
+                "round": rkey,
+                "num": num,
+                "label": label,
+                "title": title,
+                "total_wealth": total_w,
+                "rank": hit_idx,
+                "total_ranked": len(rows),
+            }
+
+        # 未進入該屆大富翁前 100 名：先查名冊確認是否參賽，有參賽才補查 accountInfo 計算估算總資產
+        if not (hasattr(api, "get_museum_round_users") and hasattr(api, "get_museum_player_detail")):
             return None
 
-        total_w = float(
-            hit_row.get("totalWealth")
-            if hit_row.get("totalWealth") is not None
-            else (float(hit_row.get("money") or 0) + float(hit_row.get("stocksValue") or 0))
-        )
-        num = int(rinfo.get("num") or 0)
+        async with sem:
+            try:
+                user_map = await api.get_museum_round_users(rkey, use_cache=True)
+            except Exception:
+                return None
+
+        if not isinstance(user_map, dict) or not user_map:
+            return None
+
+        matched_uid = ""
+        if uid_target and uid_target in user_map:
+            matched_uid = uid_target
+        elif name_norm:
+            for u_k, u_v in user_map.items():
+                if str(u_v or "").strip().casefold() == name_norm:
+                    matched_uid = str(u_k)
+                    break
+        if not matched_uid:
+            return None
+
+        async with sem:
+            try:
+                detail = await api.get_museum_player_detail(rkey, matched_uid, use_cache=True)
+            except Exception:
+                return None
+
+        pw = (detail or {}).get("wealth") if isinstance(detail, dict) else None
+        stocks = (detail or {}).get("stocks") if isinstance(detail, dict) else None
+        pw_dict = pw if isinstance(pw, dict) else {}
+        stock_list = stocks if isinstance(stocks, list) else []
+
+        has_money = pw_dict.get("money") is not None
+        has_last_w = pw_dict.get("lastSeasonTotalWealth") is not None
+        if not has_money and not has_last_w and not stock_list:
+            return None
+
+        total_stock_val = 0.0
+        if stock_list and hasattr(api, "get_museum_round_companies"):
+            async with sem:
+                try:
+                    comps = await api.get_museum_round_companies(rkey, use_cache=True)
+                except Exception:
+                    comps = []
+            price_map: dict[str, float] = {}
+            for c in comps or []:
+                if not isinstance(c, dict) or c.get("isSeal"):
+                    continue
+                cid = str(c.get("_id") or "")
+                if not cid:
+                    continue
+                p_raw = c.get("lastPrice") if c.get("lastPrice") is not None else c.get("listPrice")
+                price_map[cid] = float(p_raw or 0)
+            for s in stock_list:
+                if not isinstance(s, dict) or s.get("isSeal"):
+                    continue
+                cid = str(s.get("companyId") or "")
+                qty = int(s.get("stocks") or 0)
+                if qty > 0 and cid in price_map:
+                    total_stock_val += qty * price_map[cid]
+
+        if has_money:
+            total_w = float(pw_dict["money"]) + total_stock_val
+        elif has_last_w:
+            total_w = float(pw_dict["lastSeasonTotalWealth"])
+        else:
+            total_w = total_stock_val
+
         return {
             "round": rkey,
             "num": num,
-            "label": f"R{num}" if num > 0 else rkey,
-            "title": str(rinfo.get("title") or rkey),
-            "total_wealth": total_w,
-            "rank": hit_idx,
+            "label": label,
+            "title": title,
+            "total_wealth": max(0.0, total_w),
+            "rank": None,
             "total_ranked": len(rows),
         }
 
@@ -1118,20 +1202,22 @@ def render_museum_player_trend_chart(
     player_name: str,
     history: list[dict[str, Any]],
 ) -> bytes:
-    """將玩家跨賽季最終季報總財富與大富翁排名渲染為雙面板 Discord 深色主題 PNG。"""
+    """將玩家跨賽季總財富與大富翁排名渲染為雙面板 Discord 深色主題 PNG（支援未入榜賽季補查）。"""
     valid = [h for h in (history or []) if isinstance(h, dict)]
     if not valid:
-        raise ValueError(f"歷史博物館季報中找不到「{player_name}」的入榜財富紀錄。")
+        raise ValueError(f"歷史博物館中找不到「{player_name}」的跨賽季財富紀錄。")
 
     with _MPL_LOCK:
         _configure_cjk_font()
         xs = list(range(len(valid)))
         labels = [str(h.get("label") or h.get("round") or f"#{i + 1}") for i, h in enumerate(valid)]
         wealths = [float(h.get("total_wealth") or 0) for h in valid]
-        ranks = [int(h.get("rank") or 1) for h in valid]
+        raw_ranks: list[int | None] = [
+            int(h["rank"]) if h.get("rank") is not None else None for h in valid
+        ]
+        ranked_pts = [(x, r) for x, r in zip(xs, raw_ranks) if r is not None]
 
         best_w_idx = max(range(len(wealths)), key=lambda i: wealths[i])
-        best_r_idx = min(range(len(ranks)), key=lambda i: ranks[i])
 
         fig, (ax_w, ax_r) = plt.subplots(
             2,
@@ -1146,8 +1232,26 @@ def render_museum_player_trend_chart(
             _apply_dark_style(ax_w)
             _apply_dark_style(ax_r)
 
-            # 上圖：最終季報總財富
-            ax_w.plot(xs, wealths, color=_MA5_COLOR, marker="o", linewidth=2.2, markersize=5.5, zorder=3)
+            # 上圖：跨賽季結算總財富（入榜實心圓點、未入榜補查空心圓點）
+            ax_w.plot(xs, wealths, color=_MA5_COLOR, linewidth=2.2, zorder=3)
+            ranked_w_x = [x for x, r in zip(xs, raw_ranks) if r is not None]
+            ranked_w_y = [w for w, r in zip(wealths, raw_ranks) if r is not None]
+            unranked_w_x = [x for x, r in zip(xs, raw_ranks) if r is None]
+            unranked_w_y = [w for w, r in zip(wealths, raw_ranks) if r is None]
+            if ranked_w_x:
+                ax_w.scatter(ranked_w_x, ranked_w_y, color=_MA5_COLOR, s=30, zorder=4)
+            if unranked_w_x:
+                ax_w.scatter(
+                    unranked_w_x,
+                    unranked_w_y,
+                    facecolors=_BG_PLOT,
+                    edgecolors=_MA5_COLOR,
+                    linewidths=1.6,
+                    s=30,
+                    zorder=4,
+                    label="未入前100補查",
+                )
+                ax_w.legend(loc="upper right", frameon=False, labelcolor=_TEXT_MUTED, fontsize=8.3)
             if len(xs) > 1:
                 ax_w.fill_between(xs, wealths, 0.0, color=_MA5_COLOR, alpha=0.14, zorder=2)
             w_hi = max(wealths) if wealths else 1.0
@@ -1166,29 +1270,47 @@ def render_museum_player_trend_chart(
                         fontsize=8.2,
                     )
 
-            # 下圖：大富翁排名（第 1 名在最上方）
-            ax_r.plot(xs, ranks, color=_MA10_COLOR, marker="D", linewidth=2.2, markersize=5.5, zorder=3)
-            r_max = max(ranks) if ranks else 10
-            r_min = min(ranks) if ranks else 1
-            r_pad = max(1.0, (r_max - r_min) * 0.22)
-            ax_r.set_ylim(r_max + r_pad, max(0.3, r_min - r_pad * 0.7))
+            # 下圖：大富翁排名（第 1 名在最上方；未入榜賽季留空斷線）
             ax_r.set_ylabel("大富翁排名", color=_TEXT_MUTED, fontsize=9.5)
-            ax_r.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"#{int(round(v))}" if v >= 1 else ""))
-            if len(xs) <= 14:
-                for x, r in zip(xs, ranks):
-                    ax_r.annotate(
-                        f"#{r}",
-                        (x, r),
-                        textcoords="offset points",
-                        xytext=(0, 7),
-                        ha="center",
-                        color=_TEXT_PRIMARY,
-                        fontsize=8.4,
-                        fontweight="bold",
-                    )
+            if ranked_pts:
+                rank_series = [float(r) if r is not None else float("nan") for r in raw_ranks]
+                ax_r.plot(xs, rank_series, color=_MA10_COLOR, marker="D", linewidth=2.2, markersize=5.5, zorder=3)
+                only_ranks = [r for _, r in ranked_pts]
+                r_max = max(only_ranks)
+                r_min = min(only_ranks)
+                r_pad = max(1.0, (r_max - r_min) * 0.22)
+                ax_r.set_ylim(r_max + r_pad, max(0.3, r_min - r_pad * 0.7))
+                ax_r.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"#{int(round(v))}" if v >= 1 else ""))
+                if len(xs) <= 14:
+                    for x, r in ranked_pts:
+                        ax_r.annotate(
+                            f"#{r}",
+                            (x, r),
+                            textcoords="offset points",
+                            xytext=(0, 7),
+                            ha="center",
+                            color=_TEXT_PRIMARY,
+                            fontsize=8.4,
+                            fontweight="bold",
+                        )
+            else:
+                ax_r.set_ylim(100, 1)
+                ax_r.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"#{int(round(v))}" if v >= 1 else ""))
+                ax_r.text(
+                    0.5,
+                    0.5,
+                    "尚無大富翁前 100 名入榜紀錄",
+                    transform=ax_r.transAxes,
+                    ha="center",
+                    va="center",
+                    color=_TEXT_MUTED,
+                    fontsize=10.0,
+                )
 
             ax_r.set_xticks(xs)
-            ax_r.set_xticklabels(labels, rotation=0 if len(xs) <= 12 else 30, ha="center")
+            rot = 0 if len(xs) <= 12 else (30 if len(xs) <= 22 else 45)
+            tick_fs = 9.0 if len(xs) <= 20 else 7.8
+            ax_r.set_xticklabels(labels, rotation=rot, ha="center", fontsize=tick_fs)
 
             fig.suptitle(
                 f"{player_name}｜跨賽季財富與大富翁排名走勢",
@@ -1199,13 +1321,24 @@ def render_museum_player_trend_chart(
                 fontsize=13,
                 fontweight="bold",
             )
+            ranked_cnt = len(ranked_pts)
+            unranked_cnt = len(valid) - ranked_cnt
+            count_txt = (
+                f"參賽 {len(valid)} 屆（入榜 {ranked_cnt} 屆）"
+                if unranked_cnt > 0
+                else f"入榜 {ranked_cnt} 屆"
+            )
+            sub_parts = [
+                count_txt,
+                f"最高總財富 {_fmt_compact_money(wealths[best_w_idx])} ({labels[best_w_idx]})",
+            ]
+            if ranked_pts:
+                best_x, best_r = min(ranked_pts, key=lambda p: p[1])
+                sub_parts.append(f"最佳名次 #{best_r} ({labels[best_x]})")
             fig.text(
                 0.075,
                 0.915,
-                (
-                    f"入榜 {len(valid)} 屆  |  最高總財富 {_fmt_compact_money(wealths[best_w_idx])} ({labels[best_w_idx]})  |  "
-                    f"最佳名次 #{ranks[best_r_idx]} ({labels[best_r_idx]})"
-                ),
+                "  |  ".join(sub_parts),
                 color=_TEXT_MUTED,
                 fontsize=9.0,
             )
@@ -1217,6 +1350,7 @@ def render_museum_player_trend_chart(
         finally:
             plt.close(fig)
 
+
 async def build_museum_player_trend_message(
     api: Any,
     rounds: list[dict[str, Any]],
@@ -1227,7 +1361,7 @@ async def build_museum_player_trend_message(
     display_name = str(player_name or user_id or "未知玩家").strip()
     history = await collect_museum_player_history(api, rounds, user_id, player_name=player_name)
     if not history:
-        raise ValueError(f"歷史博物館最終季報中找不到「{display_name}」的入榜財富紀錄。")
+        raise ValueError(f"歷史博物館中找不到「{display_name}」的跨賽季財富紀錄。")
 
     png_bytes = await asyncio.to_thread(
         render_museum_player_trend_chart,
@@ -1243,7 +1377,16 @@ async def build_museum_player_trend_message(
         timestamp=datetime.now(timezone.utc),
     )
     embed.set_image(url=f"attachment://{filename}")
-    embed.set_footer(text=f"共入榜 {len(history)} 屆歷史賽季（{history[0]['label']} ～ {history[-1]['label']}）")
+    ranked_cnt = sum(1 for h in history if h.get("rank") is not None)
+    unranked_cnt = len(history) - ranked_cnt
+    if unranked_cnt > 0:
+        footer = (
+            f"共 {len(history)} 屆歷史賽季（大富翁入榜 {ranked_cnt} 屆、未入榜補查 {unranked_cnt} 屆｜"
+            f"{history[0]['label']} ～ {history[-1]['label']}）"
+        )
+    else:
+        footer = f"共入榜 {len(history)} 屆歷史賽季（{history[0]['label']} ～ {history[-1]['label']}）"
+    embed.set_footer(text=footer)
     return embed, file
 
 
