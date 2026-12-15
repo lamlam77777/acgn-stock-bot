@@ -9258,6 +9258,11 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.store.has_pending_delivery("foundation_invest:fid_outage:keep1"))
         self.assertNotIn("fid_outage", removed_tracked)
         self.assertEqual(delivered, [])
+        rescheduled_outage = bot_inst._foundation_end_tasks.pop("fid_outage", None)
+        self.assertIsNotNone(rescheduled_outage)
+        rescheduled_outage.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await rescheduled_outage
 
         # 情境 B：第 1 次查詢失敗，第 2 次 API 恢復並查到已上市 -> 自動轉追蹤並清理
         self.store.upsert_foundation_invest_alert(8402, 712, "fid_recover", "恢復新創", ["price", "trade"])
@@ -9443,6 +9448,87 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIn("前 3 名", detail_fields)
         self.assertIn("$4,000", detail_fields)
         self.assertIn("`3` 人（還差 `2` 位達標）", list_emb.description)
+
+
+    async def test_foundation_delayed_settlement_reschedules_and_completes_auto_follow(self) -> None:
+        """P2 回歸：新創到期後若 4 次檢查仍在盤面，須保留追蹤並自動排程後續覆查，待真正上市後完成自動轉追蹤與清理。"""
+        from unittest.mock import AsyncMock, patch
+
+        self.store.upsert_foundation_invest_alert(8601, 731, "fid_delay", "延遲結算新創", ["price", "vip"])
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._owner_ids = set()
+        bot_inst._in_flight_events = set()
+        bot_inst._foundation_end_tasks = {}
+        bot_inst._meta_json_lock = bot_mod.threading.Lock()
+        bot_inst.is_closed = lambda: False
+        bot_inst.sync_realtime_watchers = AsyncMock()
+        bot_inst._upsert_company_in_catalog = lambda company: None
+        bot_inst._refresh_company_catalog_once = AsyncMock()
+        removed_tracked: list[str] = []
+        bot_inst._remove_tracked_foundation = lambda fid: removed_tracked.append(fid)
+
+        delivered: list[dict] = []
+
+        async def _fake_deliver(event_key, ch_id, *, content=None, embed=None, allowed_mentions=None, recipient_user_ids=None):
+            delivered.append({"event_key": event_key, "ch_id": ch_id, "recipients": list(recipient_user_ids or [])})
+            return True, "delivered"
+
+        bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[method-assign]
+
+        # 攔截 _reschedule_foundation_end_check 以便驗證排程參數並手動推進下一輪
+        rescheduled_infos: list[dict] = []
+
+        def _capture_reschedule(fid: str, next_info: dict):
+            rescheduled_infos.append({"fid": fid, "info": dict(next_info)})
+            return None
+
+        bot_inst._reschedule_foundation_end_check = _capture_reschedule  # type: ignore[method-assign]
+
+        # 第 0 輪：4 次檢查新創都還在盤面（still_in_foundation=True）
+        async def _not_listed_yet(fid: str, use_cache: bool = False):
+            return None
+
+        async def _still_listed(keyword: str = "", offset: int = 0, use_cache: bool = False):
+            return [{"_id": "fid_delay", "companyName": "延遲結算新創"}]
+
+        bot_inst.api = types.SimpleNamespace(
+            get_company_detail=_not_listed_yet,
+            get_foundation_list=_still_listed,
+        )
+        with patch("bot.asyncio.sleep", new=AsyncMock()):
+            await bot_inst._wait_and_check_foundation_result(
+                "fid_delay",
+                {"companyName": "延遲結算新創", "founder": "u1", "end_ts": 1, "picture": ""},
+            )
+
+        # 不得清除追蹤或 tracked foundation，且必須排程第 1 輪覆查
+        self.assertEqual(len(self.store.list_foundation_invest_alerts_by_foundation("fid_delay")), 1)
+        self.assertNotIn("fid_delay", removed_tracked)
+        self.assertEqual(delivered, [])
+        self.assertEqual(len(rescheduled_infos), 1)
+        next_info = rescheduled_infos[0]["info"]
+        self.assertEqual(next_info["retry_round"], 1)
+        self.assertGreater(next_info["next_check_ts"], 1)
+
+        # 第 1 輪覆查：官方已完成結算上市 -> 自動轉追蹤、清理投資追蹤並移除 tracked foundation
+        async def _now_listed(fid: str, use_cache: bool = False):
+            return {"_id": fid, "companyName": "延遲結算新創", "lastPrice": 512, "listPrice": 512}
+
+        bot_inst.api = types.SimpleNamespace(
+            get_company_detail=_now_listed,
+            get_foundation_list=_still_listed,
+        )
+        with patch("bot.asyncio.sleep", new=AsyncMock()):
+            await bot_inst._wait_and_check_foundation_result("fid_delay", {**next_info, "next_check_ts": 1})
+
+        self.assertEqual(self.store.list_foundation_invest_alerts_by_foundation("fid_delay"), [])
+        self.assertEqual([a.user_id for a in self.store.list_channel_price_alerts(8601)], [731])
+        self.assertEqual([(v.user_id, v.company_id) for v in self.store.list_channel_vip_alerts(8601)], [(731, "fid_delay")])
+        self.assertIn("fid_delay", removed_tracked)
+        self.assertEqual(delivered[-1]["event_key"], "foundation_autofollow:fid_delay:success")
 
 
 if __name__ == "__main__":

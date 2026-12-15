@@ -2915,6 +2915,13 @@ class ACGNStockBot(discord.Client):
         )
         return end_ts
 
+    def _reschedule_foundation_end_check(self, fid: str, next_info: dict) -> asyncio.Task | None:
+        """當新創延遲結算或 API 暫時異常時，排程下一輪背景覆查任務。"""
+        if self.is_closed():
+            return None
+        self._ensure_foundation_end_task(fid, int(next_info.get("end_ts") or 0), next_info)
+        return self._foundation_end_tasks.get(fid)
+
     def schedule_foundation_end_check(self, foundation: dict) -> int | None:
         """依據新創發起時間（createdAt + 12 小時）排定到期結果檢查任務。"""
         persisted = self._persist_tracked_foundation(foundation)
@@ -2960,9 +2967,12 @@ class ACGNStockBot(discord.Client):
     async def _wait_and_check_foundation_result(self, fid: str, info: dict) -> None:
         """休眠至新創結束時間（+20 秒緩衝），檢查是否成功上市並通知訂閱者與補查公司快取。"""
         outcome = "unknown"  # "success" | "failed" | "unknown"
+        reschedule_info: dict | None = None
         try:
             end_ts = int(info.get("end_ts") or 0)
-            target_ts = float(end_ts) + 20.0
+            retry_round = max(0, int(info.get("retry_round") or 0))
+            next_check_ts = float(info.get("next_check_ts") or 0.0)
+            target_ts = max(float(end_ts) + 20.0, next_check_ts)
             while not self.is_closed():
                 rem = target_ts - time.time()
                 if rem <= 0:
@@ -3024,10 +3034,30 @@ class ACGNStockBot(discord.Client):
                     log.warning("新創成功後補查公司選單快取失敗: %s", c_exc)
                 log.info("新創計畫 %s (%s) 已成功上市，完成公司選單快取補查。", cname, fid)
             elif outcome == "unknown":
-                if still_in_foundation:
-                    log.info("新創計畫 %s (%s) 到期後仍在盤面等待官方結算，本次略過判定並保留追蹤訂閱。", cname, fid)
+                max_retry_rounds = 12
+                next_round = retry_round + 1
+                if next_round <= max_retry_rounds:
+                    delay_sec = min(300 * (2 ** min(retry_round, 2)), 1800)
+                    reschedule_info = {
+                        **info,
+                        "retry_round": next_round,
+                        "next_check_ts": int(time.time()) + delay_sec,
+                    }
+                    if still_in_foundation:
+                        log.info(
+                            "新創計畫 %s (%s) 到期後仍在盤面等待官方結算，已排程 %d 秒後第 %d/%d 輪覆查並保留追蹤訂閱。",
+                            cname, fid, delay_sec, next_round, max_retry_rounds,
+                        )
+                    else:
+                        log.warning(
+                            "新創計畫 %s (%s) 結算查詢因 API 異常或資料不完整無法確認結果，已排程 %d 秒後第 %d/%d 輪覆查並保留追蹤訂閱。",
+                            cname, fid, delay_sec, next_round, max_retry_rounds,
+                        )
                 else:
-                    log.warning("新創計畫 %s (%s) 結算查詢因 API 異常或資料不完整無法確認結果，保留追蹤訂閱待後續重查。", cname, fid)
+                    log.warning(
+                        "新創計畫 %s (%s) 超過最大結算覆查輪次（%d 輪）仍無法確認結果，暫停背景重試並保留追蹤訂閱。",
+                        cname, fid, max_retry_rounds,
+                    )
                 return
             else:
                 log.info("新創計畫 %s (%s) 未成立（募資不足或已撤回）。", cname, fid)
@@ -3107,9 +3137,13 @@ class ACGNStockBot(discord.Client):
         except Exception as exc:
             log.warning("新創到期結果檢查任務異常 (%s): %s", fid, exc)
         finally:
-            self._foundation_end_tasks.pop(fid, None)
+            cur_task = asyncio.current_task()
+            if self._foundation_end_tasks.get(fid) is cur_task or fid in self._foundation_end_tasks:
+                self._foundation_end_tasks.pop(fid, None)
             if outcome in ("success", "failed"):
                 await self._run_db(self._remove_tracked_foundation, fid)
+            elif reschedule_info is not None and not self.is_closed():
+                self._reschedule_foundation_end_check(fid, reschedule_info)
 
     async def _on_realtime_foundation_added(self, foundation: dict) -> None:
         fid = str(foundation.get("_id") or "")
