@@ -365,6 +365,7 @@ class SubscriptionStore:
                 CREATE TABLE IF NOT EXISTS vip_user_monitors (
                     acgn_user_id TEXT PRIMARY KEY,
                     initialized_at REAL NOT NULL DEFAULT 0,
+                    holdings_json TEXT,
                     updated_at REAL NOT NULL DEFAULT 0
                 )
                 """
@@ -392,6 +393,11 @@ class SubscriptionStore:
                 )
                 """
             )
+
+            if "holdings_json" not in self._table_columns(conn, "vip_user_monitors"):
+                conn.execute(
+                    "ALTER TABLE vip_user_monitors ADD COLUMN holdings_json TEXT"
+                )
 
             if "lv4_rank7_uid" not in self._table_columns(conn, "vip_company_snapshots"):
                 conn.execute(
@@ -739,14 +745,7 @@ class SubscriptionStore:
             )
             for old_acc in replaced:
                 if old_acc.discord_user_id != uid or old_acc.acgn_user_id != aid:
-                    if old_acc.discord_user_id != uid:
-                        self._prune_vip_deliveries_on_unbind_conn(conn, old_acc.discord_user_id)
-                    else:
-                        self._prune_user_from_pending_deliveries_conn(
-                            conn,
-                            old_acc.discord_user_id,
-                            event_prefixes=("vip:level:", "vip:rank7:"),
-                        )
+                    self._prune_vip_deliveries_on_unbind_conn(conn, old_acc.discord_user_id)
                     self._cleanup_vip_user_snapshot_if_unmonitored_conn(
                         conn, old_acc.acgn_user_id
                     )
@@ -2005,27 +2004,58 @@ class SubscriptionStore:
         }
         return (mon is not None, snap)
 
+    def get_vip_user_holdings_snapshot(self, acgn_user_id: str) -> set[str] | None:
+        """讀取指定 ACGN 玩家最近一次成功查詢的持股公司 ID 集合（尚未建立紀錄時回傳 None）。"""
+        aid = str(acgn_user_id or "").strip()
+        if not aid:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT holdings_json FROM vip_user_monitors WHERE acgn_user_id = ? LIMIT 1",
+                (aid,),
+            ).fetchone()
+        if not row or row["holdings_json"] is None:
+            return None
+        try:
+            raw = json.loads(str(row["holdings_json"]))
+            if isinstance(raw, list):
+                return {str(c).strip() for c in raw if str(c).strip()}
+        except Exception:
+            return None
+        return None
+
     def replace_vip_user_snapshot(
         self,
         acgn_user_id: str,
         levels_by_company: dict[str, tuple[int, float]],
         *,
+        holdings_cids: set[str] | None = None,
         updated_at: float | None = None,
     ) -> None:
-        """原子更新指定 ACGN 玩家的個人 VIP 快照並標記已完成基線初始化。"""
+        """原子更新指定 ACGN 玩家的個人 VIP 快照並標記已完成基線初始化（可選同步更新持股公司集合）。"""
         aid = str(acgn_user_id or "").strip()
         if not aid:
             return
         now = time.time() if updated_at is None else float(updated_at)
+        holdings_json = (
+            None
+            if holdings_cids is None
+            else json.dumps(
+                sorted({str(c).strip() for c in holdings_cids if str(c).strip()}),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        )
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO vip_user_monitors (acgn_user_id, initialized_at, updated_at)
-                VALUES (?, ?, ?)
+                INSERT INTO vip_user_monitors (acgn_user_id, initialized_at, holdings_json, updated_at)
+                VALUES (?, ?, ?, ?)
                 ON CONFLICT(acgn_user_id) DO UPDATE SET
+                    holdings_json = COALESCE(excluded.holdings_json, vip_user_monitors.holdings_json),
                     updated_at = excluded.updated_at
                 """,
-                (aid, now, now),
+                (aid, now, holdings_json, now),
             )
             conn.execute(
                 "DELETE FROM vip_user_snapshots WHERE acgn_user_id = ?",
@@ -2049,17 +2079,27 @@ class SubscriptionStore:
         conn: sqlite3.Connection,
         discord_user_id: int,
     ) -> None:
-        """解除綁定時修剪個人 VIP 補發通知；若該使用者已無任何單一公司 VIP 訂閱，亦一併修剪 vip:lv5: 待補發通知。"""
+        """解除或更換綁定時修剪個人 VIP 與廣域 Lv.5 待補發通知，僅保留使用者明確以單一公司訂閱的 vip:lv5: 通知。"""
         uid = int(discord_user_id)
-        has_company_sub = conn.execute(
-            "SELECT 1 FROM vip_alerts WHERE user_id = ? AND scope = 'company' LIMIT 1",
-            (uid,),
-        ).fetchone()
-        prefixes = ("vip:level:", "vip:rank7:") if has_company_sub is not None else ("vip:",)
+        company_pairs = {
+            (int(r["channel_id"]), str(r["company_id"]))
+            for r in conn.execute(
+                "SELECT channel_id, company_id FROM vip_alerts WHERE user_id = ? AND scope = 'company' AND company_id != ''",
+                (uid,),
+            ).fetchall()
+        }
+
+        def _keep_explicit_company_lv5(ev_key: str, ch_id: int) -> bool:
+            if not company_pairs or not ev_key.startswith("vip:lv5:"):
+                return False
+            parts = ev_key.split(":")
+            return len(parts) >= 3 and (ch_id, parts[2]) in company_pairs
+
         self._prune_user_from_pending_deliveries_conn(
             conn,
             uid,
-            event_prefixes=prefixes,
+            event_prefixes=("vip:",),
+            keep_event_fn=_keep_explicit_company_lv5,
         )
 
     def _cleanup_vip_user_snapshot_if_unmonitored_conn(
@@ -2778,6 +2818,7 @@ class SubscriptionStore:
         channel_id: int | None = None,
         *,
         event_prefixes: tuple[str, ...] | None = None,
+        keep_event_fn: Any = None,
     ) -> int:
         """在既有 SQLite 交易中，同步從尚未送達的 pending 通知移除該使用者的 @mention；若已無有效收件人則取消該筆 pending。"""
         uid = int(user_id)
@@ -2797,6 +2838,8 @@ class SubscriptionStore:
             ev_key = str(row["event_key"])
             ch_id = int(row["channel_id"])
             if event_prefixes and not ev_key.startswith(event_prefixes):
+                continue
+            if keep_event_fn is not None and keep_event_fn(ev_key, ch_id):
                 continue
             raw_payload = str(row["payload_json"] or "")
             if not raw_payload:

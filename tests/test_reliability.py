@@ -8468,5 +8468,66 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.store.get_vip_company_snapshot("comp_broad"))
 
 
+    async def test_vip_company_snapshot_pruned_per_user_when_holdings_fetch_fails(self) -> None:
+        """某位 all_holdings 玩家持股查詢失敗時，僅保護該玩家既有持股公司快照，其餘已退訂公司仍應正常清理。"""
+        from unittest.mock import AsyncMock, patch
+
+        import acgnbot.vip_alerts as va_mod
+
+        self.store.bind_account(4501, "u_hold_fail", "持股玩家")
+        self.store.upsert_vip_alert(6501, 4501, "all_holdings")
+        self.store.upsert_vip_alert(6502, 4502, "company", "comp_unsub", "退訂公司")
+
+        state = {"holdings_fail": False}
+
+        async def _fake_titles(uid: str, max_pages: int = 5, use_cache: bool = True):
+            return [{"companyId": "comp_held_keep", "level": 2, "score": 100.0}]
+
+        async def _fake_holdings(uid: str, offset: int = 0, limit: int = 500, include_seal: bool = False, use_cache: bool = True):
+            if state["holdings_fail"]:
+                raise asyncio.TimeoutError("holdings timeout")
+            if offset > 0:
+                return []
+            return [{"companyId": "comp_held_keep"}]
+
+        async def _fake_vips(cid: str, level: int | None = None, offset: int = 0, use_cache: bool = True):
+            if offset > 0:
+                return []
+            if level == 5:
+                return [{"_id": f"v5_{cid}", "userId": "u1", "level": 5, "score": 900.0, "createdAt": {"$date": 1}}]
+            return []
+
+        api = bot_mod.ACGNStockClient.__new__(bot_mod.ACGNStockClient)
+        api.get_user_vip_titles = _fake_titles  # type: ignore[method-assign]
+        api.get_account_own_stocks = _fake_holdings  # type: ignore[method-assign]
+        api.get_company_vips = _fake_vips  # type: ignore[method-assign]
+        api.get_company_detail = AsyncMock(side_effect=lambda cid, use_cache=True: {"_id": cid, "companyName": cid, "capital": 500_000})  # type: ignore[method-assign]
+        api.get_user_info_http = AsyncMock(return_value={"name": "持股玩家"})  # type: ignore[method-assign]
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.api = api
+        bot_inst.realtime = None
+        bot_inst.company_catalog = []
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._deliver_to_channel = AsyncMock(return_value=(object(), "ok"))  # type: ignore[method-assign]
+
+        with patch.object(va_mod, "bot", bot_inst):
+            # 第 1 輪：建立持股快照（comp_held_keep）與 comp_unsub 快照
+            await va_mod.run_vip_watch_cycle()
+            self.assertEqual(self.store.get_vip_user_holdings_snapshot("u_hold_fail"), {"comp_held_keep"})
+            self.assertIsNotNone(self.store.get_vip_company_snapshot("comp_held_keep"))
+            self.assertIsNotNone(self.store.get_vip_company_snapshot("comp_unsub"))
+
+            # 退訂 comp_unsub，同時讓 u_hold_fail 的持股查詢失敗
+            self.assertTrue(self.store.remove_vip_alert(6502, 4502, "company", "comp_unsub"))
+            state["holdings_fail"] = True
+            await va_mod.run_vip_watch_cycle()
+
+        # comp_held_keep 受逐使用者保護保留，comp_unsub 則應被正常清理
+        self.assertIsNotNone(self.store.get_vip_company_snapshot("comp_held_keep"))
+        self.assertIsNone(self.store.get_vip_company_snapshot("comp_unsub"))
+
+
 if __name__ == "__main__":
     unittest.main()

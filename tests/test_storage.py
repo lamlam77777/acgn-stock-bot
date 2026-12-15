@@ -516,5 +516,33 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertIsNone(self.store.get_vip_company_snapshot("comp_z"))
 
 
+    def test_force_bind_overwrite_prunes_broad_lv5_but_keeps_explicit_company_lv5(self) -> None:
+        # 使用者同時訂閱 all_vip 與單一公司 comp_explicit，並有兩筆 pending vip:lv5: 通知
+        self.store.bind_account(711, "acgn_a", "帳號A")
+        self.store.upsert_vip_alert(2201, 711, "all_vip")
+        self.store.upsert_vip_alert(2201, 711, "company", "comp_explicit", "明確公司")
+        self.store.mark_notification_delivery(
+            event_key="vip:lv5:comp_broad_only:h1:100",
+            channel_id=2201,
+            status="pending",
+            payload_json='{"content": "broad", "recipient_user_ids": [711]}',
+            retry_delay_sec=0.0,
+        )
+        self.store.mark_notification_delivery(
+            event_key="vip:lv5:comp_explicit:h2:100",
+            channel_id=2201,
+            status="pending",
+            payload_json='{"content": "explicit", "recipient_user_ids": [711]}',
+            retry_delay_sec=0.0,
+        )
+
+        # 強制改綁至帳號 B：廣域 comp_broad_only 的 vip:lv5: 應被修剪，但明確單一公司 comp_explicit 應保留
+        status, replaced = self.store.force_bind_account(711, "acgn_b", "帳號B", overwrite=True)
+        self.assertEqual(status, "ok")
+        self.assertEqual(len(replaced), 1)
+        self.assertFalse(self.store.has_pending_delivery("vip:lv5:comp_broad_only:h1:100"))
+        self.assertTrue(self.store.has_pending_delivery("vip:lv5:comp_explicit:h2:100"))
+
+
 if __name__ == "__main__":
     unittest.main()

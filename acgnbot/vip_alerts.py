@@ -709,11 +709,18 @@ async def run_vip_watch_cycle() -> dict[str, int]:
             and bound.acgn_user_id in user_vip_failed
         }
         failed_broad_holdings_users = holdings_needed_users & user_holdings_failed
-        if not failed_broad_holdings_users:
-            protected_company_ids = set(company_watchers.keys())
-            for aid in sorted(failed_broad_vip_users):
-                _, old_vip_map = await bot._run_db(bot.store.get_vip_user_snapshot, aid)
-                protected_company_ids.update(old_vip_map.keys())
+        protected_company_ids = set(company_watchers.keys())
+        for aid in sorted(failed_broad_vip_users):
+            _, old_vip_map = await bot._run_db(bot.store.get_vip_user_snapshot, aid)
+            protected_company_ids.update(old_vip_map.keys())
+        has_unknown_holdings_user = False
+        for aid in sorted(failed_broad_holdings_users):
+            old_held_cids = await bot._run_db(bot.store.get_vip_user_holdings_snapshot, aid)
+            if old_held_cids is None:
+                has_unknown_holdings_user = True
+                break
+            protected_company_ids.update(old_held_cids)
+        if not has_unknown_holdings_user:
             await bot._run_db(
                 bot.store.prune_inactive_vip_snapshots,
                 unique_bound_users,
@@ -936,7 +943,12 @@ async def run_vip_watch_cycle() -> dict[str, int]:
 
             if not was_initialized:
                 # 首次建立玩家個人基線：靜默寫入，不補發歷史通知
-                await bot._run_db(bot.store.replace_vip_user_snapshot, acgn_uid, new_map)
+                await bot._run_db(
+                    bot.store.replace_vip_user_snapshot,
+                    acgn_uid,
+                    new_map,
+                    holdings_cids=user_held_cids.get(acgn_uid),
+                )
                 continue
 
             changes = compute_personal_vip_changes(old_map, new_map)
@@ -1012,6 +1024,11 @@ async def run_vip_watch_cycle() -> dict[str, int]:
                         merged_map.pop(cid, None)
                 await bot._run_db(bot.store.replace_vip_user_snapshot, acgn_uid, merged_map)
                 continue
-            await bot._run_db(bot.store.replace_vip_user_snapshot, acgn_uid, new_map)
+            await bot._run_db(
+                bot.store.replace_vip_user_snapshot,
+                acgn_uid,
+                new_map,
+                holdings_cids=user_held_cids.get(acgn_uid),
+            )
 
         return stats
