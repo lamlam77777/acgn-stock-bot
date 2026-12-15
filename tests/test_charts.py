@@ -1,0 +1,985 @@
+"""原生股價走勢圖／K 線圖渲染、DDP method RPC 與互動面板單元測試。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import sys
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from tests.test_reliability import _install_minimal_stubs
+
+_install_minimal_stubs()
+
+import discord  # noqa: E402
+
+import acgnbot.company_views as company_views_mod  # noqa: E402
+from acgnbot.charts import (
+    CHART_TIMEFRAME_PRESETS,
+    build_company_chart_message,
+    build_dividend_contribution_message,
+    build_museum_company_trend_message,
+    build_museum_player_trend_message,
+    build_orderbook_depth_message,
+    build_ownership_donut_message,
+    build_portfolio_allocation_message,
+    build_season_quota_message,
+    build_season_report_chart_message,
+    build_vip_lv5_competition_message,
+    render_candlestick_chart,
+    render_dividend_contribution_chart,
+    render_museum_company_trend_chart,
+    render_museum_player_trend_chart,
+    render_orderbook_depth_chart,
+    render_ownership_donut_chart,
+    render_portfolio_allocation_chart,
+    render_price_line_chart,
+    render_season_quota_chart,
+    render_season_report_bar_chart,
+    render_vip_lv5_competition_chart,
+)
+from acgnbot.company_views import CompanyChartView
+import acgnbot.charts as charts_mod  # noqa: E402
+from ddp_client import ACGNStockClient, get_vip_thresholds
+
+
+class _FakeWebSocket:
+    """模擬短連線 Meteor DDP method RPC 對話。"""
+
+    def __init__(self, result_payload=None, error_payload=None):
+        self.sent: list[dict] = []
+        self._result_payload = result_payload
+        self._error_payload = error_payload
+        self._step = 0
+        self._method_id = ""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    async def send(self, raw: str) -> None:
+        msg = json.loads(raw)
+        self.sent.append(msg)
+        if msg.get("msg") == "method":
+            self._method_id = str(msg.get("id") or "")
+
+    async def recv(self) -> str:
+        self._step += 1
+        if self._step == 1:
+            return json.dumps({"msg": "ping", "id": "p1"})
+        if self._step == 2:
+            return json.dumps({"msg": "connected", "session": "s1"})
+        if self._step == 3:
+            if self._error_payload is not None:
+                return json.dumps(
+                    {
+                        "msg": "result",
+                        "id": self._method_id,
+                        "error": self._error_payload,
+                    }
+                )
+            return json.dumps(
+                {
+                    "msg": "result",
+                    "id": self._method_id,
+                    "result": self._result_payload,
+                }
+            )
+        raise AssertionError("Unexpected extra recv() call")
+
+
+class TestChartRendering(unittest.TestCase):
+    """驗證走勢圖與 K 線圖 PNG 輸出與邊界防禦。"""
+
+    def test_render_price_line_chart_produces_valid_png(self):
+        base_ms = 1_765_000_000_000
+        points = [
+            {"time_ms": base_ms + i * 3600_000, "price": 100 + i * 5}
+            for i in range(12)
+        ]
+        png = render_price_line_chart(
+            "測試公司股份有限公司",
+            points,
+            last_price=155,
+            list_price=110,
+            timeframe_label="24 小時",
+            hours=24,
+        )
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(len(png), 5_000)
+
+    def test_render_price_line_chart_single_point_and_multiday(self):
+        png = render_price_line_chart(
+            "單點公司",
+            [{"time_ms": 1_765_000_000_000, "price": 250}],
+            last_price=250,
+            list_price=200,
+            timeframe_label="7 天",
+            hours=168,
+        )
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_render_price_line_chart_empty_raises(self):
+        with self.assertRaises(ValueError):
+            render_price_line_chart("空資料公司", [])
+
+    def test_render_candlestick_chart_with_ma_and_list_price(self):
+        base_ms = 1_765_000_000_000
+        bars = []
+        price = 100.0
+        for i in range(15):
+            o = price
+            c = price + (6.0 if i % 2 == 0 else -4.0)
+            h = max(o, c) + 3.0
+            l = min(o, c) - 2.0
+            bars.append(
+                {
+                    "time_ms": base_ms + i * 3600_000,
+                    "open": o,
+                    "high": h,
+                    "low": l,
+                    "close": c,
+                }
+            )
+            price = c
+
+        png = render_candlestick_chart(
+            "K線測試公司",
+            bars,
+            candle_label="1小時K",
+            list_price=105,
+        )
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(len(png), 5_000)
+
+    def test_render_candlestick_chart_empty_raises(self):
+        with self.assertRaises(ValueError):
+            render_candlestick_chart("空K線公司", [{"time_ms": 123, "open": 1}])
+
+
+class TestDDPChartRPC(unittest.IsolatedAsyncioTestCase):
+    """驗證 DDP method RPC、EJSON／秒級時間戳解析、快取與限流回呼。"""
+
+    async def test_ddp_call_success_and_pong(self):
+        client = ACGNStockClient(timeout=5.0)
+        fake_ws = _FakeWebSocket(result_payload=[{"ok": True}])
+        with patch("ddp_client.websockets.connect", return_value=fake_ws):
+            res = await client._ddp_call("queryStocksPrice", ["cid_1", {"begin": 1000}])
+
+        self.assertEqual(res, [{"ok": True}])
+        msgs = [m.get("msg") for m in fake_ws.sent]
+        self.assertIn("connect", msgs)
+        self.assertIn("pong", msgs)
+        self.assertIn("method", msgs)
+
+    async def test_ddp_call_rate_limit_notifies_callback(self):
+        client = ACGNStockClient(timeout=5.0)
+        cb = AsyncMock()
+        client.on_rate_limited = cb
+        fake_ws = _FakeWebSocket(
+            error_payload={"error": "too-many-requests", "reason": "Too many requests"}
+        )
+        with patch("ddp_client.websockets.connect", return_value=fake_ws):
+            with self.assertRaises(RuntimeError):
+                await client._ddp_call("queryStocksPrice", ["cid_1", {"begin": 1000}])
+        await asyncio.sleep(0)
+        cb.assert_awaited_once()
+        self.assertEqual(cb.await_args.args[0], "ddp_call")
+        self.assertEqual(cb.await_args.args[1], "queryStocksPrice")
+
+    async def test_get_company_price_history_parsing_sorting_and_cache(self):
+        client = ACGNStockClient(timeout=5.0)
+        mock_call = AsyncMock(
+            return_value=[
+                {"x": 1_765_003_600_000, "y": 120},  # 正式服 Meteor queryStocksPrice 格式
+                {"createdAt": 1_765_000_000, "price": 100},  # Unix 秒自動轉毫秒
+                {"time": {"$date": 1_765_007_200_000}, "price": 135},
+                {"time": None, "price": 999},  # 無效資料忽略
+            ]
+        )
+        client._ddp_call = mock_call  # type: ignore[method-assign]
+
+        pts1 = await client.get_company_price_history("cid_abc", hours=24, use_cache=True)
+        pts2 = await client.get_company_price_history("cid_abc", hours=24, use_cache=True)
+
+        self.assertEqual(mock_call.await_count, 1)
+        self.assertEqual(
+            pts1,
+            [
+                {"time_ms": 1_765_000_000_000, "price": 100.0},
+                {"time_ms": 1_765_003_600_000, "price": 120.0},
+                {"time_ms": 1_765_007_200_000, "price": 135.0},
+            ],
+        )
+        self.assertEqual(pts1, pts2)
+        self.assertIsNot(pts1, pts2)
+
+    async def test_get_company_candlesticks_slicing_and_cache(self):
+        client = ACGNStockClient(timeout=5.0)
+        raw_bars = [
+            {
+                "time": {"$date": 1_765_000_000_000 + i * 3600_000},
+                "open": 100 + i,
+                "high": 105 + i,
+                "low": 95 + i,
+                "close": 102 + i,
+            }
+            for i in range(10)
+        ]
+        # 故意倒序，驗證自動排序並截取最新 count 筆
+        mock_call = AsyncMock(return_value=list(reversed(raw_bars)))
+        client._ddp_call = mock_call  # type: ignore[method-assign]
+
+        bars = await client.get_company_candlesticks(
+            "cid_k", unit_time_sec=3600, count=4, use_cache=True
+        )
+        self.assertEqual(len(bars), 4)
+        self.assertEqual(bars[0]["open"], 106.0)
+        self.assertEqual(bars[-1]["open"], 109.0)
+        # 確認正式服 Meteor 規格：unitTime 為毫秒且包含 count
+        call_method, call_params = mock_call.await_args.args
+        self.assertEqual(call_method, "queryStocksCandlestick")
+        self.assertEqual(call_params[0], "cid_k")
+        self.assertEqual(call_params[1]["unitTime"], 3600 * 1000)
+        self.assertEqual(call_params[1]["count"], 4)
+        self.assertIsInstance(call_params[1]["lastTime"], int)
+
+        # 再查一次命中快取
+        bars2 = await client.get_company_candlesticks(
+            "cid_k", unit_time_sec=3600, count=4, use_cache=True
+        )
+        self.assertEqual(mock_call.await_count, 1)
+        self.assertEqual(bars, bars2)
+
+
+class TestCompanyChartViewAndMessage(unittest.IsolatedAsyncioTestCase):
+    """驗證 build_company_chart_message 與 CompanyChartView 互動切換與權限保護。"""
+
+    async def test_build_company_chart_message_line_and_candlestick(self):
+        api = SimpleNamespace(
+            get_company_price_history=AsyncMock(
+                return_value=[
+                    {"time_ms": 1_765_000_000_000, "price": 100.0},
+                    {"time_ms": 1_765_003_600_000, "price": 110.0},
+                ]
+            ),
+            get_company_candlesticks=AsyncMock(
+                return_value=[
+                    {
+                        "time_ms": 1_765_000_000_000,
+                        "open": 100.0,
+                        "high": 115.0,
+                        "low": 95.0,
+                        "close": 110.0,
+                    }
+                ]
+            ),
+        )
+        comp = {
+            "_id": "comp_01",
+            "companyName": "幻夢科技",
+            "lastPrice": 110,
+            "listPrice": 100,
+        }
+
+        emb_line, file_line = await build_company_chart_message(
+            api, comp, chart_type="line", timeframe="24h"
+        )
+        self.assertIsInstance(emb_line, discord.Embed)
+        self.assertIsInstance(file_line, discord.File)
+        self.assertEqual(file_line.filename, "chart_comp_01_line_24h.png")
+        self.assertEqual(emb_line.image.url, "attachment://chart_comp_01_line_24h.png")
+        file_line.close()
+
+        emb_k, file_k = await build_company_chart_message(
+            api, comp, chart_type="candlestick", timeframe="7d", use_cache=False
+        )
+        self.assertEqual(file_k.filename, "chart_comp_01_candle_7d.png")
+        self.assertEqual(emb_k.image.url, "attachment://chart_comp_01_candle_7d.png")
+        api.get_company_candlesticks.assert_awaited_once_with(
+            "comp_01",
+            unit_time_sec=CHART_TIMEFRAME_PRESETS["7d"]["unit_time_sec"],
+            count=CHART_TIMEFRAME_PRESETS["7d"]["count"],
+            use_cache=False,
+        )
+        file_k.close()
+
+    async def test_chart_view_rejects_other_user_and_handles_refresh(self):
+        fake_api = SimpleNamespace(
+            get_company_detail=AsyncMock(
+                return_value={
+                    "_id": "comp_02",
+                    "companyName": "星辰株式會社",
+                    "lastPrice": 200,
+                    "listPrice": 180,
+                }
+            ),
+            get_company_price_history=AsyncMock(
+                return_value=[
+                    {"time_ms": 1_765_000_000_000, "price": 190.0},
+                    {"time_ms": 1_765_003_600_000, "price": 200.0},
+                ]
+            ),
+            get_company_candlesticks=AsyncMock(return_value=[]),
+        )
+        fake_bot = SimpleNamespace(api=fake_api)
+
+        with patch.object(company_views_mod, "bot", fake_bot):
+            view = CompanyChartView(
+                company_id="comp_02",
+                requester_id=1001,
+                chart_type="line",
+                timeframe="24h",
+            )
+            # 找到重新整理按鈕
+            refresh_btn = next(
+                item
+                for item in view.children
+                if isinstance(item, discord.ui.Button) and "重新整理" in (item.label or "")
+            )
+
+            # 1) 非原查詢者被 ephemeral 擋下
+            other_inter = MagicMock()
+            other_inter.user = SimpleNamespace(id=9999)
+            other_inter.response = SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock())
+            await refresh_btn.callback(other_inter)
+            other_inter.response.send_message.assert_awaited_once()
+            self.assertTrue(other_inter.response.send_message.await_args.kwargs.get("ephemeral"))
+
+            # 2) 原查詢者點擊重新整理，繞過快取並更新 attachments
+            owner_inter = MagicMock()
+            owner_inter.user = SimpleNamespace(id=1001)
+            owner_inter.response = SimpleNamespace(defer=AsyncMock())
+            owner_inter.edit_original_response = AsyncMock()
+            owner_inter.followup = SimpleNamespace(send=AsyncMock())
+            await refresh_btn.callback(owner_inter)
+
+            fake_api.get_company_detail.assert_awaited_once_with("comp_02", use_cache=False)
+            fake_api.get_company_price_history.assert_awaited_once_with(
+                "comp_02", hours=24, use_cache=False
+            )
+            owner_inter.edit_original_response.assert_awaited_once()
+            attachments = owner_inter.edit_original_response.await_args.kwargs["attachments"]
+            self.assertEqual(len(attachments), 1)
+            self.assertIsInstance(attachments[0], discord.File)
+            attachments[0].close()
+
+
+class TestAnalyticsCharts(unittest.IsolatedAsyncioTestCase):
+    """驗證季報 Top 10、跨賽季曲線、盤口深度、股權、VIP、資產、分紅與消費額度圖表。"""
+
+    def test_render_season_report_bar_chart(self):
+        entries = [(f"測試公司{i}", 1_000_000.0 * (11 - i)) for i in range(1, 11)]
+        png = render_season_report_bar_chart("公司營利排行 Top 10", entries, subtitle="第 1 名：測試公司1")
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(len(png), 5_000)
+        with self.assertRaises(ValueError):
+            render_season_report_bar_chart("空榜", [])
+
+    async def test_build_season_report_chart_message(self):
+        season_doc = {"_id": "s_01"}
+        report = {
+            "profit": [{"companyId": "c1", "profit": 500_000}, {"companyId": "c2", "profit": 250_000}],
+            "wealth": [{"userId": "u1", "money": 100_000, "stocksValue": 900_000}],
+        }
+        emb, f = await build_season_report_chart_message(
+            season_doc, report, {"c1": "幻夢科技", "c2": "星辰演藝"}, {"u1": "大富翁A"}, tab="profit"
+        )
+        self.assertIn("公司營利排行", emb.title)
+        self.assertEqual(f.filename, "season_report_s_01_profit_top10.png")
+        f.close()
+
+        emb_w, fw = await build_season_report_chart_message(
+            season_doc, report, {}, {"u1": "大富翁A"}, tab="wealth"
+        )
+        self.assertIn("玩家財富排行", emb_w.title)
+        fw.close()
+
+    async def test_museum_company_and_player_trend_messages(self):
+        rounds = [
+            {"round": "round2", "num": 2, "title": "第 2 期"},
+            {"round": "round1", "num": 1, "title": "第 1 期"},
+        ]
+        api = SimpleNamespace(
+            get_museum_round_companies=AsyncMock(
+                side_effect=lambda rkey, use_cache=True: (
+                    [{"companyName": "星辰演藝", "lastPrice": 120, "totalValue": 120_000}]
+                    if rkey == "round1"
+                    else [{"companyName": "星辰演藝", "lastPrice": 280, "totalValue": 350_000}]
+                )
+            ),
+            get_museum_round_wealth_rank=AsyncMock(
+                side_effect=lambda rkey, use_cache=True: {
+                    "rows": (
+                        [{"userId": "u_a", "name": "玩家A", "totalWealth": 500_000}]
+                        if rkey == "round1"
+                        else [
+                            {"userId": "u_other", "name": "玩家B", "totalWealth": 1_200_000},
+                            {"userId": "u_a", "name": "玩家A", "totalWealth": 950_000},
+                        ]
+                    )
+                }
+            ),
+        )
+
+        emb_c, fc = await build_museum_company_trend_message(api, rounds, "星辰演藝")
+        self.assertIn("跨賽季股價／市值曲線", emb_c.title)
+        self.assertEqual(fc.filename, "museum_company_trend.png")
+        fc.close()
+
+        emb_p, fp = await build_museum_player_trend_message(api, rounds, "u_a", player_name="玩家A")
+        self.assertIn("跨賽季財富／排名走勢", emb_p.title)
+        self.assertEqual(fp.filename, "museum_player_trend.png")
+        fp.close()
+
+    async def test_orderbook_ownership_and_vip_lv5_charts(self):
+        comp = {"_id": "c_demo", "companyName": "演示公司", "lastPrice": 150, "listPrice": 140, "totalRelease": 1000, "capital": 500_000}
+        api = SimpleNamespace(
+            get_company_orders=AsyncMock(
+                side_effect=lambda cid, side, offset=0: (
+                    [{"unitPrice": 145, "amount": 50, "done": 10}, {"unitPrice": 140, "amount": 80, "done": 0}]
+                    if side == "buy"
+                    else [{"unitPrice": 155, "amount": 60, "done": 0}, {"unitPrice": 160, "amount": 90, "done": 20}]
+                )
+            ),
+            get_company_directors=AsyncMock(
+                return_value=[{"userId": "u1", "stocks": 400}, {"userId": "u2", "stocks": 250}]
+            ),
+            get_all_company_vips_by_level=AsyncMock(
+                side_effect=lambda cid, lv: (
+                    [{"userId": f"v5_{i}", "score": 10000 - i * 500} for i in range(7)]
+                    if lv == 5
+                    else [{"userId": "v4_1", "score": 6800}, {"userId": "v4_2", "score": 6200}]
+                )
+            ),
+            get_user_info_http=AsyncMock(side_effect=lambda u: {"name": f"名稱_{u}"}),
+        )
+
+        emb_d, fd = await build_orderbook_depth_message(api, comp)
+        self.assertIn("買賣盤深度圖", emb_d.title)
+        fd.close()
+
+        emb_o, fo = await build_ownership_donut_message(api, comp)
+        self.assertIn("股權集中度分佈", emb_o.title)
+        fo.close()
+
+        emb_v, fv = await build_vip_lv5_competition_message(api, comp)
+        self.assertIn("VIP Lv.5 競爭線", emb_v.title)
+        fv.close()
+
+    async def test_portfolio_dividend_and_season_quota_charts(self):
+        api = SimpleNamespace(
+            get_account_info=AsyncMock(return_value={"profile": {"name": "投資人甲", "money": 300_000}}),
+            get_user_info_http=AsyncMock(return_value={"name": "投資人甲"}),
+            estimate_portfolio_dividends=AsyncMock(
+                return_value={
+                    "totalDividend": 85_000,
+                    "items": [
+                        {"companyId": "c1", "companyName": "公司甲", "stockValue": 500_000, "vipLevel": 5, "vipFactor": 2.0, "estDividend": 60_000},
+                        {"companyId": "c2", "companyName": "公司乙", "stockValue": 200_000, "vipLevel": 2, "vipFactor": 1.25, "estDividend": 25_000},
+                    ],
+                }
+            ),
+        )
+
+        emb_a, fa = await build_portfolio_allocation_message(api, "u_inv")
+        self.assertIn("資產與持股配置圖", emb_a.title)
+        fa.close()
+
+        emb_div, fdiv = await build_dividend_contribution_message(api, "u_inv")
+        self.assertIn("預估分紅貢獻排行", emb_div.title)
+        fdiv.close()
+
+        plan_ctx = {
+            "userId": "u_inv",
+            "playerName": "投資人甲",
+            "seasonPurchases": {
+                "totalSpent": 120_000,
+                "totalVoucherCost": 70_000,
+                "totalMoneyCost": 50_000,
+                "companies": [
+                    {"companyId": "c1", "companyName": "公司甲", "spent": 80_000, "voucherSpent": 50_000, "moneySpent": 30_000, "quota": 100_000, "remQuota": 20_000},
+                    {"companyId": "c2", "companyName": "公司乙", "spent": 40_000, "voucherSpent": 20_000, "moneySpent": 20_000, "quota": 60_000, "remQuota": 20_000},
+                ],
+            },
+            "entries": [],
+        }
+        emb_q, fq = await build_season_quota_message(plan_ctx)
+        self.assertIn("單季消費與 10% 額度分佈", emb_q.title)
+        fq.close()
+
+
+    async def test_full_season_timeframe_uses_round_begin_and_valid_rows(self):
+        api = SimpleNamespace(
+            get_current_round=AsyncMock(return_value={"beginDate": {"$date": 1_760_000_000_000}}),
+            get_company_price_history=AsyncMock(
+                return_value=[
+                    {"time_ms": 1_760_000_000_000, "price": 100.0},
+                    {"time_ms": 1_765_000_000_000, "price": 180.0},
+                ]
+            ),
+        )
+        comp = {"_id": "c_sea", "companyName": "全季測試", "lastPrice": 180, "listPrice": 100}
+        emb, f = await build_company_chart_message(api, comp, chart_type="line", timeframe="season")
+        self.assertIn("全賽季", emb.title)
+        api.get_company_price_history.assert_awaited_once_with(
+            "c_sea",
+            begin_ms=1_760_000_000_000,
+            hours=24 * 120,
+            use_cache=True,
+        )
+        f.close()
+
+        view = CompanyChartView(company_id="c_sea", requester_id=42, chart_type="line", timeframe="season")
+        row_counts: dict[int, int] = {}
+        for child in view.children:
+            r = int(getattr(child, "row", 0) or 0)
+            row_counts[r] = row_counts.get(r, 0) + 1
+        for r, cnt in row_counts.items():
+            self.assertLessEqual(cnt, 5, f"Row {r} exceeds Discord 5-item limit")
+
+
+class TestChartReviewRegressions(unittest.IsolatedAsyncioTestCase):
+    """PR #24 審查回歸測試：多執行緒鎖、真實時間軸、全賽季 K 線過濾、VIP 門檻公式、負數營利與字型檢查。"""
+
+    async def test_p2_1_matplotlib_lock_serializes_concurrent_renders(self):
+        base_ms = 1_765_000_000_000
+        pts = [{"time_ms": base_ms + i * 60_000, "price": 100 + i} for i in range(6)]
+        orig_subplots = charts_mod.plt.subplots
+        active = 0
+        max_active = 0
+
+        def _guarded_subplots(*args, **kwargs):
+            nonlocal active, max_active
+            active += 1
+            if active > max_active:
+                max_active = active
+            try:
+                return orig_subplots(*args, **kwargs)
+            finally:
+                active -= 1
+
+        with patch.object(charts_mod.plt, "subplots", side_effect=_guarded_subplots):
+            results = await asyncio.gather(
+                *(
+                    asyncio.to_thread(render_price_line_chart, f"併發測試{i}", pts)
+                    for i in range(6)
+                )
+            )
+        self.assertEqual(len(results), 6)
+        self.assertEqual(max_active, 1)
+        for png in results:
+            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_p2_2_irregular_timestamps_use_real_time_coordinates(self):
+        # 間隔分別為 1 分鐘與 30 分鐘，比例應為 1 : 30（而非等距索引 1 : 1）
+        t0 = 1_765_000_000_000
+        t1 = t0 + 60_000
+        t2 = t1 + 30 * 60_000
+        pts = [
+            {"time_ms": t0, "price": 100},
+            {"time_ms": t1, "price": 105},
+            {"time_ms": t2, "price": 120},
+        ]
+        captured_line_x: list[list[float]] = []
+        orig_subplots = charts_mod.plt.subplots
+
+        def _spy_subplots(*args, **kwargs):
+            fig, ax = orig_subplots(*args, **kwargs)
+            orig_plot = ax.plot
+
+            def _plot(x, y, *pa, **pkw):
+                captured_line_x.append([float(v) for v in x])
+                return orig_plot(x, y, *pa, **pkw)
+
+            ax.plot = _plot
+            return fig, ax
+
+        with patch.object(charts_mod.plt, "subplots", side_effect=_spy_subplots):
+            png = render_price_line_chart("時間軸測試", pts)
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(captured_line_x)
+        xs = captured_line_x[0]
+        self.assertEqual(len(xs), 3)
+        ratio = (xs[2] - xs[1]) / (xs[1] - xs[0])
+        self.assertAlmostEqual(ratio, 30.0, places=3)
+
+        # K 線圖同樣驗證真實時間座標
+        bars = [
+            {"time_ms": t0, "open": 100, "high": 105, "low": 98, "close": 102},
+            {"time_ms": t1, "open": 102, "high": 108, "low": 101, "close": 106},
+            {"time_ms": t2, "open": 106, "high": 122, "low": 105, "close": 120},
+        ]
+        captured_candle_x: list[float] = []
+
+        def _spy_candle_subplots(*args, **kwargs):
+            fig, ax = orig_subplots(*args, **kwargs)
+            orig_vlines = ax.vlines
+
+            def _vlines(x, ymin, ymax, *va, **vkw):
+                captured_candle_x.append(float(x))
+                return orig_vlines(x, ymin, ymax, *va, **vkw)
+
+            ax.vlines = _vlines
+            return fig, ax
+
+        with patch.object(charts_mod.plt, "subplots", side_effect=_spy_candle_subplots):
+            png_k = render_candlestick_chart("K線時間軸測試", bars, unit_time_sec=60)
+        self.assertTrue(png_k.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(len(captured_candle_x), 3)
+        k_ratio = (captured_candle_x[2] - captured_candle_x[1]) / (captured_candle_x[1] - captured_candle_x[0])
+        self.assertAlmostEqual(k_ratio, 30.0, places=3)
+
+    async def test_p2_3_full_season_candlestick_filters_prior_round_bars(self):
+        begin_ms = 1_765_000_000_000
+        old_bar = {"time_ms": begin_ms - 86_400_000, "open": 50, "high": 60, "low": 45, "close": 55}
+        cur_bar1 = {"time_ms": begin_ms + 3_600_000, "open": 100, "high": 110, "low": 95, "close": 105}
+        cur_bar2 = {"time_ms": begin_ms + 90_000_000, "open": 105, "high": 120, "low": 100, "close": 118}
+
+        # 1) 驗證 ddp_client.get_company_candlesticks 會依 begin_ms 過濾
+        client = ACGNStockClient(timeout=5.0)
+        client._ddp_call = AsyncMock(  # type: ignore[method-assign]
+            return_value=[
+                {"time": old_bar["time_ms"], "open": 50, "high": 60, "low": 45, "close": 55},
+                {"time": cur_bar1["time_ms"], "open": 100, "high": 110, "low": 95, "close": 105},
+            ]
+        )
+        filtered = await client.get_company_candlesticks("cid_s", unit_time_sec=86400, begin_ms=begin_ms, count=120)
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(filtered[0]["time_ms"], cur_bar1["time_ms"])
+
+        # 2) 驗證 build_company_chart_message 全賽季 K 線會取得 beginDate 並排除上一賽季 K 線
+        api = SimpleNamespace(
+            get_current_round=AsyncMock(return_value={"beginDate": {"$date": begin_ms}}),
+            get_company_candlesticks=AsyncMock(return_value=[old_bar, cur_bar1, cur_bar2]),
+        )
+        comp = {"_id": "cid_s", "companyName": "全季K線測試", "lastPrice": 118, "listPrice": 100}
+        with patch.object(charts_mod, "render_candlestick_chart", wraps=render_candlestick_chart) as spy_render:
+            emb, f = await build_company_chart_message(api, comp, chart_type="candlestick", timeframe="season")
+            f.close()
+        self.assertIn("全賽季日K", emb.title)
+        passed_bars = spy_render.call_args.args[1]
+        self.assertEqual([b["time_ms"] for b in passed_bars], [cur_bar1["time_ms"], cur_bar2["time_ms"]])
+
+    async def test_p2_4_vip_lv5_base_threshold_uses_official_formula(self):
+        comp = {"_id": "c_vip", "companyName": "VIP門檻測試", "capital": 1_000_000}
+        api = SimpleNamespace(
+            get_all_company_vips_by_level=AsyncMock(
+                side_effect=lambda cid, lv: (
+                    [{"userId": "u1", "score": 25000}] if lv == 5 else [{"userId": "u2", "score": 18000}]
+                )
+            ),
+            get_user_info_http=AsyncMock(side_effect=lambda u: {"name": f"玩家_{u}"}),
+        )
+        expected_lv5 = float(get_vip_thresholds(1_000_000)[5])
+        with patch.object(charts_mod, "render_vip_lv5_competition_chart", wraps=render_vip_lv5_competition_chart) as spy_vip:
+            emb, f = await build_vip_lv5_competition_message(api, comp)
+            f.close()
+        self.assertIn("VIP Lv.5 競爭線", emb.title)
+        actual_threshold = spy_vip.call_args.kwargs["base_lv5_threshold"]
+        self.assertAlmostEqual(actual_threshold, expected_lv5, places=4)
+        self.assertNotAlmostEqual(actual_threshold, 50_000.0)
+
+    def test_p2_5_negative_and_mixed_season_report_profits_not_clipped(self):
+        orig_subplots = charts_mod.plt.subplots
+        captured_xlims: list[tuple[float, float]] = []
+
+        def _spy_subplots(*args, **kwargs):
+            fig, ax = orig_subplots(*args, **kwargs)
+            orig_savefig = fig.savefig
+
+            def _savefig(*sa, **skw):
+                lo, hi = ax.get_xlim()
+                captured_xlims.append((float(lo), float(hi)))
+                return orig_savefig(*sa, **skw)
+
+            fig.savefig = _savefig
+            return fig, ax
+
+        with patch.object(charts_mod.plt, "subplots", side_effect=_spy_subplots):
+            png_neg = render_season_report_bar_chart(
+                "公司營利排行 Top 10",
+                [("虧損A", -100_000.0), ("虧損B", -500_000.0)],
+            )
+            png_mix = render_season_report_bar_chart(
+                "公司營利排行 Top 10",
+                [("獲利A", 300_000.0), ("虧損B", -200_000.0)],
+            )
+
+        self.assertTrue(png_neg.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(png_mix.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(len(captured_xlims), 2)
+        # 全負數：左界必須小於 -500,000，右界 >= 0
+        self.assertLess(captured_xlims[0][0], -500_000.0)
+        self.assertGreaterEqual(captured_xlims[0][1], 0.0)
+        # 正負混合：左界 < -200,000 且右界 > 300,000
+        self.assertLess(captured_xlims[1][0], -200_000.0)
+        self.assertGreater(captured_xlims[1][1], 300_000.0)
+
+    def test_p3_has_cjk_font_and_missing_custom_path_graceful(self):
+        import os
+
+        self.assertIsInstance(charts_mod.has_cjk_font(), bool)
+        with patch.dict(os.environ, {"CHART_FONT_PATH": "/nonexistent/cjk_font.ttf"}):
+            with patch.object(charts_mod, "_FONT_CONFIGURED", False):
+                charts_mod._configure_cjk_font()
+
+
+    def test_p2_orderbook_depth_bids_use_pre_and_asks_use_post(self):
+        orig_subplots = charts_mod.plt.subplots
+        step_calls: list[tuple[list[float], list[int], str | None]] = []
+        fill_calls: list[tuple[list[float], list[int], str | None]] = []
+
+        def _spy_subplots(*args, **kwargs):
+            fig, ax = orig_subplots(*args, **kwargs)
+            orig_step = ax.step
+            orig_fill = ax.fill_between
+
+            def _step(x, y, *sa, **skw):
+                step_calls.append((list(x), list(y), skw.get("where")))
+                return orig_step(x, y, *sa, **skw)
+
+            def _fill(x, y1, *fa, **fkw):
+                fill_calls.append((list(x), list(y1), fkw.get("step")))
+                return orig_fill(x, y1, *fa, **fkw)
+
+            ax.step = _step
+            ax.fill_between = _fill
+            return fig, ax
+
+        buy_orders = [
+            {"unitPrice": 145, "amount": 40, "done": 0},
+            {"unitPrice": 140, "amount": 80, "done": 0},
+            {"unitPrice": 135, "amount": 30, "done": 0},
+        ]
+        sell_orders = [
+            {"unitPrice": 150, "amount": 50, "done": 0},
+            {"unitPrice": 155, "amount": 70, "done": 0},
+            {"unitPrice": 160, "amount": 20, "done": 0},
+        ]
+        with patch.object(charts_mod.plt, "subplots", side_effect=_spy_subplots):
+            png = render_orderbook_depth_chart("深度階梯測試", buy_orders, sell_orders, last_price=148)
+
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(len(step_calls), 2)
+        self.assertEqual(len(fill_calls), 2)
+        # 買盤（價格由低至高 [135, 140, 145]，累積 [150, 120, 40]）必須使用 pre
+        self.assertEqual(step_calls[0], ([135.0, 140.0, 145.0], [150, 120, 40], "pre"))
+        self.assertEqual(fill_calls[0], ([135.0, 140.0, 145.0], [150, 120, 40], "pre"))
+        # 賣盤（價格由低至高 [150, 155, 160]，累積 [50, 120, 140]）維持使用 post
+        self.assertEqual(step_calls[1], ([150.0, 155.0, 160.0], [50, 120, 140], "post"))
+        self.assertEqual(fill_calls[1], ([150.0, 155.0, 160.0], [50, 120, 140], "post"))
+
+    async def test_p2_holdings_action_view_preserves_ephemeral_state(self):
+        import acgnbot.company_views as cv_mod
+
+        fake_emb = SimpleNamespace(title="chart")
+        fake_file = SimpleNamespace(filename="chart.png")
+
+        def _make_interaction():
+            return SimpleNamespace(
+                response=SimpleNamespace(defer=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+            )
+
+        async def _invoke_view_button(view, attr_name: str, interaction):
+            item = getattr(view, attr_name)
+            if hasattr(item, "callback") and callable(item.callback):
+                return await item.callback(interaction)
+            return await item(interaction, None)
+
+        with (
+            patch.object(cv_mod, "bot", SimpleNamespace(api=SimpleNamespace(), store=SimpleNamespace())),
+            patch.object(
+                cv_mod,
+                "build_portfolio_allocation_message",
+                AsyncMock(return_value=(fake_emb, fake_file)),
+            ),
+            patch.object(
+                cv_mod,
+                "build_dividend_contribution_message",
+                AsyncMock(return_value=(fake_emb, fake_file)),
+            ),
+            patch.object(
+                cv_mod,
+                "build_portfolio_dividends_embed",
+                AsyncMock(return_value=(fake_emb, "")),
+            ),
+        ):
+            # 1) 私密 /player（ephemeral=True）：按鈕產生的圖表與後續訊息皆須為 ephemeral=True
+            priv_view = cv_mod.HoldingsActionView("u_priv", ephemeral=True)
+
+            inter_alloc = _make_interaction()
+            await _invoke_view_button(priv_view, "btn_allocation_chart", inter_alloc)
+            inter_alloc.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
+            inter_alloc.followup.send.assert_awaited_once_with(embed=fake_emb, file=fake_file, ephemeral=True)
+
+            inter_div_chart = _make_interaction()
+            await _invoke_view_button(priv_view, "btn_dividend_chart", inter_div_chart)
+            inter_div_chart.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
+            inter_div_chart.followup.send.assert_awaited_once_with(embed=fake_emb, file=fake_file, ephemeral=True)
+
+            inter_div = _make_interaction()
+            await _invoke_view_button(priv_view, "btn_dividends", inter_div)
+            inter_div.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
+            div_send_kw = inter_div.followup.send.call_args.kwargs
+            self.assertTrue(div_send_kw["ephemeral"])
+            self.assertTrue(div_send_kw["view"].ephemeral)
+
+            # 2) 公開 /player（ephemeral=False）：按鈕回覆維持公開
+            pub_view = cv_mod.HoldingsActionView("u_pub", ephemeral=False)
+            inter_pub = _make_interaction()
+            await _invoke_view_button(pub_view, "btn_allocation_chart", inter_pub)
+            inter_pub.response.defer.assert_awaited_once_with(thinking=True, ephemeral=False)
+            inter_pub.followup.send.assert_awaited_once_with(embed=fake_emb, file=fake_file, ephemeral=False)
+
+    async def test_p2_museum_player_view_preserves_ephemeral_across_nested_interactions(self):
+        import acgnbot.company_views as cv_mod
+        import acgnbot.museum as museum_mod
+
+        round_info = {"round": "round10", "beginDate": 1_700_000_000_000, "endDate": 1_710_000_000_000}
+        matches = [(round_info, "u_priv", "私密玩家")]
+        fake_emb = SimpleNamespace(title="nested")
+        fake_file = SimpleNamespace(filename="trend.png")
+
+        def _make_interaction():
+            return SimpleNamespace(
+                response=SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+            )
+
+        fake_api = SimpleNamespace(
+            get_museum_rounds=AsyncMock(return_value=[round_info]),
+            get_museum_round_companies=AsyncMock(return_value=[]),
+            get_museum_round_users=AsyncMock(return_value={"u_priv": "私密玩家"}),
+            get_museum_round_wealth_rank=AsyncMock(return_value={}),
+            get_museum_player_detail=AsyncMock(return_value={"stocks": [], "wealth": {}}),
+        )
+        fake_bot = SimpleNamespace(api=fake_api, store=SimpleNamespace(), museum_rounds=[round_info])
+
+        with (
+            patch.object(cv_mod, "bot", fake_bot),
+            patch.object(museum_mod, "bot", fake_bot),
+            patch.object(museum_mod, "HoldingsActionView", cv_mod.HoldingsActionView),
+            patch.object(
+                cv_mod,
+                "search_museum_players_across_rounds",
+                AsyncMock(return_value=matches),
+            ),
+            patch.object(
+                cv_mod,
+                "build_museum_player_embed",
+                return_value=(fake_emb, 1),
+            ),
+            patch.object(
+                museum_mod,
+                "build_museum_player_embed",
+                return_value=(fake_emb, 1),
+            ),
+            patch.object(
+                museum_mod,
+                "build_museum_player_trend_message",
+                AsyncMock(return_value=(fake_emb, fake_file)),
+            ),
+            patch.object(
+                museum_mod,
+                "build_holdings_embed",
+                AsyncMock(return_value=(fake_emb, "")),
+            ),
+        ):
+            # 1) 從私密 HoldingsActionView 點「查詢歷史博物館」應透傳 ephemeral=True 至 MuseumPlayerView
+            priv_holdings = cv_mod.HoldingsActionView("u_priv", ephemeral=True)
+            inter_museum = _make_interaction()
+            btn_museum = priv_holdings.btn_museum_player
+            if hasattr(btn_museum, "callback") and callable(btn_museum.callback):
+                await btn_museum.callback(inter_museum)
+            else:
+                await btn_museum(inter_museum, None)
+            inter_museum.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
+            m_send_kw = inter_museum.followup.send.call_args.kwargs
+            self.assertTrue(m_send_kw["ephemeral"])
+            museum_view = m_send_kw["view"]
+            self.assertTrue(museum_view.ephemeral)
+
+            # 2) 在私密 MuseumPlayerView 點「跨賽季財富曲線」必須維持 ephemeral=True
+            trend_btn = next(c for c in museum_view.children if getattr(c, "label", "") == "📈 跨賽季財富曲線")
+            inter_trend = _make_interaction()
+            await trend_btn.callback(inter_trend)
+            inter_trend.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
+            inter_trend.followup.send.assert_awaited_once_with(embed=fake_emb, file=fake_file, ephemeral=True)
+
+            # 3) 在私密 MuseumPlayerView 點「查詢本賽季」必須維持 ephemeral=True 並透傳至新 HoldingsActionView
+            cur_btn = next(c for c in museum_view.children if "本賽季" in str(getattr(c, "label", "")))
+            inter_cur = _make_interaction()
+            await cur_btn.callback(inter_cur)
+            inter_cur.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
+            cur_send_kw = inter_cur.followup.send.call_args.kwargs
+            self.assertTrue(cur_send_kw["ephemeral"])
+            self.assertTrue(cur_send_kw["view"].ephemeral)
+
+            # 4) 切換分頁重建 MuseumPlayerView 仍須保留 ephemeral=True
+            stocks_btn = next(c for c in museum_view.children if "持股" in str(getattr(c, "label", "")))
+            inter_tab = _make_interaction()
+            await stocks_btn.callback(inter_tab)
+            rebuilt_view = inter_tab.response.edit_message.call_args.kwargs["view"]
+            self.assertTrue(rebuilt_view.ephemeral)
+
+            # 5) 公開 MuseumPlayerView 維持 ephemeral=False
+            pub_museum = museum_mod.MuseumPlayerView(
+                round_info,
+                matches,
+                user_map={"u_priv": "公開玩家"},
+                companies=[],
+                wealth_data={},
+                player_stocks=[],
+                selected_uid="u_priv",
+                ephemeral=False,
+            )
+            pub_trend_btn = next(c for c in pub_museum.children if getattr(c, "label", "") == "📈 跨賽季財富曲線")
+            inter_pub_trend = _make_interaction()
+            await pub_trend_btn.callback(inter_pub_trend)
+            inter_pub_trend.response.defer.assert_awaited_once_with(thinking=True, ephemeral=False)
+            inter_pub_trend.followup.send.assert_awaited_once_with(embed=fake_emb, file=fake_file, ephemeral=False)
+
+    async def test_p3_full_season_fallback_label_when_round_begin_missing(self):
+        base_ms = 1_760_000_000_000
+        api = SimpleNamespace(
+            get_current_round=AsyncMock(side_effect=RuntimeError("round api unavailable")),
+            get_company_price_history=AsyncMock(
+                return_value=[
+                    {"time_ms": base_ms, "price": 100},
+                    {"time_ms": base_ms + 86_400_000, "price": 115},
+                ]
+            ),
+            get_company_candlesticks=AsyncMock(
+                return_value=[
+                    {"time_ms": base_ms, "open": 100, "high": 110, "low": 95, "close": 105},
+                    {"time_ms": base_ms + 86_400_000, "open": 105, "high": 120, "low": 102, "close": 118},
+                ]
+            ),
+        )
+        comp = {"_id": "cid_fb", "companyName": "回退標籤測試", "lastPrice": 118, "listPrice": 100}
+
+        emb_line, f_line = await build_company_chart_message(api, comp, chart_type="line", timeframe="season")
+        f_line.close()
+        self.assertIn("最近 120 天", emb_line.title)
+        self.assertNotIn("全賽季", emb_line.title)
+
+        emb_k, f_k = await build_company_chart_message(api, comp, chart_type="candlestick", timeframe="season")
+        f_k.close()
+        self.assertIn("最近 120 天日K", emb_k.title)
+        self.assertNotIn("全賽季", emb_k.title)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -214,8 +214,11 @@ from acgnbot.status_panel import (  # noqa: E402
     build_status_log_embed,
 )
 import acgnbot.company_views as _company_views_mod  # noqa: E402
+from acgnbot.charts import CHART_TIMEFRAME_PRESETS, build_company_chart_message  # noqa: E402
 from acgnbot.company_views import (  # noqa: E402
+    CompanyChartView,
     CompanyDashboardView,
+    DividendsChartView,
     HoldingsActionView,
     _resolve_company_thumbnail,
     build_company_election_embed,
@@ -4696,6 +4699,79 @@ async def user_autocomplete(
 # ==================== Slash Commands ====================
 
 @bot.tree.command(
+    name="chart",
+    description="繪製公司股價走勢圖或 K 線圖（支援互動切換時間區間）",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(
+    company="從下拉選單選取公司（支援模糊搜尋、ID 或貼上網址）",
+    chart_type="圖表類型（預設：股價走勢圖）",
+    timeframe="時間區間（預設：24 小時）",
+)
+@app_commands.choices(
+    chart_type=[
+        app_commands.Choice(name="股價走勢圖 (Line)", value="line"),
+        app_commands.Choice(name="K 線圖 (Candlestick)", value="candlestick"),
+    ],
+    timeframe=[
+        app_commands.Choice(name="1 小時 (1分K)", value="1h"),
+        app_commands.Choice(name="6 小時 (5分K)", value="6h"),
+        app_commands.Choice(name="24 小時 (1小時K)", value="24h"),
+        app_commands.Choice(name="7 天 (4小時K)", value="7d"),
+        app_commands.Choice(name="30 天 (日K)", value="30d"),
+        app_commands.Choice(name="全賽季 (日K)", value="season"),
+    ],
+)
+@app_commands.autocomplete(company=company_autocomplete)
+@app_commands.checks.cooldown(1, 5.0)
+async def cmd_chart(
+    interaction: discord.Interaction,
+    company: str,
+    chart_type: app_commands.Choice[str] | None = None,
+    timeframe: app_commands.Choice[str] | None = None,
+) -> None:
+    await interaction.response.defer()
+    ctype = chart_type.value if chart_type else "line"
+    tf = timeframe.value if timeframe else "24h"
+    try:
+        raw_q = company.strip()
+        url_cid = extract_acgn_company_id(raw_q)
+        data = None
+        if url_cid or (len(raw_q) == 17 and raw_q.isalnum()):
+            data = await bot.api.resolve_company(raw_q)
+        else:
+            fuzzy_hits = search_museum_companies_fuzzy(bot.company_catalog, raw_q, limit=5) if bot.company_catalog else []
+            if fuzzy_hits:
+                data = await bot.api.get_company_detail(str(fuzzy_hits[0]["_id"]), use_cache=True)
+            if not data:
+                data = await bot.api.resolve_company(raw_q)
+        if not data:
+            await interaction.followup.send(f"找不到符合「{company}」的公司。")
+            return
+
+        embed, file = await build_company_chart_message(
+            bot.api,
+            data,
+            chart_type=ctype,
+            timeframe=tf,
+        )
+        view = CompanyChartView(
+            company_id=str(data["_id"]),
+            requester_id=interaction.user.id,
+            chart_type=ctype,
+            timeframe=tf,
+        )
+        await interaction.followup.send(embed=embed, file=file, view=view)
+    except ValueError as val_exc:
+        await interaction.followup.send(str(val_exc), ephemeral=True)
+    except Exception as exc:
+        err_id = f"ERR-{secrets.token_hex(3).upper()}"
+        log.exception("/chart 查詢失敗 (%s, company=%s): %s", err_id, company, exc)
+        await interaction.followup.send(f"產生圖表失敗，請稍後再試（錯誤代碼：`{err_id}`）。", ephemeral=True)
+
+
+@bot.tree.command(
     name="stock",
     description="整合查詢公司股價、本益比、即時買賣單、股東排行、角色簡介與經理人競選",
 )
@@ -4920,7 +4996,7 @@ async def cmd_me(
     if not embed:
         await interaction.followup.send(err, ephemeral=ephemeral)
         return
-    await interaction.followup.send(embed=embed, view=HoldingsActionView(bound.acgn_user_id), ephemeral=ephemeral)
+    await interaction.followup.send(embed=embed, view=HoldingsActionView(bound.acgn_user_id, ephemeral=ephemeral), ephemeral=ephemeral)
 
 
 @bot.tree.command(
@@ -4975,7 +5051,16 @@ async def cmd_dividends(
     if not embed:
         await interaction.followup.send(err, ephemeral=ephemeral)
         return
-    await interaction.followup.send(embed=embed, ephemeral=ephemeral)
+    await interaction.followup.send(
+        embed=embed,
+        view=DividendsChartView(
+            target_uid,
+            max_companies=max_companies,
+            include_vip_dilution=include_vip_dilution,
+            ephemeral=ephemeral,
+        ),
+        ephemeral=ephemeral,
+    )
 
 @bot.tree.command(
     name="vip_plan",
@@ -5139,7 +5224,7 @@ async def cmd_player(
     await interaction.followup.send(
         content=fuzzy_note,
         embed=embed,
-        view=HoldingsActionView(target_uid, limit=limit, fuzzy_candidates=fuzzy_candidates),
+        view=HoldingsActionView(target_uid, limit=limit, fuzzy_candidates=fuzzy_candidates, ephemeral=ephemeral),
         ephemeral=ephemeral,
     )
 

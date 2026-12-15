@@ -5,7 +5,8 @@ import math
 
 import discord
 
-from acgnbot.formatting import _ejson_unix_sec, fmt_num
+from acgnbot.charts import build_season_quota_message
+from acgnbot.formatting import _ejson_unix_sec, _format_safe_error, fmt_num
 from ddp_client import (
     ACGNStockClient,
     BASE_URL,
@@ -775,6 +776,18 @@ class VipPlanView(discord.ui.View):
         if self.page < self.total_pages - 1:
             self.page += 1
         await self._render(interaction)
+
+    @discord.ui.button(label="📊 消費額度分佈圖", style=discord.ButtonStyle.primary, row=1)
+    async def btn_quota_chart(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        is_ephemeral = bool(getattr(getattr(interaction, "message", None), "flags", None) and interaction.message.flags.ephemeral)
+        await interaction.response.defer(ephemeral=is_ephemeral, thinking=True)
+        try:
+            embed, file = await build_season_quota_message(self.plan_context)
+            await interaction.followup.send(embed=embed, file=file, ephemeral=is_ephemeral)
+        except ValueError as val_exc:
+            await interaction.followup.send(str(val_exc), ephemeral=True)
+        except Exception as exc:
+            await interaction.followup.send(_format_safe_error("產生消費額度分佈圖", exc), ephemeral=True)
 
     async def on_timeout(self) -> None:
         for child in self.children:

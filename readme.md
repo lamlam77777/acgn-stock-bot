@@ -28,7 +28,8 @@
 
 | 指令 | 說明 | 
 | ----- | ----- | 
-| `/stock` | 整合查詢公司股價、董事長／經理、本益比、即時買賣單、股東持股排行、角色簡介與經理人競選狀況（公開卡片，支援模糊搜尋、按鈕切換、翻頁與「🔒 我的持股」私密按鈕） | 
+| `/stock` | 整合查詢公司股價、董事長／經理、本益比、即時買賣單、股東持股排行、角色簡介與經理人競選狀況（公開卡片，支援模糊搜尋、按鈕切換、翻頁、「🔒 我的持股」、「📈 走勢與K線」、「📊 買賣盤深度」、「🍩 股權分佈」與「👑 VIP 競爭線」快速按鈕） |
+| `/chart` | 原生繪製公司股價走勢圖（折線）與 OHLC K 線圖（含 MA5／MA10 均線與掛牌價參考線），支援 1 小時／6 小時／24 小時／7 天／30 天／全賽季互動按鈕即時切換 | 
 | `/bind` | 透過「個人簡介驗證碼」先驗證帳號所有權再綁定你的 ACGN 帳號（支援直接輸入 ACGN User ID、貼上帳號網址或從選單挑選；採 1 對 1 唯一綁定，驗證後可刪除簡介驗證碼），綁定後即可在 `/stock` 點擊「🔒 我的持股」或使用 `/me`、`/dividends`、`/vip_plan` 查詢個人數據 | 
 | `/unbind` | 解除目前 Discord 帳號與 ACGN 帳號的綁定 | 
 | `/me` | 快速查看自己已綁定 ACGN 帳號的財富、餘額、消費券、渡假狀態與持股（含董事長／經理標註） | 
@@ -44,7 +45,7 @@
 
 | 指令 | 說明 | 
 | ----- | ----- | 
-| `/season_report` | 查看最新一期商業季度報告（營利、熱門、市值、資本額、大富翁五榜切換與分頁） | 
+| `/season_report` | 查看最新一期商業季度報告（營利、熱門、市值、資本額、大富翁五榜切換、分頁與 Top 10 橫向長條圖） | 
 | `/museum_top3` | 以多卡片查看歷史博物館各賽季前 3 名（公司總市值／股價／營利／資本額＋玩家財富五榜切換；支援彈性輸入賽季數字如 `17`、`第17期`） | 
 | `/museum_stock` | 跨賽季模糊查詢歷史博物館公司詳細資料（公司總覽／角色簡介／歷史股東排行分頁切換；留空自動跨全賽季搜尋，支援名稱、標籤、錯字容錯與貼網址） |
 | `/museum_player` | 跨賽季模糊查詢歷史博物館玩家資料（留空自動跨全賽季搜尋；總覽含估算總資產、賽季結算現金、持股參考市值、渡假狀態與最終季報財富排行，附歷史持股明細分頁，支援跨賽季多頁選單切換、貼網址與一鍵查詢本賽季資料） | 
@@ -96,7 +97,8 @@
 │   ├── foundations.py              # 新創計畫清單／詳情／連結預覽／即時投資異動 Embed、FoundationBrowserView、FoundationInvestSetupView 與自動補全
 │   ├── season_report.py            # 商業季度五大排行榜 Embed 與 SeasonReportView 分頁面板
 │   ├── status_panel.py             # /status 運行狀態、賽季倒數與即時日誌檢視／下載面板（StatusLogView）
-│   ├── company_views.py            # /stock 五頁公司儀表板（CompanyDashboardView）、分紅統計與玩家持股面板（HoldingsActionView）
+│   ├── charts.py                   # 原生股價走勢圖與 OHLC K 線圖（MA5／MA10）Discord 深色主題 PNG 繪圖引擎
+│   ├── company_views.py            # /stock 五頁公司儀表板（CompanyDashboardView）、圖表切換面板（CompanyChartView）、分紅統計與玩家持股面板（HoldingsActionView）
 │   ├── subscriptions_view.py       # 頻道訂閱總覽、多選退訂面板（UnsubscribeView）與 channel_* 自動補全
 │   ├── link_preview.py             # 主站與歷史博物館網址批次解析與互動預覽卡片組裝
 │   └── bind_view.py                # 個人簡介驗證碼產生、雙軌帳號查驗與 BindVerifyView 綁定互動面板
@@ -110,7 +112,9 @@
 ├── privacy.md                      # 隱私權政策
 ├── tests/
 │   ├── test_storage.py             # 核心資料庫單元測試（綁定、個人名冊、黑名單、換季與優化）
-│   └── test_reliability.py         # 通知可靠性、DDP 背壓、價格鎖、跨來源配對、SSRF 防護與跨模組 AST 架構護欄測試
+│   ├── test_reliability.py         # 通知可靠性、DDP 背壓、價格鎖、跨來源配對、SSRF 防護與跨模組 AST 架構護欄測試
+│   ├── test_charts.py              # 原生股價走勢圖／K 線圖渲染、DDP RPC 查詢與互動切換面板單元測試
+│   └── test_live_ddp_rpc.py        # opt-in 正式服 Meteor DDP RPC 手動整合測試（預設於 CI 略過）
 └── .github/
     ├── dependabot.yml              # Dependabot 每週相依套件與 Actions 自動更新檢查
     └── workflows/
@@ -125,6 +129,7 @@
 ### 1. 環境需求
 
 * Python 3.11 以上（CI 已驗證 Python 3.11、3.12、3.13）
+* Linux 部署建議安裝中文字型 `sudo apt-get install -y fonts-noto-cjk`（或透過 `.env` 的 `CHART_FONT_PATH` 指定字型檔），以確保 `/chart` 等原生圖表正常顯示中文
 
 * 一個已在 [Discord Developer Portal](https://discord.com/developers/applications) 建立的 Bot 並取得 Token
 
@@ -185,6 +190,18 @@ python -W error::ResourceWarning -m unittest discover -s tests -v
 ```
 
 > 單元測試同時支援完整相依環境與零依賴離線 stub 環境（不需安裝第三方套件即可執行核心與 AST 護欄驗證）。
+
+若需手動對正式服 `acgn-stock.com` 驗證 Meteor DDP RPC（`queryStocksPrice`、`queryStocksCandlestick`）參數與回傳結構，可手動啟用 opt-in 整合測試（CI 預設略過）：
+
+```powershell
+# Windows PowerShell（選填 LIVE_ACGN_COMPANY_ID 指定公司 _id）
+$env:RUN_LIVE_ACGN_API="1"; .\venv\Scripts\python.exe -m unittest tests/test_live_ddp_rpc.py -v; Remove-Item Env:RUN_LIVE_ACGN_API
+```
+
+```bash
+# Linux / macOS
+RUN_LIVE_ACGN_API=1 python3 -m unittest tests/test_live_ddp_rpc.py -v
+```
 
 ## 相關開源專案
 

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 import discord
 from discord import app_commands
 
+from acgnbot.charts import build_museum_company_trend_message, build_museum_player_trend_message
 from acgnbot.config import SPECIAL_ACCOUNT_LABELS
 from acgnbot.formatting import (
     _ejson_unix_sec,
@@ -728,6 +729,35 @@ class MuseumStockView(discord.ui.View):
                     btn_mnext.callback = self._on_matches_next
                     self.add_item(btn_mnext)
 
+        btn_trend = discord.ui.Button(
+            label="📈 跨賽季走勢圖",
+            style=discord.ButtonStyle.primary,
+            row=3,
+        )
+        btn_trend.callback = self._on_cross_season_trend
+        self.add_item(btn_trend)
+
+    async def _on_cross_season_trend(self, interaction: discord.Interaction) -> None:
+        found = self._find_match(self.selected_key)
+        if not found:
+            await interaction.response.send_message("找不到該筆公司資料。", ephemeral=True)
+            return
+        _, target = found
+        cname = str(target.get("companyName") or target.get("_id") or "")
+        await interaction.response.defer(thinking=True)
+        try:
+            rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
+            bot.museum_rounds = rounds
+            if not rounds:
+                await interaction.followup.send("無法取得歷史博物館賽季清單。", ephemeral=True)
+                return
+            embed, file = await build_museum_company_trend_message(bot.api, rounds, cname)
+            await interaction.followup.send(embed=embed, file=file)
+        except ValueError as val_exc:
+            await interaction.followup.send(str(val_exc), ephemeral=True)
+        except Exception as exc:
+            await interaction.followup.send(_format_safe_error("產生角色跨賽季走勢圖", exc), ephemeral=True)
+
     def _find_match(self, key: str) -> tuple[dict, dict] | None:
         for c in self.matches:
             rinfo = c.get("_roundInfo") or self.round_info
@@ -1259,8 +1289,10 @@ class MuseumPlayerView(discord.ui.View):
         total_pages: int = 1,
         matches_page: int = 0,
         player_wealth: dict[str, Any] | None = None,
+        ephemeral: bool = False,
     ) -> None:
         super().__init__(timeout=300)
+        self.ephemeral = bool(ephemeral)
         self.round_info = round_info
         self.matches = list(matches)
         self.user_map = user_map
@@ -1396,6 +1428,40 @@ class MuseumPlayerView(discord.ui.View):
                     btn_mnext.callback = self._on_matches_next
                     self.add_item(btn_mnext)
 
+        btn_player_trend = discord.ui.Button(
+            label="📈 跨賽季財富曲線",
+            style=discord.ButtonStyle.primary,
+            row=3,
+        )
+        btn_player_trend.callback = self._on_cross_season_wealth_trend
+        self.add_item(btn_player_trend)
+
+    async def _on_cross_season_wealth_trend(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(thinking=True, ephemeral=self.ephemeral)
+        try:
+            rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
+            bot.museum_rounds = rounds
+            if not rounds:
+                await interaction.followup.send("無法取得歷史博物館賽季清單。", ephemeral=True)
+                return
+            pname = str(self.user_map.get(self.selected_uid) or "")
+            if not pname:
+                for _, uid, uname in self.matches:
+                    if uid == self.selected_uid and uname:
+                        pname = uname
+                        break
+            embed, file = await build_museum_player_trend_message(
+                bot.api,
+                rounds,
+                self.selected_uid,
+                player_name=pname,
+            )
+            await interaction.followup.send(embed=embed, file=file, ephemeral=self.ephemeral)
+        except ValueError as val_exc:
+            await interaction.followup.send(str(val_exc), ephemeral=True)
+        except Exception as exc:
+            await interaction.followup.send(_format_safe_error("產生玩家跨賽季財富曲線", exc), ephemeral=True)
+
     async def _render_state(self, interaction: discord.Interaction, tab: str, new_page: int) -> None:
         embed, total_pages = build_museum_player_embed(
             self.round_info,
@@ -1422,6 +1488,7 @@ class MuseumPlayerView(discord.ui.View):
             page=max(0, min(new_page, total_pages - 1)),
             total_pages=total_pages,
             matches_page=self.matches_page,
+            ephemeral=self.ephemeral,
         )
         await interaction.response.edit_message(embed=embed, view=new_view)
 
@@ -1439,7 +1506,7 @@ class MuseumPlayerView(discord.ui.View):
 
     async def _on_current_season(self, interaction: discord.Interaction) -> None:
         """從歷史博物館玩家頁一鍵查詢該玩家於本賽季的即時資料與持股。"""
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=self.ephemeral)
         try:
             embed, err = await build_holdings_embed(bot.api, bot.store, self.selected_uid, limit=10)
         except Exception as exc:
@@ -1453,7 +1520,8 @@ class MuseumPlayerView(discord.ui.View):
             return
         await interaction.followup.send(
             embed=embed,
-            view=HoldingsActionView(self.selected_uid, limit=10),
+            view=HoldingsActionView(self.selected_uid, limit=10, ephemeral=self.ephemeral),
+            ephemeral=self.ephemeral,
         )
 
     async def _on_select(self, interaction: discord.Interaction) -> None:
@@ -1503,6 +1571,7 @@ class MuseumPlayerView(discord.ui.View):
             page=0,
             total_pages=total_pages,
             matches_page=self.matches_page,
+            ephemeral=self.ephemeral,
         )
         await interaction.edit_original_response(embed=embed, view=new_view)
 
@@ -1521,6 +1590,7 @@ class MuseumPlayerView(discord.ui.View):
             page=self.page,
             total_pages=self.total_pages,
             matches_page=max(0, self.matches_page - 1),
+            ephemeral=self.ephemeral,
         )
         await interaction.response.edit_message(view=new_view)
 
@@ -1539,6 +1609,7 @@ class MuseumPlayerView(discord.ui.View):
             page=self.page,
             total_pages=self.total_pages,
             matches_page=min(self.matches_total_pages - 1, self.matches_page + 1),
+            ephemeral=self.ephemeral,
         )
         await interaction.response.edit_message(view=new_view)
 

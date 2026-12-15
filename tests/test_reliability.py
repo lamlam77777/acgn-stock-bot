@@ -136,6 +136,7 @@ def _install_minimal_stubs() -> None:
                 self.timestamp = timestamp
                 self.fields = []
                 self.footer = None
+                self.image = types.SimpleNamespace(url=None)
 
             def add_field(self, *, name="", value="", inline=True):
                 self.fields.append({"name": name, "value": value, "inline": inline})
@@ -150,6 +151,10 @@ def _install_minimal_stubs() -> None:
                 return self
 
             def set_thumbnail(self, *, url=""):
+                return self
+
+            def set_image(self, *, url=""):
+                self.image = types.SimpleNamespace(url=url)
                 return self
 
             def set_author(self, *, name="", url=None, icon_url=None):
@@ -323,6 +328,10 @@ def _install_minimal_stubs() -> None:
             def __init__(self, fp, filename=None):
                 self.fp = fp
                 self.filename = filename
+
+            def close(self):
+                if hasattr(self.fp, "close"):
+                    self.fp.close()
 
         discord_mod.File = _DummyFile
         discord_mod.Object = lambda id=0: types.SimpleNamespace(id=id)
