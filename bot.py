@@ -342,6 +342,7 @@ class ACGNStockBot(discord.Client):
         # 依新創 ID 串行化投資異動回呼，確保同一新創的通知按 DDP 接收順序送出
         self._foundation_invest_lock_stripes: tuple[asyncio.Lock, ...] = tuple(asyncio.Lock() for _ in range(64))
         self._settled_foundation_ids: set[str] = set()
+        self._watchers_sync_dirty: bool = False
         self._health_file: str = os.getenv("HEALTH_FILE", "bot_health.json")
         self._discord_ready: bool = False
         self._market_window_tasks: dict[tuple[str, int], asyncio.Task] = {}
@@ -606,29 +607,46 @@ class ACGNStockBot(discord.Client):
 
     async def sync_realtime_watchers(self) -> None:
         """從 SQLite 彙整所有訂閱項目並同步到單一常駐 DDP 長連線。"""
-        company_ids: set[str] = set()
-        for a in await self._run_db(self.store.list_all_price_alerts):
-            company_ids.add(a.company_id)
-        for t in await self._run_db(self.store.list_all_target_price_alerts):
-            company_ids.add(t.company_id)
-        for s in await self._run_db(self.store.list_due_scheduled_subs, now_ts=time.time() + 86400 * 365):
-            company_ids.add(s.company_id)
+        try:
+            company_ids: set[str] = set()
+            for a in await self._run_db(self.store.list_all_price_alerts):
+                company_ids.add(a.company_id)
+            for t in await self._run_db(self.store.list_all_target_price_alerts):
+                company_ids.add(t.company_id)
+            for s in await self._run_db(self.store.list_due_scheduled_subs, now_ts=time.time() + 86400 * 365):
+                company_ids.add(s.company_id)
 
-        order_watches: dict[str, set[str]] = defaultdict(set)
-        for o in await self._run_db(self.store.list_all_order_alerts):
-            if o.watch_type in ("both", "buy"):
-                order_watches[o.company_id].add("buy")
-            if o.watch_type in ("both", "sell"):
-                order_watches[o.company_id].add("sell")
+            order_watches: dict[str, set[str]] = defaultdict(set)
+            for o in await self._run_db(self.store.list_all_order_alerts):
+                if o.watch_type in ("both", "buy"):
+                    order_watches[o.company_id].add("buy")
+                if o.watch_type in ("both", "sell"):
+                    order_watches[o.company_id].add("sell")
 
-        watch_foundations = True  # 常駐監聽新創計畫以自動排定 12 小時結算與新股快取補查（單一長連線，0 次/分）
-        trade_company_ids = {t.company_id for t in await self._run_db(self.store.list_all_trade_alerts)}
-        await self.realtime.sync_subscriptions(
-            company_ids=company_ids,
-            order_watches=order_watches,
-            watch_foundations=watch_foundations,
-            trade_company_ids=trade_company_ids,
-        )
+            watch_foundations = True  # 常駐監聽新創計畫以自動排定 12 小時結算與新股快取補查（單一長連線，0 次/分）
+            trade_company_ids = {t.company_id for t in await self._run_db(self.store.list_all_trade_alerts)}
+            await self.realtime.sync_subscriptions(
+                company_ids=company_ids,
+                order_watches=order_watches,
+                watch_foundations=watch_foundations,
+                trade_company_ids=trade_company_ids,
+            )
+            self._watchers_sync_dirty = False
+        except Exception:
+            self._watchers_sync_dirty = True
+            raise
+
+    async def _retry_dirty_realtime_watchers_if_needed(self) -> bool:
+        """若先前 sync_realtime_watchers 失敗（_watchers_sync_dirty=True），由背景排程補跑直到同步成功。"""
+        if not getattr(self, "_watchers_sync_dirty", False):
+            return False
+        try:
+            await self.sync_realtime_watchers()
+            log.info("背景補同步 DDP 即時訂閱成功，已清除 _watchers_sync_dirty 旗標。")
+            return True
+        except Exception as exc:
+            log.warning("背景補同步 DDP 即時訂閱仍失敗，將於下輪排程重試: %s", exc)
+            return False
 
     async def setup_hook(self) -> None:
         # 先快照上一個進程留下的最後存活時間，避免 scheduled_push_loop 啟動後搶先覆寫 last_alive_ts
@@ -1832,6 +1850,7 @@ class ACGNStockBot(discord.Client):
     async def ddp_sync_watchdog_loop(self) -> None:
         """固定 30 秒週期監察 DDP 批次訂閱同步與健康狀態，不受 /set_intervals 推播週期影響。"""
         try:
+            await self._retry_dirty_realtime_watchers_if_needed()
             self._write_health_status()
             await self._check_ddp_sync_watchdog()
         except Exception as exc:
@@ -3396,7 +3415,8 @@ class ACGNStockBot(discord.Client):
                 try:
                     await self.sync_realtime_watchers()
                 except Exception as w_exc:
-                    log.warning("自動轉追蹤後同步即時監控失敗 (%s): %s", fid, w_exc)
+                    self._watchers_sync_dirty = True
+                    log.warning("自動轉追蹤後同步即時監控失敗 (%s)，已標記背景重試: %s", fid, w_exc)
 
             thumb_url = company.get("pictureSmall") or company.get("pictureBig") or picture
             event_key = f"foundation_autofollow:{fid}:success"
@@ -3464,6 +3484,25 @@ class ACGNStockBot(discord.Client):
             self._foundation_invest_lock_stripes = stripes
         idx = hashlib.sha256(fid.encode("utf-8")).digest()[0] % len(stripes)
         return stripes[idx]
+
+    async def remove_foundation_invest_alert_locked(
+        self,
+        channel_id: int,
+        user_id: int,
+        foundation_id: str,
+    ) -> tuple[bool, bool]:
+        """以新創專屬鎖保護取消新創投資追蹤，回傳 (removed, already_settled) 避免與結算自動轉追蹤競態。"""
+        async with self._get_foundation_invest_lock(foundation_id):
+            removed = await self._run_db(
+                self.store.remove_foundation_invest_alert,
+                channel_id,
+                user_id,
+                foundation_id,
+            )
+            already_settled = (not removed) and (
+                foundation_id in getattr(self, "_settled_foundation_ids", set())
+            )
+            return bool(removed), bool(already_settled)
 
     async def _on_realtime_foundation_changed(
         self,
@@ -5123,13 +5162,16 @@ async def cmd_unsub_foundation_invest(
         raw_q = foundation.strip()
         links = extract_acgn_links(raw_q)
         q = links[0][1] if links else raw_q
-        removed = await bot._run_db(
-            bot.store.remove_foundation_invest_alert,
+        deferred = False
+        if bot._get_foundation_invest_lock(q).locked():
+            await interaction.response.defer(ephemeral=True)
+            deferred = True
+        removed, already_settled = await bot.remove_foundation_invest_alert_locked(
             interaction.channel_id,
             interaction.user.id,
             q,
         )
-        if not removed:
+        if not removed and not already_settled:
             subs = await bot._run_db(
                 bot.store.list_channel_foundation_invest_alerts,
                 interaction.channel_id,
@@ -5140,19 +5182,32 @@ async def cmd_unsub_foundation_invest(
                 None,
             )
             if matched:
-                removed = await bot._run_db(
-                    bot.store.remove_foundation_invest_alert,
+                if not deferred and bot._get_foundation_invest_lock(matched.foundation_id).locked():
+                    await interaction.response.defer(ephemeral=True)
+                    deferred = True
+                removed, already_settled = await bot.remove_foundation_invest_alert_locked(
                     interaction.channel_id,
                     interaction.user.id,
                     matched.foundation_id,
                 )
         if removed:
-            await interaction.response.send_message("已取消你在本頻道的該項新創投資即時追蹤。")
+            msg = "已取消你在本頻道的該項新創投資即時追蹤。"
+            if deferred:
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg)
+        elif already_settled:
+            msg = "⚠️ 該新創剛剛已完成結算；若先前有勾選上市自動轉追蹤，請使用 `/subscriptions` 或 `/unsubscribe` 管理轉換後的訂閱。"
+            if deferred:
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
         else:
-            await interaction.response.send_message(
-                "你在本頻道尚未追蹤該新創的投資異動。",
-                ephemeral=True,
-            )
+            msg = "你在本頻道尚未追蹤該新創的投資異動。"
+            if deferred:
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
         return
 
     options = await asyncio.to_thread(

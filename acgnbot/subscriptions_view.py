@@ -708,6 +708,16 @@ class UnsubscribeView(discord.ui.View):
 
         selected_values: list[str] = interaction.data["values"]  # type: ignore[index]
         removed_count = 0
+        settled_finvest_count = 0
+        deferred = False
+        if hasattr(bot, "_get_foundation_invest_lock"):
+            for val in selected_values:
+                if val.startswith("finvest:"):
+                    _, fkey = val.split(":", 1)
+                    if bot._get_foundation_invest_lock(fkey).locked():
+                        await interaction.response.defer()
+                        deferred = True
+                        break
 
         for val in selected_values:
             kind, key = val.split(":", 1)
@@ -733,7 +743,17 @@ class UnsubscribeView(discord.ui.View):
                 if await bot._run_db(bot.store.remove_foundation_alert, self.channel_id, self.target_user_id):
                     removed_count += 1
             elif kind == "finvest":
-                if await bot._run_db(bot.store.remove_foundation_invest_alert, self.channel_id, self.target_user_id, key):
+                if hasattr(bot, "remove_foundation_invest_alert_locked"):
+                    removed_fi, settled_fi = await bot.remove_foundation_invest_alert_locked(
+                        self.channel_id,
+                        self.target_user_id,
+                        key,
+                    )
+                    if removed_fi:
+                        removed_count += 1
+                    elif settled_fi:
+                        settled_finvest_count += 1
+                elif await bot._run_db(bot.store.remove_foundation_invest_alert, self.channel_id, self.target_user_id, key):
                     removed_count += 1
             elif kind == "vip":
                 sub_scope, sub_cid = key.split(":", 1) if ":" in key else (key, "")
@@ -778,25 +798,38 @@ class UnsubscribeView(discord.ui.View):
             else None
         )
 
+        settled_note = (
+            f"（另有 **{settled_finvest_count}** 筆新創剛剛已完成結算，請以 `/subscriptions` 確認自動轉追蹤項目）"
+            if settled_finvest_count > 0
+            else ""
+        )
         if self.refresh_channel_embed:
             embed = await asyncio.to_thread(build_subscriptions_embed, bot.store, self.channel_id)
-            await interaction.response.edit_message(
-                content=f"已為 {interaction.user.mention} 取消 **{removed_count}** 筆訂閱。",
-                embed=embed,
-                view=new_view,
-            )
+            content_txt = f"已為 {interaction.user.mention} 取消 **{removed_count}** 筆訂閱。{settled_note}"
+            if deferred:
+                await interaction.edit_original_response(content=content_txt, embed=embed, view=new_view)
+            else:
+                await interaction.response.edit_message(content=content_txt, embed=embed, view=new_view)
         elif is_mod_action:
             msg = (
                 f"🛡️ 管理人員已取消 <@{self.target_user_id}> 的 **{removed_count}** 筆訂閱。"
+                + settled_note
                 + ("（該成員在本頻道已無其他訂閱）" if not remaining_options else "（可繼續勾選取消該成員其他項目）")
             )
-            await interaction.response.edit_message(content=msg, view=new_view)
+            if deferred:
+                await interaction.edit_original_response(content=msg, view=new_view)
+            else:
+                await interaction.response.edit_message(content=msg, view=new_view)
         else:
             msg = (
                 f"已取消 **{removed_count}** 筆訂閱。"
+                + settled_note
                 + ("（你在此分類已無其他訂閱）" if not remaining_options else "（可繼續勾選取消其他項目）")
             )
-            await interaction.response.edit_message(content=msg, view=new_view)
+            if deferred:
+                await interaction.edit_original_response(content=msg, view=new_view)
+            else:
+                await interaction.response.edit_message(content=msg, view=new_view)
 
 
 async def channel_schedule_autocomplete(

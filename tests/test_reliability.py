@@ -10278,5 +10278,201 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         # 驗證持久化紀錄未被刪除
         self.assertIn("fid_expired_keep", bot_inst._load_tracked_foundations())
 
+    async def test_foundation_unsub_races_with_settlement_uses_shared_lock(self):
+        """P2 回歸：結算持有鎖進行自動轉追蹤期間，取消按鈕須等待同一鎖並回報已結算，不得誤報取消成功。"""
+        from unittest.mock import AsyncMock
+        import acgnbot.foundations as f_mod
+
+        self.store.upsert_foundation_invest_alert(9301, 901, "fid_unsub_race", "競態取消新創", ("price",))
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.is_blacklisted = lambda _uid: False
+        bot_inst._foundation_invest_lock_stripes = [asyncio.Lock() for _ in range(4)]
+        bot_inst._settled_foundation_ids = set()
+        bot_inst._watchers_sync_dirty = False
+        bot_inst.sync_realtime_watchers = AsyncMock()
+        bot_inst._deliver_to_channel = AsyncMock(return_value=(True, "delivered"))
+
+        entered_settle = asyncio.Event()
+        release_settle = asyncio.Event()
+
+        async def _paused_run_db(fn, *a, **kw):
+            if fn == self.store.upsert_price_alert:
+                entered_settle.set()
+                await release_settle.wait()
+            return fn(*a, **kw)
+
+        bot_inst._run_db = _paused_run_db  # type: ignore[method-assign]
+
+        settle_task = asyncio.create_task(
+            bot_inst._handle_foundation_invest_settlement(
+                "fid_unsub_race",
+                cname="競態取消新創",
+                outcome="success",
+                company={"_id": "fid_unsub_race", "companyName": "競態取消新創", "lastPrice": 120, "listPrice": 120},
+            )
+        )
+        await entered_settle.wait()
+
+        orig_bot = f_mod.bot
+        f_mod.bot = bot_inst  # type: ignore[assignment]
+        try:
+            view = f_mod.FoundationInvestSetupView(
+                channel_id=9301,
+                owner_id=901,
+                foundation_id="fid_unsub_race",
+                company_name="競態取消新創",
+                is_existing=True,
+            )
+            edited_msgs: list[str] = []
+
+            async def _fake_edit_orig(*, content=None, **kw):
+                edited_msgs.append(str(content or ""))
+
+            inter = types.SimpleNamespace(
+                user=types.SimpleNamespace(id=901),
+                response=types.SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock(), send_message=AsyncMock()),
+                edit_original_response=_fake_edit_orig,
+            )
+            unsub_task = asyncio.create_task(view._on_remove(inter))
+            await asyncio.sleep(0.02)
+            # 鎖被結算持有，取消請求應已 defer 並等待鎖釋放
+            inter.response.defer.assert_awaited_once()
+            self.assertFalse(unsub_task.done())
+
+            release_settle.set()
+            await asyncio.gather(settle_task, unsub_task)
+        finally:
+            f_mod.bot = orig_bot
+
+        self.assertEqual(len(edited_msgs), 1)
+        self.assertIn("剛剛已完成結算", edited_msgs[0])
+        self.assertNotIn("已取消本頻道", edited_msgs[0])
+        self.assertEqual([a.user_id for a in self.store.list_channel_price_alerts(9301)], [901])
+
+    async def test_auto_follow_watcher_sync_failure_sets_dirty_and_retries_in_background(self):
+        """P2 回歸：自動轉追蹤後 sync_realtime_watchers 失敗須設 _watchers_sync_dirty，由背景排程補同步成功後清除。"""
+        from unittest.mock import AsyncMock
+
+        self.store.upsert_foundation_invest_alert(9302, 902, "fid_dirty", "補同步新創", ("price",))
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.is_blacklisted = lambda _uid: False
+        bot_inst._foundation_invest_lock_stripes = [asyncio.Lock() for _ in range(4)]
+        bot_inst._settled_foundation_ids = set()
+        bot_inst._watchers_sync_dirty = False
+        bot_inst._deliver_to_channel = AsyncMock(return_value=(True, "delivered"))
+
+        synced_calls: list[set[str]] = []
+
+        async def _fake_sync_subs(*, company_ids, order_watches, watch_foundations, trade_company_ids):
+            synced_calls.append(set(company_ids))
+
+        bot_inst.realtime = types.SimpleNamespace(sync_subscriptions=_fake_sync_subs)
+
+        fail_sync_once = {"flag": True}
+
+        async def _flaky_run_db(fn, *a, **kw):
+            if fn == self.store.list_all_price_alerts and fail_sync_once["flag"]:
+                fail_sync_once["flag"] = False
+                raise RuntimeError("sqlite locked during watcher sync")
+            return fn(*a, **kw)
+
+        bot_inst._run_db = _flaky_run_db  # type: ignore[method-assign]
+
+        await bot_inst._handle_foundation_invest_settlement(
+            "fid_dirty",
+            cname="補同步新創",
+            outcome="success",
+            company={"_id": "fid_dirty", "companyName": "補同步新創", "lastPrice": 250, "listPrice": 250},
+        )
+        # 第一次同步失敗 -> 標記 dirty，但自動轉追蹤已寫入 SQLite
+        self.assertTrue(bot_inst._watchers_sync_dirty)
+        self.assertEqual(synced_calls, [])
+        self.assertEqual([a.company_id for a in self.store.list_channel_price_alerts(9302)], ["fid_dirty"])
+
+        # 背景 watchdog 補同步 -> 成功並清除 dirty 旗標
+        ok = await bot_inst._retry_dirty_realtime_watchers_if_needed()
+        self.assertTrue(ok)
+        self.assertFalse(bot_inst._watchers_sync_dirty)
+        self.assertEqual(synced_calls, [{"fid_dirty"}])
+
+    async def test_ddp_double_reconnect_before_ready_preserves_original_invest_snapshot(self):
+        """P3 回歸：重連尚未收到 foundations ready 前再次斷線，須保留最早的斷線前投資快照，不得覆蓋導致漏推。"""
+        from unittest.mock import AsyncMock
+
+        captured: list[tuple[dict, list[dict]]] = []
+
+        async def _on_changed(snap: dict, old_invest: list[dict]) -> None:
+            captured.append((snap, old_invest))
+
+        watcher = bot_mod.DDPRealtimeWatcher(on_foundation_changed=_on_changed)
+        watcher._connected = True
+        watcher._ws = types.SimpleNamespace(send=AsyncMock())
+        watcher._desired_subs["foundations"] = ("foundationPlan", [])
+
+        # 斷線 1 前的原始快照：只有 u1=1000
+        watcher.docs["foundations"]["fid_dbl"] = {
+            "_id": "fid_dbl",
+            "companyName": "雙重斷線新創",
+            "invest": [{"userId": "u1", "amount": 1000}],
+        }
+
+        # 重連 1：保存原始快照 [u1=1000]
+        await watcher._resubscribe_all()
+        sub_id_1 = watcher._active_subs["foundations"]
+
+        # 重連 1 收到部分 added（含斷線 1 期間新增的 u2=2000），但尚未 ready 就再次斷線
+        await watcher._handle_message(
+            {
+                    "msg": "added",
+                    "collection": "foundations",
+                    "id": "fid_dbl",
+                    "fields": {
+                        "companyName": "雙重斷線新創",
+                        "invest": [
+                            {"userId": "u1", "amount": 1000},
+                            {"userId": "u2", "amount": 2000},
+                        ],
+                    },
+                }
+        )
+        self.assertNotIn("foundations", watcher._ready_keys)
+        self.assertTrue(bool(sub_id_1))
+
+        # 重連 2：不得以 [u1, u2] 覆蓋 _foundation_prev_invest 中的原始 [u1]
+        await watcher._resubscribe_all()
+        sub_id_2 = watcher._active_subs["foundations"]
+
+        # 重連 2 收到完整快照（含 u2 與 u3）並完成 ready
+        await watcher._handle_message(
+            {
+                    "msg": "added",
+                    "collection": "foundations",
+                    "id": "fid_dbl",
+                    "fields": {
+                        "companyName": "雙重斷線新創",
+                        "invest": [
+                            {"userId": "u1", "amount": 1000},
+                            {"userId": "u2", "amount": 2000},
+                            {"userId": "u3", "amount": 3000},
+                        ],
+                    },
+                }
+        )
+        await watcher._handle_message({"msg": "ready", "subs": [sub_id_2]})
+
+        # 消化 callback 佇列並清理背景 worker
+        await watcher._callback_queue.join()
+        await watcher.stop()
+
+        self.assertEqual(len(captured), 1)
+        snap, old_invest = captured[0]
+        self.assertEqual(old_invest, [{"userId": "u1", "amount": 1000}])
+        diffs = bot_mod.diff_foundation_investments(old_invest, snap["invest"])
+        self.assertEqual({d["userId"] for d in diffs}, {"u2", "u3"})
+
 if __name__ == "__main__":
     unittest.main()

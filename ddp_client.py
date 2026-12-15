@@ -3162,9 +3162,10 @@ class DDPRealtimeWatcher:
             self._bump_all_sub_generations()
             for fid, fdoc in self.docs["foundations"].items():
                 if isinstance(fdoc, dict):
-                    self._foundation_prev_invest[str(fid)] = [
-                        dict(i) for i in (fdoc.get("invest") or []) if isinstance(i, dict)
-                    ]
+                    self._foundation_prev_invest.setdefault(
+                        str(fid),
+                        [dict(i) for i in (fdoc.get("invest") or []) if isinstance(i, dict)],
+                    )
             self.docs["foundations"].clear()
             self.docs["log"].clear()
             keys = list(self._desired_subs.keys())

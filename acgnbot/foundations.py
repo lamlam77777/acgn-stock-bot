@@ -627,18 +627,28 @@ class FoundationInvestSetupView(discord.ui.View):
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message("此設定選單僅限操作者本人使用。", ephemeral=True)
             return
-        removed = await bot._run_db(
-            bot.store.remove_foundation_invest_alert,
+        deferred = False
+        if bot._get_foundation_invest_lock(self.foundation_id).locked():
+            await interaction.response.defer()
+            deferred = True
+        removed, already_settled = await bot.remove_foundation_invest_alert_locked(
             self.channel_id,
             self.owner_id,
             self.foundation_id,
         )
-        msg = (
-            f"🗑️ 已取消本頻道對 **{self.company_name}** 的新創投資即時追蹤。"
-            if removed
-            else f"你在本頻道目前未追蹤 **{self.company_name}** 的新創投資。"
-        )
-        await interaction.response.edit_message(content=msg, embed=None, view=None)
+        if removed:
+            msg = f"🗑️ 已取消本頻道對 **{self.company_name}** 的新創投資即時追蹤。"
+        elif already_settled:
+            msg = (
+                f"⚠️ **{self.company_name}** 剛剛已完成結算；若先前有勾選上市自動轉追蹤，"
+                "請使用 `/subscriptions` 或 `/unsubscribe` 管理轉換後的訂閱。"
+            )
+        else:
+            msg = f"你在本頻道目前未追蹤 **{self.company_name}** 的新創投資。"
+        if deferred:
+            await interaction.edit_original_response(content=msg, embed=None, view=None)
+        else:
+            await interaction.response.edit_message(content=msg, embed=None, view=None)
 
 
 async def open_foundation_invest_setup(
