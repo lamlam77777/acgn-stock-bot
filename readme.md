@@ -113,7 +113,8 @@
 ├── tests/
 │   ├── test_storage.py             # 核心資料庫單元測試（綁定、個人名冊、黑名單、換季與優化）
 │   ├── test_reliability.py         # 通知可靠性、DDP 背壓、價格鎖、跨來源配對、SSRF 防護與跨模組 AST 架構護欄測試
-│   └── test_charts.py              # 原生股價走勢圖／K 線圖渲染、DDP RPC 查詢與互動切換面板單元測試
+│   ├── test_charts.py              # 原生股價走勢圖／K 線圖渲染、DDP RPC 查詢與互動切換面板單元測試
+│   └── test_live_ddp_rpc.py        # opt-in 正式服 Meteor DDP RPC 手動整合測試（預設於 CI 略過）
 └── .github/
     ├── dependabot.yml              # Dependabot 每週相依套件與 Actions 自動更新檢查
     └── workflows/
@@ -189,6 +190,18 @@ python -W error::ResourceWarning -m unittest discover -s tests -v
 ```
 
 > 單元測試同時支援完整相依環境與零依賴離線 stub 環境（不需安裝第三方套件即可執行核心與 AST 護欄驗證）。
+
+若需手動對正式服 `acgn-stock.com` 驗證 Meteor DDP RPC（`queryStocksPrice`、`queryStocksCandlestick`）參數與回傳結構，可手動啟用 opt-in 整合測試（CI 預設略過）：
+
+```powershell
+# Windows PowerShell（選填 LIVE_ACGN_COMPANY_ID 指定公司 _id）
+$env:RUN_LIVE_ACGN_API="1"; .\.venv\Scripts\python.exe -m unittest tests/test_live_ddp_rpc.py -v; Remove-Item Env:RUN_LIVE_ACGN_API
+```
+
+```bash
+# Linux / macOS
+RUN_LIVE_ACGN_API=1 python3 -m unittest tests/test_live_ddp_rpc.py -v
+```
 
 ## 相關開源專案
 
