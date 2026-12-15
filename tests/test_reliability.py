@@ -9322,6 +9322,122 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             bot_mod.bot = orig_bot
             bot_inst._cancel_ddp_disconnect_grace_task()
 
+    async def test_ddp_set_intervals_during_grace_config_read_uses_latest_value(self) -> None:
+        """斷線回呼讀取舊寬限期並暫停期間若 /set_intervals 更新設定，恢復後必須套用最新值。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        self.store.set_meta("interval_ddp_disconnect_grace_sec", "30")
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._last_ddp_disconnect_notice_ts = 0.0
+        bot_inst._last_ddp_disconnect_retry_ts = 0.0
+        bot_inst._ddp_disconnect_generation = 0
+        bot_inst._ddp_disconnect_in_flight_gen = None
+        bot_inst._ddp_disconnect_in_flight_future = None
+        bot_inst._ddp_disconnect_grace_task = None
+        bot_inst._ddp_disconnect_grace_gen = None
+        bot_inst._ddp_disconnect_started_mono = 0.0
+        bot_inst._ddp_disconnect_latest_reason = ""
+        bot_inst._ddp_disconnect_latest_retry_sec = 0.0
+        bot_inst._ddp_recovery_tasks = set()
+        bot_inst._ddp_disconnect_grace_config_version = 0
+        bot_inst._ddp_disconnect_grace_latest_sec = None
+        bot_inst._last_ddp_partial_failure_notice_ts = 0.0
+        bot_inst._ddp_sync_stalled_alerted = False
+        bot_inst._ddp_sync_pending_since_mono = 0.0
+        bot_inst._round_next_wake_ts = None
+        bot_inst._write_health_status = lambda **kwargs: None  # type: ignore[method-assign]
+        bot_inst.get_system_notify_config = lambda: {"channel_id": 9001, "owner_id": 123, "enabled": True}  # type: ignore[method-assign]
+        bot_inst.is_bot_owner = AsyncMock(return_value=True)
+        bot_inst.realtime = SimpleNamespace(_desired_subs={"c1": ("companyDetail", ["c1"])})
+        bot_inst.scheduled_push_loop = SimpleNamespace(change_interval=lambda **kw: None)
+        bot_inst.refresh_company_catalog_loop = SimpleNamespace(change_interval=lambda **kw: None)
+        bot_inst.refresh_rank_users_loop = SimpleNamespace(change_interval=lambda **kw: None)
+        bot_inst.vip_watch_loop = SimpleNamespace(change_interval=lambda **kw: None)
+
+        sent_titles: list[str] = []
+
+        async def _fake_send(embed):
+            sent_titles.append(str(embed.title))
+            return True
+
+        bot_inst._send_system_status_notice = _fake_send  # type: ignore[method-assign]
+
+        read_paused = asyncio.Event()
+        release_read = asyncio.Event()
+        orig_run_db = bot_inst._run_db
+
+        async def _gated_run_db(fn, *args, **kwargs):
+            res = await orig_run_db(fn, *args, **kwargs)
+            if fn == bot_inst._get_ddp_disconnect_grace_sec:
+                read_paused.set()
+                await release_read.wait()
+            return res
+
+        bot_inst._run_db = _gated_run_db  # type: ignore[method-assign]
+
+        recorded_delays: list[float] = []
+        hold_evt = asyncio.Event()
+        real_sleep = asyncio.sleep
+
+        async def _fake_sleep(sec: float) -> None:
+            if sec < 1.0:
+                await real_sleep(sec)
+                return
+            recorded_delays.append(sec)
+            await hold_evt.wait()
+
+        cmd_fn = getattr(bot_mod.cmd_set_intervals, "callback", bot_mod.cmd_set_intervals)
+        orig_bot = bot_mod.bot
+        try:
+            bot_mod.bot = bot_inst
+            with patch.object(bot_mod.asyncio, "sleep", side_effect=_fake_sleep):
+                # 情境 1：斷線讀到舊值 30 秒後暫停，期間 /set_intervals 改為 0 秒 -> 應立即告警且不建立 30 秒計時器
+                t1 = asyncio.create_task(
+                    bot_inst._on_realtime_connection_state("disconnected", "race-to-zero", 5.0)
+                )
+                await read_paused.wait()
+                self.assertIsNone(bot_inst._ddp_disconnect_grace_task)
+                inter_zero = SimpleNamespace(
+                    user=SimpleNamespace(id=1),
+                    response=SimpleNamespace(send_message=AsyncMock()),
+                )
+                await cmd_fn(inter_zero, ddp_disconnect_grace_sec=0)
+                release_read.set()
+                await t1
+                self.assertIsNone(bot_inst._ddp_disconnect_grace_task)
+                self.assertEqual(recorded_delays, [])
+                self.assertEqual(sent_titles, ["⚠️ [系統警報] DDP 即時長連線中斷"])
+
+                # 情境 2：重連後重設為 30 秒，斷線讀到舊值 30 秒後暫停，期間改為 120 秒 -> 應以 ~120 秒建立計時器
+                await bot_inst._on_realtime_connection_state("reconnected", None, 4.0)
+                sent_titles.clear()
+                self.store.set_meta("interval_ddp_disconnect_grace_sec", "30")
+                read_paused.clear()
+                release_read.clear()
+
+                t2 = asyncio.create_task(
+                    bot_inst._on_realtime_connection_state("disconnected", "race-to-extend", 5.0)
+                )
+                await read_paused.wait()
+                inter_ext = SimpleNamespace(
+                    user=SimpleNamespace(id=1),
+                    response=SimpleNamespace(send_message=AsyncMock()),
+                )
+                await cmd_fn(inter_ext, ddp_disconnect_grace_sec=120)
+                release_read.set()
+                await t2
+                await asyncio.sleep(0)
+                self.assertIsNotNone(bot_inst._ddp_disconnect_grace_task)
+                self.assertEqual(len(recorded_delays), 1)
+                self.assertGreater(recorded_delays[0], 110.0)
+                self.assertEqual(sent_titles, [])
+        finally:
+            bot_mod.bot = orig_bot
+            bot_inst._cancel_ddp_disconnect_grace_task()
+
 
     async def test_ddp_foundation_changed_triggers_invest_diff_and_alert(self) -> None:
         """DDP foundations changed 事件應比對 invest 陣列並發送新投資／加碼即時通知（含達標人數進度）。"""

@@ -304,6 +304,8 @@ class ACGNStockBot(discord.Client):
     _ddp_disconnect_latest_retry_sec: float = 0.0
     _ddp_disconnect_in_flight_future: asyncio.Future[bool] | None = None
     _ddp_recovery_tasks: set[asyncio.Task] | None = None
+    _ddp_disconnect_grace_config_version: int = 0
+    _ddp_disconnect_grace_latest_sec: int | None = None
 
     def __init__(self) -> None:
         super().__init__(intents=discord.Intents.default())
@@ -378,6 +380,8 @@ class ACGNStockBot(discord.Client):
         self._ddp_disconnect_latest_retry_sec: float = 0.0
         self._ddp_disconnect_in_flight_future: asyncio.Future[bool] | None = None
         self._ddp_recovery_tasks: set[asyncio.Task] = set()
+        self._ddp_disconnect_grace_config_version: int = 0
+        self._ddp_disconnect_grace_latest_sec: int | None = None
         self._last_ddp_partial_failure_notice_ts: float = 0.0
         self._ddp_sync_pending_since_mono: float = 0.0
         self._ddp_sync_stalled_alerted: bool = False
@@ -1074,9 +1078,15 @@ class ACGNStockBot(discord.Client):
                 return
             if getattr(self, "_ddp_disconnect_in_flight_gen", None) == gen:
                 return
+            cfg_ver_before = int(getattr(self, "_ddp_disconnect_grace_config_version", 0))
             grace_sec = await self._run_db(self._get_ddp_disconnect_grace_sec)
             if int(getattr(self, "_ddp_disconnect_generation", 0)) != gen:
                 return
+            if (
+                int(getattr(self, "_ddp_disconnect_grace_config_version", 0)) != cfg_ver_before
+                and getattr(self, "_ddp_disconnect_grace_latest_sec", None) is not None
+            ):
+                grace_sec = int(self._ddp_disconnect_grace_latest_sec)
             started_mono = float(getattr(self, "_ddp_disconnect_started_mono", 0.0))
             elapsed = max(0.0, time.monotonic() - started_mono) if started_mono > 0.0 else 0.0
             remaining = float(grace_sec) - elapsed
@@ -1139,7 +1149,12 @@ class ACGNStockBot(discord.Client):
         self._ddp_disconnect_grace_gen = None
 
     def reschedule_ddp_disconnect_grace_timer(self, grace_sec: int) -> bool:
-        """寬限期設定即時變更時，重新計算剩餘秒數並重建待執行的寬限計時任務。"""
+        """寬限期設定即時變更時，遞增設定版本並重建待執行的寬限計時任務。"""
+        clamped_sec = max(0, min(300, int(grace_sec)))
+        self._ddp_disconnect_grace_config_version = (
+            int(getattr(self, "_ddp_disconnect_grace_config_version", 0)) + 1
+        )
+        self._ddp_disconnect_grace_latest_sec = clamped_sec
         task = self._ddp_disconnect_grace_task
         gen = int(getattr(self, "_ddp_disconnect_generation", 0))
         if (
@@ -1151,7 +1166,7 @@ class ACGNStockBot(discord.Client):
         ):
             return False
         elapsed = max(0.0, time.monotonic() - float(self._ddp_disconnect_started_mono))
-        remaining = max(0.0, float(max(0, min(300, int(grace_sec)))) - elapsed)
+        remaining = max(0.0, float(clamped_sec) - elapsed)
         self._cancel_ddp_disconnect_grace_task()
         self._ddp_disconnect_grace_gen = gen
         self._ddp_disconnect_grace_task = asyncio.create_task(
