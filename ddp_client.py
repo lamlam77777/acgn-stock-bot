@@ -2760,6 +2760,8 @@ class DDPRealtimeWatcher:
         self._sub_ready_timeout_sec: float = 45.0
 
         # 本地即時資料鏡像：collection -> {doc_id: doc_dict}
+        # 斷線重連前的新創 invest 快照，用於重新訂閱 ready 後補發斷線期間的新增／加碼異動
+        self._foundation_prev_invest: dict[str, list[dict[str, Any]]] = {}
         self.docs: dict[str, dict[str, dict[str, Any]]] = {
             "companies": {},
             "orders": {},
@@ -3158,6 +3160,12 @@ class DDPRealtimeWatcher:
             self._sub_sent_at.clear()
             self._sub_retry_attempts.clear()
             self._bump_all_sub_generations()
+            for fid, fdoc in self.docs["foundations"].items():
+                if isinstance(fdoc, dict):
+                    self._foundation_prev_invest[str(fid)] = [
+                        dict(i) for i in (fdoc.get("invest") or []) if isinstance(i, dict)
+                    ]
+            self.docs["foundations"].clear()
             self.docs["log"].clear()
             keys = list(self._desired_subs.keys())
         for idx, key in enumerate(keys):
@@ -3234,6 +3242,21 @@ class DDPRealtimeWatcher:
                         await self._enqueue_callback(
                             self.on_variable_changed("__ready__", None, None, self.get_variables_snapshot())
                         )
+                    elif key == "foundations" and self._foundation_prev_invest:
+                        prev_map = dict(self._foundation_prev_invest)
+                        self._foundation_prev_invest.clear()
+                        if self.on_foundation_changed:
+                            for fid, old_invest in prev_map.items():
+                                cur_doc = self.docs["foundations"].get(fid)
+                                if not isinstance(cur_doc, dict):
+                                    continue
+                                new_invest = [
+                                    dict(i) for i in (cur_doc.get("invest") or []) if isinstance(i, dict)
+                                ]
+                                if new_invest != old_invest:
+                                    snap = dict(cur_doc)
+                                    snap["invest"] = new_invest
+                                    await self._enqueue_callback(self.on_foundation_changed(snap, old_invest))
                     elif key.startswith("log:") and self.on_log_ready:
                         cid = key[4:]
                         company_logs = [
@@ -3311,6 +3334,17 @@ class DDPRealtimeWatcher:
         if mtype == "added":
             fields = dict(msg.get("fields", {}))
             fields["_id"] = doc_id
+            if (
+                col == "foundations"
+                and "foundations" not in self._ready_keys
+                and doc_id in self.docs["foundations"]
+                and doc_id not in self._foundation_prev_invest
+            ):
+                prev_doc = self.docs["foundations"].get(doc_id)
+                if isinstance(prev_doc, dict):
+                    self._foundation_prev_invest[str(doc_id)] = [
+                        dict(i) for i in (prev_doc.get("invest") or []) if isinstance(i, dict)
+                    ]
             self.docs[col][doc_id] = fields
 
             if col == "orders" and self.on_order_added:

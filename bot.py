@@ -340,6 +340,7 @@ class ACGNStockBot(discord.Client):
         self._user_delivery_lock_stripes: tuple[asyncio.Lock, ...] = tuple(asyncio.Lock() for _ in range(64))
         # 依新創 ID 串行化投資異動回呼，確保同一新創的通知按 DDP 接收順序送出
         self._foundation_invest_lock_stripes: tuple[asyncio.Lock, ...] = tuple(asyncio.Lock() for _ in range(64))
+        self._settled_foundation_ids: set[str] = set()
         self._health_file: str = os.getenv("HEALTH_FILE", "bot_health.json")
         self._discord_ready: bool = False
         self._market_window_tasks: dict[tuple[str, int], asyncio.Task] = {}
@@ -1528,6 +1529,7 @@ class ACGNStockBot(discord.Client):
         due_ts = int((begin_sec or time.time()) + 30 * 86400)
         await self._run_db(self.store.set_meta, "museum_refresh_due_ts", str(due_ts))
         self.company_catalog = []
+        self._settled_foundation_ids.clear()
         if await self._run_db(self._save_json_meta, "cache_company_catalog", []):
             self._persisted_company_catalog = []
         else:
@@ -3259,75 +3261,115 @@ class ACGNStockBot(discord.Client):
         picture: str = "",
         end_ts: int = 0,
     ) -> None:
-        """新創結算時處理特定新創投資追蹤：僅於確認 success 或 failed 時清理，unknown 一律保留訂閱。"""
+        """新創結算時處理特定新創投資追蹤：以新創 ID 共用鎖防競態，僅於確認 success 或 failed 時轉換與清理。"""
         if outcome not in ("success", "failed"):
             return
         if outcome == "success" and not company:
             return
-        invest_subs = await self._run_db(self.store.list_foundation_invest_alerts_by_foundation, fid)
-        if not invest_subs:
-            return
+
+        converted_by_channel: dict[int, list[tuple[int, list[str]]]] = defaultdict(list)
+        failed_by_channel: dict[int, list[int]] = defaultdict(list)
+        need_watcher_sync = False
+        cname_final = str((company or {}).get("companyName") or cname or fid)
+
+        async with self._get_foundation_invest_lock(fid):
+            if not hasattr(self, "_settled_foundation_ids"):
+                self._settled_foundation_ids = set()
+            self._settled_foundation_ids.add(fid)
+
+            invest_subs = await self._run_db(self.store.list_foundation_invest_alerts_by_foundation, fid)
+            if not invest_subs:
+                return
+
+            if outcome == "success" and company:
+                init_last = int(company.get("lastPrice") or company.get("listPrice") or 0)
+                init_list = int(company.get("listPrice") or company.get("lastPrice") or 0)
+
+                active_subs = [s for s in invest_subs if not self.is_blacklisted(s.user_id)]
+                need_order_sub = any("order" in s.auto_follow_types for s in active_subs)
+                need_trade_sub = any("trade" in s.auto_follow_types for s in active_subs)
+
+                # 若有人勾選 order 自動轉追蹤，比照手動 /sub_orders 取得目前掛單作為基準快照
+                seen_order_ids: list[str] = []
+                if need_order_sub and getattr(self, "api", None) is not None and hasattr(self.api, "get_company_orders"):
+                    try:
+                        buy_orders, sell_orders = await asyncio.gather(
+                            self.api.get_company_orders(fid, "buy", offset=0, use_cache=False),
+                            self.api.get_company_orders(fid, "sell", offset=0, use_cache=False),
+                        )
+                        seen_order_ids = [
+                            str(o["_id"])
+                            for o in (list(buy_orders or []) + list(sell_orders or []))
+                            if isinstance(o, dict) and o.get("_id")
+                        ]
+                    except Exception:
+                        seen_order_ids = []
+
+                for sub in active_subs:
+                    applied: list[str] = []
+                    for ft in sub.auto_follow_types:
+                        if ft == "price":
+                            await self._run_db(
+                                self.store.upsert_price_alert,
+                                sub.channel_id,
+                                sub.user_id,
+                                fid,
+                                cname_final,
+                                init_last,
+                                init_list,
+                            )
+                            need_watcher_sync = True
+                            applied.append(ft)
+                        elif ft == "order":
+                            await self._run_db(
+                                self.store.upsert_order_alert,
+                                sub.channel_id,
+                                sub.user_id,
+                                fid,
+                                cname_final,
+                                "both",
+                                seen_order_ids,
+                            )
+                            need_watcher_sync = True
+                            applied.append(ft)
+                        elif ft == "trade":
+                            await self._run_db(
+                                self.store.upsert_trade_alert,
+                                sub.channel_id,
+                                sub.user_id,
+                                fid,
+                                cname_final,
+                                0,
+                            )
+                            need_watcher_sync = True
+                            applied.append(ft)
+                        elif ft == "vip":
+                            await self._run_db(
+                                self.store.upsert_vip_alert,
+                                sub.channel_id,
+                                sub.user_id,
+                                "company",
+                                fid,
+                                cname_final,
+                            )
+                            applied.append(ft)
+                    converted_by_channel[sub.channel_id].append((sub.user_id, applied))
+
+                # 比照手動 /sub_orders 與 /sub_trades 推進 log 水位，避免收到訂閱前已發生的舊紀錄
+                now_ms = int(time.time() * 1000)
+                if need_order_sub:
+                    await self._run_db(self._record_log_watermark, fid, "order", created_ms=now_ms)
+                if need_trade_sub:
+                    await self._run_db(self._record_log_watermark, fid, "trade", created_ms=now_ms)
+
+                await self._run_db(self.store.remove_foundation_invest_alerts_by_foundation, fid)
+            else:
+                await self._run_db(self.store.remove_foundation_invest_alerts_by_foundation, fid)
+                for sub in invest_subs:
+                    if not self.is_blacklisted(sub.user_id):
+                        failed_by_channel[sub.channel_id].append(sub.user_id)
 
         if outcome == "success" and company:
-            cname_final = str(company.get("companyName") or cname or fid)
-            init_last = int(company.get("lastPrice") or company.get("listPrice") or 0)
-            init_list = int(company.get("listPrice") or company.get("lastPrice") or 0)
-            converted_by_channel: dict[int, list[tuple[int, list[str]]]] = defaultdict(list)
-            need_watcher_sync = False
-
-            for sub in invest_subs:
-                if self.is_blacklisted(sub.user_id):
-                    continue
-                applied: list[str] = []
-                for ft in sub.auto_follow_types:
-                    if ft == "price":
-                        await self._run_db(
-                            self.store.upsert_price_alert,
-                            sub.channel_id,
-                            sub.user_id,
-                            fid,
-                            cname_final,
-                            init_last,
-                            init_list,
-                        )
-                        need_watcher_sync = True
-                        applied.append(ft)
-                    elif ft == "order":
-                        await self._run_db(
-                            self.store.upsert_order_alert,
-                            sub.channel_id,
-                            sub.user_id,
-                            fid,
-                            cname_final,
-                            "both",
-                            [],
-                        )
-                        need_watcher_sync = True
-                        applied.append(ft)
-                    elif ft == "trade":
-                        await self._run_db(
-                            self.store.upsert_trade_alert,
-                            sub.channel_id,
-                            sub.user_id,
-                            fid,
-                            cname_final,
-                            0,
-                        )
-                        need_watcher_sync = True
-                        applied.append(ft)
-                    elif ft == "vip":
-                        await self._run_db(
-                            self.store.upsert_vip_alert,
-                            sub.channel_id,
-                            sub.user_id,
-                            "company",
-                            fid,
-                            cname_final,
-                        )
-                        applied.append(ft)
-                converted_by_channel[sub.channel_id].append((sub.user_id, applied))
-
-            await self._run_db(self.store.remove_foundation_invest_alerts_by_foundation, fid)
             if need_watcher_sync:
                 await self.sync_realtime_watchers()
 
@@ -3363,13 +3405,8 @@ class ACGNStockBot(discord.Client):
                     recipient_user_ids=uids,
                 )
         else:
-            await self._run_db(self.store.remove_foundation_invest_alerts_by_foundation, fid)
-            by_channel: dict[int, list[int]] = defaultdict(list)
-            for sub in invest_subs:
-                if not self.is_blacklisted(sub.user_id):
-                    by_channel[sub.channel_id].append(sub.user_id)
             event_key = f"foundation_autofollow:{fid}:failed"
-            for ch_id, uids in by_channel.items():
+            for ch_id, uids in failed_by_channel.items():
                 embed = discord.Embed(
                     title=f"❌ [新創投資追蹤結束] {cname}",
                     description="你追蹤的新創計畫已達截止時間且未能成立，已自動清理本頻道的投資追蹤紀錄。",

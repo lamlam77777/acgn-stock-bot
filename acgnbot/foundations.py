@@ -574,32 +574,43 @@ class FoundationInvestSetupView(discord.ui.View):
             return
 
         deferred = False
-        fdoc = _get_cached_active_foundation(self.foundation_id)
-        if fdoc is None:
+        lock = bot._get_foundation_invest_lock(self.foundation_id)
+        if lock.locked() or _get_cached_active_foundation(self.foundation_id) is None:
             await interaction.response.defer()
             deferred = True
-            fdoc = await _resolve_active_foundation(self.foundation_id)
 
-        if not isinstance(fdoc, dict):
-            stale_msg = f"⚠️ **{self.company_name}** 已結算或下架，無法建立或更新新創投資追蹤。"
-            if deferred:
-                await interaction.edit_original_response(content=stale_msg, embed=None, view=None)
+        async with lock:
+            settled_ids = getattr(bot, "_settled_foundation_ids", set())
+            if self.foundation_id in settled_ids:
+                fdoc = None
             else:
-                await interaction.response.edit_message(content=stale_msg, embed=None, view=None)
-            return
+                fdoc = _get_cached_active_foundation(self.foundation_id)
+                if fdoc is None:
+                    if not deferred:
+                        await interaction.response.defer()
+                        deferred = True
+                    fdoc = await _resolve_active_foundation(self.foundation_id)
 
-        cname_final = str(fdoc.get("companyName") or self.company_name or self.foundation_id)
-        self.company_name = cname_final
-        self.foundation = dict(fdoc)
-        await bot._run_db(
-            bot.store.upsert_foundation_invest_alert,
-            channel_id=self.channel_id,
-            user_id=self.owner_id,
-            foundation_id=self.foundation_id,
-            company_name=cname_final,
-            auto_follow_types=self.selected_types,
-        )
-        await bot.schedule_foundation_end_check_async(fdoc)
+            if not isinstance(fdoc, dict):
+                stale_msg = f"⚠️ **{self.company_name}** 已結算或下架，無法建立或更新新創投資追蹤。"
+                if deferred:
+                    await interaction.edit_original_response(content=stale_msg, embed=None, view=None)
+                else:
+                    await interaction.response.edit_message(content=stale_msg, embed=None, view=None)
+                return
+
+            cname_final = str(fdoc.get("companyName") or self.company_name or self.foundation_id)
+            self.company_name = cname_final
+            self.foundation = dict(fdoc)
+            await bot._run_db(
+                bot.store.upsert_foundation_invest_alert,
+                channel_id=self.channel_id,
+                user_id=self.owner_id,
+                foundation_id=self.foundation_id,
+                company_name=cname_final,
+                auto_follow_types=self.selected_types,
+            )
+            await bot.schedule_foundation_end_check_async(fdoc)
         summary = format_auto_follow_summary(self.selected_types)
         action_txt = "已更新" if self.is_existing else "已訂閱"
         ok_msg = (
