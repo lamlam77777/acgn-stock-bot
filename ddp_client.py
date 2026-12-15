@@ -1189,6 +1189,7 @@ class ACGNStockClient:
         *,
         unit_time_sec: int = 3600,
         last_time_ms: int | None = None,
+        begin_ms: int | None = None,
         count: int = 48,
         use_cache: bool = True,
     ) -> list[dict[str, Any]]:
@@ -1198,7 +1199,8 @@ class ACGNStockClient:
             return []
         unit_sec = max(60, int(unit_time_sec))
         bar_count = max(1, min(240, int(count)))
-        cache_key = f"stocksCandle:{cid}:{unit_sec}:{bar_count}"
+        min_time_ms = int(begin_ms) if begin_ms is not None else 0
+        cache_key = f"stocksCandle:{cid}:{unit_sec}:{bar_count}:{min_time_ms}"
         if use_cache and last_time_ms is None:
             cached = self._get_cached(cache_key)
             if cached is not None:
@@ -1231,6 +1233,8 @@ class ACGNStockClient:
                             "close": float(c),
                         }
                     )
+        if min_time_ms > 0:
+            bars = [b for b in bars if int(b["time_ms"]) >= min_time_ms]
         bars.sort(key=lambda x: x["time_ms"])
         if len(bars) > bar_count:
             bars = bars[-bar_count:]

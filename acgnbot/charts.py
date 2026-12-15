@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
+import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import discord
@@ -10,9 +13,13 @@ import matplotlib
 
 matplotlib.use("Agg")
 
+from matplotlib import dates as mdates
 from matplotlib import font_manager
 from matplotlib import pyplot as plt
 from matplotlib.patches import Rectangle
+
+from acgnbot.logsetup import log
+from ddp_client import get_vip_thresholds
 
 try:
     from zoneinfo import ZoneInfo
@@ -43,35 +50,72 @@ CHART_TIMEFRAME_PRESETS: dict[str, dict[str, Any]] = {
     "season": {"label": "全賽季", "hours": 24 * 120, "unit_time_sec": 86400, "count": 120, "candle_label": "全賽季日K"},
 }
 
+# Matplotlib 非執行緒安全，所有 rcParams／字型設定與繪圖操作一律經由此可重入鎖序列執行
+_MPL_LOCK = threading.RLock()
 _FONT_CONFIGURED = False
+_HAS_CJK_FONT = False
+
+_CJK_FONT_CANDIDATES = (
+    "Noto Sans CJK TC",
+    "Noto Serif CJK TC",
+    "Noto Sans CJK JP",
+    "Noto Serif CJK JP",
+    "Noto Sans CJK",
+    "Noto Serif CJK",
+    "Microsoft JhengHei",
+    "PingFang TC",
+    "WenQuanYi Zen Hei",
+    "SimHei",
+)
+
+
+def has_cjk_font() -> bool:
+    """回傳目前環境是否已成功載入 CJK 中文字型（確保初始化後檢查）。"""
+    _configure_cjk_font()
+    return _HAS_CJK_FONT
 
 
 def _configure_cjk_font() -> None:
-    """自動偵測系統內建 CJK 字型，確保中文公司名稱與標題正常顯示。"""
-    global _FONT_CONFIGURED
-    if _FONT_CONFIGURED:
-        return
-    preferred = (
-        "Noto Sans CJK TC",
-        "Noto Serif CJK TC",
-        "Noto Sans CJK JP",
-        "Noto Serif CJK JP",
-        "Noto Sans CJK",
-        "Noto Serif CJK",
-        "Microsoft JhengHei",
-        "PingFang TC",
-        "WenQuanYi Zen Hei",
-        "SimHei",
-        "DejaVu Sans",
-    )
-    available = {f.name for f in font_manager.fontManager.ttflist}
-    chosen = [name for name in preferred if name in available]
-    if chosen:
-        existing = list(plt.rcParams.get("font.sans-serif") or [])
-        plt.rcParams["font.sans-serif"] = chosen + [f for f in existing if f not in chosen]
-    plt.rcParams["axes.unicode_minus"] = False
-    plt.rcParams["text.parse_math"] = False
-    _FONT_CONFIGURED = True
+    """自動偵測系統 CJK 字型或讀取 CHART_FONT_PATH，確保中文名稱正常顯示。"""
+    global _FONT_CONFIGURED, _HAS_CJK_FONT
+    with _MPL_LOCK:
+        if _FONT_CONFIGURED:
+            return
+        chosen: list[str] = []
+        custom_path = os.getenv("CHART_FONT_PATH", "").strip()
+        if custom_path:
+            p = Path(custom_path)
+            if p.is_file():
+                try:
+                    font_manager.fontManager.addfont(str(p))
+                    prop = font_manager.FontProperties(fname=str(p))
+                    cname = prop.get_name()
+                    if cname:
+                        chosen.append(cname)
+                except Exception as exc:
+                    log.warning("載入 CHART_FONT_PATH (%s) 失敗: %s", custom_path, exc)
+            else:
+                log.warning("CHART_FONT_PATH 指定的字型檔不存在: %s", custom_path)
+
+        available = {f.name for f in font_manager.fontManager.ttflist}
+        for name in _CJK_FONT_CANDIDATES:
+            if name in available and name not in chosen:
+                chosen.append(name)
+
+        _HAS_CJK_FONT = bool(chosen)
+        if not _HAS_CJK_FONT:
+            log.warning(
+                "未偵測到 CJK 中文字型，圖表中文可能顯示為方框；建議安裝 fonts-noto-cjk 或設定 CHART_FONT_PATH。"
+            )
+            if "DejaVu Sans" in available:
+                chosen.append("DejaVu Sans")
+
+        if chosen:
+            existing = list(plt.rcParams.get("font.sans-serif") or [])
+            plt.rcParams["font.sans-serif"] = chosen + [f for f in existing if f not in chosen]
+        plt.rcParams["axes.unicode_minus"] = False
+        plt.rcParams["text.parse_math"] = False
+        _FONT_CONFIGURED = True
 
 
 def _fmt_price(val: float | int) -> str:
@@ -105,7 +149,7 @@ def render_price_line_chart(
     timeframe_label: str = "24 小時",
     hours: int = 24,
 ) -> bytes:
-    """將股價時間序列渲染為 Discord 深色主題 PNG 走勢圖。"""
+    """將股價時間序列依真實時間軸渲染為 Discord 深色主題 PNG 走勢圖。"""
     valid = [
         (int(p["time_ms"]), float(p["price"]))
         for p in (points or [])
@@ -115,10 +159,10 @@ def render_price_line_chart(
         raise ValueError("查無區間股價資料")
     valid.sort(key=lambda x: x[0])
 
-    _configure_cjk_font()
-    xs = list(range(len(valid)))
     times = [p[0] for p in valid]
     prices = [p[1] for p in valid]
+    dts = [datetime.fromtimestamp(t / 1000.0, tz=_TW_TZ) for t in times]
+    x_nums = [float(mdates.date2num(dt)) for dt in dts]
 
     first_p = prices[0]
     cur_p = float(last_price) if last_price is not None else prices[-1]
@@ -127,61 +171,64 @@ def render_price_line_chart(
     pct = ((cur_p - first_p) / first_p * 100.0) if first_p > 0 else 0.0
     delta_sign = "+" if pct >= 0 else ""
     line_col = _UP_COLOR if cur_p > first_p else (_DOWN_COLOR if cur_p < first_p else _LINE_COLOR)
+    multi_day = hours >= 48 or (times[-1] - times[0]) >= 36 * 3600_000
 
-    fig, ax = plt.subplots(figsize=(9.2, 4.8), dpi=140)
-    try:
-        fig.patch.set_facecolor(_BG_OUTER)
-        _apply_dark_style(ax)
+    with _MPL_LOCK:
+        _configure_cjk_font()
+        fig, ax = plt.subplots(figsize=(9.2, 4.8), dpi=140)
+        try:
+            fig.patch.set_facecolor(_BG_OUTER)
+            _apply_dark_style(ax)
 
-        if len(xs) == 1:
-            ax.plot(xs, prices, marker="o", color=line_col, linewidth=2.2, markersize=6)
-        else:
-            ax.plot(xs, prices, color=line_col, linewidth=2.2, zorder=3)
-            y_floor = min(prices) - max(1.0, (hi_p - lo_p) * 0.08)
-            ax.fill_between(xs, prices, y_floor, color=line_col, alpha=0.14, zorder=2)
-            ax.scatter([xs[-1]], [prices[-1]], color=line_col, s=36, zorder=4)
+            if len(x_nums) == 1 or x_nums[-1] <= x_nums[0]:
+                ax.plot(x_nums, prices, marker="o", color=line_col, linewidth=2.2, markersize=6, zorder=3)
+                half_pad = 0.5 / 24.0
+                ax.set_xlim(x_nums[0] - half_pad, x_nums[-1] + half_pad)
+                ax.set_xticks([x_nums[0]])
+                ax.set_xticklabels([_fmt_dt(times[0], multi_day=multi_day)])
+            else:
+                ax.plot(x_nums, prices, color=line_col, linewidth=2.2, zorder=3)
+                y_floor = min(prices) - max(1.0, (hi_p - lo_p) * 0.08)
+                ax.fill_between(x_nums, prices, y_floor, color=line_col, alpha=0.14, zorder=2)
+                ax.scatter([x_nums[-1]], [prices[-1]], color=line_col, s=36, zorder=4)
+                x_pad = max((x_nums[-1] - x_nums[0]) * 0.03, 1.0 / 1440.0)
+                ax.set_xlim(x_nums[0] - x_pad, x_nums[-1] + x_pad)
+                ax.xaxis.set_major_locator(mdates.AutoDateLocator(tz=_TW_TZ, minticks=3, maxticks=8))
+                ax.xaxis.set_major_formatter(
+                    mdates.DateFormatter("%m/%d %H:%M" if multi_day else "%H:%M", tz=_TW_TZ)
+                )
 
-        if list_price is not None and float(list_price) > 0:
-            lp = float(list_price)
-            ax.axhline(lp, color=_REF_LINE_COLOR, linestyle=":", linewidth=1.2, alpha=0.85, label=f"掛牌價 {_fmt_price(lp)}")
-            ax.legend(loc="upper left", frameon=False, labelcolor=_TEXT_MUTED, fontsize=8.5)
+            if list_price is not None and float(list_price) > 0:
+                lp = float(list_price)
+                ax.axhline(lp, color=_REF_LINE_COLOR, linestyle=":", linewidth=1.2, alpha=0.85, label=f"掛牌價 {_fmt_price(lp)}")
+                ax.legend(loc="upper left", frameon=False, labelcolor=_TEXT_MUTED, fontsize=8.5)
 
-        pad = max(1.0, (hi_p - lo_p) * 0.12)
-        ax.set_ylim(max(0.0, lo_p - pad), hi_p + pad)
+            pad = max(1.0, (hi_p - lo_p) * 0.12)
+            ax.set_ylim(max(0.0, lo_p - pad), hi_p + pad)
+            ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"${v:,.0f}"))
 
-        multi_day = hours >= 48 or (times[-1] - times[0]) >= 36 * 3600_000
-        tick_count = min(6, len(xs))
-        if tick_count == 1:
-            tick_idx = [0]
-        else:
-            step = (len(xs) - 1) / (tick_count - 1)
-            tick_idx = sorted({int(round(i * step)) for i in range(tick_count)})
-        ax.set_xticks(tick_idx)
-        ax.set_xticklabels([_fmt_dt(times[i], multi_day=multi_day) for i in tick_idx])
-        ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"${v:,.0f}"))
+            ax.set_title(
+                f"{company_name}｜股價走勢（{timeframe_label}）",
+                color=_TEXT_PRIMARY,
+                fontsize=13,
+                fontweight="bold",
+                loc="left",
+                pad=22,
+            )
+            fig.text(
+                0.095,
+                0.905,
+                f"最新 {_fmt_price(cur_p)}（{delta_sign}{pct:.2f}%）  |  高 {_fmt_price(hi_p)}  |  低 {_fmt_price(lo_p)}  |  筆數 {len(valid)}",
+                color=_TEXT_MUTED,
+                fontsize=9.2,
+            )
 
-        ax.set_title(
-            f"{company_name}｜股價走勢（{timeframe_label}）",
-            color=_TEXT_PRIMARY,
-            fontsize=13,
-            fontweight="bold",
-            loc="left",
-            pad=22,
-        )
-        fig.text(
-            0.095,
-            0.905,
-            f"最新 {_fmt_price(cur_p)}（{delta_sign}{pct:.2f}%）  |  高 {_fmt_price(hi_p)}  |  低 {_fmt_price(lo_p)}  |  筆數 {len(valid)}",
-            color=_TEXT_MUTED,
-            fontsize=9.2,
-        )
-
-        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
-        return buf.getvalue()
-    finally:
-        plt.close(fig)
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+            return buf.getvalue()
+        finally:
+            plt.close(fig)
 
 
 def render_candlestick_chart(
@@ -190,8 +237,9 @@ def render_candlestick_chart(
     *,
     candle_label: str = "1小時K",
     list_price: int | float | None = None,
+    unit_time_sec: int | None = None,
 ) -> bytes:
-    """將 OHLC K 線資料渲染為 Discord 深色主題 PNG K 線圖（含 MA5 / MA10）。"""
+    """將 OHLC K 線資料依真實時間軸渲染為 Discord 深色主題 PNG K 線圖（含 MA5 / MA10）。"""
     valid = [
         {
             "time_ms": int(b["time_ms"]),
@@ -212,102 +260,130 @@ def render_candlestick_chart(
         raise ValueError("查無區間 K 線資料")
     valid.sort(key=lambda x: x["time_ms"])
 
-    _configure_cjk_font()
-    xs = list(range(len(valid)))
     times = [b["time_ms"] for b in valid]
+    dts = [datetime.fromtimestamp(t / 1000.0, tz=_TW_TZ) for t in times]
+    x_nums = [float(mdates.date2num(dt)) for dt in dts]
     opens = [b["open"] for b in valid]
     highs = [b["high"] for b in valid]
     lows = [b["low"] for b in valid]
     closes = [b["close"] for b in valid]
+
+    pos_diffs = [x_nums[i] - x_nums[i - 1] for i in range(1, len(x_nums)) if x_nums[i] > x_nums[i - 1]]
+    if unit_time_sec is not None and int(unit_time_sec) > 0:
+        base_span = int(unit_time_sec) / 86400.0
+    elif pos_diffs:
+        base_span = min(pos_diffs)
+    else:
+        base_span = 1.0 / 24.0
+    min_dx = min(pos_diffs) if pos_diffs else base_span
+    width = max(1.0 / 1440.0, min(base_span, min_dx) * 0.62)
 
     hi_p = max(highs)
     lo_p = min(lows)
     last_bar = valid[-1]
     pct = ((last_bar["close"] - opens[0]) / opens[0] * 100.0) if opens[0] > 0 else 0.0
     delta_sign = "+" if pct >= 0 else ""
+    multi_day = (times[-1] - times[0]) >= 36 * 3600_000 or (unit_time_sec is not None and int(unit_time_sec) >= 14400)
 
-    fig, ax = plt.subplots(figsize=(9.4, 5.0), dpi=140)
-    try:
-        fig.patch.set_facecolor(_BG_OUTER)
-        _apply_dark_style(ax)
+    with _MPL_LOCK:
+        _configure_cjk_font()
+        fig, ax = plt.subplots(figsize=(9.4, 5.0), dpi=140)
+        try:
+            fig.patch.set_facecolor(_BG_OUTER)
+            _apply_dark_style(ax)
 
-        width = 0.58
-        min_body = max(0.25, (hi_p - lo_p) * 0.008)
-        for i, b in enumerate(valid):
-            is_up = b["close"] >= b["open"]
-            col = _UP_COLOR if is_up else _DOWN_COLOR
-            ax.vlines(i, b["low"], b["high"], color=col, linewidth=1.2, zorder=2)
-            body_lo = min(b["open"], b["close"])
-            body_h = abs(b["close"] - b["open"])
-            if body_h < min_body:
-                body_h = min_body
-            rect = Rectangle(
-                (i - width / 2, body_lo),
-                width,
-                body_h,
-                facecolor=col,
-                edgecolor=col,
-                linewidth=0.8,
-                zorder=3,
+            min_body = max(0.25, (hi_p - lo_p) * 0.008)
+            for x, b in zip(x_nums, valid):
+                is_up = b["close"] >= b["open"]
+                col = _UP_COLOR if is_up else _DOWN_COLOR
+                ax.vlines(x, b["low"], b["high"], color=col, linewidth=1.2, zorder=2)
+                body_lo = min(b["open"], b["close"])
+                body_h = abs(b["close"] - b["open"])
+                if body_h < min_body:
+                    body_h = min_body
+                rect = Rectangle(
+                    (x - width / 2.0, body_lo),
+                    width,
+                    body_h,
+                    facecolor=col,
+                    edgecolor=col,
+                    linewidth=0.8,
+                    zorder=3,
+                )
+                ax.add_patch(rect)
+
+            has_legend = False
+            if len(closes) >= 5:
+                ma5 = [sum(closes[i - 4 : i + 1]) / 5.0 for i in range(4, len(closes))]
+                ax.plot(x_nums[4:], ma5, color=_MA5_COLOR, linewidth=1.3, label="MA5", zorder=4)
+                has_legend = True
+            if len(closes) >= 10:
+                ma10 = [sum(closes[i - 9 : i + 1]) / 10.0 for i in range(9, len(closes))]
+                ax.plot(x_nums[9:], ma10, color=_MA10_COLOR, linewidth=1.3, label="MA10", zorder=4)
+                has_legend = True
+            if list_price is not None and float(list_price) > 0:
+                lp = float(list_price)
+                ax.axhline(lp, color=_REF_LINE_COLOR, linestyle=":", linewidth=1.1, alpha=0.8, label=f"掛牌價 {_fmt_price(lp)}")
+                has_legend = True
+            if has_legend:
+                ax.legend(loc="upper left", ncol=3, frameon=False, labelcolor=_TEXT_MUTED, fontsize=8.5)
+
+            x_margin = max(width * 1.4, (x_nums[-1] - x_nums[0]) * 0.03)
+            ax.set_xlim(x_nums[0] - x_margin, x_nums[-1] + x_margin)
+            pad = max(1.0, (hi_p - lo_p) * 0.12)
+            ax.set_ylim(max(0.0, lo_p - pad), hi_p + pad)
+
+            if len(x_nums) == 1 or x_nums[-1] <= x_nums[0]:
+                ax.set_xticks([x_nums[0]])
+                ax.set_xticklabels([_fmt_dt(times[0], multi_day=multi_day)])
+            else:
+                ax.xaxis.set_major_locator(mdates.AutoDateLocator(tz=_TW_TZ, minticks=3, maxticks=8))
+                ax.xaxis.set_major_formatter(
+                    mdates.DateFormatter("%m/%d %H:%M" if multi_day else "%H:%M", tz=_TW_TZ)
+                )
+            ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"${v:,.0f}"))
+
+            ax.set_title(
+                f"{company_name}｜K 線圖（{candle_label}）",
+                color=_TEXT_PRIMARY,
+                fontsize=13,
+                fontweight="bold",
+                loc="left",
+                pad=22,
             )
-            ax.add_patch(rect)
+            fig.text(
+                0.095,
+                0.905,
+                (
+                    f"開 {_fmt_price(last_bar['open'])}  高 {_fmt_price(last_bar['high'])}  "
+                    f"低 {_fmt_price(last_bar['low'])}  收 {_fmt_price(last_bar['close'])}（{delta_sign}{pct:.2f}%）"
+                ),
+                color=_TEXT_MUTED,
+                fontsize=9.2,
+            )
 
-        has_legend = False
-        if len(closes) >= 5:
-            ma5 = [sum(closes[i - 4 : i + 1]) / 5.0 for i in range(4, len(closes))]
-            ax.plot(xs[4:], ma5, color=_MA5_COLOR, linewidth=1.3, label="MA5", zorder=4)
-            has_legend = True
-        if len(closes) >= 10:
-            ma10 = [sum(closes[i - 9 : i + 1]) / 10.0 for i in range(9, len(closes))]
-            ax.plot(xs[9:], ma10, color=_MA10_COLOR, linewidth=1.3, label="MA10", zorder=4)
-            has_legend = True
-        if list_price is not None and float(list_price) > 0:
-            lp = float(list_price)
-            ax.axhline(lp, color=_REF_LINE_COLOR, linestyle=":", linewidth=1.1, alpha=0.8, label=f"掛牌價 {_fmt_price(lp)}")
-            has_legend = True
-        if has_legend:
-            ax.legend(loc="upper left", ncol=3, frameon=False, labelcolor=_TEXT_MUTED, fontsize=8.5)
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+            return buf.getvalue()
+        finally:
+            plt.close(fig)
 
-        ax.set_xlim(-0.8, max(0.8, len(valid) - 0.2))
-        pad = max(1.0, (hi_p - lo_p) * 0.12)
-        ax.set_ylim(max(0.0, lo_p - pad), hi_p + pad)
 
-        multi_day = (times[-1] - times[0]) >= 36 * 3600_000
-        tick_count = min(6, len(xs))
-        if tick_count == 1:
-            tick_idx = [0]
-        else:
-            step = (len(xs) - 1) / (tick_count - 1)
-            tick_idx = sorted({int(round(i * step)) for i in range(tick_count)})
-        ax.set_xticks(tick_idx)
-        ax.set_xticklabels([_fmt_dt(times[i], multi_day=multi_day) for i in tick_idx])
-        ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"${v:,.0f}"))
-
-        ax.set_title(
-            f"{company_name}｜K 線圖（{candle_label}）",
-            color=_TEXT_PRIMARY,
-            fontsize=13,
-            fontweight="bold",
-            loc="left",
-            pad=22,
-        )
-        fig.text(
-            0.095,
-            0.905,
-            (
-                f"開 {_fmt_price(last_bar['open'])}  高 {_fmt_price(last_bar['high'])}  "
-                f"低 {_fmt_price(last_bar['low'])}  收 {_fmt_price(last_bar['close'])}（{delta_sign}{pct:.2f}%）"
-            ),
-            color=_TEXT_MUTED,
-            fontsize=9.2,
-        )
-
-        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
-        return buf.getvalue()
-    finally:
-        plt.close(fig)
+async def _resolve_current_round_begin_ms(api: Any) -> int | None:
+    """嘗試取得當前賽季起始毫秒時間戳，失敗時回傳 None。"""
+    if not hasattr(api, "get_current_round"):
+        return None
+    try:
+        cur_round = await api.get_current_round(use_cache=True)
+        b_raw = (cur_round or {}).get("beginDate")
+        if isinstance(b_raw, dict) and "$date" in b_raw:
+            return int(b_raw["$date"])
+        if isinstance(b_raw, (int, float)) and b_raw > 0:
+            return int(b_raw * 1000) if b_raw < 10_000_000_000 else int(b_raw)
+    except Exception:
+        return None
+    return None
 
 
 async def build_company_chart_message(
@@ -325,13 +401,27 @@ async def build_company_chart_message(
     last_price = company.get("lastPrice")
     list_price = company.get("listPrice")
 
+    begin_ms: int | None = None
+    if timeframe == "season":
+        begin_ms = await _resolve_current_round_begin_ms(api)
+
     if chart_type == "candlestick":
-        bars = await api.get_company_candlesticks(
-            cid,
-            unit_time_sec=int(preset["unit_time_sec"]),
-            count=int(preset["count"]),
-            use_cache=use_cache,
-        )
+        if begin_ms is not None:
+            bars = await api.get_company_candlesticks(
+                cid,
+                unit_time_sec=int(preset["unit_time_sec"]),
+                begin_ms=begin_ms,
+                count=int(preset["count"]),
+                use_cache=use_cache,
+            )
+            bars = [b for b in (bars or []) if int(b.get("time_ms") or 0) >= begin_ms]
+        else:
+            bars = await api.get_company_candlesticks(
+                cid,
+                unit_time_sec=int(preset["unit_time_sec"]),
+                count=int(preset["count"]),
+                use_cache=use_cache,
+            )
         if not bars:
             raise ValueError(f"**{cname}** 在 {preset['candle_label']} 區間暫無 K 線資料。")
         png_bytes = await asyncio.to_thread(
@@ -340,21 +430,11 @@ async def build_company_chart_message(
             bars,
             candle_label=str(preset["candle_label"]),
             list_price=list_price,
+            unit_time_sec=int(preset["unit_time_sec"]),
         )
         mode_title = f"K 線圖（{preset['candle_label']}）"
         filename = f"chart_{cid}_candle_{timeframe}.png"
     else:
-        begin_ms: int | None = None
-        if timeframe == "season" and hasattr(api, "get_current_round"):
-            try:
-                cur_round = await api.get_current_round(use_cache=True)
-                b_raw = (cur_round or {}).get("beginDate")
-                if isinstance(b_raw, dict) and "$date" in b_raw:
-                    begin_ms = int(b_raw["$date"])
-                elif isinstance(b_raw, (int, float)) and b_raw > 0:
-                    begin_ms = int(b_raw * 1000) if b_raw < 10_000_000_000 else int(b_raw)
-            except Exception:
-                begin_ms = None
         if begin_ms is not None:
             points = await api.get_company_price_history(
                 cid,
@@ -442,7 +522,6 @@ def render_season_report_bar_chart(
     if not clean:
         raise ValueError("本排行榜暫無可繪製的資料。")
 
-    _configure_cjk_font()
     labels = [f"#{i + 1} {_truncate_chart_label(name, 14)}" for i, (name, _) in enumerate(clean)]
     values = [val for _, val in clean]
     colors = [
@@ -450,55 +529,73 @@ def render_season_report_bar_chart(
         for i in range(len(clean))
     ]
 
+    min_v = min(values)
+    max_v = max(values)
     fig_h = max(4.2, 1.3 + 0.44 * len(clean))
-    fig, ax = plt.subplots(figsize=(9.6, fig_h), dpi=140)
-    try:
-        fig.patch.set_facecolor(_BG_OUTER)
-        _apply_dark_style(ax)
-        ax.grid(True, axis="x", color=_GRID_COLOR, linestyle="--", linewidth=0.7, alpha=0.8)
-        ax.grid(False, axis="y")
+    with _MPL_LOCK:
+        _configure_cjk_font()
+        fig, ax = plt.subplots(figsize=(9.6, fig_h), dpi=140)
+        try:
+            fig.patch.set_facecolor(_BG_OUTER)
+            _apply_dark_style(ax)
+            ax.grid(True, axis="x", color=_GRID_COLOR, linestyle="--", linewidth=0.7, alpha=0.8)
+            ax.grid(False, axis="y")
 
-        ys = list(range(len(clean)))
-        bars = ax.barh(ys, values, color=colors, height=0.62, edgecolor="none", zorder=3)
-        ax.invert_yaxis()
-        ax.set_yticks(ys)
-        ax.set_yticklabels(labels, color=_TEXT_PRIMARY, fontsize=9.5)
+            ys = list(range(len(clean)))
+            bars = ax.barh(ys, values, color=colors, height=0.62, edgecolor="none", zorder=3)
+            ax.invert_yaxis()
+            ax.set_yticks(ys)
+            ax.set_yticklabels(labels, color=_TEXT_PRIMARY, fontsize=9.5)
 
-        max_v = max(values) if values else 1.0
-        max_v = max(max_v, 1.0)
-        ax.set_xlim(0.0, max_v * 1.24)
-        ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
+            if min_v < 0.0 < max_v:
+                span = max(max_v - min_v, 1.0)
+                ax.set_xlim(min_v - span * 0.24, max_v + span * 0.24)
+                ax.axvline(0.0, color=_TEXT_MUTED, linewidth=1.0, alpha=0.75, zorder=2)
+            elif max_v <= 0.0:
+                span = max(abs(min_v), 1.0)
+                ax.set_xlim(min_v - span * 0.28, span * 0.08)
+                ax.axvline(0.0, color=_TEXT_MUTED, linewidth=1.0, alpha=0.75, zorder=2)
+            else:
+                span = max(max_v, 1.0)
+                ax.set_xlim(0.0, span * 1.24)
+            ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
 
-        offset = max_v * 0.015
-        for bar, val in zip(bars, values):
-            ax.text(
-                bar.get_width() + offset,
-                bar.get_y() + bar.get_height() / 2.0,
-                _fmt_compact_money(val),
-                va="center",
-                ha="left",
+            offset = span * 0.015
+            for bar, val in zip(bars, values):
+                if val < 0.0:
+                    tx = val - offset
+                    ha = "right"
+                else:
+                    tx = val + offset
+                    ha = "left"
+                ax.text(
+                    tx,
+                    bar.get_y() + bar.get_height() / 2.0,
+                    _fmt_compact_money(val),
+                    va="center",
+                    ha=ha,
+                    color=_TEXT_PRIMARY,
+                    fontsize=9.0,
+                    fontweight="bold",
+                )
+
+            ax.set_title(
+                f"商業季度報告｜{board_title}",
                 color=_TEXT_PRIMARY,
-                fontsize=9.0,
+                fontsize=13,
                 fontweight="bold",
+                loc="left",
+                pad=22,
             )
+            if subtitle:
+                fig.text(0.095, 0.905, subtitle, color=_TEXT_MUTED, fontsize=9.0)
 
-        ax.set_title(
-            f"商業季度報告｜{board_title}",
-            color=_TEXT_PRIMARY,
-            fontsize=13,
-            fontweight="bold",
-            loc="left",
-            pad=22,
-        )
-        if subtitle:
-            fig.text(0.095, 0.905, subtitle, color=_TEXT_MUTED, fontsize=9.0)
-
-        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
-        return buf.getvalue()
-    finally:
-        plt.close(fig)
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+            return buf.getvalue()
+        finally:
+            plt.close(fig)
 
 
 async def build_season_report_chart_message(
@@ -636,99 +733,99 @@ def render_museum_company_trend_chart(
     if not valid:
         raise ValueError(f"歷史博物館中找不到「{company_name}」的跨賽季股價資料。")
 
-    _configure_cjk_font()
-    xs = list(range(len(valid)))
-    labels = [str(h.get("label") or h.get("round") or f"#{i + 1}") for i, h in enumerate(valid)]
-    prices = [float(h.get("price") or 0) for h in valid]
-    values = [float(h.get("total_value") or 0) for h in valid]
+    with _MPL_LOCK:
+        _configure_cjk_font()
+        xs = list(range(len(valid)))
+        labels = [str(h.get("label") or h.get("round") or f"#{i + 1}") for i, h in enumerate(valid)]
+        prices = [float(h.get("price") or 0) for h in valid]
+        values = [float(h.get("total_value") or 0) for h in valid]
 
-    best_p_idx = max(range(len(prices)), key=lambda i: prices[i])
-    best_v_idx = max(range(len(values)), key=lambda i: values[i])
+        best_p_idx = max(range(len(prices)), key=lambda i: prices[i])
+        best_v_idx = max(range(len(values)), key=lambda i: values[i])
 
-    fig, (ax_p, ax_v) = plt.subplots(
-        2,
-        1,
-        figsize=(9.6, 6.0),
-        dpi=140,
-        sharex=True,
-        gridspec_kw={"height_ratios": [1.05, 1.0]},
-    )
-    try:
-        fig.patch.set_facecolor(_BG_OUTER)
-        _apply_dark_style(ax_p)
-        _apply_dark_style(ax_v)
-
-        # 上圖：結算股價曲線
-        ax_p.plot(xs, prices, color=_UP_COLOR, marker="o", linewidth=2.2, markersize=5.5, zorder=3)
-        if len(xs) > 1:
-            ax_p.fill_between(xs, prices, min(prices) * 0.9, color=_UP_COLOR, alpha=0.14, zorder=2)
-        p_hi = max(prices) if prices else 1.0
-        p_lo = min(prices) if prices else 0.0
-        p_pad = max(1.0, (p_hi - p_lo) * 0.22)
-        ax_p.set_ylim(max(0.0, p_lo - p_pad * 0.5), p_hi + p_pad)
-        ax_p.set_ylabel("結算股價", color=_TEXT_MUTED, fontsize=9.5)
-        ax_p.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
-        if len(xs) <= 14:
-            for x, p in zip(xs, prices):
-                ax_p.annotate(
-                    _fmt_compact_money(p),
-                    (x, p),
-                    textcoords="offset points",
-                    xytext=(0, 7),
-                    ha="center",
-                    color=_TEXT_PRIMARY,
-                    fontsize=8.2,
-                )
-
-        # 下圖：結算總市值長條 + 趨勢線
-        ax_v.bar(xs, values, width=0.52, color=_MA10_COLOR, alpha=0.45, zorder=2)
-        ax_v.plot(xs, values, color=_MA10_COLOR, marker="s", linewidth=1.8, markersize=4.5, zorder=3)
-        v_hi = max(values) if values else 1.0
-        ax_v.set_ylim(0.0, max(1.0, v_hi * 1.24))
-        ax_v.set_ylabel("結算總市值", color=_TEXT_MUTED, fontsize=9.5)
-        ax_v.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
-        if len(xs) <= 14:
-            for x, v in zip(xs, values):
-                ax_v.annotate(
-                    _fmt_compact_money(v),
-                    (x, v),
-                    textcoords="offset points",
-                    xytext=(0, 6),
-                    ha="center",
-                    color=_TEXT_MUTED,
-                    fontsize=8.0,
-                )
-
-        ax_v.set_xticks(xs)
-        ax_v.set_xticklabels(labels, rotation=0 if len(xs) <= 12 else 30, ha="center")
-
-        fig.suptitle(
-            f"{company_name}｜跨賽季股價與總市值趨勢",
-            x=0.075,
-            y=0.965,
-            ha="left",
-            color=_TEXT_PRIMARY,
-            fontsize=13,
-            fontweight="bold",
+        fig, (ax_p, ax_v) = plt.subplots(
+            2,
+            1,
+            figsize=(9.6, 6.0),
+            dpi=140,
+            sharex=True,
+            gridspec_kw={"height_ratios": [1.05, 1.0]},
         )
-        fig.text(
-            0.075,
-            0.915,
-            (
-                f"登場 {len(valid)} 屆  |  最高股價 {_fmt_compact_money(prices[best_p_idx])} ({labels[best_p_idx]})  |  "
-                f"最高市值 {_fmt_compact_money(values[best_v_idx])} ({labels[best_v_idx]})"
-            ),
-            color=_TEXT_MUTED,
-            fontsize=9.0,
-        )
+        try:
+            fig.patch.set_facecolor(_BG_OUTER)
+            _apply_dark_style(ax_p)
+            _apply_dark_style(ax_v)
 
-        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
-        return buf.getvalue()
-    finally:
-        plt.close(fig)
+            # 上圖：結算股價曲線
+            ax_p.plot(xs, prices, color=_UP_COLOR, marker="o", linewidth=2.2, markersize=5.5, zorder=3)
+            if len(xs) > 1:
+                ax_p.fill_between(xs, prices, min(prices) * 0.9, color=_UP_COLOR, alpha=0.14, zorder=2)
+            p_hi = max(prices) if prices else 1.0
+            p_lo = min(prices) if prices else 0.0
+            p_pad = max(1.0, (p_hi - p_lo) * 0.22)
+            ax_p.set_ylim(max(0.0, p_lo - p_pad * 0.5), p_hi + p_pad)
+            ax_p.set_ylabel("結算股價", color=_TEXT_MUTED, fontsize=9.5)
+            ax_p.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
+            if len(xs) <= 14:
+                for x, p in zip(xs, prices):
+                    ax_p.annotate(
+                        _fmt_compact_money(p),
+                        (x, p),
+                        textcoords="offset points",
+                        xytext=(0, 7),
+                        ha="center",
+                        color=_TEXT_PRIMARY,
+                        fontsize=8.2,
+                    )
 
+            # 下圖：結算總市值長條 + 趨勢線
+            ax_v.bar(xs, values, width=0.52, color=_MA10_COLOR, alpha=0.45, zorder=2)
+            ax_v.plot(xs, values, color=_MA10_COLOR, marker="s", linewidth=1.8, markersize=4.5, zorder=3)
+            v_hi = max(values) if values else 1.0
+            ax_v.set_ylim(0.0, max(1.0, v_hi * 1.24))
+            ax_v.set_ylabel("結算總市值", color=_TEXT_MUTED, fontsize=9.5)
+            ax_v.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
+            if len(xs) <= 14:
+                for x, v in zip(xs, values):
+                    ax_v.annotate(
+                        _fmt_compact_money(v),
+                        (x, v),
+                        textcoords="offset points",
+                        xytext=(0, 6),
+                        ha="center",
+                        color=_TEXT_MUTED,
+                        fontsize=8.0,
+                    )
+
+            ax_v.set_xticks(xs)
+            ax_v.set_xticklabels(labels, rotation=0 if len(xs) <= 12 else 30, ha="center")
+
+            fig.suptitle(
+                f"{company_name}｜跨賽季股價與總市值趨勢",
+                x=0.075,
+                y=0.965,
+                ha="left",
+                color=_TEXT_PRIMARY,
+                fontsize=13,
+                fontweight="bold",
+            )
+            fig.text(
+                0.075,
+                0.915,
+                (
+                    f"登場 {len(valid)} 屆  |  最高股價 {_fmt_compact_money(prices[best_p_idx])} ({labels[best_p_idx]})  |  "
+                    f"最高市值 {_fmt_compact_money(values[best_v_idx])} ({labels[best_v_idx]})"
+                ),
+                color=_TEXT_MUTED,
+                fontsize=9.0,
+            )
+
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+            return buf.getvalue()
+        finally:
+            plt.close(fig)
 
 async def build_museum_company_trend_message(
     api: Any,
@@ -833,99 +930,99 @@ def render_museum_player_trend_chart(
     if not valid:
         raise ValueError(f"歷史博物館季報中找不到「{player_name}」的入榜財富紀錄。")
 
-    _configure_cjk_font()
-    xs = list(range(len(valid)))
-    labels = [str(h.get("label") or h.get("round") or f"#{i + 1}") for i, h in enumerate(valid)]
-    wealths = [float(h.get("total_wealth") or 0) for h in valid]
-    ranks = [int(h.get("rank") or 1) for h in valid]
+    with _MPL_LOCK:
+        _configure_cjk_font()
+        xs = list(range(len(valid)))
+        labels = [str(h.get("label") or h.get("round") or f"#{i + 1}") for i, h in enumerate(valid)]
+        wealths = [float(h.get("total_wealth") or 0) for h in valid]
+        ranks = [int(h.get("rank") or 1) for h in valid]
 
-    best_w_idx = max(range(len(wealths)), key=lambda i: wealths[i])
-    best_r_idx = min(range(len(ranks)), key=lambda i: ranks[i])
+        best_w_idx = max(range(len(wealths)), key=lambda i: wealths[i])
+        best_r_idx = min(range(len(ranks)), key=lambda i: ranks[i])
 
-    fig, (ax_w, ax_r) = plt.subplots(
-        2,
-        1,
-        figsize=(9.6, 6.0),
-        dpi=140,
-        sharex=True,
-        gridspec_kw={"height_ratios": [1.05, 1.0]},
-    )
-    try:
-        fig.patch.set_facecolor(_BG_OUTER)
-        _apply_dark_style(ax_w)
-        _apply_dark_style(ax_r)
-
-        # 上圖：最終季報總財富
-        ax_w.plot(xs, wealths, color=_MA5_COLOR, marker="o", linewidth=2.2, markersize=5.5, zorder=3)
-        if len(xs) > 1:
-            ax_w.fill_between(xs, wealths, 0.0, color=_MA5_COLOR, alpha=0.14, zorder=2)
-        w_hi = max(wealths) if wealths else 1.0
-        ax_w.set_ylim(0.0, max(1.0, w_hi * 1.24))
-        ax_w.set_ylabel("總財富", color=_TEXT_MUTED, fontsize=9.5)
-        ax_w.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
-        if len(xs) <= 14:
-            for x, w in zip(xs, wealths):
-                ax_w.annotate(
-                    _fmt_compact_money(w),
-                    (x, w),
-                    textcoords="offset points",
-                    xytext=(0, 7),
-                    ha="center",
-                    color=_TEXT_PRIMARY,
-                    fontsize=8.2,
-                )
-
-        # 下圖：大富翁排名（第 1 名在最上方）
-        ax_r.plot(xs, ranks, color=_MA10_COLOR, marker="D", linewidth=2.2, markersize=5.5, zorder=3)
-        r_max = max(ranks) if ranks else 10
-        r_min = min(ranks) if ranks else 1
-        r_pad = max(1.0, (r_max - r_min) * 0.22)
-        ax_r.set_ylim(r_max + r_pad, max(0.3, r_min - r_pad * 0.7))
-        ax_r.set_ylabel("大富翁排名", color=_TEXT_MUTED, fontsize=9.5)
-        ax_r.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"#{int(round(v))}" if v >= 1 else ""))
-        if len(xs) <= 14:
-            for x, r in zip(xs, ranks):
-                ax_r.annotate(
-                    f"#{r}",
-                    (x, r),
-                    textcoords="offset points",
-                    xytext=(0, 7),
-                    ha="center",
-                    color=_TEXT_PRIMARY,
-                    fontsize=8.4,
-                    fontweight="bold",
-                )
-
-        ax_r.set_xticks(xs)
-        ax_r.set_xticklabels(labels, rotation=0 if len(xs) <= 12 else 30, ha="center")
-
-        fig.suptitle(
-            f"{player_name}｜跨賽季財富與大富翁排名走勢",
-            x=0.075,
-            y=0.965,
-            ha="left",
-            color=_TEXT_PRIMARY,
-            fontsize=13,
-            fontweight="bold",
+        fig, (ax_w, ax_r) = plt.subplots(
+            2,
+            1,
+            figsize=(9.6, 6.0),
+            dpi=140,
+            sharex=True,
+            gridspec_kw={"height_ratios": [1.05, 1.0]},
         )
-        fig.text(
-            0.075,
-            0.915,
-            (
-                f"入榜 {len(valid)} 屆  |  最高總財富 {_fmt_compact_money(wealths[best_w_idx])} ({labels[best_w_idx]})  |  "
-                f"最佳名次 #{ranks[best_r_idx]} ({labels[best_r_idx]})"
-            ),
-            color=_TEXT_MUTED,
-            fontsize=9.0,
-        )
+        try:
+            fig.patch.set_facecolor(_BG_OUTER)
+            _apply_dark_style(ax_w)
+            _apply_dark_style(ax_r)
 
-        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
-        return buf.getvalue()
-    finally:
-        plt.close(fig)
+            # 上圖：最終季報總財富
+            ax_w.plot(xs, wealths, color=_MA5_COLOR, marker="o", linewidth=2.2, markersize=5.5, zorder=3)
+            if len(xs) > 1:
+                ax_w.fill_between(xs, wealths, 0.0, color=_MA5_COLOR, alpha=0.14, zorder=2)
+            w_hi = max(wealths) if wealths else 1.0
+            ax_w.set_ylim(0.0, max(1.0, w_hi * 1.24))
+            ax_w.set_ylabel("總財富", color=_TEXT_MUTED, fontsize=9.5)
+            ax_w.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
+            if len(xs) <= 14:
+                for x, w in zip(xs, wealths):
+                    ax_w.annotate(
+                        _fmt_compact_money(w),
+                        (x, w),
+                        textcoords="offset points",
+                        xytext=(0, 7),
+                        ha="center",
+                        color=_TEXT_PRIMARY,
+                        fontsize=8.2,
+                    )
 
+            # 下圖：大富翁排名（第 1 名在最上方）
+            ax_r.plot(xs, ranks, color=_MA10_COLOR, marker="D", linewidth=2.2, markersize=5.5, zorder=3)
+            r_max = max(ranks) if ranks else 10
+            r_min = min(ranks) if ranks else 1
+            r_pad = max(1.0, (r_max - r_min) * 0.22)
+            ax_r.set_ylim(r_max + r_pad, max(0.3, r_min - r_pad * 0.7))
+            ax_r.set_ylabel("大富翁排名", color=_TEXT_MUTED, fontsize=9.5)
+            ax_r.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"#{int(round(v))}" if v >= 1 else ""))
+            if len(xs) <= 14:
+                for x, r in zip(xs, ranks):
+                    ax_r.annotate(
+                        f"#{r}",
+                        (x, r),
+                        textcoords="offset points",
+                        xytext=(0, 7),
+                        ha="center",
+                        color=_TEXT_PRIMARY,
+                        fontsize=8.4,
+                        fontweight="bold",
+                    )
+
+            ax_r.set_xticks(xs)
+            ax_r.set_xticklabels(labels, rotation=0 if len(xs) <= 12 else 30, ha="center")
+
+            fig.suptitle(
+                f"{player_name}｜跨賽季財富與大富翁排名走勢",
+                x=0.075,
+                y=0.965,
+                ha="left",
+                color=_TEXT_PRIMARY,
+                fontsize=13,
+                fontweight="bold",
+            )
+            fig.text(
+                0.075,
+                0.915,
+                (
+                    f"入榜 {len(valid)} 屆  |  最高總財富 {_fmt_compact_money(wealths[best_w_idx])} ({labels[best_w_idx]})  |  "
+                    f"最佳名次 #{ranks[best_r_idx]} ({labels[best_r_idx]})"
+                ),
+                color=_TEXT_MUTED,
+                fontsize=9.0,
+            )
+
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+            return buf.getvalue()
+        finally:
+            plt.close(fig)
 
 async def build_museum_player_trend_message(
     api: Any,
@@ -1002,87 +1099,87 @@ def render_orderbook_depth_chart(
     if not buy_by_price and not sell_by_price:
         raise ValueError(f"**{company_name}** 目前盤面無任何有效買單或賣單。")
 
-    _configure_cjk_font()
+    with _MPL_LOCK:
+        _configure_cjk_font()
 
-    # 買單由最高買價往低價累積（畫圖時由低到高排列）
-    buy_desc = sorted(buy_by_price.items(), key=lambda x: x[0], reverse=True)
-    buy_cum_desc: list[tuple[float, int]] = []
-    acc = 0
-    for p, qty in buy_desc:
-        acc += qty
-        buy_cum_desc.append((p, acc))
-    buy_pts = list(reversed(buy_cum_desc))
-    total_buy = acc
+        # 買單由最高買價往低價累積（畫圖時由低到高排列）
+        buy_desc = sorted(buy_by_price.items(), key=lambda x: x[0], reverse=True)
+        buy_cum_desc: list[tuple[float, int]] = []
+        acc = 0
+        for p, qty in buy_desc:
+            acc += qty
+            buy_cum_desc.append((p, acc))
+        buy_pts = list(reversed(buy_cum_desc))
+        total_buy = acc
 
-    # 賣單由最低賣價往高價累積
-    sell_asc = sorted(sell_by_price.items(), key=lambda x: x[0])
-    sell_pts: list[tuple[float, int]] = []
-    acc = 0
-    for p, qty in sell_asc:
-        acc += qty
-        sell_pts.append((p, acc))
-    total_sell = acc
+        # 賣單由最低賣價往高價累積
+        sell_asc = sorted(sell_by_price.items(), key=lambda x: x[0])
+        sell_pts: list[tuple[float, int]] = []
+        acc = 0
+        for p, qty in sell_asc:
+            acc += qty
+            sell_pts.append((p, acc))
+        total_sell = acc
 
-    fig, ax = plt.subplots(figsize=(9.4, 4.9), dpi=140)
-    try:
-        fig.patch.set_facecolor(_BG_OUTER)
-        _apply_dark_style(ax)
+        fig, ax = plt.subplots(figsize=(9.4, 4.9), dpi=140)
+        try:
+            fig.patch.set_facecolor(_BG_OUTER)
+            _apply_dark_style(ax)
 
-        if buy_pts:
-            bx = [p for p, _ in buy_pts]
-            by = [q for _, q in buy_pts]
-            if len(bx) == 1:
-                ax.bar(bx, by, width=max(1.0, bx[0] * 0.02), color=_DOWN_COLOR, alpha=0.55, label=f"買盤累積（{total_buy:,} 股）", zorder=3)
-            else:
-                ax.step(bx, by, where="post", color=_DOWN_COLOR, linewidth=2.2, label=f"買盤累積（{total_buy:,} 股）", zorder=3)
-                ax.fill_between(bx, by, 0, step="post", color=_DOWN_COLOR, alpha=0.22, zorder=2)
+            if buy_pts:
+                bx = [p for p, _ in buy_pts]
+                by = [q for _, q in buy_pts]
+                if len(bx) == 1:
+                    ax.bar(bx, by, width=max(1.0, bx[0] * 0.02), color=_DOWN_COLOR, alpha=0.55, label=f"買盤累積（{total_buy:,} 股）", zorder=3)
+                else:
+                    ax.step(bx, by, where="post", color=_DOWN_COLOR, linewidth=2.2, label=f"買盤累積（{total_buy:,} 股）", zorder=3)
+                    ax.fill_between(bx, by, 0, step="post", color=_DOWN_COLOR, alpha=0.22, zorder=2)
 
-        if sell_pts:
-            sx = [p for p, _ in sell_pts]
-            sy = [q for _, q in sell_pts]
-            if len(sx) == 1:
-                ax.bar(sx, sy, width=max(1.0, sx[0] * 0.02), color=_UP_COLOR, alpha=0.55, label=f"賣盤累積（{total_sell:,} 股）", zorder=3)
-            else:
-                ax.step(sx, sy, where="post", color=_UP_COLOR, linewidth=2.2, label=f"賣盤累積（{total_sell:,} 股）", zorder=3)
-                ax.fill_between(sx, sy, 0, step="post", color=_UP_COLOR, alpha=0.22, zorder=2)
+            if sell_pts:
+                sx = [p for p, _ in sell_pts]
+                sy = [q for _, q in sell_pts]
+                if len(sx) == 1:
+                    ax.bar(sx, sy, width=max(1.0, sx[0] * 0.02), color=_UP_COLOR, alpha=0.55, label=f"賣盤累積（{total_sell:,} 股）", zorder=3)
+                else:
+                    ax.step(sx, sy, where="post", color=_UP_COLOR, linewidth=2.2, label=f"賣盤累積（{total_sell:,} 股）", zorder=3)
+                    ax.fill_between(sx, sy, 0, step="post", color=_UP_COLOR, alpha=0.22, zorder=2)
 
-        if last_price is not None and float(last_price) > 0:
-            lp = float(last_price)
-            ax.axvline(lp, color=_MA5_COLOR, linestyle="--", linewidth=1.4, alpha=0.9, label=f"最後價 {_fmt_price(lp)}", zorder=4)
+            if last_price is not None and float(last_price) > 0:
+                lp = float(last_price)
+                ax.axvline(lp, color=_MA5_COLOR, linestyle="--", linewidth=1.4, alpha=0.9, label=f"最後價 {_fmt_price(lp)}", zorder=4)
 
-        max_y = max(total_buy, total_sell, 1)
-        ax.set_ylim(0, max_y * 1.18)
-        ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"${v:,.0f}"))
-        ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{int(round(v)):,}"))
-        ax.set_xlabel("掛單價位", color=_TEXT_MUTED, fontsize=9.2)
-        ax.set_ylabel("累積股數", color=_TEXT_MUTED, fontsize=9.2)
-        ax.legend(loc="upper center", ncol=3, frameon=False, labelcolor=_TEXT_PRIMARY, fontsize=8.8)
+            max_y = max(total_buy, total_sell, 1)
+            ax.set_ylim(0, max_y * 1.18)
+            ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"${v:,.0f}"))
+            ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{int(round(v)):,}"))
+            ax.set_xlabel("掛單價位", color=_TEXT_MUTED, fontsize=9.2)
+            ax.set_ylabel("累積股數", color=_TEXT_MUTED, fontsize=9.2)
+            ax.legend(loc="upper center", ncol=3, frameon=False, labelcolor=_TEXT_PRIMARY, fontsize=8.8)
 
-        best_bid = f"{_fmt_price(buy_desc[0][0])}" if buy_desc else "無"
-        best_ask = f"{_fmt_price(sell_asc[0][0])}" if sell_asc else "無"
-        ax.set_title(
-            f"{company_name}｜即時買賣盤深度圖",
-            color=_TEXT_PRIMARY,
-            fontsize=13,
-            fontweight="bold",
-            loc="left",
-            pad=22,
-        )
-        fig.text(
-            0.095,
-            0.905,
-            f"最高買價 {best_bid}  |  最低賣價 {best_ask}  |  買單總量 {total_buy:,} 股  |  賣單總量 {total_sell:,} 股",
-            color=_TEXT_MUTED,
-            fontsize=9.0,
-        )
+            best_bid = f"{_fmt_price(buy_desc[0][0])}" if buy_desc else "無"
+            best_ask = f"{_fmt_price(sell_asc[0][0])}" if sell_asc else "無"
+            ax.set_title(
+                f"{company_name}｜即時買賣盤深度圖",
+                color=_TEXT_PRIMARY,
+                fontsize=13,
+                fontweight="bold",
+                loc="left",
+                pad=22,
+            )
+            fig.text(
+                0.095,
+                0.905,
+                f"最高買價 {best_bid}  |  最低賣價 {best_ask}  |  買單總量 {total_buy:,} 股  |  賣單總量 {total_sell:,} 股",
+                color=_TEXT_MUTED,
+                fontsize=9.0,
+            )
 
-        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
-        return buf.getvalue()
-    finally:
-        plt.close(fig)
-
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+            return buf.getvalue()
+        finally:
+            plt.close(fig)
 
 async def build_orderbook_depth_message(
     api: Any,
@@ -1129,73 +1226,73 @@ def _render_donut_chart(
     if not valid:
         raise ValueError("查無可繪製的配置資料。")
 
-    _configure_cjk_font()
-    total = sum(v for _, v, _ in valid)
-    vals = [v for _, v, _ in valid]
-    colors = [
-        col if col else _DONUT_PALETTE[i % len(_DONUT_PALETTE)]
-        for i, (_, _, col) in enumerate(valid)
-    ]
+    with _MPL_LOCK:
+        _configure_cjk_font()
+        total = sum(v for _, v, _ in valid)
+        vals = [v for _, v, _ in valid]
+        colors = [
+            col if col else _DONUT_PALETTE[i % len(_DONUT_PALETTE)]
+            for i, (_, _, col) in enumerate(valid)
+        ]
 
-    fig, (ax_pie, ax_leg) = plt.subplots(
-        1,
-        2,
-        figsize=(9.6, 5.0),
-        dpi=140,
-        gridspec_kw={"width_ratios": [1.15, 1.0]},
-    )
-    try:
-        fig.patch.set_facecolor(_BG_OUTER)
-        ax_pie.set_facecolor(_BG_OUTER)
-        ax_leg.set_facecolor(_BG_OUTER)
-        ax_leg.axis("off")
-
-        wedges, _ = ax_pie.pie(
-            vals,
-            colors=colors,
-            startangle=90,
-            counterclock=False,
-            wedgeprops={"width": 0.42, "edgecolor": _BG_OUTER, "linewidth": 2.0},
+        fig, (ax_pie, ax_leg) = plt.subplots(
+            1,
+            2,
+            figsize=(9.6, 5.0),
+            dpi=140,
+            gridspec_kw={"width_ratios": [1.15, 1.0]},
         )
-        ax_pie.text(0, 0.09, center_label, ha="center", va="center", color=_TEXT_MUTED, fontsize=9.5)
-        ax_pie.text(0, -0.10, center_value, ha="center", va="center", color=_TEXT_PRIMARY, fontsize=12.5, fontweight="bold")
+        try:
+            fig.patch.set_facecolor(_BG_OUTER)
+            ax_pie.set_facecolor(_BG_OUTER)
+            ax_leg.set_facecolor(_BG_OUTER)
+            ax_leg.axis("off")
 
-        legend_labels = []
-        for name, val, _ in valid:
-            pct = (val / total * 100.0) if total > 0 else 0.0
-            val_txt = _fmt_compact_money(val) if value_fmt == "money" else f"{int(round(val)):,} 股"
-            legend_labels.append(f"{_truncate_chart_label(name, 13)}  {pct:5.1f}%  ({val_txt})")
+            wedges, _ = ax_pie.pie(
+                vals,
+                colors=colors,
+                startangle=90,
+                counterclock=False,
+                wedgeprops={"width": 0.42, "edgecolor": _BG_OUTER, "linewidth": 2.0},
+            )
+            ax_pie.text(0, 0.09, center_label, ha="center", va="center", color=_TEXT_MUTED, fontsize=9.5)
+            ax_pie.text(0, -0.10, center_value, ha="center", va="center", color=_TEXT_PRIMARY, fontsize=12.5, fontweight="bold")
 
-        ax_leg.legend(
-            wedges,
-            legend_labels,
-            loc="center left",
-            frameon=False,
-            labelcolor=_TEXT_PRIMARY,
-            fontsize=9.2,
-            handlelength=1.2,
-            labelspacing=0.72,
-        )
+            legend_labels = []
+            for name, val, _ in valid:
+                pct = (val / total * 100.0) if total > 0 else 0.0
+                val_txt = _fmt_compact_money(val) if value_fmt == "money" else f"{int(round(val)):,} 股"
+                legend_labels.append(f"{_truncate_chart_label(name, 13)}  {pct:5.1f}%  ({val_txt})")
 
-        fig.suptitle(
-            title,
-            x=0.055,
-            y=0.96,
-            ha="left",
-            color=_TEXT_PRIMARY,
-            fontsize=13,
-            fontweight="bold",
-        )
-        if subtitle:
-            fig.text(0.055, 0.90, subtitle, color=_TEXT_MUTED, fontsize=9.0)
+            ax_leg.legend(
+                wedges,
+                legend_labels,
+                loc="center left",
+                frameon=False,
+                labelcolor=_TEXT_PRIMARY,
+                fontsize=9.2,
+                handlelength=1.2,
+                labelspacing=0.72,
+            )
 
-        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.89))
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
-        return buf.getvalue()
-    finally:
-        plt.close(fig)
+            fig.suptitle(
+                title,
+                x=0.055,
+                y=0.96,
+                ha="left",
+                color=_TEXT_PRIMARY,
+                fontsize=13,
+                fontweight="bold",
+            )
+            if subtitle:
+                fig.text(0.055, 0.90, subtitle, color=_TEXT_MUTED, fontsize=9.0)
 
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.89))
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+            return buf.getvalue()
+        finally:
+            plt.close(fig)
 
 def render_ownership_donut_chart(
     company_name: str,
@@ -1312,78 +1409,78 @@ def render_vip_lv5_competition_chart(
     if not combined:
         raise ValueError(f"**{company_name}** 目前尚無 Lv.5 或 Lv.4 VIP 資料。")
 
-    _configure_cjk_font()
-    labels = [x[0] for x in combined]
-    scores = [x[1] for x in combined]
-    colors = [_MA5_COLOR if x[2] == 5 else _LINE_COLOR for x in combined]
+    with _MPL_LOCK:
+        _configure_cjk_font()
+        labels = [x[0] for x in combined]
+        scores = [x[1] for x in combined]
+        colors = [_MA5_COLOR if x[2] == 5 else _LINE_COLOR for x in combined]
 
-    fig_h = max(4.2, 1.35 + 0.42 * len(combined))
-    fig, ax = plt.subplots(figsize=(9.6, fig_h), dpi=140)
-    try:
-        fig.patch.set_facecolor(_BG_OUTER)
-        _apply_dark_style(ax)
-        ax.grid(True, axis="x", color=_GRID_COLOR, linestyle="--", linewidth=0.7, alpha=0.8)
-        ax.grid(False, axis="y")
+        fig_h = max(4.2, 1.35 + 0.42 * len(combined))
+        fig, ax = plt.subplots(figsize=(9.6, fig_h), dpi=140)
+        try:
+            fig.patch.set_facecolor(_BG_OUTER)
+            _apply_dark_style(ax)
+            ax.grid(True, axis="x", color=_GRID_COLOR, linestyle="--", linewidth=0.7, alpha=0.8)
+            ax.grid(False, axis="y")
 
-        ys = list(range(len(combined)))
-        bars = ax.barh(ys, scores, color=colors, height=0.60, zorder=3)
-        ax.invert_yaxis()
-        ax.set_yticks(ys)
-        ax.set_yticklabels(labels, color=_TEXT_PRIMARY, fontsize=9.2)
+            ys = list(range(len(combined)))
+            bars = ax.barh(ys, scores, color=colors, height=0.60, zorder=3)
+            ax.invert_yaxis()
+            ax.set_yticks(ys)
+            ax.set_yticklabels(labels, color=_TEXT_PRIMARY, fontsize=9.2)
 
-        cut_line: float | None = None
-        cut_label = ""
-        if len(lv5_sorted) >= 7:
-            cut_line = lv5_sorted[6][1]
-            cut_label = f"Lv.5 第 7 名競爭線 ({cut_line:,.1f})"
-        elif base_lv5_threshold is not None and base_lv5_threshold > 0:
-            cut_line = float(base_lv5_threshold)
-            cut_label = f"Lv.5 基礎門檻 ({cut_line:,.1f})"
+            cut_line: float | None = None
+            cut_label = ""
+            if len(lv5_sorted) >= 7:
+                cut_line = lv5_sorted[6][1]
+                cut_label = f"Lv.5 第 7 名競爭線 ({cut_line:,.1f})"
+            elif base_lv5_threshold is not None and base_lv5_threshold > 0:
+                cut_line = float(base_lv5_threshold)
+                cut_label = f"Lv.5 基礎門檻 ({cut_line:,.1f})"
 
-        max_x = max(scores + ([cut_line] if cut_line else [1.0]))
-        ax.set_xlim(0.0, max_x * 1.24)
+            max_x = max(scores + ([cut_line] if cut_line else [1.0]))
+            ax.set_xlim(0.0, max_x * 1.24)
 
-        if cut_line is not None:
-            ax.axvline(cut_line, color=_UP_COLOR, linestyle="--", linewidth=1.6, label=cut_label, zorder=4)
-            ax.legend(loc="lower right", frameon=False, labelcolor=_UP_COLOR, fontsize=9.0)
+            if cut_line is not None:
+                ax.axvline(cut_line, color=_UP_COLOR, linestyle="--", linewidth=1.6, label=cut_label, zorder=4)
+                ax.legend(loc="lower right", frameon=False, labelcolor=_UP_COLOR, fontsize=9.0)
 
-        offset = max_x * 0.015
-        for bar, sc in zip(bars, scores):
-            ax.text(
-                bar.get_width() + offset,
-                bar.get_y() + bar.get_height() / 2.0,
-                f"{sc:,.1f}",
-                va="center",
-                ha="left",
+            offset = max_x * 0.015
+            for bar, sc in zip(bars, scores):
+                ax.text(
+                    bar.get_width() + offset,
+                    bar.get_y() + bar.get_height() / 2.0,
+                    f"{sc:,.1f}",
+                    va="center",
+                    ha="left",
+                    color=_TEXT_PRIMARY,
+                    fontsize=8.8,
+                    fontweight="bold",
+                )
+
+            ax.set_xlabel("VIP 分數", color=_TEXT_MUTED, fontsize=9.2)
+            ax.set_title(
+                f"{company_name}｜VIP Lv.5 競爭線（含 Lv.4 追兵）",
                 color=_TEXT_PRIMARY,
-                fontsize=8.8,
+                fontsize=13,
                 fontweight="bold",
+                loc="left",
+                pad=22,
+            )
+            fig.text(
+                0.095,
+                0.905,
+                f"Lv.5 人數 {len(lv5_sorted)}/7  |  顯示前 {len(lv4_sorted)} 名 Lv.4 追兵  |  黃色=Lv.5、藍色=Lv.4",
+                color=_TEXT_MUTED,
+                fontsize=9.0,
             )
 
-        ax.set_xlabel("VIP 分數", color=_TEXT_MUTED, fontsize=9.2)
-        ax.set_title(
-            f"{company_name}｜VIP Lv.5 競爭線（含 Lv.4 追兵）",
-            color=_TEXT_PRIMARY,
-            fontsize=13,
-            fontweight="bold",
-            loc="left",
-            pad=22,
-        )
-        fig.text(
-            0.095,
-            0.905,
-            f"Lv.5 人數 {len(lv5_sorted)}/7  |  顯示前 {len(lv4_sorted)} 名 Lv.4 追兵  |  黃色=Lv.5、藍色=Lv.4",
-            color=_TEXT_MUTED,
-            fontsize=9.0,
-        )
-
-        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
-        return buf.getvalue()
-    finally:
-        plt.close(fig)
-
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+            return buf.getvalue()
+        finally:
+            plt.close(fig)
 
 async def build_vip_lv5_competition_message(
     api: Any,
@@ -1424,8 +1521,8 @@ async def build_vip_lv5_competition_message(
                 out.append((name_map.get(uid) or uid[:8] or "未知玩家", sc))
         return out
 
-    capital = float(company.get("capital") or 0)
-    base_lv5 = (capital * 0.05) if capital > 0 else None
+    capital = int(company.get("capital") or 0)
+    base_lv5 = float(get_vip_thresholds(capital)[5]) if capital > 0 else None
 
     png_bytes = await asyncio.to_thread(
         render_vip_lv5_competition_chart,
@@ -1541,84 +1638,84 @@ def render_dividend_contribution_chart(
     if not top:
         raise ValueError(f"玩家「{player_name}」目前尚無正數預估分紅可繪製。")
 
-    _configure_cjk_font()
-    labels: list[str] = []
-    base_vals: list[float] = []
-    vip_vals: list[float] = []
-    totals: list[float] = []
+    with _MPL_LOCK:
+        _configure_cjk_font()
+        labels: list[str] = []
+        base_vals: list[float] = []
+        vip_vals: list[float] = []
+        totals: list[float] = []
 
-    for it in top:
-        cname = _truncate_chart_label(str(it.get("companyName") or it.get("companyId") or "未知"), 12)
-        lv = int(it.get("vipLevel") or 0)
-        lv_tag = f" [Lv.{lv}]" if lv > 0 else ""
-        est = float(it.get("estDividend") or 0)
-        factor = max(1.0, float(it.get("vipFactor") or 1.0))
-        base = est / factor
-        bonus = max(0.0, est - base)
-        labels.append(f"{cname}{lv_tag}")
-        base_vals.append(base)
-        vip_vals.append(bonus)
-        totals.append(est)
+        for it in top:
+            cname = _truncate_chart_label(str(it.get("companyName") or it.get("companyId") or "未知"), 12)
+            lv = int(it.get("vipLevel") or 0)
+            lv_tag = f" [Lv.{lv}]" if lv > 0 else ""
+            est = float(it.get("estDividend") or 0)
+            factor = max(1.0, float(it.get("vipFactor") or 1.0))
+            base = est / factor
+            bonus = max(0.0, est - base)
+            labels.append(f"{cname}{lv_tag}")
+            base_vals.append(base)
+            vip_vals.append(bonus)
+            totals.append(est)
 
-    sum_total = sum(float(it.get("estDividend") or 0) for it in clean)
-    sum_bonus = sum(vip_vals)
+        sum_total = sum(float(it.get("estDividend") or 0) for it in clean)
+        sum_bonus = sum(vip_vals)
 
-    fig_h = max(4.2, 1.35 + 0.44 * len(top))
-    fig, ax = plt.subplots(figsize=(9.6, fig_h), dpi=140)
-    try:
-        fig.patch.set_facecolor(_BG_OUTER)
-        _apply_dark_style(ax)
-        ax.grid(True, axis="x", color=_GRID_COLOR, linestyle="--", linewidth=0.7, alpha=0.8)
-        ax.grid(False, axis="y")
+        fig_h = max(4.2, 1.35 + 0.44 * len(top))
+        fig, ax = plt.subplots(figsize=(9.6, fig_h), dpi=140)
+        try:
+            fig.patch.set_facecolor(_BG_OUTER)
+            _apply_dark_style(ax)
+            ax.grid(True, axis="x", color=_GRID_COLOR, linestyle="--", linewidth=0.7, alpha=0.8)
+            ax.grid(False, axis="y")
 
-        ys = list(range(len(top)))
-        ax.barh(ys, base_vals, color=_LINE_COLOR, height=0.60, label="基礎分紅", zorder=3)
-        ax.barh(ys, vip_vals, left=base_vals, color=_MA5_COLOR, height=0.60, label="VIP 加權紅利", zorder=3)
-        ax.invert_yaxis()
-        ax.set_yticks(ys)
-        ax.set_yticklabels(labels, color=_TEXT_PRIMARY, fontsize=9.2)
+            ys = list(range(len(top)))
+            ax.barh(ys, base_vals, color=_LINE_COLOR, height=0.60, label="基礎分紅", zorder=3)
+            ax.barh(ys, vip_vals, left=base_vals, color=_MA5_COLOR, height=0.60, label="VIP 加權紅利", zorder=3)
+            ax.invert_yaxis()
+            ax.set_yticks(ys)
+            ax.set_yticklabels(labels, color=_TEXT_PRIMARY, fontsize=9.2)
 
-        max_v = max(totals) if totals else 1.0
-        ax.set_xlim(0.0, max_v * 1.24)
-        ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
-        ax.legend(loc="lower right", frameon=False, labelcolor=_TEXT_PRIMARY, fontsize=9.0)
+            max_v = max(totals) if totals else 1.0
+            ax.set_xlim(0.0, max_v * 1.24)
+            ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
+            ax.legend(loc="lower right", frameon=False, labelcolor=_TEXT_PRIMARY, fontsize=9.0)
 
-        offset = max_v * 0.015
-        for y, tot in zip(ys, totals):
-            ax.text(
-                tot + offset,
-                y,
-                _fmt_compact_money(tot),
-                va="center",
-                ha="left",
+            offset = max_v * 0.015
+            for y, tot in zip(ys, totals):
+                ax.text(
+                    tot + offset,
+                    y,
+                    _fmt_compact_money(tot),
+                    va="center",
+                    ha="left",
+                    color=_TEXT_PRIMARY,
+                    fontsize=8.8,
+                    fontweight="bold",
+                )
+
+            ax.set_title(
+                f"{player_name}｜本季預估分紅貢獻排行（Top {len(top)}）",
                 color=_TEXT_PRIMARY,
-                fontsize=8.8,
+                fontsize=13,
                 fontweight="bold",
+                loc="left",
+                pad=22,
+            )
+            fig.text(
+                0.095,
+                0.905,
+                f"預估總分紅 {_fmt_compact_money(sum_total)}  |  前 {len(top)} 檔 VIP 加權貢獻 {_fmt_compact_money(sum_bonus)}",
+                color=_TEXT_MUTED,
+                fontsize=9.0,
             )
 
-        ax.set_title(
-            f"{player_name}｜本季預估分紅貢獻排行（Top {len(top)}）",
-            color=_TEXT_PRIMARY,
-            fontsize=13,
-            fontweight="bold",
-            loc="left",
-            pad=22,
-        )
-        fig.text(
-            0.095,
-            0.905,
-            f"預估總分紅 {_fmt_compact_money(sum_total)}  |  前 {len(top)} 檔 VIP 加權貢獻 {_fmt_compact_money(sum_bonus)}",
-            color=_TEXT_MUTED,
-            fontsize=9.0,
-        )
-
-        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
-        return buf.getvalue()
-    finally:
-        plt.close(fig)
-
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+            return buf.getvalue()
+        finally:
+            plt.close(fig)
 
 async def build_dividend_contribution_message(
     api: Any,
@@ -1678,95 +1775,95 @@ def render_season_quota_chart(
     if not top:
         raise ValueError(f"玩家「{player_name}」本商業季度尚無產品購買或額度紀錄。")
 
-    _configure_cjk_font()
-    labels: list[str] = []
-    voucher_vals: list[float] = []
-    money_vals: list[float] = []
-    rem_vals: list[float] = []
-    annots: list[tuple[float, str]] = []
+    with _MPL_LOCK:
+        _configure_cjk_font()
+        labels: list[str] = []
+        voucher_vals: list[float] = []
+        money_vals: list[float] = []
+        rem_vals: list[float] = []
+        annots: list[tuple[float, str]] = []
 
-    for c in top:
-        cname = _truncate_chart_label(str(c.get("companyName") or c.get("companyId") or "未知"), 12)
-        spent = max(0, int(c.get("spent") or 0))
-        v_sp = max(0, int(c.get("voucherSpent") or 0))
-        m_sp = max(0, int(c.get("moneySpent") or 0))
-        # 若紀錄未分拆消費券／現金，整筆歸入現金色塊以保總額正確
-        if v_sp + m_sp == 0 and spent > 0:
-            m_sp = spent
-        quota = int(c.get("quota") or 0)
-        rem = max(0, quota - spent) if quota > 0 else 0
-        pct_txt = f"{(spent / quota * 100.0):.0f}%" if quota > 0 else "—"
+        for c in top:
+            cname = _truncate_chart_label(str(c.get("companyName") or c.get("companyId") or "未知"), 12)
+            spent = max(0, int(c.get("spent") or 0))
+            v_sp = max(0, int(c.get("voucherSpent") or 0))
+            m_sp = max(0, int(c.get("moneySpent") or 0))
+            # 若紀錄未分拆消費券／現金，整筆歸入現金色塊以保總額正確
+            if v_sp + m_sp == 0 and spent > 0:
+                m_sp = spent
+            quota = int(c.get("quota") or 0)
+            rem = max(0, quota - spent) if quota > 0 else 0
+            pct_txt = f"{(spent / quota * 100.0):.0f}%" if quota > 0 else "—"
 
-        labels.append(cname)
-        voucher_vals.append(float(v_sp))
-        money_vals.append(float(m_sp))
-        rem_vals.append(float(rem))
-        bar_end = float(max(v_sp + m_sp + rem, spent))
-        q_part = f" / {_fmt_compact_money(quota)} ({pct_txt})" if quota > 0 else ""
-        annots.append((bar_end, f"{_fmt_compact_money(spent)}{q_part}"))
+            labels.append(cname)
+            voucher_vals.append(float(v_sp))
+            money_vals.append(float(m_sp))
+            rem_vals.append(float(rem))
+            bar_end = float(max(v_sp + m_sp + rem, spent))
+            q_part = f" / {_fmt_compact_money(quota)} ({pct_txt})" if quota > 0 else ""
+            annots.append((bar_end, f"{_fmt_compact_money(spent)}{q_part}"))
 
-    fig_h = max(4.2, 1.4 + 0.44 * len(top))
-    fig, ax = plt.subplots(figsize=(9.8, fig_h), dpi=140)
-    try:
-        fig.patch.set_facecolor(_BG_OUTER)
-        _apply_dark_style(ax)
-        ax.grid(True, axis="x", color=_GRID_COLOR, linestyle="--", linewidth=0.7, alpha=0.8)
-        ax.grid(False, axis="y")
+        fig_h = max(4.2, 1.4 + 0.44 * len(top))
+        fig, ax = plt.subplots(figsize=(9.8, fig_h), dpi=140)
+        try:
+            fig.patch.set_facecolor(_BG_OUTER)
+            _apply_dark_style(ax)
+            ax.grid(True, axis="x", color=_GRID_COLOR, linestyle="--", linewidth=0.7, alpha=0.8)
+            ax.grid(False, axis="y")
 
-        ys = list(range(len(top)))
-        left_m = voucher_vals
-        left_r = [v + m for v, m in zip(voucher_vals, money_vals)]
+            ys = list(range(len(top)))
+            left_m = voucher_vals
+            left_r = [v + m for v, m in zip(voucher_vals, money_vals)]
 
-        ax.barh(ys, voucher_vals, color=_MA5_COLOR, height=0.58, label="消費券已購", zorder=3)
-        ax.barh(ys, money_vals, left=left_m, color=_MA10_COLOR, height=0.58, label="現金已購", zorder=3)
-        ax.barh(ys, rem_vals, left=left_r, color="#3E4149", height=0.58, label="剩餘 10% 額度", zorder=2)
-        ax.invert_yaxis()
-        ax.set_yticks(ys)
-        ax.set_yticklabels(labels, color=_TEXT_PRIMARY, fontsize=9.2)
+            ax.barh(ys, voucher_vals, color=_MA5_COLOR, height=0.58, label="消費券已購", zorder=3)
+            ax.barh(ys, money_vals, left=left_m, color=_MA10_COLOR, height=0.58, label="現金已購", zorder=3)
+            ax.barh(ys, rem_vals, left=left_r, color="#3E4149", height=0.58, label="剩餘 10% 額度", zorder=2)
+            ax.invert_yaxis()
+            ax.set_yticks(ys)
+            ax.set_yticklabels(labels, color=_TEXT_PRIMARY, fontsize=9.2)
 
-        max_x = max([x for x, _ in annots] + [1.0])
-        ax.set_xlim(0.0, max_x * 1.34)
-        ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
-        ax.legend(loc="lower right", ncol=3, frameon=False, labelcolor=_TEXT_PRIMARY, fontsize=8.8)
+            max_x = max([x for x, _ in annots] + [1.0])
+            ax.set_xlim(0.0, max_x * 1.34)
+            ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_compact_money(v)))
+            ax.legend(loc="lower right", ncol=3, frameon=False, labelcolor=_TEXT_PRIMARY, fontsize=8.8)
 
-        offset = max_x * 0.015
-        for y, (bar_end, txt) in zip(ys, annots):
-            ax.text(
-                bar_end + offset,
-                y,
-                txt,
-                va="center",
-                ha="left",
+            offset = max_x * 0.015
+            for y, (bar_end, txt) in zip(ys, annots):
+                ax.text(
+                    bar_end + offset,
+                    y,
+                    txt,
+                    va="center",
+                    ha="left",
+                    color=_TEXT_PRIMARY,
+                    fontsize=8.5,
+                )
+
+            ax.set_title(
+                f"{player_name}｜本季消費與 10% 額度分佈",
                 color=_TEXT_PRIMARY,
-                fontsize=8.5,
+                fontsize=13,
+                fontweight="bold",
+                loc="left",
+                pad=22,
+            )
+            fig.text(
+                0.095,
+                0.905,
+                (
+                    f"本季累計消費 {_fmt_compact_money(total_spent)}  |  "
+                    f"消費券 {_fmt_compact_money(total_voucher)}  |  現金 {_fmt_compact_money(total_money)}"
+                ),
+                color=_TEXT_MUTED,
+                fontsize=9.0,
             )
 
-        ax.set_title(
-            f"{player_name}｜本季消費與 10% 額度分佈",
-            color=_TEXT_PRIMARY,
-            fontsize=13,
-            fontweight="bold",
-            loc="left",
-            pad=22,
-        )
-        fig.text(
-            0.095,
-            0.905,
-            (
-                f"本季累計消費 {_fmt_compact_money(total_spent)}  |  "
-                f"消費券 {_fmt_compact_money(total_voucher)}  |  現金 {_fmt_compact_money(total_money)}"
-            ),
-            color=_TEXT_MUTED,
-            fontsize=9.0,
-        )
-
-        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
-        return buf.getvalue()
-    finally:
-        plt.close(fig)
-
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+            return buf.getvalue()
+        finally:
+            plt.close(fig)
 
 async def build_season_quota_message(
     plan_context: dict[str, Any],

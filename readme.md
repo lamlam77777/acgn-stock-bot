@@ -128,6 +128,7 @@
 ### 1. 環境需求
 
 * Python 3.11 以上（CI 已驗證 Python 3.11、3.12、3.13）
+* Linux 部署建議安裝中文字型 `sudo apt-get install -y fonts-noto-cjk`（或透過 `.env` 的 `CHART_FONT_PATH` 指定字型檔），以確保 `/chart` 等原生圖表正常顯示中文
 
 * 一個已在 [Discord Developer Portal](https://discord.com/developers/applications) 建立的 Bot 並取得 Token
 

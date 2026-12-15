@@ -47,7 +47,8 @@ from acgnbot.charts import (
     render_vip_lv5_competition_chart,
 )
 from acgnbot.company_views import CompanyChartView
-from ddp_client import ACGNStockClient
+import acgnbot.charts as charts_mod  # noqa: E402
+from ddp_client import ACGNStockClient, get_vip_thresholds
 
 
 class _FakeWebSocket:
@@ -539,6 +540,192 @@ class TestAnalyticsCharts(unittest.IsolatedAsyncioTestCase):
             row_counts[r] = row_counts.get(r, 0) + 1
         for r, cnt in row_counts.items():
             self.assertLessEqual(cnt, 5, f"Row {r} exceeds Discord 5-item limit")
+
+
+class TestChartReviewRegressions(unittest.IsolatedAsyncioTestCase):
+    """PR #24 審查回歸測試：多執行緒鎖、真實時間軸、全賽季 K 線過濾、VIP 門檻公式、負數營利與字型檢查。"""
+
+    async def test_p2_1_matplotlib_lock_serializes_concurrent_renders(self):
+        base_ms = 1_765_000_000_000
+        pts = [{"time_ms": base_ms + i * 60_000, "price": 100 + i} for i in range(6)]
+        orig_subplots = charts_mod.plt.subplots
+        active = 0
+        max_active = 0
+
+        def _guarded_subplots(*args, **kwargs):
+            nonlocal active, max_active
+            active += 1
+            if active > max_active:
+                max_active = active
+            try:
+                return orig_subplots(*args, **kwargs)
+            finally:
+                active -= 1
+
+        with patch.object(charts_mod.plt, "subplots", side_effect=_guarded_subplots):
+            results = await asyncio.gather(
+                *(
+                    asyncio.to_thread(render_price_line_chart, f"併發測試{i}", pts)
+                    for i in range(6)
+                )
+            )
+        self.assertEqual(len(results), 6)
+        self.assertEqual(max_active, 1)
+        for png in results:
+            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_p2_2_irregular_timestamps_use_real_time_coordinates(self):
+        # 間隔分別為 1 分鐘與 30 分鐘，比例應為 1 : 30（而非等距索引 1 : 1）
+        t0 = 1_765_000_000_000
+        t1 = t0 + 60_000
+        t2 = t1 + 30 * 60_000
+        pts = [
+            {"time_ms": t0, "price": 100},
+            {"time_ms": t1, "price": 105},
+            {"time_ms": t2, "price": 120},
+        ]
+        captured_line_x: list[list[float]] = []
+        orig_subplots = charts_mod.plt.subplots
+
+        def _spy_subplots(*args, **kwargs):
+            fig, ax = orig_subplots(*args, **kwargs)
+            orig_plot = ax.plot
+
+            def _plot(x, y, *pa, **pkw):
+                captured_line_x.append([float(v) for v in x])
+                return orig_plot(x, y, *pa, **pkw)
+
+            ax.plot = _plot
+            return fig, ax
+
+        with patch.object(charts_mod.plt, "subplots", side_effect=_spy_subplots):
+            png = render_price_line_chart("時間軸測試", pts)
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(captured_line_x)
+        xs = captured_line_x[0]
+        self.assertEqual(len(xs), 3)
+        ratio = (xs[2] - xs[1]) / (xs[1] - xs[0])
+        self.assertAlmostEqual(ratio, 30.0, places=3)
+
+        # K 線圖同樣驗證真實時間座標
+        bars = [
+            {"time_ms": t0, "open": 100, "high": 105, "low": 98, "close": 102},
+            {"time_ms": t1, "open": 102, "high": 108, "low": 101, "close": 106},
+            {"time_ms": t2, "open": 106, "high": 122, "low": 105, "close": 120},
+        ]
+        captured_candle_x: list[float] = []
+
+        def _spy_candle_subplots(*args, **kwargs):
+            fig, ax = orig_subplots(*args, **kwargs)
+            orig_vlines = ax.vlines
+
+            def _vlines(x, ymin, ymax, *va, **vkw):
+                captured_candle_x.append(float(x))
+                return orig_vlines(x, ymin, ymax, *va, **vkw)
+
+            ax.vlines = _vlines
+            return fig, ax
+
+        with patch.object(charts_mod.plt, "subplots", side_effect=_spy_candle_subplots):
+            png_k = render_candlestick_chart("K線時間軸測試", bars, unit_time_sec=60)
+        self.assertTrue(png_k.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(len(captured_candle_x), 3)
+        k_ratio = (captured_candle_x[2] - captured_candle_x[1]) / (captured_candle_x[1] - captured_candle_x[0])
+        self.assertAlmostEqual(k_ratio, 30.0, places=3)
+
+    async def test_p2_3_full_season_candlestick_filters_prior_round_bars(self):
+        begin_ms = 1_765_000_000_000
+        old_bar = {"time_ms": begin_ms - 86_400_000, "open": 50, "high": 60, "low": 45, "close": 55}
+        cur_bar1 = {"time_ms": begin_ms + 3_600_000, "open": 100, "high": 110, "low": 95, "close": 105}
+        cur_bar2 = {"time_ms": begin_ms + 90_000_000, "open": 105, "high": 120, "low": 100, "close": 118}
+
+        # 1) 驗證 ddp_client.get_company_candlesticks 會依 begin_ms 過濾
+        client = ACGNStockClient(timeout=5.0)
+        client._ddp_call = AsyncMock(  # type: ignore[method-assign]
+            return_value=[
+                {"time": old_bar["time_ms"], "open": 50, "high": 60, "low": 45, "close": 55},
+                {"time": cur_bar1["time_ms"], "open": 100, "high": 110, "low": 95, "close": 105},
+            ]
+        )
+        filtered = await client.get_company_candlesticks("cid_s", unit_time_sec=86400, begin_ms=begin_ms, count=120)
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(filtered[0]["time_ms"], cur_bar1["time_ms"])
+
+        # 2) 驗證 build_company_chart_message 全賽季 K 線會取得 beginDate 並排除上一賽季 K 線
+        api = SimpleNamespace(
+            get_current_round=AsyncMock(return_value={"beginDate": {"$date": begin_ms}}),
+            get_company_candlesticks=AsyncMock(return_value=[old_bar, cur_bar1, cur_bar2]),
+        )
+        comp = {"_id": "cid_s", "companyName": "全季K線測試", "lastPrice": 118, "listPrice": 100}
+        with patch.object(charts_mod, "render_candlestick_chart", wraps=render_candlestick_chart) as spy_render:
+            emb, f = await build_company_chart_message(api, comp, chart_type="candlestick", timeframe="season")
+            f.close()
+        self.assertIn("全賽季日K", emb.title)
+        passed_bars = spy_render.call_args.args[1]
+        self.assertEqual([b["time_ms"] for b in passed_bars], [cur_bar1["time_ms"], cur_bar2["time_ms"]])
+
+    async def test_p2_4_vip_lv5_base_threshold_uses_official_formula(self):
+        comp = {"_id": "c_vip", "companyName": "VIP門檻測試", "capital": 1_000_000}
+        api = SimpleNamespace(
+            get_all_company_vips_by_level=AsyncMock(
+                side_effect=lambda cid, lv: (
+                    [{"userId": "u1", "score": 25000}] if lv == 5 else [{"userId": "u2", "score": 18000}]
+                )
+            ),
+            get_user_info_http=AsyncMock(side_effect=lambda u: {"name": f"玩家_{u}"}),
+        )
+        expected_lv5 = float(get_vip_thresholds(1_000_000)[5])
+        with patch.object(charts_mod, "render_vip_lv5_competition_chart", wraps=render_vip_lv5_competition_chart) as spy_vip:
+            emb, f = await build_vip_lv5_competition_message(api, comp)
+            f.close()
+        self.assertIn("VIP Lv.5 競爭線", emb.title)
+        actual_threshold = spy_vip.call_args.kwargs["base_lv5_threshold"]
+        self.assertAlmostEqual(actual_threshold, expected_lv5, places=4)
+        self.assertNotAlmostEqual(actual_threshold, 50_000.0)
+
+    def test_p2_5_negative_and_mixed_season_report_profits_not_clipped(self):
+        orig_subplots = charts_mod.plt.subplots
+        captured_xlims: list[tuple[float, float]] = []
+
+        def _spy_subplots(*args, **kwargs):
+            fig, ax = orig_subplots(*args, **kwargs)
+            orig_savefig = fig.savefig
+
+            def _savefig(*sa, **skw):
+                lo, hi = ax.get_xlim()
+                captured_xlims.append((float(lo), float(hi)))
+                return orig_savefig(*sa, **skw)
+
+            fig.savefig = _savefig
+            return fig, ax
+
+        with patch.object(charts_mod.plt, "subplots", side_effect=_spy_subplots):
+            png_neg = render_season_report_bar_chart(
+                "公司營利排行 Top 10",
+                [("虧損A", -100_000.0), ("虧損B", -500_000.0)],
+            )
+            png_mix = render_season_report_bar_chart(
+                "公司營利排行 Top 10",
+                [("獲利A", 300_000.0), ("虧損B", -200_000.0)],
+            )
+
+        self.assertTrue(png_neg.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(png_mix.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(len(captured_xlims), 2)
+        # 全負數：左界必須小於 -500,000，右界 >= 0
+        self.assertLess(captured_xlims[0][0], -500_000.0)
+        self.assertGreaterEqual(captured_xlims[0][1], 0.0)
+        # 正負混合：左界 < -200,000 且右界 > 300,000
+        self.assertLess(captured_xlims[1][0], -200_000.0)
+        self.assertGreater(captured_xlims[1][1], 300_000.0)
+
+    def test_p3_has_cjk_font_and_missing_custom_path_graceful(self):
+        import os
+
+        self.assertIsInstance(charts_mod.has_cjk_font(), bool)
+        with patch.dict(os.environ, {"CHART_FONT_PATH": "/nonexistent/cjk_font.ttf"}):
+            with patch.object(charts_mod, "_FONT_CONFIGURED", False):
+                charts_mod._configure_cjk_font()
 
 
 if __name__ == "__main__":
