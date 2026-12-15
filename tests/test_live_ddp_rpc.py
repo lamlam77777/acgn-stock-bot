@@ -309,6 +309,78 @@ class TestLiveContractHelpers(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(slept, [1.2, 1.0])
 
+    async def test_real_aiohttp_session_paces_redirect_and_internal_retry(self) -> None:
+        try:
+            import aiohttp  # type: ignore[import-not-found]
+        except ImportError:
+            self.skipTest("離線零依賴環境未安裝 aiohttp，略過真實 ClientSession 重試整合測試")
+
+        now = 300.0
+        slept: list[float] = []
+        conn_count = 0
+
+        def fake_clock() -> float:
+            return now
+
+        async def fake_sleep(sec: float) -> None:
+            nonlocal now
+            slept.append(round(sec, 4))
+            now += sec
+
+        async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal conn_count, now
+            conn_count += 1
+            cid = conn_count
+            try:
+                if cid == 1:
+                    # 1) 初始請求 /start -> 回傳 302 自動重導向至 /target 並保持 keep-alive
+                    await reader.readuntil(b"\r\n\r\n")
+                    now += 0.2
+                    writer.write(
+                        b"HTTP/1.1 302 Found\r\n"
+                        b"Location: /target\r\n"
+                        b"Content-Length: 0\r\n"
+                        b"Connection: keep-alive\r\n\r\n"
+                    )
+                    await writer.drain()
+                    # 2) 重用同一連線送出 /target 後立刻斷線，觸發 aiohttp 內部 ServerDisconnectedError 重試
+                    await reader.readuntil(b"\r\n\r\n")
+                    now += 0.3
+                else:
+                    # 3) aiohttp 內部重試建立新連線並成功取得 200 OK
+                    await reader.readuntil(b"\r\n\r\n")
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Length: 2\r\n"
+                        b"Connection: close\r\n\r\n"
+                        b"ok"
+                    )
+                    await writer.drain()
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+        server = await asyncio.start_server(_handle_client, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        pacer = _RequestPacer(1.5, clock=fake_clock, sleeper=fake_sleep)
+        trace = _attach_http_pacer_hooks(aiohttp.TraceConfig(), pacer)
+        try:
+            async with aiohttp.ClientSession(trace_configs=[trace]) as session:
+                async with session.get(f"http://127.0.0.1:{port}/start") as resp:
+                    body = await resp.text()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(body, "ok")
+        finally:
+            server.close()
+            await server.wait_closed()
+
+        # 驗證 3 次實際連線取得（初始新建 + 302 重用 + 斷線內部重試新建）觸發 2 次節流等待
+        self.assertGreaterEqual(conn_count, 2)
+        self.assertEqual(slept, [1.3, 1.2])
+
 
 @unittest.skipUnless(_RUN_LIVE, "需設定 RUN_LIVE_ACGN_API=1 才執行正式服 Meteor DDP RPC 整合測試")
 class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
