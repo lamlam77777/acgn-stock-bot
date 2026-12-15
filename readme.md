@@ -116,12 +116,13 @@
 │   ├── test_storage.py             # 核心資料庫單元測試（綁定、個人名冊、黑名單、換季與優化）
 │   ├── test_reliability.py         # 通知可靠性、DDP 背壓、價格鎖、跨來源配對、SSRF 防護與跨模組 AST 架構護欄測試
 │   ├── test_charts.py              # 原生股價走勢圖／K 線圖渲染、DDP RPC 查詢與互動切換面板單元測試
-│   └── test_live_ddp_rpc.py        # opt-in 正式服 Meteor DDP RPC 手動整合測試（預設於 CI 略過）
+│   └── test_live_ddp_rpc.py        # opt-in 正式服 DDP RPC、季報與歷史博物館契約整合測試（日常 CI 略過）
 └── .github/
     ├── dependabot.yml              # Dependabot 每週相依套件與 Actions 自動更新檢查
     └── workflows/
         ├── ci.yml                  # Pull Request 多版本 Python（3.11–3.13）自動編譯與單元測試工作流程
-        └── deploy.yml              # GitHub Actions 自動測試、SSH 部署、健康檢查與失敗自動回滾工作流程
+        ├── deploy.yml              # GitHub Actions 自動測試、SSH 部署、健康檢查與失敗自動回滾工作流程
+        └── live-api-contract.yml   # 每週定期與手動觸發的正式服 API 契約整合測試工作流程
 ```
 
 **模組分層與單向依賴設計**：本專案維持 `bot.py -> acgnbot/ -> ddp_client.py / storage.py` 的嚴格單向依賴。`acgnbot/` 內所有子模組均禁止在執行期反向 `import bot`（僅允許於 `if TYPE_CHECKING:` 進行型別標註），需要存取執行期 `bot` 實例或跨層視圖時，統一由 `bot.py` 啟動階段透過顯式 `install(...)` 注入，避免循環相依與 `python bot.py` 入口雙重載入，同時在 `bot.py` 保留完整符號 re-export 以維持向後相容。
@@ -196,10 +197,10 @@ python -W error::ResourceWarning -m unittest discover -s tests -v
 
 > 單元測試同時支援完整相依環境與零依賴離線 stub 環境（不需安裝第三方套件即可執行核心與 AST 護欄驗證）。
 
-若需手動對正式服 `acgn-stock.com` 驗證 Meteor DDP RPC（`queryStocksPrice`、`queryStocksCandlestick`）參數與回傳結構，可手動啟用 opt-in 整合測試（CI 預設略過）：
+若需對正式服 `acgn-stock.com` 與歷史博物館驗證 DDP RPC（公司清單、`queryStocksPrice`、`queryStocksCandlestick`）、季報排行榜與博物館資料回傳契約，除每週自動排程的 `.github/workflows/live-api-contract.yml`（亦可於 GitHub Actions 手動觸發）外，也可於本機手動啟用 opt-in 整合測試（日常 CI 預設略過）：
 
 ```powershell
-# Windows PowerShell（選填 LIVE_ACGN_COMPANY_ID 指定公司 _id）
+# Windows PowerShell（選填 LIVE_ACGN_COMPANY_ID 指定公司 _id、LIVE_ACGN_REQUEST_DELAY 調整查詢間隔秒數）
 $env:RUN_LIVE_ACGN_API="1"; .\venv\Scripts\python.exe -m unittest tests/test_live_ddp_rpc.py -v; Remove-Item Env:RUN_LIVE_ACGN_API
 ```
 

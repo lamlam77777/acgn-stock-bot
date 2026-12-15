@@ -1,0 +1,52 @@
+name: Live API Contract Check
+
+on:
+  schedule:
+    # 每週一 04:17 UTC（日本時間 13:17／台北香港時間 12:17）定期驗證正式服 API 契約
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      company_id:
+        description: "選填：指定驗證的公司 _id（留空則自動挑選市值前段活躍公司）"
+        required: false
+        default: ""
+        type: string
+      request_delay:
+        description: "每次正式服 API 查詢間隔秒數（避免觸發限流，預設 1.5）"
+        required: false
+        default: "1.5"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-api-contract
+  cancel-in-progress: false
+
+jobs:
+  live-contract:
+    name: Live ACGN API Contract (Python 3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run live API contract tests
+        env:
+          RUN_LIVE_ACGN_API: "1"
+          LIVE_ACGN_COMPANY_ID: ${{ inputs.company_id }}
+          LIVE_ACGN_REQUEST_DELAY: ${{ inputs.request_delay || '1.5' }}
+        run: python -m unittest tests/test_live_ddp_rpc.py -v
