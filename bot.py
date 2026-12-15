@@ -357,6 +357,7 @@ class ACGNStockBot(discord.Client):
         self._last_notified_market_begin: dict[str, int] = {}
         self._mention_link_cooldowns: dict[int, float] = {}
         self._pending_binds: dict[int, dict[str, object]] = {}
+        self._bind_user_locks: dict[int, asyncio.Lock] = {}
         self._last_ddp_disconnect_notice_ts: float = 0.0
         self._last_ddp_disconnect_retry_ts: float = 0.0
         self._ddp_disconnect_generation: int = 0
@@ -1703,6 +1704,19 @@ class ACGNStockBot(discord.Client):
         if lock is None:
             lock = threading.Lock()
             self._meta_json_lock = lock
+        return lock
+
+    def get_bind_user_lock(self, discord_user_id: int) -> asyncio.Lock:
+        """取得指定 Discord 使用者專屬的綁定流程鎖，協調新 /bind 建立與舊驗證提交。"""
+        uid = int(discord_user_id)
+        lock = self._bind_user_locks.get(uid)
+        if lock is None:
+            if len(self._bind_user_locks) > 1000:
+                for k, lk in list(self._bind_user_locks.items()):
+                    if not lk.locked() and k not in self._pending_binds:
+                        self._bind_user_locks.pop(k, None)
+            lock = asyncio.Lock()
+            self._bind_user_locks[uid] = lock
         return lock
 
     async def _run_db(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -4956,21 +4970,22 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
     except Exception as exc:
         log.debug("檢查 profile.ban 失敗（略過不阻擋驗證流程）: %s", exc)
 
-    # 5) 產生 10 分鐘有效的個人簡介驗證碼（僅存記憶體，不寫入資料庫）
-    now = time.time()
-    if len(bot._pending_binds) > 500:
-        bot._pending_binds = {
-            k: v for k, v in bot._pending_binds.items()
-            if float(v.get("expires_at", 0.0)) > now
+    # 5) 產生 10 分鐘有效的個人簡介驗證碼（僅存記憶體，透過每使用者鎖與驗證提交協調）
+    async with bot.get_bind_user_lock(interaction.user.id):
+        now = time.time()
+        if len(bot._pending_binds) > 500:
+            bot._pending_binds = {
+                k: v for k, v in bot._pending_binds.items()
+                if float(v.get("expires_at", 0.0)) > now
+            }
+        code = _generate_bind_verify_code()
+        expires_at = now + BIND_VERIFY_TTL_SEC
+        bot._pending_binds[interaction.user.id] = {
+            "acgn_user_id": uid,
+            "acgn_name": acgn_name,
+            "code": code,
+            "expires_at": expires_at,
         }
-    code = _generate_bind_verify_code()
-    expires_at = now + BIND_VERIFY_TTL_SEC
-    bot._pending_binds[interaction.user.id] = {
-        "acgn_user_id": uid,
-        "acgn_name": acgn_name,
-        "code": code,
-        "expires_at": expires_at,
-    }
 
     embed = discord.Embed(
         title="🔐 請先驗證 ACGN 帳號所有權",
@@ -6989,7 +7004,8 @@ async def cmd_force_bind(
         )
         return
 
-    bot._pending_binds.pop(target_discord_id, None)
+    async with bot.get_bind_user_lock(target_discord_id):
+        bot._pending_binds.pop(target_discord_id, None)
     await bot._run_db(bot.store.upsert_user, user_id=uid, name=acgn_name)
     desc_lines = [
         f"• Discord：<@{target_discord_id}> (`{target_discord_id}`)",

@@ -77,6 +77,15 @@ class BindVerifyView(discord.ui.View):
             if hasattr(child, "disabled"):
                 child.disabled = True
 
+    def _is_pending_valid(self, pending: dict[str, object] | None, now: float) -> bool:
+        return (
+            isinstance(pending, dict)
+            and pending.get("code") == self.code
+            and str(pending.get("acgn_user_id") or "") == self.acgn_user_id
+            and now <= float(pending.get("expires_at") or 0.0)
+            and now <= self.expires_at
+        )
+
     @discord.ui.button(label="📋 單獨顯示驗證碼", style=discord.ButtonStyle.primary, row=0)
     async def copy_code_btn(
         self,
@@ -107,11 +116,12 @@ class BindVerifyView(discord.ui.View):
 
         now = time.time()
         pending = bot._pending_binds.get(self.discord_user_id)
-        if not pending or pending.get("code") != self.code or now > self.expires_at:
-            bot._pending_binds.pop(self.discord_user_id, None)
+        if not self._is_pending_valid(pending, now):
+            if isinstance(pending, dict) and pending.get("code") == self.code:
+                bot._pending_binds.pop(self.discord_user_id, None)
             self._disable_all()
             await interaction.response.edit_message(
-                content="⌛ 此驗證碼已過期或已被新的 `/bind` 請求取代，請重新執行 `/bind` 取得新驗證碼。",
+                content="⌛ 此驗證碼已過期或已被新的 `/bind` 請求取代，請使用最新一次 `/bind` 取得的驗證碼。",
                 embed=None,
                 view=self,
             )
@@ -147,14 +157,30 @@ class BindVerifyView(discord.ui.View):
             )
             return
 
-        # 驗證通過 → 寫入資料庫（維持嚴格 1 對 1 唯一檢查防搶綁）
-        bot._pending_binds.pop(self.discord_user_id, None)
-        self._disable_all()
-        status, conflict = await bot._run_db(bot.store.bind_account, 
-            discord_user_id=self.discord_user_id,
-            acgn_user_id=self.acgn_user_id,
-            acgn_user_name=self.acgn_name,
-        )
+        # API 回應後、寫入資料庫前於每使用者鎖內二次核對，防止已被新 /bind 取代或逾時的舊請求提交
+        async with bot.get_bind_user_lock(self.discord_user_id):
+            now_after = time.time()
+            pending_after = bot._pending_binds.get(self.discord_user_id)
+            if not self._is_pending_valid(pending_after, now_after):
+                if isinstance(pending_after, dict) and pending_after.get("code") == self.code:
+                    bot._pending_binds.pop(self.discord_user_id, None)
+                self._disable_all()
+                await interaction.edit_original_response(
+                    content="⌛ 此驗證碼已過期或已被新的 `/bind` 請求取代，請使用最新一次 `/bind` 取得的驗證碼。",
+                    embed=None,
+                    view=self,
+                )
+                return
+
+            # 驗證通過 → 寫入資料庫（維持嚴格 1 對 1 唯一檢查防搶綁）
+            bot._pending_binds.pop(self.discord_user_id, None)
+            self._disable_all()
+            status, conflict = await bot._run_db(
+                bot.store.bind_account,
+                discord_user_id=self.discord_user_id,
+                acgn_user_id=self.acgn_user_id,
+                acgn_user_name=self.acgn_name,
+            )
         if status == "already_bound_same" and conflict is not None:
             await interaction.edit_original_response(
                 content=f"ℹ️ 你目前已經綁定 ACGN 帳號 **{conflict.acgn_user_name}**（`{conflict.acgn_user_id}`）。",
@@ -209,9 +235,10 @@ class BindVerifyView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        pending = bot._pending_binds.get(self.discord_user_id)
-        if pending and pending.get("code") == self.code:
-            bot._pending_binds.pop(self.discord_user_id, None)
+        async with bot.get_bind_user_lock(self.discord_user_id):
+            pending = bot._pending_binds.get(self.discord_user_id)
+            if isinstance(pending, dict) and pending.get("code") == self.code:
+                bot._pending_binds.pop(self.discord_user_id, None)
         self._disable_all()
         await interaction.response.edit_message(
             content="已取消本次帳號綁定驗證。",

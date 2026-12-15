@@ -1721,5 +1721,133 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(list(Path(td).rglob("*.json.gz")), [])
             self.assertEqual(list(Path(td).rglob("*.tmp")), [])
 
+    async def test_bind_verify_rejects_superseded_and_expired_requests_after_api_wait(self):
+        import asyncio
+        import time as _time
+        import acgnbot.bind_view as bind_view_mod
+
+        discord_uid = 424242
+        now = _time.time()
+        api_entered = asyncio.Event()
+        release_api = asyncio.Event()
+
+        async def _slow_account_info(acgn_uid: str, *, use_cache: bool = False):
+            api_entered.set()
+            await release_api.wait()
+            return {"about": {"description": "bio contains ACGN-AAAAAA"}}
+
+        bind_calls: list[dict] = []
+        user_locks: dict[int, asyncio.Lock] = {}
+
+        def _get_lock(uid: int) -> asyncio.Lock:
+            lk = user_locks.get(uid)
+            if lk is None:
+                lk = asyncio.Lock()
+                user_locks[uid] = lk
+            return lk
+
+        async def _run_db(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        fake_bot = SimpleNamespace(
+            _pending_binds={
+                discord_uid: {
+                    "acgn_user_id": "acgn_old",
+                    "acgn_name": "舊帳號",
+                    "code": "ACGN-AAAAAA",
+                    "expires_at": now + 600.0,
+                }
+            },
+            get_bind_user_lock=_get_lock,
+            api=SimpleNamespace(get_account_info=_slow_account_info),
+            store=SimpleNamespace(
+                bind_account=lambda **kw: bind_calls.append(kw) or ("ok", None),
+                upsert_user=lambda **kw: None,
+            ),
+            _run_db=_run_db,
+        )
+
+        # 1) 舊驗證等待 API 期間，使用者發起新 /bind 取代 _pending_binds → 舊驗證必須被拒且不得覆蓋新請求
+        orig_bot = bind_view_mod.bot
+        try:
+            bind_view_mod.install(bot=fake_bot)
+            view = bind_view_mod.BindVerifyView(
+                discord_user_id=discord_uid,
+                acgn_user_id="acgn_old",
+                acgn_name="舊帳號",
+                code="ACGN-AAAAAA",
+                expires_at=now + 600.0,
+            )
+            inter = SimpleNamespace(
+                user=SimpleNamespace(id=discord_uid),
+                response=SimpleNamespace(
+                    defer=AsyncMock(),
+                    send_message=AsyncMock(),
+                    edit_message=AsyncMock(),
+                ),
+                followup=SimpleNamespace(send=AsyncMock()),
+                edit_original_response=AsyncMock(),
+            )
+            def _call_verify(v, itx):
+                cb = getattr(v.verify_btn, "callback", None)
+                return cb(itx) if callable(cb) else v.verify_btn(itx, None)
+
+            verify_task = asyncio.create_task(_call_verify(view, inter))
+            await asyncio.wait_for(api_entered.wait(), timeout=2.0)
+
+            # 模擬等待期間使用者重新執行 /bind 針對新帳號建立新驗證碼
+            async with fake_bot.get_bind_user_lock(discord_uid):
+                fake_bot._pending_binds[discord_uid] = {
+                    "acgn_user_id": "acgn_new",
+                    "acgn_name": "新帳號",
+                    "code": "ACGN-BBBBBB",
+                    "expires_at": now + 600.0,
+                }
+
+            release_api.set()
+            await asyncio.wait_for(verify_task, timeout=2.0)
+
+            self.assertEqual(bind_calls, [])
+            self.assertEqual(fake_bot._pending_binds[discord_uid]["code"], "ACGN-BBBBBB")
+            self.assertEqual(fake_bot._pending_binds[discord_uid]["acgn_user_id"], "acgn_new")
+            inter.edit_original_response.assert_awaited_once()
+            self.assertIn("已被新的 `/bind` 請求取代", inter.edit_original_response.await_args.kwargs["content"])
+
+            # 2) 等待 API 期間驗證碼到期 → 亦必須被拒且清理已到期項目
+            fake_bot._pending_binds[discord_uid] = {
+                "acgn_user_id": "acgn_exp",
+                "acgn_name": "逾期帳號",
+                "code": "ACGN-CCCCCC",
+                "expires_at": now + 600.0,
+            }
+            view_exp = bind_view_mod.BindVerifyView(
+                discord_user_id=discord_uid,
+                acgn_user_id="acgn_exp",
+                acgn_name="逾期帳號",
+                code="ACGN-CCCCCC",
+                expires_at=now + 600.0,
+            )
+
+            async def _expire_during_api(acgn_uid: str, *, use_cache: bool = False):
+                fake_bot._pending_binds[discord_uid]["expires_at"] = _time.time() - 1.0
+                return {"about": {"description": "ACGN-CCCCCC"}}
+
+            fake_bot.api = SimpleNamespace(get_account_info=_expire_during_api)
+            inter2 = SimpleNamespace(
+                user=SimpleNamespace(id=discord_uid),
+                response=SimpleNamespace(
+                    defer=AsyncMock(),
+                    send_message=AsyncMock(),
+                    edit_message=AsyncMock(),
+                ),
+                followup=SimpleNamespace(send=AsyncMock()),
+                edit_original_response=AsyncMock(),
+            )
+            await _call_verify(view_exp, inter2)
+            self.assertEqual(bind_calls, [])
+            self.assertNotIn(discord_uid, fake_bot._pending_binds)
+        finally:
+            bind_view_mod.install(bot=orig_bot)
+
 if __name__ == "__main__":
     unittest.main()
