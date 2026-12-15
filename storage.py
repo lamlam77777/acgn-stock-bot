@@ -597,15 +597,46 @@ class SubscriptionStore:
                 (key, str(value)),
             )
 
-    def cleanup_for_new_round(self) -> dict[str, int]:
+    def cleanup_for_new_round(self) -> dict[str, Any]:
         """
         新賽季自動清理：
-        - 清空 scheduled_subs、price_alerts、target_price_alerts
-        - 保留 user_bindings（帳號綁定）
+        - 刪除前於同一交易內彙整各頻道受影響的非黑名單使用者與各類型清除筆數（affected_channels）
+        - 清空 scheduled_subs、price_alerts、target_price_alerts、order_alerts、trade_alerts、
+          vip_alerts、foundation_invest_alerts 與舊賽季快照／送達紀錄
+        - 保留 user_bindings（帳號綁定）與 foundation_alerts／market_event_alerts
         - 保留 saved_users 中已被任何使用者於 user_roster_prefs 釘選／設定別稱，或已綁定帳號的紀錄，
           僅清除其過期排行榜名次/財富，其餘一般名冊紀錄全數刪除。
         """
+        cleared_tables = (
+            ("scheduled", "scheduled_subs"),
+            ("price", "price_alerts"),
+            ("target", "target_price_alerts"),
+            ("order", "order_alerts"),
+            ("trade", "trade_alerts"),
+            ("vip", "vip_alerts"),
+            ("foundation_invest", "foundation_invest_alerts"),
+        )
+        affected_channels: dict[int, dict[int, dict[str, int]]] = {}
         with self._connect() as conn:
+            for kind, table_name in cleared_tables:
+                rows = conn.execute(
+                    f"""
+                    SELECT channel_id, user_id, COUNT(*) AS c
+                    FROM {table_name}
+                    WHERE user_id NOT IN (SELECT user_id FROM blacklisted_users)
+                    GROUP BY channel_id, user_id
+                    """
+                ).fetchall()
+                for r in rows:
+                    ch_id = int(r["channel_id"] or 0)
+                    uid = int(r["user_id"] or 0)
+                    cnt = int(r["c"] or 0)
+                    if ch_id <= 0 or uid <= 0 or cnt <= 0:
+                        continue
+                    ch_map = affected_channels.setdefault(ch_id, {})
+                    u_map = ch_map.setdefault(uid, {})
+                    u_map[kind] = u_map.get(kind, 0) + cnt
+
             del_sched = conn.execute("DELETE FROM scheduled_subs").rowcount
             del_price = conn.execute("DELETE FROM price_alerts").rowcount
             del_target = conn.execute("DELETE FROM target_price_alerts").rowcount
@@ -647,6 +678,7 @@ class SubscriptionStore:
             "deleted_daily_prices": del_daily_prices,
             "kept_bindings": int(kept_bindings),
             "kept_users": int(kept_users),
+            "affected_channels": affected_channels,
         }
 
     # ---------- 本機每日股價歷史（供 30 天／全賽季圖表補齊） ----------

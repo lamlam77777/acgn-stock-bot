@@ -1866,12 +1866,15 @@ class ACGNStockBot(discord.Client):
             self._persisted_company_catalog = None
         self.api._cache.clear()
         await self.sync_realtime_watchers()
+        affected_channels: dict[int, dict[int, dict[str, int]]] = stats.get("affected_channels") or {}
+        stats_summary = {k: v for k, v in stats.items() if k != "affected_channels"}
+        stats_summary["affected_channel_count"] = len(affected_channels)
         log.info(
             "偵測到新賽季 (%s -> %s)，已完成自動清理並排定博物館於 %d 自動更新：%s",
             saved_round_id,
             new_round_id,
             due_ts,
-            stats,
+            stats_summary,
         )
 
         period_txt = (
@@ -1913,11 +1916,111 @@ class ACGNStockBot(discord.Client):
         )
         _set_timed_footer(embed, "請於新賽季公司上市後重新訂閱所需通知。")
 
-        if not (await self._run_db(self.get_system_notify_config)):
-            log.info("未開啟系統監控通知頻道，略過發送換賽季公告")
-            return begin_sec, end_sec
-        await self._send_system_status_notice(embed)
+        if await self._run_db(self.get_system_notify_config):
+            try:
+                await self._send_system_status_notice(embed)
+            except Exception as sys_exc:
+                log.warning("發送換賽季系統公告失敗: %s", sys_exc)
+        else:
+            log.info("未開啟系統監控通知頻道，略過發送換賽季系統公告")
+
+        await self._notify_new_round_cleared_subscribers(
+            saved_round_id,
+            new_round_id,
+            period_txt,
+            affected_channels,
+        )
         return begin_sec, end_sec
+
+    async def _notify_new_round_cleared_subscribers(
+        self,
+        old_round_id: str,
+        new_round_id: str,
+        period_txt: str,
+        affected_channels: dict[int, dict[int, dict[str, int]]],
+    ) -> None:
+        """換季清理後，按頻道彙整通知舊賽季訂閱被自動解除的非黑名單使用者。"""
+        if not affected_channels:
+            return
+
+        kind_labels = (
+            ("scheduled", "定時推播訂閱"),
+            ("price", "股價變動通知"),
+            ("target", "指定價位通知"),
+            ("order", "新買賣單追蹤"),
+            ("trade", "即時成交追蹤"),
+            ("vip", "VIP 監察通知"),
+            ("foundation_invest", "新創投資追蹤"),
+        )
+        event_key = f"new_round_unsub:{new_round_id}"
+        channel_items = [
+            (int(ch_id), users_map)
+            for ch_id, users_map in sorted(affected_channels.items())
+            if int(ch_id) > 0 and users_map
+        ]
+        total_channels = len(channel_items)
+
+        for idx, (ch_id, users_map) in enumerate(channel_items):
+            target_user_ids = sorted(int(uid) for uid in users_map.keys() if int(uid) > 0)
+            if not target_user_ids:
+                continue
+
+            channel_counts: dict[str, int] = {}
+            for u_counts in users_map.values():
+                for kind, cnt in u_counts.items():
+                    c_int = int(cnt or 0)
+                    if c_int > 0:
+                        channel_counts[kind] = channel_counts.get(kind, 0) + c_int
+
+            total_cleared = sum(channel_counts.values())
+            cleared_lines = [
+                f"• {label}：`{channel_counts[kind]}` 筆"
+                for kind, label in kind_labels
+                if channel_counts.get(kind, 0) > 0
+            ]
+
+            embed = discord.Embed(
+                title="🔔 新賽季開始 — 舊賽季訂閱已自動解除",
+                description=(
+                    f"偵測到賽季切換：`{old_round_id}` → **`{new_round_id}`**\n"
+                    f"賽季時間：{period_txt}\n"
+                    f"本頻道共 `{len(target_user_ids)}` 位使用者的 `{total_cleared}` 筆舊賽季訂閱已隨換季自動解除。"
+                ),
+                color=discord.Color.blue(),
+            )
+            embed.add_field(
+                name="本頻道已解除項目",
+                value="\n".join(cleared_lines) or "• 舊賽季公司／新創訂閱已清空",
+                inline=False,
+            )
+            embed.add_field(
+                name="已自動保留項目（無需重新設定）",
+                value=(
+                    "• 帳號綁定（`/bind`）與已釘選／自訂別稱玩家名冊\n"
+                    "• 新創開辦通知（`/sub_foundation`）與市場事件通知（`/sub_market_events`）"
+                ),
+                inline=False,
+            )
+            _set_timed_footer(embed, "新賽季公司上市後，歡迎使用 /sub、/sub_price、/sub_target 等指令重新訂閱。")
+
+            mentions = format_mentions(target_user_ids)
+            try:
+                _, send_status = await self._deliver_to_channel(
+                    event_key,
+                    ch_id,
+                    content=_build_push_content(embed, mentions),
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                    recipient_user_ids=target_user_ids,
+                    skip_subscription_recheck=True,
+                )
+                if send_status == "permanent":
+                    log.warning("換季訂閱解除通知頻道 %s 無法存取（已刪除或無權限）", ch_id)
+            except Exception as exc:
+                log.warning("發送換季訂閱解除通知至頻道 %s 失敗: %s", ch_id, exc)
+
+            if idx + 1 < total_channels:
+                await asyncio.sleep(0.3)
 
     async def _run_round_scheduler(self) -> None:
         """依官方伺服器記錄的賽季起訖時間自動排程喚醒，平時零額外輪詢。"""

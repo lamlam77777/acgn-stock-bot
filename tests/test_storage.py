@@ -131,6 +131,36 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertEqual(res["deleted_scheduled"], 1)
         self.assertEqual(res["deleted_users"], 1)
         self.assertEqual(res["kept_users"], 2)
+        self.assertEqual(res["affected_channels"], {100: {1001: {"scheduled": 1}}})
+
+    def test_cleanup_for_new_round_collects_affected_channels_excluding_blacklist(self) -> None:
+        self.store.upsert_scheduled_sub(100, 1001, "c1", "Co1", 60)
+        self.store.upsert_price_alert(100, 1001, "c1", "Co1", 100, 100)
+        self.store.add_target_price_alert(100, 1002, "c2", "Co2", "last", "above", 200)
+        self.store.upsert_order_alert(100, 1002, "c2", "Co2", "both")
+        self.store.upsert_trade_alert(200, 1003, "c3", "Co3", 0)
+        self.store.upsert_vip_alert(200, 1003, "company", "c3", "Co3")
+        self.store.upsert_foundation_invest_alert(200, 1003, "f1", "新創一", ["price"])
+        # 黑名單使用者（不應出現在受影響通知清單中）
+        self.store.add_blacklisted_user(9999, reason="spam", added_by=1)
+        self.store.upsert_price_alert(100, 9999, "c9", "Co9", 50, 50)
+        self.store.upsert_trade_alert(300, 9999, "c9", "Co9", 0)
+
+        res = self.store.cleanup_for_new_round()
+        self.assertEqual(res["deleted_price_alerts"], 2)
+        self.assertEqual(res["deleted_trade_alerts"], 2)
+        self.assertEqual(
+            res["affected_channels"],
+            {
+                100: {
+                    1001: {"scheduled": 1, "price": 1},
+                    1002: {"target": 1, "order": 1},
+                },
+                200: {
+                    1003: {"trade": 1, "vip": 1, "foundation_invest": 1},
+                },
+            },
+        )
 
     def test_blacklist_and_remove_all_user_subscriptions(self) -> None:
         self.store.upsert_scheduled_sub(100, 5001, "c1", "Co1", 60)

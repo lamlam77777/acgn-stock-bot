@@ -12282,5 +12282,115 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             f_mod._resolve_foundation_user_names = orig_names  # type: ignore[assignment]
             bot_mod._resolve_foundation_user_names = orig_bot_names  # type: ignore[assignment]
 
+    async def test_new_round_notifies_cleared_subscribers_per_channel_and_retries_pending(self):
+        """換季時即使未開啟系統監控頻道，也應按頻道彙整通知非黑名單受影響訂閱者，並支援暫時失敗後 pending 重試。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        self.store.set_meta("current_round_id", "round_old")
+        self.store.add_blacklisted_user(999, reason="blocked")
+
+        # 頻道 8101：u1（定時 + 股價）、u2（指定價位）、999（黑名單，不應出現在通知中）
+        self.store.upsert_scheduled_sub(8101, 101, "c1", "測試公司A", 60)
+        self.store.upsert_price_alert(8101, 101, "c1", "測試公司A", 100, 100)
+        self.store.add_target_price_alert(8101, 102, "c1", "測試公司A", "last", "above", 100)
+        self.store.upsert_trade_alert(8101, 999, "c1", "測試公司A")
+
+        # 頻道 8102：u3（新創投資追蹤），首次模擬暫時失敗進入 pending，後續重試應成功送出
+        self.store.upsert_foundation_invest_alert(8102, 103, "f1", "測試新創A", ("price",))
+
+        # 頻道 8103：僅有保留項目（新創開辦與市場事件），不應收到訂閱解除通知
+        self.store.upsert_foundation_alert(8103, 104)
+        self.store.upsert_market_event_alert(8103, 104, "high_price")
+
+        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = {999}
+        bot_inst.api = SimpleNamespace(
+            _cache={},
+            get_current_round=AsyncMock(
+                return_value={
+                    "_id": "round_new",
+                    "beginDate": {"$date": 1700000000000},
+                    "endDate": {"$date": 1707776000000},
+                }
+            ),
+        )
+        bot_inst._check_and_run_museum_refresh = AsyncMock()
+        bot_inst.sync_realtime_watchers = AsyncMock()
+        bot_inst._send_system_status_notice = AsyncMock()
+
+        sent_calls: list[dict] = []
+        fail_first_8102 = {"done": False}
+
+        async def fake_send(
+            channel_id,
+            *,
+            content=None,
+            embed=None,
+            allowed_mentions=None,
+            recipient_user_ids=None,
+            content_without_mentions=None,
+        ):
+            if channel_id == 8102 and not fail_first_8102["done"]:
+                fail_first_8102["done"] = True
+                return (None, "transient")
+            sent_calls.append(
+                {
+                    "channel_id": channel_id,
+                    "content": content or "",
+                    "title": embed.title if embed else "",
+                    "desc": embed.description if embed else "",
+                    "fields": [(f["name"], f["value"]) if isinstance(f, dict) else (f.name, f.value) for f in (embed.fields if embed else [])],
+                    "recipient_user_ids": list(recipient_user_ids or []),
+                }
+            )
+            return (SimpleNamespace(id=5000 + len(sent_calls)), "ok")
+
+        bot_inst._send_channel_notification = fake_send  # type: ignore[method-assign]
+
+        # 系統監控頻道刻意維持關閉（預設未設定）
+        self.assertIsNone(bot_inst.get_system_notify_config())
+
+        await bot_inst._sync_round_state_once()
+
+        # 系統公告略過，但頻道 8101 應立即送達、8102 應寫入 pending、8103 不應被通知
+        bot_inst._send_system_status_notice.assert_not_awaited()
+        self.assertEqual(len(sent_calls), 1)
+        first = sent_calls[0]
+        self.assertEqual(first["channel_id"], 8101)
+        self.assertEqual(first["recipient_user_ids"], [101, 102])
+        self.assertIn("<@101>", first["content"])
+        self.assertIn("<@102>", first["content"])
+        self.assertNotIn("<@999>", first["content"])
+        field_text = " ".join(v for _, v in first["fields"])
+        self.assertIn("定時推播訂閱：`1` 筆", field_text)
+        self.assertIn("股價變動通知：`1` 筆", field_text)
+        self.assertIn("指定價位通知：`1` 筆", field_text)
+        self.assertNotIn("即時成交追蹤", field_text)
+        self.assertIn("/sub_foundation", field_text)
+
+        # 檢查 8102 已落地為 pending 且帶有 skip_subscription_recheck=True
+        with self.store._connect() as conn:
+            conn.execute(
+                "UPDATE notification_deliveries SET next_retry_at = 0 WHERE event_key = ?",
+                ("new_round_unsub:round_new",),
+            )
+        pending = self.store.list_due_pending_deliveries()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["event_key"], "new_round_unsub:round_new")
+        self.assertEqual(pending[0]["channel_id"], 8102)
+        payload = json.loads(pending[0]["payload_json"])
+        self.assertTrue(payload.get("skip_subscription_recheck"))
+        self.assertEqual(payload.get("recipient_user_ids"), [103])
+
+        # 執行 pending 重試：即使訂閱表已被清空，因 skip_subscription_recheck=True 仍應補發成功
+        await bot_inst._retry_pending_deliveries()
+        self.assertEqual(len(sent_calls), 2)
+        second = sent_calls[1]
+        self.assertEqual(second["channel_id"], 8102)
+        self.assertEqual(second["recipient_user_ids"], [103])
+        self.assertIn("<@103>", second["content"])
+        self.assertEqual(self.store.list_due_pending_deliveries(), [])
+
 if __name__ == "__main__":
     unittest.main()
