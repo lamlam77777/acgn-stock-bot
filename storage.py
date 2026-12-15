@@ -3514,6 +3514,8 @@ class SubscriptionStore:
         deleted_dead_channel_subs = 0
         deleted_orphan_roster_prefs = 0
         deleted_old_deliveries = 0
+        deleted_old_order_links = 0
+        deleted_old_daily_prices = 0
         indexes_ensured = 0
         integrity = "ok"
         freelist_before = 0
@@ -3545,28 +3547,43 @@ class SubscriptionStore:
             if not dry_run and deleted_deprecated_meta > 0:
                 conn.execute(f"DELETE FROM bot_meta WHERE key IN ({qmarks})", deprecated_meta_keys)
 
-            # 3) 清理超過 24 小時未結算的過期 tracked_foundations
+            # 3) 清理超過 24 小時未結算的過期 tracked_foundations（仍有投資追蹤訂閱者一律保留；查詢失敗時採 fail-closed）
             tf_row = conn.execute("SELECT value FROM bot_meta WHERE key = 'tracked_foundations'").fetchone()
             if tf_row and tf_row["value"]:
+                protected_fids: set[str] | None = None
                 try:
-                    tracked = json.loads(tf_row["value"])
-                    if isinstance(tracked, dict):
-                        now_ts = time.time()
-                        kept = {
-                            k: v
-                            for k, v in tracked.items()
-                            if isinstance(v, dict)
-                            and int(v.get("end_ts") or 0) > 0
-                            and (now_ts - int(v.get("end_ts") or 0)) <= 86400
-                        }
-                        deleted_stale_foundations = len(tracked) - len(kept)
-                        if not dry_run and deleted_stale_foundations > 0:
-                            conn.execute(
-                                "UPDATE bot_meta SET value = ? WHERE key = 'tracked_foundations'",
-                                (json.dumps(kept, ensure_ascii=False),),
-                            )
+                    protected_fids = {
+                        str(r["foundation_id"])
+                        for r in conn.execute(
+                            "SELECT DISTINCT foundation_id FROM foundation_invest_alerts"
+                        ).fetchall()
+                        if r["foundation_id"]
+                    }
                 except Exception:
-                    pass
+                    protected_fids = None
+                if protected_fids is not None:
+                    try:
+                        tracked = json.loads(tf_row["value"])
+                        if isinstance(tracked, dict):
+                            now_ts = time.time()
+                            kept = {
+                                k: v
+                                for k, v in tracked.items()
+                                if str(k) in protected_fids
+                                or (
+                                    isinstance(v, dict)
+                                    and int(v.get("end_ts") or 0) > 0
+                                    and (now_ts - int(v.get("end_ts") or 0)) <= 86400
+                                )
+                            }
+                            deleted_stale_foundations = len(tracked) - len(kept)
+                            if not dry_run and deleted_stale_foundations > 0:
+                                conn.execute(
+                                    "UPDATE bot_meta SET value = ? WHERE key = 'tracked_foundations'",
+                                    (json.dumps(kept, ensure_ascii=False),),
+                                )
+                    except Exception:
+                        pass
 
             # 4) 修剪過長的 seen_order_ids / seen_foundation_ids
             for tbl, col, pk_cols in (
@@ -3618,7 +3635,7 @@ class SubscriptionStore:
             if not dry_run and deleted_orphan_roster_prefs > 0:
                 conn.execute(f"DELETE FROM user_roster_prefs WHERE {orphan_pref_where}")
 
-            # 7) 清理超過 7 天的舊通知送達紀錄
+            # 7) 清理超過 7 天的舊通知送達與跨來源掛單關聯紀錄，以及超過 180 天的本機每日股價歷史
             delivery_cutoff = time.time() - 7 * 86400
             deleted_old_deliveries = int(
                 conn.execute(
@@ -3631,12 +3648,25 @@ class SubscriptionStore:
                     "DELETE FROM notification_deliveries WHERE updated_at < ?",
                     (delivery_cutoff,),
                 )
-            if not dry_run:
+            deleted_old_order_links = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM order_source_links WHERE updated_at < ?",
+                    (delivery_cutoff,),
+                ).fetchone()[0]
+            )
+            if not dry_run and deleted_old_order_links > 0:
                 conn.execute(
                     "DELETE FROM order_source_links WHERE updated_at < ?",
                     (delivery_cutoff,),
                 )
-                price_cutoff_ms = int((time.time() - 180 * 86400) * 1000)
+            price_cutoff_ms = int((time.time() - 180 * 86400) * 1000)
+            deleted_old_daily_prices = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM company_daily_prices WHERE day_ms < ?",
+                    (price_cutoff_ms,),
+                ).fetchone()[0]
+            )
+            if not dry_run and deleted_old_daily_prices > 0:
                 conn.execute(
                     "DELETE FROM company_daily_prices WHERE day_ms < ?",
                     (price_cutoff_ms,),
@@ -3680,6 +3710,8 @@ class SubscriptionStore:
             "deleted_dead_channel_subs": deleted_dead_channel_subs,
             "deleted_orphan_roster_prefs": deleted_orphan_roster_prefs,
             "deleted_old_deliveries": deleted_old_deliveries,
+            "deleted_old_order_links": deleted_old_order_links,
+            "deleted_old_daily_prices": deleted_old_daily_prices,
             "dead_channels_count": len(dead_chs),
             "indexes_ensured": indexes_ensured,
             "elapsed_ms": elapsed_ms,

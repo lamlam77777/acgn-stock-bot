@@ -802,5 +802,83 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertEqual(self.store.get_company_daily_prices("c1"), [])
 
 
+    def test_optimize_database_preserves_invest_tracked_foundations_and_counts_all_prunes(self) -> None:
+        now_s = time.time()
+        expired_end = int(now_s - 48 * 3600)
+        active_end = int(now_s + 3600)
+
+        # 1) 準備 tracked_foundations：一個過期但仍有投資追蹤（應保留）、一個過期無訂閱（應清理）、一個進行中（應保留）
+        self.store.set_meta(
+            "tracked_foundations",
+            json.dumps(
+                {
+                    "fid_protected": {"name": "保護新創", "end_ts": expired_end},
+                    "fid_stale": {"name": "過期無訂閱", "end_ts": expired_end},
+                    "fid_active": {"name": "進行中新創", "end_ts": active_end},
+                },
+                ensure_ascii=False,
+            ),
+        )
+        self.store.upsert_foundation_invest_alert(
+            1001,
+            2001,
+            "fid_protected",
+            "保護新創",
+            ["price"],
+        )
+
+        # 2) 準備超過 7 天的 order_source_links 與超過 180 天的 company_daily_prices（各 1 筆過期＋1 筆有效）
+        old_ts_s = now_s - 10 * 86400
+        old_day_ms = int((now_s - 200 * 86400) * 1000)
+        recent_day_ms = int((now_s - 2 * 86400) * 1000)
+        with self.store._connect() as conn:
+            conn.execute(
+                "INSERT INTO order_source_links (event_key, source, company_id, order_type, user_id, unit_price, amount, remain, created_ms, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("ev_old", "order", "c1", "購入", "u1", "100", 10, 10, int(old_ts_s * 1000), old_ts_s),
+            )
+            conn.execute(
+                "INSERT INTO order_source_links (event_key, source, company_id, order_type, user_id, unit_price, amount, remain, created_ms, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("ev_new", "order", "c1", "購入", "u1", "100", 10, 10, int(now_s * 1000), now_s),
+            )
+        self.store.record_company_prices_batch([("c1", 80)], ts_ms=old_day_ms)
+        self.store.record_company_prices_batch([("c1", 120)], ts_ms=recent_day_ms)
+
+        # 3) 乾跑模式應完整計入三項清理筆數且不實際刪除任何資料
+        preview = self.store.optimize_database(dry_run=True)
+        self.assertEqual(preview["deleted_stale_foundations"], 1)
+        self.assertEqual(preview["deleted_old_order_links"], 1)
+        self.assertEqual(preview["deleted_old_daily_prices"], 1)
+        tracked_after_dry = json.loads(self.store.get_meta("tracked_foundations") or "{}")
+        self.assertEqual(set(tracked_after_dry.keys()), {"fid_protected", "fid_stale", "fid_active"})
+        self.assertEqual(len(self.store.get_company_daily_prices("c1")), 2)
+
+        # 4) 實際執行：保留 fid_protected 與 fid_active，僅清理 fid_stale、舊掛單關聯與舊每日股價
+        applied = self.store.optimize_database(dry_run=False)
+        self.assertEqual(applied["deleted_stale_foundations"], 1)
+        self.assertEqual(applied["deleted_old_order_links"], 1)
+        self.assertEqual(applied["deleted_old_daily_prices"], 1)
+        tracked_after_run = json.loads(self.store.get_meta("tracked_foundations") or "{}")
+        self.assertEqual(set(tracked_after_run.keys()), {"fid_protected", "fid_active"})
+        self.assertEqual(len(self.store.get_company_daily_prices("c1")), 1)
+        with self.store._connect() as conn:
+            remaining_links = [
+                r["event_key"]
+                for r in conn.execute("SELECT event_key FROM order_source_links").fetchall()
+            ]
+        self.assertEqual(remaining_links, ["ev_new"])
+
+        # 5) fail-closed 驗證：若查詢 foundation_invest_alerts 失敗，不得刪除過期 tracked_foundations
+        with tempfile.TemporaryDirectory() as td:
+            fc_store = SubscriptionStore(f"{td}/fc.db")
+            fc_store.set_meta(
+                "tracked_foundations",
+                json.dumps({"fid_expired": {"name": "過期", "end_ts": expired_end}}, ensure_ascii=False),
+            )
+            with fc_store._connect() as conn:
+                conn.execute("DROP TABLE foundation_invest_alerts")
+            fc_preview = fc_store.optimize_database(dry_run=True)
+            self.assertEqual(fc_preview["deleted_stale_foundations"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
