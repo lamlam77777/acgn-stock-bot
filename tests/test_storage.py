@@ -478,5 +478,43 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertIsNone(snap_cleared.lv4_rank7_uid)
 
 
+    def test_vip_lv5_delivery_rechecks_binding_for_broad_scopes_after_unbind(self) -> None:
+        # 訂閱 all_vip 且有待重試 vip:lv5: 通知 -> 解綁後應修剪且複查回空
+        self.store.bind_account(701, "acgn_broad", "廣域玩家")
+        self.store.upsert_vip_alert(2101, 701, "all_vip")
+        self.store.mark_notification_delivery(
+            event_key="vip:lv5:comp_z:abc123:100",
+            channel_id=2101,
+            status="pending",
+            payload_json='{"content": "lv5", "recipient_user_ids": [701]}',
+            retry_delay_sec=0.0,
+        )
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:lv5:comp_z:abc123:100", 2101, [701]),
+            [701],
+        )
+
+        # 解綁後：all_vip 訂閱仍在，但未綁定者不得再收到 vip:lv5: 補發通知
+        self.assertTrue(self.store.unbind_account(701))
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:lv5:comp_z:abc123:100", 2101, [701]),
+            [],
+        )
+        self.assertFalse(self.store.has_pending_delivery("vip:lv5:comp_z:abc123:100"))
+
+        # 單一公司訂閱（scope='company'）即使未綁定仍可正常接收 vip:lv5: 通知
+        self.store.upsert_vip_alert(2101, 702, "company", "comp_z", "公司Z")
+        self.assertEqual(
+            self.store.filter_active_recipients_for_event("vip:lv5:comp_z:abc123:100", 2101, [701, 702]),
+            [702],
+        )
+
+        # 移除最後一筆單一公司訂閱（且無廣域訂閱）時，立即清理該公司快照
+        self.store.upsert_vip_company_snapshot("comp_z", [{"userId": "u1", "score": 100.0}], None)
+        self.store.remove_vip_alert(2101, 701, "all_vip")
+        self.assertTrue(self.store.remove_vip_alert(2101, 702, "company", "comp_z"))
+        self.assertIsNone(self.store.get_vip_company_snapshot("comp_z"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -700,11 +700,24 @@ async def run_vip_watch_cycle() -> dict[str, int]:
                 if acgn_uid:
                     company_bound_watchers[cid][acgn_uid].add((sub.channel_id, sub.user_id))
 
-        if not user_vip_failed and not user_holdings_failed:
+        # 公司快照清理僅受「廣域訂閱查詢失敗」影響，不應被單一公司訂閱者或其他無關玩家失敗阻擋
+        failed_broad_vip_users = {
+            bound.acgn_user_id
+            for sub in active_subs
+            if sub.scope == "all_vip"
+            and (bound := bindings.get(sub.user_id)) is not None
+            and bound.acgn_user_id in user_vip_failed
+        }
+        failed_broad_holdings_users = holdings_needed_users & user_holdings_failed
+        if not failed_broad_holdings_users:
+            protected_company_ids = set(company_watchers.keys())
+            for aid in sorted(failed_broad_vip_users):
+                _, old_vip_map = await bot._run_db(bot.store.get_vip_user_snapshot, aid)
+                protected_company_ids.update(old_vip_map.keys())
             await bot._run_db(
                 bot.store.prune_inactive_vip_snapshots,
                 unique_bound_users,
-                set(company_watchers.keys()),
+                protected_company_ids,
             )
 
         # 3) 限流抓取去重後的目標公司 Lv.5 名單（僅在已綁定訂閱者位於第 7 名時才抓取全數 Lv.4）

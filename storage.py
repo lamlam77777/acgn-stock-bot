@@ -655,11 +655,7 @@ class SubscriptionStore:
                 (uid,),
             )
             if cur.rowcount > 0:
-                self._prune_user_from_pending_deliveries_conn(
-                    conn,
-                    uid,
-                    event_prefixes=("vip:level:", "vip:rank7:"),
-                )
+                self._prune_vip_deliveries_on_unbind_conn(conn, uid)
                 if old_row and old_row["acgn_user_id"]:
                     self._cleanup_vip_user_snapshot_if_unmonitored_conn(
                         conn, str(old_row["acgn_user_id"])
@@ -743,11 +739,14 @@ class SubscriptionStore:
             )
             for old_acc in replaced:
                 if old_acc.discord_user_id != uid or old_acc.acgn_user_id != aid:
-                    self._prune_user_from_pending_deliveries_conn(
-                        conn,
-                        old_acc.discord_user_id,
-                        event_prefixes=("vip:level:", "vip:rank7:"),
-                    )
+                    if old_acc.discord_user_id != uid:
+                        self._prune_vip_deliveries_on_unbind_conn(conn, old_acc.discord_user_id)
+                    else:
+                        self._prune_user_from_pending_deliveries_conn(
+                            conn,
+                            old_acc.discord_user_id,
+                            event_prefixes=("vip:level:", "vip:rank7:"),
+                        )
                     self._cleanup_vip_user_snapshot_if_unmonitored_conn(
                         conn, old_acc.acgn_user_id
                     )
@@ -775,11 +774,7 @@ class SubscriptionStore:
             )
             removed_accounts = [BoundAccount(**dict(r)) for r in rows]
             for acc in removed_accounts:
-                self._prune_user_from_pending_deliveries_conn(
-                    conn,
-                    acc.discord_user_id,
-                    event_prefixes=("vip:level:", "vip:rank7:"),
-                )
+                self._prune_vip_deliveries_on_unbind_conn(conn, acc.discord_user_id)
             self._cleanup_vip_user_snapshot_if_unmonitored_conn(conn, aid)
         return removed_accounts
 
@@ -1854,6 +1849,27 @@ class SubscriptionStore:
                         self._cleanup_vip_user_snapshot_if_unmonitored_conn(
                             conn, str(bind_row["acgn_user_id"])
                         )
+                # 若無任何廣域（all_vip / all_holdings）訂閱，立即清理已無訂閱者的公司快照
+                has_broad = conn.execute(
+                    "SELECT 1 FROM vip_alerts WHERE scope IN ('all_vip', 'all_holdings') LIMIT 1"
+                ).fetchone()
+                if has_broad is None:
+                    if sc == "company" and cid:
+                        still_cid = conn.execute(
+                            "SELECT 1 FROM vip_alerts WHERE scope = 'company' AND company_id = ? LIMIT 1",
+                            (cid,),
+                        ).fetchone()
+                        if still_cid is None:
+                            conn.execute(
+                                "DELETE FROM vip_company_snapshots WHERE company_id = ?",
+                                (cid,),
+                            )
+                    else:
+                        conn.execute(
+                            "DELETE FROM vip_company_snapshots WHERE company_id NOT IN ("
+                            "SELECT DISTINCT company_id FROM vip_alerts WHERE scope = 'company' AND company_id != ''"
+                            ")"
+                        )
             return removed
 
     def list_channel_vip_alerts(
@@ -2027,6 +2043,24 @@ class SubscriptionStore:
                         if cid
                     ],
                 )
+
+    def _prune_vip_deliveries_on_unbind_conn(
+        self,
+        conn: sqlite3.Connection,
+        discord_user_id: int,
+    ) -> None:
+        """解除綁定時修剪個人 VIP 補發通知；若該使用者已無任何單一公司 VIP 訂閱，亦一併修剪 vip:lv5: 待補發通知。"""
+        uid = int(discord_user_id)
+        has_company_sub = conn.execute(
+            "SELECT 1 FROM vip_alerts WHERE user_id = ? AND scope = 'company' LIMIT 1",
+            (uid,),
+        ).fetchone()
+        prefixes = ("vip:level:", "vip:rank7:") if has_company_sub is not None else ("vip:",)
+        self._prune_user_from_pending_deliveries_conn(
+            conn,
+            uid,
+            event_prefixes=prefixes,
+        )
 
     def _cleanup_vip_user_snapshot_if_unmonitored_conn(
         self,
@@ -2537,9 +2571,15 @@ class SubscriptionStore:
                 else:
                     rows = conn.execute(
                         """
-                        SELECT user_id FROM vip_alerts
-                        WHERE channel_id = ?
-                          AND (scope IN ('all_vip', 'all_holdings') OR (scope = 'company' AND company_id = ?))
+                        SELECT DISTINCT v.user_id
+                        FROM vip_alerts v
+                        LEFT JOIN user_bindings b
+                            ON b.discord_user_id = v.user_id
+                        WHERE v.channel_id = ?
+                          AND (
+                              (v.scope = 'company' AND v.company_id = ?)
+                              OR (v.scope IN ('all_vip', 'all_holdings') AND b.discord_user_id IS NOT NULL)
+                          )
                         """,
                         (ch_id, cid),
                     ).fetchall()

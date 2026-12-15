@@ -8407,5 +8407,66 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(snap_r3.get("comp_held_only"), (2, 120.0))
 
 
+    async def test_vip_company_snapshot_pruned_despite_unrelated_user_api_failure(self) -> None:
+        """其他無關玩家的 VIP 查詢失敗不得阻擋已退訂公司的快照清理，避免該公司重訂時誤報空窗期異動。"""
+        from unittest.mock import AsyncMock, patch
+
+        import acgnbot.vip_alerts as va_mod
+
+        # 玩家 A 訂閱單一公司 comp_keep（其個人 VIP 查詢會失敗），玩家 B 訂閱單一公司 comp_drop
+        self.store.bind_account(4401, "u_fail_other", "無關失敗玩家")
+        self.store.upsert_vip_alert(6401, 4401, "company", "comp_keep", "保留公司")
+        self.store.upsert_vip_alert(6402, 4402, "company", "comp_drop", "退訂公司")
+
+        # 預先為兩家公司建立既有 Lv.5 快照
+        self.store.upsert_vip_company_snapshot(
+            "comp_keep", [{"userId": "u1", "score": 900.0, "createdAtMs": 1, "rank": 1}], None
+        )
+        self.store.upsert_vip_company_snapshot(
+            "comp_drop", [{"userId": "u2", "score": 900.0, "createdAtMs": 1, "rank": 1}], None
+        )
+
+        # 玩家 B 退訂 comp_drop（此時仍有一個廣域訂閱者 u_broad_fail 但其快照只含 comp_broad）
+        self.store.bind_account(4403, "u_broad_fail", "廣域失敗玩家")
+        self.store.upsert_vip_alert(6403, 4403, "all_vip")
+        self.store.replace_vip_user_snapshot("u_broad_fail", {"comp_broad": (5, 950.0)})
+        self.store.upsert_vip_company_snapshot(
+            "comp_broad", [{"userId": "u_broad_fail", "score": 950.0, "createdAtMs": 1, "rank": 1}], None
+        )
+        self.assertTrue(self.store.remove_vip_alert(6402, 4402, "company", "comp_drop"))
+
+        async def _fake_titles(uid: str, max_pages: int = 5, use_cache: bool = True):
+            raise asyncio.TimeoutError(f"vip timeout for {uid}")
+
+        async def _fake_vips(cid: str, level: int | None = None, offset: int = 0, use_cache: bool = True):
+            if offset > 0:
+                return []
+            if level == 5 and cid == "comp_keep":
+                return [{"_id": "k1", "userId": "u1", "level": 5, "score": 900.0, "createdAt": {"$date": 1}}]
+            return []
+
+        api = bot_mod.ACGNStockClient.__new__(bot_mod.ACGNStockClient)
+        api.get_user_vip_titles = _fake_titles  # type: ignore[method-assign]
+        api.get_company_vips = _fake_vips  # type: ignore[method-assign]
+        api.get_company_detail = AsyncMock(side_effect=lambda cid, use_cache=True: {"_id": cid, "companyName": cid, "capital": 500_000})  # type: ignore[method-assign]
+        api.get_user_info_http = AsyncMock(return_value={"name": "測試玩家"})  # type: ignore[method-assign]
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.api = api
+        bot_inst.realtime = None
+        bot_inst.company_catalog = []
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._deliver_to_channel = AsyncMock(return_value=(object(), "ok"))  # type: ignore[method-assign]
+
+        with patch.object(va_mod, "bot", bot_inst):
+            await va_mod.run_vip_watch_cycle()
+
+        # comp_drop 應已被清理，comp_keep 與失敗廣域玩家既有監察的 comp_broad 應被保留
+        self.assertIsNone(self.store.get_vip_company_snapshot("comp_drop"))
+        self.assertIsNotNone(self.store.get_vip_company_snapshot("comp_keep"))
+        self.assertIsNotNone(self.store.get_vip_company_snapshot("comp_broad"))
+
+
 if __name__ == "__main__":
     unittest.main()
