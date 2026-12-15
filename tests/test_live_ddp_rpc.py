@@ -308,6 +308,11 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
             self.assertIn(key, report, f"季報缺少必要排行榜鍵值: {key}")
             self.assertIsInstance(report[key], list, f"季報 {key} 應為 list")
 
+        self.assertTrue(
+            any(report[key] for key in expected_keys),
+            "正式服所有商業季度均未回傳任何排行榜資料",
+        )
+
         for key in ("price", "profit", "value", "capital"):
             for row in report[key][:5]:
                 self.assertIsInstance(row, dict)
