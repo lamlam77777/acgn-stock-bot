@@ -4996,7 +4996,7 @@ async def cmd_me(
     if not embed:
         await interaction.followup.send(err, ephemeral=ephemeral)
         return
-    await interaction.followup.send(embed=embed, view=HoldingsActionView(bound.acgn_user_id), ephemeral=ephemeral)
+    await interaction.followup.send(embed=embed, view=HoldingsActionView(bound.acgn_user_id, ephemeral=ephemeral), ephemeral=ephemeral)
 
 
 @bot.tree.command(
@@ -5224,7 +5224,7 @@ async def cmd_player(
     await interaction.followup.send(
         content=fuzzy_note,
         embed=embed,
-        view=HoldingsActionView(target_uid, limit=limit, fuzzy_candidates=fuzzy_candidates),
+        view=HoldingsActionView(target_uid, limit=limit, fuzzy_candidates=fuzzy_candidates, ephemeral=ephemeral),
         ephemeral=ephemeral,
     )
 

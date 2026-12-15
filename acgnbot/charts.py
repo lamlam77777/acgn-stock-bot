@@ -1132,8 +1132,8 @@ def render_orderbook_depth_chart(
                 if len(bx) == 1:
                     ax.bar(bx, by, width=max(1.0, bx[0] * 0.02), color=_DOWN_COLOR, alpha=0.55, label=f"買盤累積（{total_buy:,} 股）", zorder=3)
                 else:
-                    ax.step(bx, by, where="post", color=_DOWN_COLOR, linewidth=2.2, label=f"買盤累積（{total_buy:,} 股）", zorder=3)
-                    ax.fill_between(bx, by, 0, step="post", color=_DOWN_COLOR, alpha=0.22, zorder=2)
+                    ax.step(bx, by, where="pre", color=_DOWN_COLOR, linewidth=2.2, label=f"買盤累積（{total_buy:,} 股）", zorder=3)
+                    ax.fill_between(bx, by, 0, step="pre", color=_DOWN_COLOR, alpha=0.22, zorder=2)
 
             if sell_pts:
                 sx = [p for p, _ in sell_pts]

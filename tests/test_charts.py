@@ -728,5 +728,108 @@ class TestChartReviewRegressions(unittest.IsolatedAsyncioTestCase):
                 charts_mod._configure_cjk_font()
 
 
+    def test_p2_orderbook_depth_bids_use_pre_and_asks_use_post(self):
+        orig_subplots = charts_mod.plt.subplots
+        step_calls: list[tuple[list[float], list[int], str | None]] = []
+        fill_calls: list[tuple[list[float], list[int], str | None]] = []
+
+        def _spy_subplots(*args, **kwargs):
+            fig, ax = orig_subplots(*args, **kwargs)
+            orig_step = ax.step
+            orig_fill = ax.fill_between
+
+            def _step(x, y, *sa, **skw):
+                step_calls.append((list(x), list(y), skw.get("where")))
+                return orig_step(x, y, *sa, **skw)
+
+            def _fill(x, y1, *fa, **fkw):
+                fill_calls.append((list(x), list(y1), fkw.get("step")))
+                return orig_fill(x, y1, *fa, **fkw)
+
+            ax.step = _step
+            ax.fill_between = _fill
+            return fig, ax
+
+        buy_orders = [
+            {"unitPrice": 145, "amount": 40, "done": 0},
+            {"unitPrice": 140, "amount": 80, "done": 0},
+            {"unitPrice": 135, "amount": 30, "done": 0},
+        ]
+        sell_orders = [
+            {"unitPrice": 150, "amount": 50, "done": 0},
+            {"unitPrice": 155, "amount": 70, "done": 0},
+            {"unitPrice": 160, "amount": 20, "done": 0},
+        ]
+        with patch.object(charts_mod.plt, "subplots", side_effect=_spy_subplots):
+            png = render_orderbook_depth_chart("深度階梯測試", buy_orders, sell_orders, last_price=148)
+
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(len(step_calls), 2)
+        self.assertEqual(len(fill_calls), 2)
+        # 買盤（價格由低至高 [135, 140, 145]，累積 [150, 120, 40]）必須使用 pre
+        self.assertEqual(step_calls[0], ([135.0, 140.0, 145.0], [150, 120, 40], "pre"))
+        self.assertEqual(fill_calls[0], ([135.0, 140.0, 145.0], [150, 120, 40], "pre"))
+        # 賣盤（價格由低至高 [150, 155, 160]，累積 [50, 120, 140]）維持使用 post
+        self.assertEqual(step_calls[1], ([150.0, 155.0, 160.0], [50, 120, 140], "post"))
+        self.assertEqual(fill_calls[1], ([150.0, 155.0, 160.0], [50, 120, 140], "post"))
+
+    async def test_p2_holdings_action_view_preserves_ephemeral_state(self):
+        import acgnbot.company_views as cv_mod
+
+        fake_emb = SimpleNamespace(title="chart")
+        fake_file = SimpleNamespace(filename="chart.png")
+
+        def _make_interaction():
+            return SimpleNamespace(
+                response=SimpleNamespace(defer=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+            )
+
+        with (
+            patch.object(cv_mod, "bot", SimpleNamespace(api=SimpleNamespace(), store=SimpleNamespace())),
+            patch.object(
+                cv_mod,
+                "build_portfolio_allocation_message",
+                AsyncMock(return_value=(fake_emb, fake_file)),
+            ),
+            patch.object(
+                cv_mod,
+                "build_dividend_contribution_message",
+                AsyncMock(return_value=(fake_emb, fake_file)),
+            ),
+            patch.object(
+                cv_mod,
+                "build_portfolio_dividends_embed",
+                AsyncMock(return_value=(fake_emb, "")),
+            ),
+        ):
+            # 1) 私密 /player（ephemeral=True）：按鈕產生的圖表與後續訊息皆須為 ephemeral=True
+            priv_view = cv_mod.HoldingsActionView("u_priv", ephemeral=True)
+
+            inter_alloc = _make_interaction()
+            await priv_view.btn_allocation_chart(inter_alloc, None)
+            inter_alloc.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
+            inter_alloc.followup.send.assert_awaited_once_with(embed=fake_emb, file=fake_file, ephemeral=True)
+
+            inter_div_chart = _make_interaction()
+            await priv_view.btn_dividend_chart(inter_div_chart, None)
+            inter_div_chart.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
+            inter_div_chart.followup.send.assert_awaited_once_with(embed=fake_emb, file=fake_file, ephemeral=True)
+
+            inter_div = _make_interaction()
+            await priv_view.btn_dividends(inter_div, None)
+            inter_div.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
+            div_send_kw = inter_div.followup.send.call_args.kwargs
+            self.assertTrue(div_send_kw["ephemeral"])
+            self.assertTrue(div_send_kw["view"].ephemeral)
+
+            # 2) 公開 /player（ephemeral=False）：按鈕回覆維持公開
+            pub_view = cv_mod.HoldingsActionView("u_pub", ephemeral=False)
+            inter_pub = _make_interaction()
+            await pub_view.btn_allocation_chart(inter_pub, None)
+            inter_pub.response.defer.assert_awaited_once_with(thinking=True, ephemeral=False)
+            inter_pub.followup.send.assert_awaited_once_with(embed=fake_emb, file=fake_file, ephemeral=False)
+
+
 if __name__ == "__main__":
     unittest.main()

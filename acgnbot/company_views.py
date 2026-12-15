@@ -1120,11 +1120,14 @@ class HoldingsActionView(discord.ui.View):
         user_id: str,
         limit: int = 10,
         fuzzy_candidates: list[SavedUser] | None = None,
+        *,
+        ephemeral: bool = False,
     ) -> None:
         super().__init__(timeout=180)
         self.user_id = user_id
         self.limit = limit
         self.fuzzy_candidates: list[SavedUser] = list(fuzzy_candidates or [])
+        self.ephemeral = bool(ephemeral)
 
         if len(self.fuzzy_candidates) > 1:
             seen_uids: set[str] = set()
@@ -1162,7 +1165,7 @@ class HoldingsActionView(discord.ui.View):
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ) -> None:
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=self.ephemeral)
         try:
             embed, err = await build_portfolio_dividends_embed(
                 bot.api,
@@ -1180,7 +1183,13 @@ class HoldingsActionView(discord.ui.View):
             return
         await interaction.followup.send(
             embed=embed,
-            view=DividendsChartView(self.user_id, max_companies=15, include_vip_dilution=True),
+            view=DividendsChartView(
+                self.user_id,
+                max_companies=15,
+                include_vip_dilution=True,
+                ephemeral=self.ephemeral,
+            ),
+            ephemeral=self.ephemeral,
         )
 
     @discord.ui.button(label="🍩 資產配置圖", style=discord.ButtonStyle.secondary, row=0)
@@ -1189,10 +1198,10 @@ class HoldingsActionView(discord.ui.View):
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ) -> None:
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=self.ephemeral)
         try:
             embed, file = await build_portfolio_allocation_message(bot.api, self.user_id)
-            await interaction.followup.send(embed=embed, file=file)
+            await interaction.followup.send(embed=embed, file=file, ephemeral=self.ephemeral)
         except ValueError as val_exc:
             await interaction.followup.send(str(val_exc), ephemeral=True)
         except Exception as exc:
@@ -1204,10 +1213,10 @@ class HoldingsActionView(discord.ui.View):
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ) -> None:
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=self.ephemeral)
         try:
             embed, file = await build_dividend_contribution_message(bot.api, self.user_id)
-            await interaction.followup.send(embed=embed, file=file)
+            await interaction.followup.send(embed=embed, file=file, ephemeral=self.ephemeral)
         except ValueError as val_exc:
             await interaction.followup.send(str(val_exc), ephemeral=True)
         except Exception as exc:
@@ -1219,7 +1228,7 @@ class HoldingsActionView(discord.ui.View):
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ) -> None:
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=self.ephemeral)
         try:
             rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
             bot.museum_rounds = rounds
@@ -1292,7 +1301,7 @@ class HoldingsActionView(discord.ui.View):
                 if len(matches) > 1
                 else None
             )
-            await interaction.followup.send(content=content, embed=embed, view=view)
+            await interaction.followup.send(content=content, embed=embed, view=view, ephemeral=self.ephemeral)
         except Exception as exc:
             await interaction.followup.send(_format_safe_error("查詢歷史博物館玩家", exc), ephemeral=True)
 
@@ -1311,6 +1320,7 @@ class HoldingsActionView(discord.ui.View):
             picked_uid,
             limit=self.limit,
             fuzzy_candidates=self.fuzzy_candidates,
+            ephemeral=self.ephemeral,
         )
         await interaction.edit_original_response(embed=embed, view=new_view)
 
