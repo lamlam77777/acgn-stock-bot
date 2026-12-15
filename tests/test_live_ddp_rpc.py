@@ -48,13 +48,23 @@ def _parse_request_delay(raw: str | None, default: float = 1.0) -> float:
     return min(10.0, max(0.0, value))
 
 
-def _extract_begin_ms(cur_round: dict[str, Any] | None) -> int:
-    b_raw = (cur_round or {}).get("beginDate")
-    if isinstance(b_raw, dict) and "$date" in b_raw:
-        return int(b_raw["$date"])
-    if isinstance(b_raw, (int, float)) and b_raw > 0:
-        return int(b_raw * 1000) if b_raw < 10_000_000_000 else int(b_raw)
+def _extract_date_ms(raw: Any) -> int:
+    if isinstance(raw, dict) and "$date" in raw:
+        return int(raw["$date"])
+    if isinstance(raw, (int, float)) and raw > 0:
+        return int(raw * 1000) if raw < 10_000_000_000 else int(raw)
     return 0
+
+
+def _extract_begin_ms(cur_round: dict[str, Any] | None) -> int:
+    return _extract_date_ms((cur_round or {}).get("beginDate"))
+
+
+def _has_settled_season(seasons: list[dict[str, Any]], now_ms: int) -> bool:
+    """判斷商業季度清單中是否已有已結算季度（排除新賽季首週僅有一筆進行中季度）。"""
+    if len(seasons) > 1:
+        return True
+    return any(0 < _extract_date_ms(s.get("endDate")) <= now_ms for s in seasons if isinstance(s, dict))
 
 
 class TestLiveContractHelpers(unittest.TestCase):
@@ -74,6 +84,12 @@ class TestLiveContractHelpers(unittest.TestCase):
         self.assertEqual(_extract_begin_ms({"beginDate": {"$date": 1_700_000_000_000}}), 1_700_000_000_000)
         self.assertEqual(_extract_begin_ms({"beginDate": 1_700_000_000}), 1_700_000_000_000)
         self.assertEqual(_extract_begin_ms({"beginDate": 1_700_000_000_123}), 1_700_000_000_123)
+
+    def test_has_settled_season_first_week_detection(self) -> None:
+        now_ms = 1_700_000_000_000
+        self.assertFalse(_has_settled_season([{"_id": "s1", "endDate": {"$date": now_ms + 86_400_000}}], now_ms))
+        self.assertTrue(_has_settled_season([{"_id": "s1", "endDate": {"$date": now_ms - 1_000}}], now_ms))
+        self.assertTrue(_has_settled_season([{"_id": "s2"}, {"_id": "s1"}], now_ms))
 
 
 @unittest.skipUnless(_RUN_LIVE, "需設定 RUN_LIVE_ACGN_API=1 才執行正式服 Meteor DDP RPC 整合測試")
@@ -329,10 +345,10 @@ class TestLiveMeteorDDPRPC(unittest.IsolatedAsyncioTestCase):
             self.assertIn(key, report, f"季報缺少必要排行榜鍵值: {key}")
             self.assertIsInstance(report[key], list, f"季報 {key} 應為 list")
 
-        self.assertTrue(
-            any(report[key] for key in expected_keys),
-            "正式服所有商業季度均未回傳任何排行榜資料",
-        )
+        if not any(report[key] for key in expected_keys):
+            if not _has_settled_season(seasons, int(time.time() * 1000)):
+                self.skipTest("目前處於新賽季首週（尚無已結算商業季度），略過季報排行榜非空斷言")
+            self.fail("正式服已有已結算商業季度，但五張季報排行榜皆為空")
 
         for key in ("price", "profit", "value", "capital"):
             for row in report[key][:5]:
