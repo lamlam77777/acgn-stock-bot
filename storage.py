@@ -687,7 +687,7 @@ class SubscriptionStore:
                     END,
                     last_ts_ms = MAX(company_daily_prices.last_ts_ms, excluded.last_ts_ms),
                     source = CASE
-                        WHEN company_daily_prices.source = 'official' THEN 'official'
+                        WHEN company_daily_prices.source IN ('official', 'mixed') THEN 'mixed'
                         ELSE 'snapshot'
                     END
                 WHERE excluded.high_price > company_daily_prices.high_price
@@ -753,8 +753,24 @@ class SubscriptionStore:
                         ELSE company_daily_prices.close_price
                     END,
                     last_ts_ms = MAX(company_daily_prices.last_ts_ms, excluded.last_ts_ms),
-                    source = 'official'
-                WHERE company_daily_prices.source != 'official'
+                    source = CASE
+                        WHEN company_daily_prices.last_ts_ms > excluded.last_ts_ms
+                         AND (
+                             company_daily_prices.high_price > excluded.high_price
+                             OR company_daily_prices.low_price < excluded.low_price
+                             OR company_daily_prices.close_price != excluded.close_price
+                         ) THEN 'mixed'
+                        ELSE 'official'
+                    END
+                WHERE company_daily_prices.source != CASE
+                        WHEN company_daily_prices.last_ts_ms > excluded.last_ts_ms
+                         AND (
+                             company_daily_prices.high_price > excluded.high_price
+                             OR company_daily_prices.low_price < excluded.low_price
+                             OR company_daily_prices.close_price != excluded.close_price
+                         ) THEN 'mixed'
+                        ELSE 'official'
+                    END
                    OR excluded.open_price != company_daily_prices.open_price
                    OR (
                        excluded.last_ts_ms >= company_daily_prices.last_ts_ms

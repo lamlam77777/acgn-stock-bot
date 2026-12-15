@@ -1296,7 +1296,8 @@ class ACGNStockBot(discord.Client):
     async def _refresh_company_catalog_once(self) -> int:
         """重新抓取上市公司清單並更新記憶體與 SQLite 選單快取。"""
         merged: dict[str, dict] = {}
-        for offset in range(0, 300, 12):
+        offset = 0
+        while True:
             batch = await self.api.search_companies(
                 keyword="",
                 match_type="fuzzy",
@@ -1304,9 +1305,12 @@ class ACGNStockBot(discord.Client):
                 offset=offset,
                 use_cache=False,
             )
+            added_in_page = 0
             for c in batch:
                 cid = c.get("_id")
                 if cid:
+                    if cid not in merged:
+                        added_in_page += 1
                     merged[cid] = {
                         "_id": cid,
                         "companyName": c.get("companyName") or cid,
@@ -1316,9 +1320,10 @@ class ACGNStockBot(discord.Client):
                         "tags": (c.get("tags") or [])[:10],
                         "pictureSmall": c.get("pictureSmall") or "",
                     }
-            # 不足一頁（12 家）表示已抓完所有上市公司，直接結束省去多餘 DDP 呼叫
-            if len(batch) < 12:
+            # 不足一頁（12 家）或本頁無新增公司表示已抓完所有上市公司，直接結束省去多餘 DDP 呼叫
+            if len(batch) < 12 or added_in_page == 0:
                 break
+            offset += 12
             await asyncio.sleep(1.5)
 
         if merged:

@@ -1440,14 +1440,14 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
         from storage import SubscriptionStore
         import tempfile
 
-        # 1) 超過 60 家公司（65 家）應完整分頁採集，不截斷於 60
+        # 1) 超過 300 家公司（305 家）應完整分頁採集，無硬上限截斷
         recorded: list[list[tuple[str, float]]] = []
         pages = {
             offset: [
                 {"_id": f"c_{i}", "companyName": f"公司{i}", "lastPrice": 50 + i, "listPrice": 50, "totalValue": 1000 - i}
-                for i in range(offset, min(offset + 12, 65))
+                for i in range(offset, min(offset + 12, 305))
             ]
-            for offset in range(0, 65, 12)
+            for offset in range(0, 305, 12)
         }
 
         async def _fake_search(*, offset: int = 0, **kwargs):
@@ -1469,8 +1469,8 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
         fake_self._run_db = _run_db
         with patch("asyncio.sleep", new=AsyncMock()):
             total_cnt = await type(bot_mod.bot)._refresh_company_catalog_once(fake_self)
-        self.assertEqual(total_cnt, 65)
-        self.assertEqual(len(recorded[0]), 65)
+        self.assertEqual(total_cnt, 305)
+        self.assertEqual(len(recorded[0]), 305)
 
         # 2) 本機採樣紀錄於 K 線圖應標示為「採樣估算，非官方完整 OHLC」
         with tempfile.TemporaryDirectory() as td:
@@ -1492,6 +1492,61 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
             f.close()
             ft = emb.footer["text"] if isinstance(emb.footer, dict) else (getattr(emb.footer, "text", None) or "")
             self.assertIn("採樣估算，非官方完整 OHLC", ft)
+
+            # 3) 驗證 render_candlestick_chart 實際將 is_estimated=True 繪製為虛線半透明矩形並顯示圖內估算標註
+            captured_rects: list[tuple[float | None, str | None]] = []
+            captured_texts: list[str] = []
+            orig_rect = charts_mod.Rectangle
+            orig_subplots = charts_mod.plt.subplots
+
+            def _spy_rect(*args, **kwargs):
+                captured_rects.append((kwargs.get("alpha"), kwargs.get("linestyle")))
+                return orig_rect(*args, **kwargs)
+
+            def _spy_subplots(*args, **kwargs):
+                fig, ax = orig_subplots(*args, **kwargs)
+                orig_text = ax.text
+
+                def _spy_text(*ta, **tkw):
+                    if len(ta) >= 3:
+                        captured_texts.append(str(ta[2]))
+                    return orig_text(*ta, **tkw)
+
+                ax.text = _spy_text
+                return fig, ax
+
+            with patch.object(charts_mod, "Rectangle", side_effect=_spy_rect), patch.object(
+                charts_mod.plt, "subplots", side_effect=_spy_subplots
+            ):
+                render_candlestick_chart(
+                    "樣式驗證",
+                    [
+                        {"time_ms": now_ms - 2 * day_ms, "open": 80, "high": 90, "low": 75, "close": 85, "is_estimated": True},
+                        {"time_ms": now_ms - day_ms, "open": 85, "high": 95, "low": 82, "close": 92, "is_estimated": False},
+                    ],
+                    candle_label="日K",
+                    unit_time_sec=86400,
+                )
+            self.assertEqual(captured_rects, [(0.38, "--"), (1.0, "-")])
+            self.assertTrue(any("虛線半透明=本機採樣估算" in t for t in captured_texts))
+
+            # 4) 混合來源（official 回填＋較新快照極值 → source='mixed'）於圖表合併時仍須標示為採樣估算
+            day_mix = now_ms - 12 * day_ms
+            store.record_company_prices_batch([("cid_mix", 130)], ts_ms=day_mix + 4 * 3600_000)
+            store.record_company_daily_bars(
+                "cid_mix",
+                [{"time_ms": day_mix, "open": 100, "high": 120, "low": 98, "close": 115}],
+            )
+            emb_mix, f_mix = await build_company_chart_message(
+                api_empty,
+                {"_id": "cid_mix", "companyName": "混合來源測試", "lastPrice": 130, "listPrice": 64},
+                chart_type="candlestick",
+                timeframe="season",
+                store=store,
+            )
+            f_mix.close()
+            ft_mix = emb_mix.footer["text"] if isinstance(emb_mix.footer, dict) else (getattr(emb_mix.footer, "text", None) or "")
+            self.assertIn("採樣估算，非官方完整 OHLC", ft_mix)
 
 if __name__ == "__main__":
     unittest.main()

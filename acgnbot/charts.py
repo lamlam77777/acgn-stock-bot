@@ -274,6 +274,7 @@ def render_candlestick_chart(
             "high": float(b["high"]),
             "low": float(b["low"]),
             "close": float(b["close"]),
+            "is_estimated": bool(b.get("is_estimated")),
         }
         for b in (bars or [])
         if isinstance(b, dict)

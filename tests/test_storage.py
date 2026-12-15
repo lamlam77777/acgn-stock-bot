@@ -721,7 +721,36 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertEqual(rows3[2]["low"], 102.0)
         self.assertEqual(rows3[2]["close"], 130.0)
         self.assertEqual(rows3[2]["time_ms"], day2_t2)
-        self.assertEqual(rows3[2]["source"], "official")
+        self.assertEqual(rows3[2]["source"], "mixed")
+
+        # 重複回填相同的較舊官方日 K 應維持 mixed 且為 no-op
+        self.assertEqual(
+            self.store.record_company_daily_bars(
+                "c1",
+                [{"time_ms": day2_t1, "open": 105, "high": 120, "low": 102, "close": 118}],
+            ),
+            0,
+        )
+
+        # 較新的官方日 K（day2_t2）完整覆蓋後應升級回純 official
+        self.assertEqual(
+            self.store.record_company_daily_bars(
+                "c1",
+                [{"time_ms": day2_t2, "open": 105, "high": 130, "low": 102, "close": 128}],
+            ),
+            1,
+        )
+        rows4 = self.store.get_company_daily_prices("c1")
+        self.assertEqual(rows4[2]["source"], "official")
+
+        # 純 official 列若後續被較新快照改寫極值，應自動降級標記為 mixed
+        self.assertEqual(
+            self.store.record_company_prices_batch([("c1", 135)], ts_ms=day2_t2 + 60_000),
+            1,
+        )
+        rows5 = self.store.get_company_daily_prices("c1")
+        self.assertEqual(rows5[2]["high"], 135.0)
+        self.assertEqual(rows5[2]["source"], "mixed")
 
         # begin_ms 範圍過濾
         filtered = self.store.get_company_daily_prices("c1", begin_ms=day1_t1)
