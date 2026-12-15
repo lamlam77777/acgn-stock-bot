@@ -23,6 +23,7 @@ from acgnbot.formatting import (
     fmt_num,
     truncate_label,
 )
+from acgnbot.foundations import format_auto_follow_summary
 from acgnbot.logsetup import log
 from storage import SubscriptionStore
 
@@ -62,6 +63,10 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
         store.list_channel_foundation_alerts(channel_id),
         key=lambda f: f.user_id,
     )
+    found_invest_subs = sorted(
+        store.list_channel_foundation_invest_alerts(channel_id),
+        key=lambda fi: (fi.company_name, fi.foundation_id, fi.user_id),
+    )
     market_subs = sorted(
         store.list_channel_market_event_alerts(channel_id),
         key=lambda m: (
@@ -95,7 +100,7 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
     short_dir = {"above": "≥", "below": "≤"}
     short_order = {"both": "買/賣", "buy": "買單", "sell": "賣單"}
 
-    total_count = len(alerts) + len(targets) + len(order_subs) + len(trade_subs) + len(sched) + len(market_subs) + len(found_subs) + len(vip_subs)
+    total_count = len(alerts) + len(targets) + len(order_subs) + len(trade_subs) + len(sched) + len(market_subs) + len(found_subs) + len(found_invest_subs) + len(vip_subs)
     embed = discord.Embed(
         title=f"📋 本頻道訂閱清單（共 {total_count} 筆）",
         color=discord.Color.blurple(),
@@ -202,6 +207,16 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
         else []
     )
 
+    # 7b) 新創投資即時追蹤：同新創與同自動轉追蹤設定合併 @提及
+    fi_groups: dict[tuple[str, str, tuple[str, ...]], list] = {}
+    for fi in found_invest_subs:
+        fi_groups.setdefault((fi.foundation_id, fi.company_name, fi.auto_follow_types), []).append(fi)
+    found_invest_lines = [
+        f"• **{grp[0].company_name}**｜{format_auto_follow_summary(grp[0].auto_follow_types, short=True)}"
+        f"{fmt_users([x.user_id for x in grp])}"
+        for grp in fi_groups.values()
+    ]
+
     # 8) VIP 監察通知：同範圍與同公司合併 @提及
     vip_groups: dict[tuple[str, str, str], list] = {}
     for v in vip_subs:
@@ -223,6 +238,7 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
         (f"⏰ 定時推播通知（{len(sched)}）", sched_lines),
         (f"⚡ 系統市場事件（{len(market_subs)}）", market_lines),
         (f"🌱 新創計畫通知（{len(found_subs)}）", found_lines),
+        (f"💰 新創投資追蹤（{len(found_invest_subs)}）", found_invest_lines),
         (f"👑 VIP 監察通知（{len(vip_subs)}）", vip_lines),
     ]
 
@@ -345,6 +361,22 @@ def build_unsubscribe_options(
                 )
             )
 
+    if category in ("all", "foundation_invest"):
+        fi_subs = sorted(
+            store.list_channel_foundation_invest_alerts(channel_id, user_id=user_id),
+            key=lambda fi: (fi.company_name, fi.foundation_id),
+        )
+        for fi in fi_subs:
+            af_short = format_auto_follow_summary(fi.auto_follow_types, short=True)
+            desc = f"上市自動轉追蹤：{af_short}" if fi.auto_follow_types else "僅追蹤新創投資異動（不自動轉追蹤）"
+            options.append(
+                discord.SelectOption(
+                    label=truncate_label(f"[新創投資] {fi.company_name}"),
+                    description=truncate_label(desc),
+                    value=f"finvest:{fi.foundation_id}"[:100],
+                )
+            )
+
     if category in ("all", "vip"):
         vip_subs = sorted(
             store.list_channel_vip_alerts(channel_id, user_id=user_id),
@@ -419,6 +451,7 @@ def _list_channel_subscriber_ids(store: SubscriptionStore, channel_id: int) -> l
         + list(store.list_channel_scheduled_subs(channel_id))
         + list(store.list_channel_market_event_alerts(channel_id))
         + list(store.list_channel_foundation_alerts(channel_id))
+        + list(store.list_channel_foundation_invest_alerts(channel_id))
         + list(store.list_channel_vip_alerts(channel_id))
     )
     for row in all_rows:
@@ -494,6 +527,7 @@ class UnsubscribeView(discord.ui.View):
                     "order": "選取要取消的新買賣單追蹤通知（可多選）…",
                     "trade": "選取要取消的即時成交追蹤通知（可多選）…",
                     "market": "選取要取消的系統市場事件通知（可多選）…",
+                    "foundation_invest": "選取要取消的新創投資追蹤（可多選）…",
                     "vip": "選取要取消的 VIP 監察通知（可多選）…",
                 }
                 placeholder = placeholder_map.get(category, "選取要取消的訂閱（可多選）…")
@@ -631,6 +665,9 @@ class UnsubscribeView(discord.ui.View):
                     removed_count += 1
             elif kind == "foundation":
                 if await bot._run_db(bot.store.remove_foundation_alert, self.channel_id, self.target_user_id):
+                    removed_count += 1
+            elif kind == "finvest":
+                if await bot._run_db(bot.store.remove_foundation_invest_alert, self.channel_id, self.target_user_id, key):
                     removed_count += 1
             elif kind == "vip":
                 sub_scope, sub_cid = key.split(":", 1) if ":" in key else (key, "")

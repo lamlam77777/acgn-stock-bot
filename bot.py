@@ -31,6 +31,7 @@ VIP 加權分紅試算、VIP 產品消費規劃與本季購買明細（含超額
 - /sub_orders / /unsub_orders         : 新掛出買單／賣單雙軌即時追蹤（companyOrders＋companyLog 去重互補）
 - /sub_trades / /unsub_trades         : 實際成交紀錄即時追蹤（支援最低成交額門檻）
 - /sub_foundation / /unsub_foundation : 新創發起與 12 小時到期結算結果通知（成功上市自動補查新股快取）
+- /sub_foundation_invest / /unsub_foundation_invest : 追蹤特定新創即時投資異動，並可設定上市後自動轉追蹤（股價／買賣單／成交／VIP）
 - /sub_market_events / /unsub_market_events : 股價更新／高價釋股／低量釋股通知（支援剛觸發＋提早 0～60 分鐘進區間預警）
 - /sub_vip / /unsub_vip               : VIP 升級／Lv.5 降級、公司 Lv.5 名單異動與第 7 名專屬全數 Lv.4 威脅提醒（支援全部 VIP／全部持股／單一公司）
 - /subscriptions / /unsubscribe       : 查看本頻道所有訂閱並透過互動多選選單一鍵取消
@@ -46,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import hashlib
 import json
 import logging  # noqa: F401  # 保留供 tests 透過 bot_mod.logging 存取
 import math
@@ -87,7 +89,11 @@ from acgnbot.config import (  # noqa: E402
     CATCHUP_MAX_AGE_SEC,
     CATCHUP_MAX_ITEMS_PER_COMPANY,
     DIRECTION_LABEL,
+    FOUNDATION_AUTO_FOLLOW_LABEL,
+    FOUNDATION_AUTO_FOLLOW_ORDER,
+    FOUNDATION_AUTO_FOLLOW_SHORT,
     FOUNDATION_EXPIRE_SECONDS,
+    FOUNDATION_NEED_USERS,
     MARKET_BEGIN_KEY_TO_EVENT,
     MARKET_EVENT_META,
     MARKET_EVENT_ORDER,
@@ -177,12 +183,20 @@ from acgnbot.museum import (  # noqa: E402
 import acgnbot.foundations as _foundations_mod  # noqa: E402
 from acgnbot.foundations import (  # noqa: E402
     FoundationBrowserView,
+    FoundationInvestSetupView,
+    FoundationPreviewActionView,
     _build_foundations_list_embed,
+    _format_foundation_threshold_status,
     _format_foundation_user_link,
     _resolve_foundation_user_names,
     build_foundation_detail_embed,
+    build_foundation_invest_alert_embed,
     build_foundation_preview_embed,
+    channel_foundation_invest_autocomplete,
+    diff_foundation_investments,
+    format_auto_follow_summary,
     foundation_autocomplete,
+    open_foundation_invest_setup,
 )
 import acgnbot.season_report as _season_mod  # noqa: E402
 from acgnbot.season_report import (  # noqa: E402
@@ -348,6 +362,7 @@ class ACGNStockBot(discord.Client):
             on_company_changed=self._on_realtime_company_changed,
             on_order_added=self._on_realtime_order_added,
             on_foundation_added=self._on_realtime_foundation_added,
+            on_foundation_changed=self._on_realtime_foundation_changed,
             on_trade_added=self._on_realtime_trade_added,
             on_variable_changed=self._on_realtime_variable_changed,
             on_log_ready=self._on_realtime_log_ready,
@@ -1548,6 +1563,7 @@ class ACGNStockBot(discord.Client):
                 f"• 新買賣單追蹤：`{stats.get('deleted_order_alerts', 0)}` 筆\n"
                 f"• 即時成交追蹤：`{stats.get('deleted_trade_alerts', 0)}` 筆\n"
                 f"• VIP 監察通知：`{stats.get('deleted_vip_alerts', 0)}` 筆（並清空舊賽季 VIP 快照）\n"
+                f"• 新創投資追蹤：`{stats.get('deleted_foundation_invest_alerts', 0)}` 筆\n"
                 f"• 一般玩家名冊：`{stats['deleted_users']}` 筆（並重置舊排行榜名次）"
             ),
             inline=False,
@@ -2997,6 +3013,16 @@ class ACGNStockBot(discord.Client):
             else:
                 log.info("新創計畫 %s (%s) 未成立（募資不足或已撤回）。", cname, fid)
 
+            # 處理特定新創投資追蹤的上市自動轉追蹤與結算清理
+            await self._handle_foundation_invest_settlement(
+                fid,
+                cname=cname,
+                succeeded=succeeded,
+                company=company,
+                picture=picture,
+                end_ts=end_ts,
+            )
+
             # 通知所有訂閱新創的頻道與用戶（@mention）
             subs = await self._run_db(self.store.list_all_foundation_alerts)
             if subs:
@@ -3109,7 +3135,7 @@ class ACGNStockBot(discord.Client):
             if thumb_url:
                 embed.set_thumbnail(url=thumb_url)
             embed.add_field(name="創立人", value=founder_name, inline=True)
-            embed.add_field(name="投資人數", value=f"`{len(invest_list)}` 人", inline=True)
+            embed.add_field(name="投資人數", value=f"`{len(invest_list)}` 人（{_format_foundation_threshold_status(len(invest_list))}）", inline=True)
             embed.add_field(name="目前募資金額", value=f"`${fmt_num(total_invest)}`", inline=True)
             embed.add_field(name="標籤", value=truncate_label(tags, 200), inline=False)
             embed.add_field(name="發起時間", value=created_txt, inline=True)
@@ -3159,6 +3185,213 @@ class ACGNStockBot(discord.Client):
                 self._in_flight_events.discard(f_event_key)
         except Exception as exc:
             log.warning("處理即時新創事件失敗 (%s): %s", fid, exc)
+
+    async def _handle_foundation_invest_settlement(
+        self,
+        fid: str,
+        *,
+        cname: str,
+        succeeded: bool,
+        company: dict | None,
+        picture: str,
+        end_ts: int,
+    ) -> None:
+        """新創結算時處理特定新創投資追蹤：成功上市則自動建立勾選的公司訂閱並清理，失敗則清理並通知。"""
+        invest_subs = await self._run_db(self.store.list_foundation_invest_alerts_by_foundation, fid)
+        if not invest_subs:
+            return
+
+        if succeeded and company:
+            cname_final = str(company.get("companyName") or cname or fid)
+            init_last = int(company.get("lastPrice") or company.get("listPrice") or 0)
+            init_list = int(company.get("listPrice") or company.get("lastPrice") or 0)
+            converted_by_channel: dict[int, list[tuple[int, list[str]]]] = defaultdict(list)
+            need_watcher_sync = False
+
+            for sub in invest_subs:
+                if self.is_blacklisted(sub.user_id):
+                    continue
+                applied: list[str] = []
+                for ft in sub.auto_follow_types:
+                    if ft == "price":
+                        await self._run_db(
+                            self.store.upsert_price_alert,
+                            sub.channel_id,
+                            sub.user_id,
+                            fid,
+                            cname_final,
+                            init_last,
+                            init_list,
+                        )
+                        need_watcher_sync = True
+                        applied.append(ft)
+                    elif ft == "order":
+                        await self._run_db(
+                            self.store.upsert_order_alert,
+                            sub.channel_id,
+                            sub.user_id,
+                            fid,
+                            cname_final,
+                            "both",
+                            [],
+                        )
+                        need_watcher_sync = True
+                        applied.append(ft)
+                    elif ft == "trade":
+                        await self._run_db(
+                            self.store.upsert_trade_alert,
+                            sub.channel_id,
+                            sub.user_id,
+                            fid,
+                            cname_final,
+                            0,
+                        )
+                        need_watcher_sync = True
+                        applied.append(ft)
+                    elif ft == "vip":
+                        await self._run_db(
+                            self.store.upsert_vip_alert,
+                            sub.channel_id,
+                            sub.user_id,
+                            "company",
+                            fid,
+                            cname_final,
+                        )
+                        applied.append(ft)
+                converted_by_channel[sub.channel_id].append((sub.user_id, applied))
+
+            await self._run_db(self.store.remove_foundation_invest_alerts_by_foundation, fid)
+            if need_watcher_sync:
+                await self.sync_realtime_watchers()
+
+            thumb_url = company.get("pictureSmall") or company.get("pictureBig") or picture
+            event_key = f"foundation_autofollow:{fid}:success"
+            for ch_id, entries in converted_by_channel.items():
+                uids = [uid for uid, _ in entries]
+                lines = [
+                    f"• <@{uid}>：{format_auto_follow_summary(applied, short=False)}"
+                    for uid, applied in entries
+                ]
+                embed = discord.Embed(
+                    title=f"🎉 [新創上市・自動轉追蹤] {cname_final}",
+                    url=f"{BASE_URL}/company/detail/{fid}",
+                    description="你追蹤的新創計畫已正式上市！已依個人設定完成自動轉追蹤，並自動清理原新創投資追蹤。",
+                    color=discord.Color.green(),
+                )
+                if thumb_url:
+                    embed.set_thumbnail(url=thumb_url)
+                embed.add_field(
+                    name="📋 自動轉追蹤結果",
+                    value="\n".join(lines)[:1020],
+                    inline=False,
+                )
+                _set_timed_footer(embed, f"Company ID: {fid}｜可使用 /subscriptions 管理訂閱")
+                mentions = format_mentions(uids)
+                await self._deliver_to_channel(
+                    event_key,
+                    ch_id,
+                    content=_build_push_content(embed, mentions),
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                    recipient_user_ids=uids,
+                )
+        else:
+            await self._run_db(self.store.remove_foundation_invest_alerts_by_foundation, fid)
+            by_channel: dict[int, list[int]] = defaultdict(list)
+            for sub in invest_subs:
+                if not self.is_blacklisted(sub.user_id):
+                    by_channel[sub.channel_id].append(sub.user_id)
+            event_key = f"foundation_autofollow:{fid}:failed"
+            for ch_id, uids in by_channel.items():
+                embed = discord.Embed(
+                    title=f"❌ [新創投資追蹤結束] {cname}",
+                    description="你追蹤的新創計畫已達截止時間且未能成立，已自動清理本頻道的投資追蹤紀錄。",
+                    color=discord.Color.red(),
+                )
+                if picture:
+                    embed.set_thumbnail(url=picture)
+                if end_ts:
+                    embed.add_field(name="原定截止時間", value=f"<t:{end_ts}:d> <t:{end_ts}:T>", inline=True)
+                _set_timed_footer(embed, f"Foundation ID: {fid}")
+                mentions = format_mentions(uids)
+                await self._deliver_to_channel(
+                    event_key,
+                    ch_id,
+                    content=_build_push_content(embed, mentions),
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                    recipient_user_ids=uids,
+                )
+
+    async def _on_realtime_foundation_changed(
+        self,
+        foundation: dict,
+        old_invest: list[dict],
+    ) -> None:
+        """即時監聽新創計畫 invest 陣列變動，發送新投資／加碼異動通知給追蹤訂閱者。"""
+        fid = str(foundation.get("_id") or "").strip()
+        if not fid:
+            return
+        new_invest = [i for i in (foundation.get("invest") or []) if isinstance(i, dict)]
+        changes = diff_foundation_investments(old_invest, new_invest)
+        if not changes:
+            return
+
+        try:
+            subs = await self._run_db(self.store.list_foundation_invest_alerts_by_foundation, fid)
+            if not subs:
+                return
+
+            end_ts = await self.schedule_foundation_end_check_async(foundation)
+            display_uids = {str(ch["userId"]) for ch in changes[:10] if ch.get("userId")}
+            name_map = await _resolve_foundation_user_names(display_uids)
+            embed = build_foundation_invest_alert_embed(
+                foundation,
+                changes,
+                name_map,
+                end_ts=end_ts,
+            )
+
+            total_invest = sum(int(i.get("amount") or 0) for i in new_invest)
+            payload_str = json.dumps(
+                {
+                    "fid": fid,
+                    "total": total_invest,
+                    "cnt": len(new_invest),
+                    "changes": [(c["userId"], c["delta"], c["new_amount"]) for c in changes],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            digest = hashlib.sha256(payload_str.encode("utf-8")).hexdigest()[:16]
+            event_key = f"foundation_invest:{fid}:{digest}"
+            if event_key in self._in_flight_events:
+                return
+            self._in_flight_events.add(event_key)
+            try:
+                already_done_chs = await self._run_db(self.store.get_delivered_channel_ids, event_key)
+                by_channel: dict[int, list] = defaultdict(list)
+                for s in subs:
+                    by_channel[s.channel_id].append(s)
+
+                for ch_id, ch_subs in by_channel.items():
+                    if ch_id in already_done_chs:
+                        continue
+                    mentions = format_mentions([s.user_id for s in ch_subs])
+                    _, send_status = await self._deliver_to_channel(
+                        event_key,
+                        ch_id,
+                        content=_build_push_content(embed, mentions),
+                        embed=embed,
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                        recipient_user_ids=[s.user_id for s in ch_subs],
+                    )
+                    if send_status == "permanent":
+                        log.warning("新創投資異動通知頻道 %s 無法存取（已刪除或無權限）(%s)", ch_id, fid)
+            finally:
+                self._in_flight_events.discard(event_key)
+        except Exception as exc:
+            log.warning("處理即時新創投資異動事件失敗 (%s): %s", fid, exc)
 
 
     # ---------- 即時長連線回呼 4：即時成交交易追蹤 ----------
@@ -4663,6 +4896,142 @@ async def cmd_unsub_foundation(interaction: discord.Interaction) -> None:
         await interaction.response.send_message("已取消你在本頻道的新創計畫通知。")
     else:
         await interaction.response.send_message("你在本頻道尚未訂閱新創計畫通知。", ephemeral=True)
+
+
+@bot.tree.command(
+    name="sub_foundation_invest",
+    description="追蹤特定新創計畫的即時投資異動，並可設定上市後自動轉追蹤（股價／買賣單／成交／VIP）",
+)
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+@app_commands.describe(
+    foundation="從下拉選單選取進行中的新創計畫（支援模糊搜尋名稱／標籤、ID 或網址）",
+)
+@app_commands.autocomplete(foundation=foundation_autocomplete)
+async def cmd_sub_foundation_invest(
+    interaction: discord.Interaction,
+    foundation: str,
+) -> None:
+    await interaction.response.defer(ephemeral=True)
+    try:
+        items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=False)
+    except Exception as exc:
+        await interaction.followup.send(_format_safe_error("查詢新創計畫", exc), ephemeral=True)
+        return
+
+    raw_q = foundation.strip()
+    links = extract_acgn_links(raw_q)
+    q = links[0][1] if links else raw_q
+
+    scored: list[tuple[float, int, dict]] = []
+    for f in items:
+        sc = _score_museum_company_match(f, q)
+        if sc > 0:
+            total_inv = sum(int(i.get("amount") or 0) for i in (f.get("invest") or []))
+            scored.append((sc, total_inv, f))
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    if not scored:
+        comp = await bot.api.get_company_detail(q, use_cache=True)
+        if comp:
+            cname = comp.get("companyName") or q
+            await interaction.followup.send(
+                f"新創計畫 **{cname}** 已成功上市！請改用 `/sub_price`、`/sub_orders`、`/sub_trades` 或 `/sub_vip` 訂閱該公司。",
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(
+            f"目前進行中的新創計畫中找不到符合「{raw_q}」的項目。",
+            ephemeral=True,
+        )
+        return
+
+    target = scored[0][2]
+    fid = str(target.get("_id") or "")
+    cname = str(target.get("companyName") or fid)
+    await open_foundation_invest_setup(
+        interaction,
+        fid=fid,
+        cname=cname,
+        foundation=target,
+        use_followup=True,
+    )
+
+
+@bot.tree.command(
+    name="unsub_foundation_invest",
+    description="取消本頻道的新創投資即時追蹤（可指定特定新創，或留空開啟多選取消選單）",
+)
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+@app_commands.describe(
+    foundation="選填：指定要取消追蹤的新創；留空則開啟本頻道的多選取消選單",
+)
+@app_commands.autocomplete(foundation=channel_foundation_invest_autocomplete)
+async def cmd_unsub_foundation_invest(
+    interaction: discord.Interaction,
+    foundation: str | None = None,
+) -> None:
+    if foundation and foundation.strip():
+        raw_q = foundation.strip()
+        links = extract_acgn_links(raw_q)
+        q = links[0][1] if links else raw_q
+        removed = await bot._run_db(
+            bot.store.remove_foundation_invest_alert,
+            interaction.channel_id,
+            interaction.user.id,
+            q,
+        )
+        if not removed:
+            subs = await bot._run_db(
+                bot.store.list_channel_foundation_invest_alerts,
+                interaction.channel_id,
+                user_id=interaction.user.id,
+            )
+            matched = next(
+                (s for s in subs if q.lower() in s.company_name.lower() or s.foundation_id == q),
+                None,
+            )
+            if matched:
+                removed = await bot._run_db(
+                    bot.store.remove_foundation_invest_alert,
+                    interaction.channel_id,
+                    interaction.user.id,
+                    matched.foundation_id,
+                )
+        if removed:
+            await interaction.response.send_message("已取消你在本頻道的該項新創投資即時追蹤。")
+        else:
+            await interaction.response.send_message(
+                "你在本頻道尚未追蹤該新創的投資異動。",
+                ephemeral=True,
+            )
+        return
+
+    options = await asyncio.to_thread(
+        build_unsubscribe_options,
+        bot.store,
+        interaction.channel_id,
+        interaction.user.id,
+        category="foundation_invest",
+    )
+    if not options:
+        await interaction.response.send_message(
+            "你在本頻道目前沒有任何新創投資即時追蹤訂閱。",
+            ephemeral=True,
+        )
+        return
+    view = UnsubscribeView(
+        interaction.channel_id,
+        interaction.user.id,
+        options,
+        category="foundation_invest",
+    )
+    await interaction.response.send_message(
+        "請勾選要取消的新創投資追蹤（支援多選）：",
+        view=view,
+        ephemeral=True,
+    )
 
 
 @bot.tree.command(name="sub_trades", description="從選單選取公司，即時追蹤每一筆實際成交紀錄（會 @通知你）")

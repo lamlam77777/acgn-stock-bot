@@ -81,6 +81,9 @@ def _install_minimal_stubs() -> None:
             return _wrap
 
         class _DummyColor:
+            @classmethod
+            def brand_green(cls):
+                return cls(0x57F287)
             def __init__(self, value: int = 0) -> None:
                 self.value = value
 
@@ -189,10 +192,12 @@ def _install_minimal_stubs() -> None:
 
         class _DummyView:
             def __init__(self, *args, **kwargs):
-                pass
+                self.children = []
 
             def add_item(self, item):
-                pass
+                if not hasattr(self, "children"):
+                    self.children = []
+                self.children.append(item)
 
             async def interaction_check(self, interaction):
                 return True
@@ -206,11 +211,11 @@ def _install_minimal_stubs() -> None:
 
         class _DummySelect:
             def __init__(self, *args, **kwargs):
-                pass
+                self.__dict__.update(kwargs)
 
         class _DummyButton:
             def __init__(self, *args, **kwargs):
-                pass
+                self.__dict__.update(kwargs)
 
         class _DummyTextInput:
             def __init__(self, *args, **kwargs):
@@ -2967,8 +2972,20 @@ FROZEN_BOT_PUBLIC_SYMBOLS: tuple[str, ...] = (
     "FoundationBrowserView",
     "foundation_autocomplete",
     "cmd_foundations",
+    "FOUNDATION_NEED_USERS",
+    "FOUNDATION_AUTO_FOLLOW_ORDER",
+    "FOUNDATION_AUTO_FOLLOW_LABEL",
+    "FOUNDATION_AUTO_FOLLOW_SHORT",
+    "diff_foundation_investments",
+    "build_foundation_invest_alert_embed",
+    "format_auto_follow_summary",
+    "FoundationInvestSetupView",
+    "FoundationPreviewActionView",
+    "channel_foundation_invest_autocomplete",
     "cmd_sub_foundation",
     "cmd_unsub_foundation",
+    "cmd_sub_foundation_invest",
+    "cmd_unsub_foundation_invest",
     "cmd_sub_trades",
     "cmd_unsub_trades",
     "cmd_market_events",
@@ -6774,7 +6791,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             len(set(FROZEN_BOT_PUBLIC_SYMBOLS)),
             "FROZEN_BOT_PUBLIC_SYMBOLS 不得包含重複符號名稱",
         )
-        self.assertEqual(len(FROZEN_BOT_PUBLIC_SYMBOLS), 202)
+        self.assertEqual(len(FROZEN_BOT_PUBLIC_SYMBOLS), 214)
 
         missing = [name for name in FROZEN_BOT_PUBLIC_SYMBOLS if not hasattr(bot_mod, name)]
         self.assertEqual(
@@ -8964,6 +8981,211 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(bot_inst._last_ddp_disconnect_notice_ts, 0.0)
         self.assertEqual(sent_titles.count("⚠️ [系統警報] DDP 即時長連線中斷"), 2)
 
+
+    async def test_ddp_foundation_changed_triggers_invest_diff_and_alert(self) -> None:
+        """DDP foundations changed 事件應比對 invest 陣列並發送新投資／加碼即時通知（含達標人數進度）。"""
+        from unittest.mock import AsyncMock
+
+        self.store.upsert_user("u1", "玩家一")
+        self.store.upsert_user("u2", "玩家[二]")
+        self.store.upsert_foundation_invest_alert(
+            channel_id=8101,
+            user_id=501,
+            foundation_id="fid_live",
+            company_name="星辰新創",
+            auto_follow_types=["price"],
+        )
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._in_flight_events = set()
+        bot_inst._foundation_end_tasks = {}
+        bot_inst._meta_json_lock = bot_mod.threading.Lock()
+        bot_inst.fsc_member_ids = set()
+        bot_inst.user_roles_map = {}
+        bot_inst.schedule_foundation_end_check_async = AsyncMock(return_value=1800000000)
+
+        delivered: list[dict] = []
+
+        async def _fake_deliver(event_key, ch_id, *, content=None, embed=None, allowed_mentions=None, recipient_user_ids=None):
+            delivered.append(
+                {
+                    "event_key": event_key,
+                    "ch_id": ch_id,
+                    "content": content,
+                    "embed": embed,
+                    "recipients": list(recipient_user_ids or []),
+                }
+            )
+            return True, "delivered"
+
+        bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[method-assign]
+        orig_found_bot = bot_mod._foundations_mod.bot
+        bot_mod._foundations_mod.bot = bot_inst
+        try:
+            watcher = bot_mod.DDPRealtimeWatcher(
+                on_foundation_changed=bot_inst._on_realtime_foundation_changed
+            )
+            # 1. ready 前的 added 建立初始快照（不觸發通知）
+            await watcher._handle_message(
+                {
+                    "msg": "added",
+                    "collection": "foundations",
+                    "id": "fid_live",
+                    "fields": {
+                        "companyName": "星辰新創",
+                        "invest": [{"userId": "u1", "amount": 4096}],
+                    },
+                }
+            )
+            watcher._ready_keys.add("foundations")
+
+            # 2. changed：u1 加碼 +1024、u2 新投資 +2048
+            await watcher._handle_message(
+                {
+                    "msg": "changed",
+                    "collection": "foundations",
+                    "id": "fid_live",
+                    "fields": {
+                        "invest": [
+                            {"userId": "u1", "amount": 5120},
+                            {"userId": "u2", "amount": 2048},
+                        ]
+                    },
+                }
+            )
+            # 取出並執行佇列中的回呼
+            coro = watcher._callback_queue.get_nowait()
+            await coro
+        finally:
+            bot_mod._foundations_mod.bot = orig_found_bot
+
+        self.assertEqual(len(delivered), 1)
+        item = delivered[0]
+        self.assertEqual(item["ch_id"], 8101)
+        self.assertEqual(item["recipients"], [501])
+        self.assertTrue(item["event_key"].startswith("foundation_invest:fid_live:"))
+        embed = item["embed"]
+        self.assertIn("星辰新創", embed.title)
+        field_vals = " ".join(f"{f['name'] if isinstance(f, dict) else f.name} {f['value'] if isinstance(f, dict) else f.value}" for f in embed.fields)
+        self.assertIn("+$2,048", field_vals)
+        self.assertIn("+$1,024", field_vals)
+        self.assertIn("玩家\[二\]", field_vals)
+        self.assertIn("還差 `3` 位達標", field_vals)
+
+    async def test_foundation_invest_settlement_auto_follow_and_cleanup(self) -> None:
+        """新創上市應自動建立勾選的公司訂閱（含 0 選與黑名單排除）並清理追蹤；失敗應清理追蹤並通知。"""
+        from unittest.mock import AsyncMock
+
+        # 上市情境：501 勾選全四項、502 勾選 0 項、503 在黑名單中
+        self.store.upsert_foundation_invest_alert(8201, 501, "fid_ok", "成功新創", ["price", "order", "trade", "vip"])
+        self.store.upsert_foundation_invest_alert(8201, 502, "fid_ok", "成功新創", [])
+        self.store.upsert_foundation_invest_alert(8201, 503, "fid_ok", "成功新創", ["price"])
+
+        # 失敗情境：601 追蹤失敗新創，且有一筆尚未送出的 pending 投資通知
+        self.store.upsert_foundation_invest_alert(8202, 601, "fid_fail", "失敗新創", ["price"])
+        self.store.mark_notification_delivery(
+            "foundation_invest:fid_fail:stale1",
+            8202,
+            "pending",
+            payload_json='{"content": "stale", "recipient_user_ids": [601]}',
+            retry_delay_sec=0.0,
+        )
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = {503}
+        bot_inst._owner_ids = set()
+        bot_inst.sync_realtime_watchers = AsyncMock()
+        delivered: list[dict] = []
+
+        async def _fake_deliver(event_key, ch_id, *, content=None, embed=None, allowed_mentions=None, recipient_user_ids=None):
+            delivered.append({"event_key": event_key, "ch_id": ch_id, "embed": embed, "recipients": list(recipient_user_ids or [])})
+            return True, "delivered"
+
+        bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[method-assign]
+
+        # 1. 成功上市
+        await bot_inst._handle_foundation_invest_settlement(
+            "fid_ok",
+            cname="成功新創",
+            succeeded=True,
+            company={"_id": "fid_ok", "companyName": "成功新創", "lastPrice": 128, "listPrice": 128},
+            picture="",
+            end_ts=1800000000,
+        )
+        # 501 應獲得 4 項公司訂閱，502 與黑名單 503 皆不應建立公司訂閱
+        self.assertEqual([a.user_id for a in self.store.list_channel_price_alerts(8201)], [501])
+        self.assertEqual([o.user_id for o in self.store.list_channel_order_alerts(8201)], [501])
+        self.assertEqual([t.user_id for t in self.store.list_channel_trade_alerts(8201)], [501])
+        self.assertEqual([(v.user_id, v.scope, v.company_id) for v in self.store.list_channel_vip_alerts(8201)], [(501, "company", "fid_ok")])
+        self.assertEqual(self.store.list_foundation_invest_alerts_by_foundation("fid_ok"), [])
+        bot_inst.sync_realtime_watchers.assert_awaited_once()
+        self.assertEqual(delivered[0]["event_key"], "foundation_autofollow:fid_ok:success")
+        self.assertEqual(delivered[0]["recipients"], [501, 502])
+
+        # 2. 募資失敗
+        await bot_inst._handle_foundation_invest_settlement(
+            "fid_fail",
+            cname="失敗新創",
+            succeeded=False,
+            company=None,
+            picture="",
+            end_ts=1800000000,
+        )
+        self.assertEqual(self.store.list_foundation_invest_alerts_by_foundation("fid_fail"), [])
+        self.assertFalse(self.store.has_pending_delivery("foundation_invest:fid_fail:stale1"))
+        self.assertEqual(self.store.list_channel_price_alerts(8202), [])
+        self.assertEqual(delivered[1]["event_key"], "foundation_autofollow:fid_fail:failed")
+        self.assertEqual(delivered[1]["recipients"], [601])
+
+    async def test_foundation_threshold_progress_and_subscriptions_ui(self) -> None:
+        """驗證新創預覽與清單皆顯示達標人數進度、詳情面板含一鍵追蹤按鈕、設定選單允許 0 選與訂閱面板顯示。"""
+        from unittest.mock import AsyncMock
+
+        f_under = {
+            "_id": "fid_u",
+            "companyName": "未達標新創",
+            "founder": "u1",
+            "invest": [{"userId": "u1", "amount": 4096}, {"userId": "u2", "amount": 2048}],
+        }
+        f_met = {
+            "_id": "fid_m",
+            "companyName": "已達標新創",
+            "founder": "u1",
+            "invest": [{"userId": f"u{i}", "amount": 1000} for i in range(1, 6)],
+        }
+        emb_u = bot_mod.build_foundation_preview_embed(f_under, "創立者")
+        emb_m = bot_mod.build_foundation_preview_embed(f_met, "創立者")
+        self.assertIn("還差 `3` 位達標", " ".join(str(f["value"] if isinstance(f, dict) else f.value) for f in emb_u.fields))
+        self.assertIn("✅ 已達創立門檻", " ".join(str(f["value"] if isinstance(f, dict) else f.value) for f in emb_m.fields))
+
+        # 詳情模式 FoundationBrowserView 須附帶「🔔 追蹤此新創投資」按鈕
+        browser_view = bot_mod.FoundationBrowserView([f_under, f_met], {"u1": "創立者"}, selected_fid="fid_u")
+        btn_labels = [getattr(c, "label", "") for c in browser_view.children]
+        self.assertIn("🔔 追蹤此新創投資", btn_labels)
+
+        # FoundationInvestSetupView 的多選單必須允許 min_values=0（可不勾選自動轉追蹤）
+        setup_view = bot_mod.FoundationInvestSetupView(
+            channel_id=8301,
+            owner_id=701,
+            foundation_id="fid_u",
+            company_name="未達標新創",
+            foundation=f_under,
+            current_auto_follow=(),
+            is_existing=False,
+        )
+        selects = [c for c in setup_view.children if isinstance(c, bot_mod.discord.ui.Select)]
+        self.assertEqual(len(selects), 1)
+        self.assertEqual(selects[0].min_values, 0)
+        self.assertEqual(selects[0].max_values, 4)
+
+        # /subscriptions 與 build_unsubscribe_options 納入新創投資追蹤
+        self.store.upsert_foundation_invest_alert(8301, 701, "fid_u", "未達標新創", ["price", "vip"])
+        sub_emb = bot_mod.build_subscriptions_embed(self.store, 8301)
+        self.assertTrue(any("新創投資追蹤" in str(f["name"] if isinstance(f, dict) else f.name) for f in sub_emb.fields))
+        opts = bot_mod.build_unsubscribe_options(self.store, 8301, 701, category="foundation_invest")
+        self.assertEqual([o.value for o in opts], ["finvest:fid_u"])
 
 if __name__ == "__main__":
     unittest.main()

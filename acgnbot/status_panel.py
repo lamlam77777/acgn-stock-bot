@@ -82,6 +82,7 @@ async def build_status_embed() -> discord.Embed:
             "target_price_alerts",
             "order_alerts",
             "foundation_alerts",
+            "foundation_invest_alerts",
             "trade_alerts",
             "market_event_alerts",
             "vip_alerts",
@@ -187,7 +188,7 @@ async def build_status_embed() -> discord.Embed:
     db_text = (
         f"• **基本資料**：綁定 `{db_counts['user_bindings']}`｜名冊 `{db_counts['saved_users']}`｜黑名單 `{db_counts['blacklisted_users']}`｜磁碟 {db_size_display}\n"
         f"• **推播訂閱（共 `{total_subs}` 筆）**：\n"
-        f"　└ 定時 `{db_counts['scheduled_subs']}`｜股價 `{db_counts['price_alerts']}`｜指定價 `{db_counts['target_price_alerts']}`｜買賣單 `{db_counts['order_alerts']}`｜成交 `{db_counts['trade_alerts']}`｜事件 `{db_counts['market_event_alerts']}`｜新創 `{db_counts['foundation_alerts']}`｜VIP `{db_counts.get('vip_alerts', 0)}`"
+        f"　└ 定時 `{db_counts['scheduled_subs']}`｜股價 `{db_counts['price_alerts']}`｜指定價 `{db_counts['target_price_alerts']}`｜買賣單 `{db_counts['order_alerts']}`｜成交 `{db_counts['trade_alerts']}`｜事件 `{db_counts['market_event_alerts']}`｜新創 `{db_counts['foundation_alerts']}`｜新創投資 `{db_counts.get('foundation_invest_alerts', 0)}`｜VIP `{db_counts.get('vip_alerts', 0)}`"
     )
     embed.add_field(name="🗄️ 資料庫與訂閱統計", value=db_text, inline=False)
 

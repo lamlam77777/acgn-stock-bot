@@ -4,6 +4,7 @@ SQLite 持久化儲存模組（SubscriptionStore）。
 管理以下資料表、換賽季自動清理邏輯與 `/db_optimize` 壓縮維運：
 - 推播與追蹤訂閱：scheduled_subs（定時推播）、price_alerts（股價變動）、target_price_alerts（指定價位）、
                   order_alerts（新掛單）、trade_alerts（即時成交）、foundation_alerts（新創計畫）、
+                  foundation_invest_alerts（新創投資即時追蹤與上市自動轉追蹤）、
                   market_event_alerts（系統市場事件，跨賽季保留，含提早預警分鐘數 lead_minutes）、
                   vip_alerts（VIP 升級／Lv.5 名單異動／第 7 名專屬 Lv.4 威脅監察）
 - VIP 監察快照  ：vip_user_monitors（玩家基線就緒紀錄）、vip_user_snapshots（個人 VIP 等級與分數快照）、
@@ -74,6 +75,25 @@ class FoundationAlertSub:
     channel_id: int
     user_id: int
     seen_foundation_ids: list[str]
+
+
+FOUNDATION_AUTO_FOLLOW_VALID = ("price", "order", "trade", "vip")
+
+
+def normalize_foundation_auto_follow_types(types: Iterable[str] | None) -> tuple[str, ...]:
+    """正規化新創上市自動轉追蹤類型清單（過濾無效值並維持固定順序）。"""
+    raw = {str(t).strip().lower() for t in (types or []) if str(t).strip()}
+    return tuple(ft for ft in FOUNDATION_AUTO_FOLLOW_VALID if ft in raw)
+
+
+@dataclass
+class FoundationInvestAlertSub:
+    channel_id: int
+    user_id: int
+    foundation_id: str
+    company_name: str
+    auto_follow_types: tuple[str, ...]
+    created_at: float
 
 
 @dataclass
@@ -251,6 +271,19 @@ class SubscriptionStore:
                     user_id INTEGER NOT NULL DEFAULT 0,
                     seen_foundation_ids TEXT NOT NULL DEFAULT '[]',
                     PRIMARY KEY (channel_id, user_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS foundation_invest_alerts (
+                    channel_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL DEFAULT 0,
+                    foundation_id TEXT NOT NULL,
+                    company_name TEXT NOT NULL,
+                    auto_follow_types TEXT NOT NULL DEFAULT '[]',
+                    created_at REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (channel_id, user_id, foundation_id)
                 )
                 """
             )
@@ -549,6 +582,7 @@ class SubscriptionStore:
             del_orders = conn.execute("DELETE FROM order_alerts").rowcount
             del_trades = conn.execute("DELETE FROM trade_alerts").rowcount
             del_vip = conn.execute("DELETE FROM vip_alerts").rowcount
+            del_found_invest = conn.execute("DELETE FROM foundation_invest_alerts").rowcount
             conn.execute("DELETE FROM vip_user_monitors")
             conn.execute("DELETE FROM vip_user_snapshots")
             conn.execute("DELETE FROM vip_company_snapshots")
@@ -577,6 +611,7 @@ class SubscriptionStore:
             "deleted_order_alerts": del_orders,
             "deleted_trade_alerts": del_trades,
             "deleted_vip_alerts": del_vip,
+            "deleted_foundation_invest_alerts": del_found_invest,
             "deleted_users": del_users,
             "kept_bindings": int(kept_bindings),
             "kept_users": int(kept_users),
@@ -800,6 +835,7 @@ class SubscriptionStore:
             "target_price_alerts",
             "order_alerts",
             "foundation_alerts",
+            "foundation_invest_alerts",
             "trade_alerts",
             "market_event_alerts",
             "vip_alerts",
@@ -1574,6 +1610,178 @@ class SubscriptionStore:
         seen_json = json.dumps(list(seen_foundation_ids), ensure_ascii=False)
         with self._connect() as conn:
             conn.execute("UPDATE foundation_alerts SET seen_foundation_ids = ?", (seen_json,))
+
+    # ---------- 新創投資即時追蹤與上市自動轉追蹤 ----------
+    def upsert_foundation_invest_alert(
+        self,
+        channel_id: int,
+        user_id: int,
+        foundation_id: str,
+        company_name: str,
+        auto_follow_types: Iterable[str] | None = None,
+    ) -> None:
+        fid = str(foundation_id or "").strip()
+        if not fid:
+            return
+        cname = str(company_name or fid).strip() or fid
+        norm_types = normalize_foundation_auto_follow_types(auto_follow_types)
+        types_json = json.dumps(list(norm_types), ensure_ascii=False)
+        now_ts = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO foundation_invest_alerts
+                    (channel_id, user_id, foundation_id, company_name, auto_follow_types, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(channel_id, user_id, foundation_id) DO UPDATE SET
+                    company_name = excluded.company_name,
+                    auto_follow_types = excluded.auto_follow_types
+                """,
+                (int(channel_id), int(user_id), fid, cname, types_json, now_ts),
+            )
+
+    def remove_foundation_invest_alert(
+        self,
+        channel_id: int,
+        user_id: int,
+        foundation_id: str,
+    ) -> bool:
+        fid = str(foundation_id or "").strip()
+        if not fid:
+            return False
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM foundation_invest_alerts
+                WHERE channel_id = ? AND user_id = ? AND foundation_id = ?
+                """,
+                (int(channel_id), int(user_id), fid),
+            )
+            removed = cur.rowcount > 0
+            if removed:
+                self._prune_user_from_pending_deliveries_conn(
+                    conn,
+                    int(user_id),
+                    channel_id=int(channel_id),
+                    event_prefixes=(f"foundation_invest:{fid}:",),
+                )
+            return removed
+
+    def remove_foundation_invest_alerts_by_foundation(self, foundation_id: str) -> int:
+        """新創結算（上市或失敗）後清除所有針對該新創的投資追蹤訂閱與待重試投資異動通知。"""
+        fid = str(foundation_id or "").strip()
+        if not fid:
+            return 0
+        escaped_fid = fid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like_pat = f"foundation_invest:{escaped_fid}:%"
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM foundation_invest_alerts WHERE foundation_id = ?",
+                (fid,),
+            )
+            conn.execute(
+                """
+                DELETE FROM notification_deliveries
+                WHERE status = 'pending'
+                  AND event_key LIKE ? ESCAPE '\\'
+                """,
+                (like_pat,),
+            )
+            return int(cur.rowcount or 0)
+
+    def _row_to_foundation_invest_alert(self, r: sqlite3.Row) -> FoundationInvestAlertSub:
+        try:
+            raw_types = json.loads(r["auto_follow_types"] or "[]")
+            if not isinstance(raw_types, list):
+                raw_types = []
+        except Exception:
+            raw_types = []
+        return FoundationInvestAlertSub(
+            channel_id=int(r["channel_id"]),
+            user_id=int(r["user_id"] or 0),
+            foundation_id=str(r["foundation_id"]),
+            company_name=str(r["company_name"]),
+            auto_follow_types=normalize_foundation_auto_follow_types(raw_types),
+            created_at=float(r["created_at"] or 0.0),
+        )
+
+    def get_foundation_invest_alert(
+        self,
+        channel_id: int,
+        user_id: int,
+        foundation_id: str,
+    ) -> FoundationInvestAlertSub | None:
+        fid = str(foundation_id or "").strip()
+        if not fid:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT channel_id, user_id, foundation_id, company_name, auto_follow_types, created_at
+                FROM foundation_invest_alerts
+                WHERE channel_id = ? AND user_id = ? AND foundation_id = ?
+                """,
+                (int(channel_id), int(user_id), fid),
+            ).fetchone()
+        return self._row_to_foundation_invest_alert(row) if row else None
+
+    def list_all_foundation_invest_alerts(self) -> list[FoundationInvestAlertSub]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT channel_id, user_id, foundation_id, company_name, auto_follow_types, created_at
+                FROM foundation_invest_alerts
+                ORDER BY company_name, foundation_id, channel_id, user_id
+                """
+            ).fetchall()
+        return [self._row_to_foundation_invest_alert(r) for r in rows]
+
+    def list_foundation_invest_alerts_by_foundation(
+        self,
+        foundation_id: str,
+    ) -> list[FoundationInvestAlertSub]:
+        fid = str(foundation_id or "").strip()
+        if not fid:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT channel_id, user_id, foundation_id, company_name, auto_follow_types, created_at
+                FROM foundation_invest_alerts
+                WHERE foundation_id = ?
+                ORDER BY channel_id, user_id
+                """,
+                (fid,),
+            ).fetchall()
+        return [self._row_to_foundation_invest_alert(r) for r in rows]
+
+    def list_channel_foundation_invest_alerts(
+        self,
+        channel_id: int,
+        user_id: int | None = None,
+    ) -> list[FoundationInvestAlertSub]:
+        with self._connect() as conn:
+            if user_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT channel_id, user_id, foundation_id, company_name, auto_follow_types, created_at
+                    FROM foundation_invest_alerts
+                    WHERE channel_id = ? AND user_id = ?
+                    ORDER BY company_name, foundation_id
+                    """,
+                    (int(channel_id), int(user_id)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT channel_id, user_id, foundation_id, company_name, auto_follow_types, created_at
+                    FROM foundation_invest_alerts
+                    WHERE channel_id = ?
+                    ORDER BY company_name, foundation_id, user_id
+                    """,
+                    (int(channel_id),),
+                ).fetchall()
+        return [self._row_to_foundation_invest_alert(r) for r in rows]
 
     # ---------- 即時成交交易追蹤（含訂閱者 user_id 與最低成交額門檻） ----------
     def upsert_trade_alert(
@@ -2584,6 +2792,13 @@ class SubscriptionStore:
                     (ch_id,),
                 ).fetchall()
                 active_set = {int(r["user_id"]) for r in rows}
+            elif event_key.startswith("foundation_invest:") and len(parts) >= 2:
+                fid = parts[1]
+                rows = conn.execute(
+                    "SELECT user_id FROM foundation_invest_alerts WHERE channel_id = ? AND foundation_id = ?",
+                    (ch_id, fid),
+                ).fetchall()
+                active_set = {int(r["user_id"]) for r in rows}
             elif event_key.startswith("market:") and len(parts) >= 2:
                 ev_type = parts[1]
                 rows = conn.execute(
@@ -2921,6 +3136,8 @@ class SubscriptionStore:
             "CREATE INDEX IF NOT EXISTS idx_notification_deliveries_updated ON notification_deliveries(updated_at)",
             "CREATE INDEX IF NOT EXISTS idx_notification_deliveries_pending_due ON notification_deliveries(status, next_retry_at)",
             "CREATE INDEX IF NOT EXISTS idx_order_source_links_lookup ON order_source_links(company_id, order_type, user_id, unit_price, matched_event_key, created_ms)",
+            "CREATE INDEX IF NOT EXISTS idx_foundation_invest_fid ON foundation_invest_alerts(foundation_id)",
+            "CREATE INDEX IF NOT EXISTS idx_foundation_invest_ch_user ON foundation_invest_alerts(channel_id, user_id)",
         ]
         for ddl in index_ddls:
             conn.execute(ddl)
@@ -2934,6 +3151,7 @@ class SubscriptionStore:
             "order_alerts",
             "trade_alerts",
             "foundation_alerts",
+            "foundation_invest_alerts",
             "market_event_alerts",
             "vip_alerts",
         )
@@ -2972,6 +3190,7 @@ class SubscriptionStore:
             "order_alerts",
             "trade_alerts",
             "foundation_alerts",
+            "foundation_invest_alerts",
             "market_event_alerts",
             "vip_alerts",
         )
@@ -3244,6 +3463,7 @@ class SubscriptionStore:
             "order_alerts",
             "trade_alerts",
             "foundation_alerts",
+            "foundation_invest_alerts",
             "market_event_alerts",
             "vip_alerts",
         )

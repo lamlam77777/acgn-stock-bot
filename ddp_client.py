@@ -2727,6 +2727,7 @@ class DDPRealtimeWatcher:
         on_company_changed: Callable[[dict[str, Any], int | None, int | None], Awaitable[None]] | None = None,
         on_order_added: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_foundation_added: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_foundation_changed: Callable[[dict[str, Any], list[dict[str, Any]]], Awaitable[None]] | None = None,
         on_trade_added: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_variable_changed: Callable[[str, Any, Any, dict[str, Any]], Awaitable[None]] | None = None,
         on_log_ready: Callable[[str, list[dict[str, Any]]], Awaitable[None]] | None = None,
@@ -2736,6 +2737,7 @@ class DDPRealtimeWatcher:
         self.on_company_changed = on_company_changed
         self.on_order_added = on_order_added
         self.on_foundation_added = on_foundation_added
+        self.on_foundation_changed = on_foundation_changed
         self.on_trade_added = on_trade_added
         self.on_variable_changed = on_variable_changed
         self.on_log_ready = on_log_ready
@@ -3367,10 +3369,17 @@ class DDPRealtimeWatcher:
             old_last = existing.get("lastPrice")
             old_list = existing.get("listPrice")
             old_val = existing.get("value")
+            old_invest = (
+                [dict(x) for x in (existing.get("invest") or []) if isinstance(x, dict)]
+                if col == "foundations"
+                else []
+            )
+            changed_fields = msg.get("fields") or {}
+            cleared_fields = msg.get("cleared") or []
 
-            for k, v in (msg.get("fields") or {}).items():
+            for k, v in changed_fields.items():
                 existing[k] = v
-            for k in (msg.get("cleared") or []):
+            for k in cleared_fields:
                 existing.pop(k, None)
 
             if col == "companies" and self.on_company_changed:
@@ -3378,6 +3387,15 @@ class DDPRealtimeWatcher:
                 new_list = existing.get("listPrice")
                 if new_last != old_last or new_list != old_list:
                     await self._enqueue_callback(self.on_company_changed(dict(existing), old_last, old_list))
+            elif col == "foundations" and self.on_foundation_changed:
+                if "foundations" in self._ready_keys and (
+                    "invest" in changed_fields or "invest" in cleared_fields
+                ):
+                    snap = dict(existing)
+                    snap["invest"] = [
+                        dict(x) for x in (existing.get("invest") or []) if isinstance(x, dict)
+                    ]
+                    await self._enqueue_callback(self.on_foundation_changed(snap, old_invest))
             elif col == "variables" and self.on_variable_changed:
                 new_val = existing.get("value")
                 if new_val != old_val:

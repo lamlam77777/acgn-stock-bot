@@ -13,7 +13,10 @@ from acgnbot.company_views import (
     resolve_company_officers,
 )
 from acgnbot.formatting import _set_timed_footer, fmt_num
-from acgnbot.foundations import build_foundation_preview_embed
+from acgnbot.foundations import (
+    FoundationPreviewActionView,
+    build_foundation_preview_embed,
+)
 from acgnbot.logsetup import log
 from acgnbot.museum import (
     MuseumPlayerView,
@@ -118,6 +121,11 @@ async def build_acgn_link_previews(
                             founder_name or (f_uid[:8] if f_uid else "未知"),
                         )
                     )
+                    if single_mode:
+                        view = FoundationPreviewActionView(
+                            foundation_id=str(foundation.get("_id") or item_id),
+                            company_name=str(foundation.get("companyName") or item_id),
+                        )
                 else:
                     # 若該新創已成功上市，其 _id 會直接沿用為公司 ID，自動補查公司卡片
                     data = await bot.api.get_company_detail(item_id, use_cache=True)
