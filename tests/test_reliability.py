@@ -9449,6 +9449,44 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIn("$4,000", detail_fields)
         self.assertIn("`3` 人（還差 `2` 位達標）", list_emb.description)
 
+        # 4. FoundationBrowserView 下拉選單、foundation_autocomplete 與 open_foundation_invest_setup 亦須計算唯一人數
+        browser_view = bot_mod.FoundationBrowserView([foundation], {"u1": "玩家一"})
+        browser_select = next(c for c in browser_view.children if isinstance(c, bot_mod.discord.ui.Select))
+        self.assertIn("3 人（還差 2 位達標）", browser_select.options[0].description)
+
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._owner_ids = set()
+        bot_inst.realtime = types.SimpleNamespace(docs={"foundations": {"fid_dup": foundation}})
+        dummy_inter = types.SimpleNamespace(
+            guild_id=1,
+            channel_id=8701,
+            user=types.SimpleNamespace(id=741),
+            response=types.SimpleNamespace(
+                send_message=AsyncMock(),
+                defer=AsyncMock(),
+            ),
+            followup=types.SimpleNamespace(send=AsyncMock()),
+        )
+        orig_found_bot = bot_mod._foundations_mod.bot
+        bot_mod._foundations_mod.bot = bot_inst
+        try:
+            choices = await bot_mod.foundation_autocomplete(dummy_inter, "")
+            self.assertEqual(len(choices), 1)
+            self.assertIn("3人・還差 2 位達標", choices[0].name)
+
+            await bot_mod.open_foundation_invest_setup(
+                dummy_inter,
+                fid="fid_dup",
+                cname="重複紀錄新創",
+                foundation=foundation,
+            )
+        finally:
+            bot_mod._foundations_mod.bot = orig_found_bot
+
+        sent_embed = dummy_inter.response.send_message.await_args.kwargs["embed"]
+        setup_fields = " ".join(str(f["value"] if isinstance(f, dict) else f.value) for f in sent_embed.fields)
+        self.assertIn("`3` 人（還差 `2` 位達標）", setup_fields)
+
 
     async def test_foundation_delayed_settlement_reschedules_and_completes_auto_follow(self) -> None:
         """P2 回歸：新創到期後若 4 次檢查仍在盤面，須保留追蹤並自動排程後續覆查，待真正上市後完成自動轉追蹤與清理。"""
@@ -9529,6 +9567,91 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(v.user_id, v.company_id) for v in self.store.list_channel_vip_alerts(8601)], [(731, "fid_delay")])
         self.assertIn("fid_delay", removed_tracked)
         self.assertEqual(delivered[-1]["event_key"], "foundation_autofollow:fid_delay:success")
+
+
+    async def test_foundation_invest_unsubscribe_caps_at_25_options(self) -> None:
+        """P2 回歸：單一頻道追蹤超過 25 筆新創投資時，build_unsubscribe_options 與 UnsubscribeView 均須上限 25 筆以免 Discord Select 報錯。"""
+        for i in range(30):
+            self.store.upsert_foundation_invest_alert(8801, 751, f"fid_{i:02d}", f"新創_{i:02d}", ["price"])
+
+        opts = bot_mod.build_unsubscribe_options(self.store, 8801, 751, category="foundation_invest")
+        self.assertEqual(len(opts), 25)
+
+        # 即使直接傳入 30 個 SelectOption，UnsubscribeView 仍應安全裁切至 25 個
+        raw_30 = [
+            bot_mod.discord.SelectOption(label=f"opt {i}", value=f"finvest:fid_{i:02d}")
+            for i in range(30)
+        ]
+        view = bot_mod.UnsubscribeView(8801, 751, raw_30, category="foundation_invest")
+        sel = next(c for c in view.children if isinstance(c, bot_mod.discord.ui.Select))
+        self.assertEqual(len(sel.options), 25)
+        self.assertEqual(sel.max_values, 25)
+
+    async def test_foundation_preview_and_setup_reject_settled_foundation(self) -> None:
+        """P2 回歸：已結算／下架的新創若使用者點擊舊預覽按鈕或舊設定確認按鈕，不得寫入孤兒追蹤紀錄。"""
+        from unittest.mock import AsyncMock
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._owner_ids = set()
+        bot_inst.realtime = types.SimpleNamespace(docs={"foundations": {}})
+
+        async def _empty_foundations(keyword: str = "", offset: int = 0, use_cache: bool = False):
+            return []
+
+        bot_inst.api = types.SimpleNamespace(get_foundation_list=_empty_foundations)
+        bot_inst.schedule_foundation_end_check_async = AsyncMock()
+
+        orig_found_bot = bot_mod._foundations_mod.bot
+        bot_mod._foundations_mod.bot = bot_inst
+        try:
+            # 1. 點擊已結算新創的預覽「追蹤此新創投資」按鈕
+            preview_view = bot_mod.FoundationPreviewActionView(
+                foundation_id="fid_gone",
+                company_name="已結算新創",
+                foundation={"_id": "fid_gone", "companyName": "已結算新創", "invest": []},
+            )
+            inter_preview = types.SimpleNamespace(
+                guild_id=1,
+                channel_id=8901,
+                user=types.SimpleNamespace(id=761),
+                response=types.SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+                followup=types.SimpleNamespace(send=AsyncMock()),
+            )
+            await preview_view._on_track(inter_preview)
+            inter_preview.followup.send.assert_awaited_once()
+            self.assertIn("已結算或下架", inter_preview.followup.send.await_args.args[0])
+            self.assertEqual(self.store.list_foundation_invest_alerts_by_foundation("fid_gone"), [])
+
+            # 2. 在設定面板開啟期間新創剛好結算，按下「確認訂閱」時必須重新驗證並拒絕寫入
+            setup_view = bot_mod.FoundationInvestSetupView(
+                channel_id=8901,
+                owner_id=761,
+                foundation_id="fid_gone",
+                company_name="已結算新創",
+                foundation={"_id": "fid_gone", "companyName": "已結算新創", "invest": []},
+                current_auto_follow=("price",),
+                is_existing=False,
+            )
+            inter_confirm = types.SimpleNamespace(
+                guild_id=1,
+                channel_id=8901,
+                user=types.SimpleNamespace(id=761),
+                response=types.SimpleNamespace(
+                    send_message=AsyncMock(),
+                    edit_message=AsyncMock(),
+                    defer=AsyncMock(),
+                ),
+                edit_original_response=AsyncMock(),
+            )
+            await setup_view._on_confirm(inter_confirm)
+            inter_confirm.edit_original_response.assert_awaited_once()
+            self.assertIn("已結算或下架", inter_confirm.edit_original_response.await_args.kwargs["content"])
+            self.assertEqual(self.store.list_foundation_invest_alerts_by_foundation("fid_gone"), [])
+            bot_inst.schedule_foundation_end_check_async.assert_not_awaited()
+        finally:
+            bot_mod._foundations_mod.bot = orig_found_bot
 
 
 if __name__ == "__main__":

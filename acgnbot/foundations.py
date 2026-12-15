@@ -459,6 +459,39 @@ async def _build_foundations_list_embed(items: list[dict], founder_map: dict[str
     return embed
 
 
+def _get_cached_active_foundation(fid: str) -> dict | None:
+    """從 DDP 即時快取讀取進行中的新創文件（0ms，不發起網路請求）。"""
+    if bot is None:
+        return None
+    realtime = getattr(bot, "realtime", None)
+    docs = getattr(realtime, "docs", None) if realtime is not None else None
+    foundations = docs.get("foundations") if isinstance(docs, dict) else None
+    if isinstance(foundations, dict):
+        doc = foundations.get(fid)
+        if isinstance(doc, dict):
+            return doc
+    return None
+
+
+async def _resolve_active_foundation(fid: str) -> dict | None:
+    """重新驗證指定新創是否仍在進行中（優先讀即時快取，未命中則即時查詢官方清單）。"""
+    cached = _get_cached_active_foundation(fid)
+    if cached is not None:
+        return cached
+    if bot is None or getattr(bot, "api", None) is None:
+        return None
+    try:
+        items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=False)
+    except Exception:
+        return None
+    if not isinstance(items, list):
+        return None
+    for item in items:
+        if isinstance(item, dict) and str(item.get("_id") or "") == fid:
+            return item
+    return None
+
+
 class FoundationInvestSetupView(discord.ui.View):
     """設定單一新創投資即時追蹤與上市後自動轉追蹤項目的個人互動面板。"""
 
@@ -539,28 +572,45 @@ class FoundationInvestSetupView(discord.ui.View):
         if bot.is_blacklisted(interaction.user.id):
             await interaction.response.send_message("⛔ 你目前位於黑名單中，無法設定推播訂閱。", ephemeral=True)
             return
+
+        deferred = False
+        fdoc = _get_cached_active_foundation(self.foundation_id)
+        if fdoc is None:
+            await interaction.response.defer()
+            deferred = True
+            fdoc = await _resolve_active_foundation(self.foundation_id)
+
+        if not isinstance(fdoc, dict):
+            stale_msg = f"⚠️ **{self.company_name}** 已結算或下架，無法建立或更新新創投資追蹤。"
+            if deferred:
+                await interaction.edit_original_response(content=stale_msg, embed=None, view=None)
+            else:
+                await interaction.response.edit_message(content=stale_msg, embed=None, view=None)
+            return
+
+        cname_final = str(fdoc.get("companyName") or self.company_name or self.foundation_id)
+        self.company_name = cname_final
+        self.foundation = dict(fdoc)
         await bot._run_db(
             bot.store.upsert_foundation_invest_alert,
             channel_id=self.channel_id,
             user_id=self.owner_id,
             foundation_id=self.foundation_id,
-            company_name=self.company_name,
+            company_name=cname_final,
             auto_follow_types=self.selected_types,
         )
-        fdoc = self.foundation or bot.realtime.docs["foundations"].get(self.foundation_id)
-        if isinstance(fdoc, dict):
-            await bot.schedule_foundation_end_check_async(fdoc)
+        await bot.schedule_foundation_end_check_async(fdoc)
         summary = format_auto_follow_summary(self.selected_types)
         action_txt = "已更新" if self.is_existing else "已訂閱"
-        await interaction.response.edit_message(
-            content=(
-                f"✅ {action_txt}本頻道對 **{self.company_name}** 的**新創投資即時追蹤**！\n"
-                f"• 有新投資人加入或既有人加碼時，將即時於本頻道 @通知你。\n"
-                f"• 上市後自動轉追蹤：**{summary}**（結算後將自動清理此新創投資追蹤）。"
-            ),
-            embed=None,
-            view=None,
+        ok_msg = (
+            f"✅ {action_txt}本頻道對 **{cname_final}** 的**新創投資即時追蹤**！\n"
+            f"• 有新投資人加入或既有人加碼時，將即時於本頻道 @通知你。\n"
+            f"• 上市後自動轉追蹤：**{summary}**（結算後將自動清理此新創投資追蹤）。"
         )
+        if deferred:
+            await interaction.edit_original_response(content=ok_msg, embed=None, view=None)
+        else:
+            await interaction.response.edit_message(content=ok_msg, embed=None, view=None)
 
     async def _on_remove(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.owner_id:
@@ -610,10 +660,31 @@ async def open_foundation_invest_setup(
         interaction.user.id,
         fid,
     )
-    fdoc = foundation or bot.realtime.docs["foundations"].get(fid)
-    invest_list = (fdoc.get("invest") or []) if isinstance(fdoc, dict) else []
-    total_invest = sum(int(i.get("amount") or 0) for i in invest_list if isinstance(i, dict))
-    threshold_txt = _format_foundation_threshold_status(len(invest_list)) if isinstance(fdoc, dict) else ""
+    fdoc = _get_cached_active_foundation(fid)
+    if fdoc is None and not isinstance(foundation, dict):
+        if not use_followup:
+            await interaction.response.defer(ephemeral=True)
+            use_followup = True
+        fdoc = await _resolve_active_foundation(fid)
+    elif fdoc is None and isinstance(foundation, dict):
+        # 舊卡片快照若已不在即時快取中，仍以即時清單再確認是否尚未結算
+        if not use_followup:
+            await interaction.response.defer(ephemeral=True)
+            use_followup = True
+        fdoc = await _resolve_active_foundation(fid)
+
+    if not isinstance(fdoc, dict):
+        stale_msg = f"⚠️ **{cname}** 已結算或下架，無法新增新創投資追蹤。"
+        if use_followup:
+            await interaction.followup.send(stale_msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(stale_msg, ephemeral=True)
+        return
+
+    cname = str(fdoc.get("companyName") or cname or fid)
+    invest_list = fdoc.get("invest") or []
+    _, investor_count, total_invest = summarize_foundation_investors(invest_list)
+    threshold_txt = _format_foundation_threshold_status(investor_count)
 
     embed = discord.Embed(
         title=f"🔔 設定新創投資追蹤｜{cname}",
@@ -624,12 +695,11 @@ async def open_foundation_invest_setup(
         ),
         color=discord.Color.brand_green(),
     )
-    if isinstance(fdoc, dict):
-        embed.add_field(
-            name="目前進度",
-            value=f"`{len(invest_list)}` 人（{threshold_txt}）／`${fmt_num(total_invest)}`",
-            inline=False,
-        )
+    embed.add_field(
+        name="目前進度",
+        value=f"`{investor_count}` 人（{threshold_txt}）／`${fmt_num(total_invest)}`",
+        inline=False,
+    )
     if existing:
         embed.add_field(
             name="目前設定",
@@ -656,10 +726,17 @@ async def open_foundation_invest_setup(
 class FoundationPreviewActionView(discord.ui.View):
     """貼上新創連結預覽時附帶的一鍵追蹤投資按鈕。"""
 
-    def __init__(self, *, foundation_id: str, company_name: str) -> None:
+    def __init__(
+        self,
+        *,
+        foundation_id: str,
+        company_name: str,
+        foundation: dict | None = None,
+    ) -> None:
         super().__init__(timeout=300)
         self.foundation_id = str(foundation_id)
         self.company_name = str(company_name or foundation_id)
+        self.foundation = dict(foundation) if isinstance(foundation, dict) else None
         btn = discord.ui.Button(
             label="🔔 追蹤此新創投資",
             style=discord.ButtonStyle.primary,
@@ -673,7 +750,7 @@ class FoundationPreviewActionView(discord.ui.View):
             interaction,
             fid=self.foundation_id,
             cname=self.company_name,
-            foundation=bot.realtime.docs["foundations"].get(self.foundation_id),
+            foundation=_get_cached_active_foundation(self.foundation_id) or self.foundation,
         )
 
 
@@ -698,14 +775,14 @@ class FoundationBrowserView(discord.ui.View):
                 continue
             cname = str(f.get("companyName") or fid)
             invest_list = f.get("invest") or []
-            total_invest = sum(int(i.get("amount") or 0) for i in invest_list)
-            plain_status = _format_foundation_threshold_status(len(invest_list), plain=True)
+            _, investor_count, total_invest = summarize_foundation_investors(invest_list)
+            plain_status = _format_foundation_threshold_status(investor_count, plain=True)
             options.append(
                 discord.SelectOption(
                     label=truncate_label(cname, 100),
                     value=fid,
                     description=truncate_label(
-                        f"{len(invest_list)} 人（{plain_status}）｜${fmt_num(total_invest)}",
+                        f"{investor_count} 人（{plain_status}）｜${fmt_num(total_invest)}",
                         100,
                     ),
                     default=(fid == selected_fid),
@@ -801,10 +878,10 @@ async def foundation_autocomplete(
         fid = str(f.get("_id") or "")
         cname = str(f.get("companyName") or fid)
         invest_list = f.get("invest") or []
-        total_invest = sum(int(i.get("amount") or 0) for i in invest_list)
-        plain_status = _format_foundation_threshold_status(len(invest_list), plain=True)
+        _, investor_count, total_invest = summarize_foundation_investors(invest_list)
+        plain_status = _format_foundation_threshold_status(investor_count, plain=True)
         label = truncate_label(
-            f"{cname} ({len(invest_list)}人・{plain_status} / ${fmt_num(total_invest)})",
+            f"{cname} ({investor_count}人・{plain_status} / ${fmt_num(total_invest)})",
             100,
         )
         choices.append(app_commands.Choice(name=label, value=fid))

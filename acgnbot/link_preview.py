@@ -125,6 +125,7 @@ async def build_acgn_link_previews(
                         view = FoundationPreviewActionView(
                             foundation_id=str(foundation.get("_id") or item_id),
                             company_name=str(foundation.get("companyName") or item_id),
+                            foundation=foundation,
                         )
                 else:
                     # 若該新創已成功上市，其 _id 會直接沿用為公司 ID，自動補查公司卡片

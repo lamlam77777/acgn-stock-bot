@@ -366,7 +366,7 @@ def build_unsubscribe_options(
             store.list_channel_foundation_invest_alerts(channel_id, user_id=user_id),
             key=lambda fi: (fi.company_name, fi.foundation_id),
         )
-        for fi in fi_subs:
+        for fi in fi_subs[:25]:
             af_short = format_auto_follow_summary(fi.auto_follow_types, short=True)
             desc = f"上市自動轉追蹤：{af_short}" if fi.auto_follow_types else "僅追蹤新創投資異動（不自動轉追蹤）"
             options.append(
@@ -531,11 +531,12 @@ class UnsubscribeView(discord.ui.View):
                     "vip": "選取要取消的 VIP 監察通知（可多選）…",
                 }
                 placeholder = placeholder_map.get(category, "選取要取消的訂閱（可多選）…")
+            safe_options = list(options)[:25]
             select = discord.ui.Select(
                 placeholder=truncate_label(placeholder, 150),
                 min_values=1,
-                max_values=len(options),
-                options=options,
+                max_values=len(safe_options),
+                options=safe_options,
                 row=0,
             )
             select.callback = self._on_select
