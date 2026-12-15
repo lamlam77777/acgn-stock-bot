@@ -21,7 +21,10 @@ try:
 except ValueError:
     MUSEUM_PREFETCH_DELAY_SEC = 2.0
 FOUNDATION_EXPIRE_SECONDS = 43200  # 官方 config.js foundExpireTime = 43,200,000 ms（12 小時）
-FOUNDATION_NEED_USERS = max(1, int(os.getenv("FOUNDATION_NEED_USERS", "5")))  # 官方新創成立最低投資人數門檻
+try:
+    FOUNDATION_NEED_USERS = max(1, int(os.getenv("FOUNDATION_NEED_USERS", "5")))  # 官方新創成立最低投資人數門檻
+except ValueError:
+    FOUNDATION_NEED_USERS = 5
 FOUNDATION_AUTO_FOLLOW_ORDER = ("price", "order", "trade", "vip")
 FOUNDATION_AUTO_FOLLOW_LABEL = {
     "price": "📈 股價更新通知",

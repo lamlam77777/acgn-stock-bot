@@ -9988,5 +9988,103 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         bot_inst._on_realtime_trade_added.assert_not_awaited()
 
 
+
+    async def test_wait_and_check_foundation_finally_preserves_newer_task(self):
+        from unittest.mock import AsyncMock
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.company_catalog = {}
+        bot_inst._foundation_end_tasks = {}
+        bot_inst._settled_foundation_ids = set()
+        bot_inst._foundation_invest_lock_stripes = [asyncio.Lock() for _ in range(4)]
+        bot_inst._run_db = AsyncMock(side_effect=lambda fn, *a, **kw: fn(*a, **kw))
+        bot_inst.is_closed = lambda: False
+
+        newer_task = object()
+
+        async def _fake_get_company(_fid, use_cache=False):
+            # 模擬結算檢查期間已有新覆查任務取代 _foundation_end_tasks[fid]
+            bot_inst._foundation_end_tasks["fid_race_task"] = newer_task  # type: ignore[assignment]
+            return {"_id": "fid_race_task", "companyName": "新任務測試"}
+
+        bot_inst.api = types.SimpleNamespace(
+            get_company_detail=_fake_get_company,
+            get_foundation_list=AsyncMock(return_value=[]),
+        )
+        bot_inst._handle_foundation_invest_settlement = AsyncMock()
+        bot_inst._remove_tracked_foundation = lambda _fid: None
+        bot_inst._deliver_to_channel = AsyncMock(return_value=(True, "delivered"))
+
+        await bot_inst._wait_and_check_foundation_result(
+            "fid_race_task",
+            {"company_name": "新任務測試", "end_ts": 1, "created_ts": 1},
+        )
+        self.assertIs(bot_inst._foundation_end_tasks.get("fid_race_task"), newer_task)
+
+    async def test_settlement_auto_follow_embed_truncates_by_line_not_mid_mention(self):
+        from unittest.mock import AsyncMock
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.is_blacklisted = lambda _uid: False
+        bot_inst._foundation_invest_lock_stripes = [asyncio.Lock() for _ in range(4)]
+        bot_inst._settled_foundation_ids = set()
+        bot_inst._run_db = AsyncMock(side_effect=lambda fn, *a, **kw: fn(*a, **kw))
+        bot_inst.sync_realtime_watchers = AsyncMock()
+        bot_inst._advance_log_watermarks_to_now = lambda *_a, **_kw: None
+        bot_inst.api = types.SimpleNamespace(get_company_orders=AsyncMock(return_value=[]))
+
+        for i in range(40):
+            self.store.upsert_foundation_invest_alert(
+                channel_id=9101,
+                user_id=100000000000000000 + i,
+                foundation_id="fid_many",
+                company_name="多人新創",
+                auto_follow_types=("price", "order", "trade", "vip"),
+            )
+
+        captured_embeds: list = []
+
+        async def _fake_deliver(event_key, ch_id, *, content=None, embed=None, allowed_mentions=None, recipient_user_ids=None):
+            captured_embeds.append(embed)
+            return True, "delivered"
+
+        bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[method-assign]
+
+        await bot_inst._handle_foundation_invest_settlement(
+            "fid_many",
+            cname="多人新創",
+            outcome="success",
+            company={"_id": "fid_many", "companyName": "多人新創", "lastPrice": 100, "listPrice": 100},
+        )
+        self.assertEqual(len(captured_embeds), 1)
+        f0 = captured_embeds[0].fields[0]
+        val = f0["value"] if isinstance(f0, dict) else f0.value
+        self.assertLessEqual(len(val), 1024)
+        self.assertIn("…其餘尚有", val)
+        for line in val.splitlines():
+            if "<@" in line:
+                self.assertIn(">", line.split("<@", 1)[1])
+
+    def test_subscriptions_embed_escapes_foundation_company_name_markdown(self):
+        from acgnbot.subscriptions_view import build_subscriptions_embed
+
+        self.store.upsert_foundation_invest_alert(
+            channel_id=9102,
+            user_id=777,
+            foundation_id="fid_md",
+            company_name="[點擊](https://example.com)",
+            auto_follow_types=("price",),
+        )
+        embed = build_subscriptions_embed(self.store, 9102)
+        fi_field = next(
+            f for f in embed.fields
+            if "新創投資追蹤" in (f["name"] if isinstance(f, dict) else f.name)
+        )
+        val = fi_field["value"] if isinstance(fi_field, dict) else fi_field.value
+        self.assertIn("\[點擊\](https://example.com)", val)
+
+
 if __name__ == "__main__":
     unittest.main()

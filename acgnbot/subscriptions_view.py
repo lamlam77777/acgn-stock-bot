@@ -23,7 +23,7 @@ from acgnbot.formatting import (
     fmt_num,
     truncate_label,
 )
-from acgnbot.foundations import format_auto_follow_summary
+from acgnbot.foundations import _escape_foundation_md, format_auto_follow_summary
 from acgnbot.logsetup import log
 from storage import SubscriptionStore
 
@@ -212,7 +212,7 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
     for fi in found_invest_subs:
         fi_groups.setdefault((fi.foundation_id, fi.company_name, fi.auto_follow_types), []).append(fi)
     found_invest_lines = [
-        f"• **{grp[0].company_name}**｜{format_auto_follow_summary(grp[0].auto_follow_types, short=True)}"
+        f"• **{_escape_foundation_md(grp[0].company_name)}**｜{format_auto_follow_summary(grp[0].auto_follow_types, short=True)}"
         f"{fmt_users([x.user_id for x in grp])}"
         for grp in fi_groups.values()
     ]

@@ -188,6 +188,7 @@ from acgnbot.foundations import (  # noqa: E402
     _build_foundations_list_embed,
     _format_foundation_threshold_status,
     _format_foundation_user_link,
+    _join_foundation_lines_within_limit,
     _resolve_foundation_user_names,
     build_foundation_detail_embed,
     build_foundation_invest_alert_embed,
@@ -3149,7 +3150,7 @@ class ACGNStockBot(discord.Client):
             log.warning("新創到期結果檢查任務異常 (%s): %s", fid, exc)
         finally:
             cur_task = asyncio.current_task()
-            if self._foundation_end_tasks.get(fid) is cur_task or fid in self._foundation_end_tasks:
+            if self._foundation_end_tasks.get(fid) is cur_task:
                 self._foundation_end_tasks.pop(fid, None)
             if outcome in ("success", "failed"):
                 await self._run_db(self._remove_tracked_foundation, fid)
@@ -3391,7 +3392,12 @@ class ACGNStockBot(discord.Client):
                     embed.set_thumbnail(url=thumb_url)
                 embed.add_field(
                     name="📋 自動轉追蹤結果",
-                    value="\n".join(lines)[:1020],
+                    value=_join_foundation_lines_within_limit(
+                        lines,
+                        total_count=len(lines),
+                        overflow_fmt="…其餘尚有 `{rem}` 位訂閱者",
+                        max_chars=1000,
+                    ),
                     inline=False,
                 )
                 _set_timed_footer(embed, f"Company ID: {fid}｜可使用 /subscriptions 管理訂閱")
@@ -5046,7 +5052,10 @@ async def cmd_sub_foundation_invest(
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
     if not scored:
-        comp = await bot.api.get_company_detail(q, use_cache=True)
+        try:
+            comp = await bot.api.get_company_detail(q, use_cache=True)
+        except Exception:
+            comp = None
         if comp:
             cname = comp.get("companyName") or q
             await interaction.followup.send(

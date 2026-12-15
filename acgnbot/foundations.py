@@ -672,13 +672,8 @@ async def open_foundation_invest_setup(
         fid,
     )
     fdoc = _get_cached_active_foundation(fid)
-    if fdoc is None and not isinstance(foundation, dict):
-        if not use_followup:
-            await interaction.response.defer(ephemeral=True)
-            use_followup = True
-        fdoc = await _resolve_active_foundation(fid)
-    elif fdoc is None and isinstance(foundation, dict):
-        # 舊卡片快照若已不在即時快取中，仍以即時清單再確認是否尚未結算
+    if fdoc is None:
+        # 即使帶有舊卡片快照，若已不在即時快取中仍向即時清單確認是否尚未結算
         if not use_followup:
             await interaction.response.defer(ephemeral=True)
             use_followup = True
