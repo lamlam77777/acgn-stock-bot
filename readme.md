@@ -210,6 +210,26 @@ $env:RUN_LIVE_ACGN_API="1"; .\venv\Scripts\python.exe -m unittest tests/test_liv
 RUN_LIVE_ACGN_API=1 python3 -m unittest tests/test_live_ddp_rpc.py -v
 ```
 
+## 開發待辦清單
+
+### 運維與穩定性
+
+- [ ] **離群／刪頻道／404 殭屍訂閱自動清理**：監聽 `on_guild_remove`、`on_guild_channel_delete`、`on_thread_delete` 及明確 `404 Unknown Channel`（與暫時性 `403` 權限不足區分），自動清除失效訂閱並卸載閒置 DDP watcher。
+- [ ] **SQLite 線上熱備份與意外自動還原**：
+  - [ ] 每日排程以 `sqlite3.Connection.backup()` 分批熱備份至暫存檔，通過 `PRAGMA integrity_check` 後壓縮為 `.db.gz` 並附 `.sha256` 原子落盤，保留 7 天輪替與換季前快照，並提供 Owner 專用 `/db_backup` 指令。
+  - [ ] 支援同步至 GCP Cloud Storage（`us-west1` 單一區域 Standard 免費層，透過 VM Service Account 驗證）。
+  - [ ] 啟動階段（`_init_db()` 前）僅於明確損毀（`PRAGMA quick_check` 失敗、`malformed` 或空檔且已有備份）時自動隔離壞檔連同 `-wal`/`-shm`，由新到舊驗證備份還原並於上線後通知 Owner。
+  - [ ] 新增手動還原 GitHub Action（`.github/workflows/db-restore.yml`，`workflow_dispatch` 限 `main`、共用部署鎖、`list_only`／本機／GCS 還原、`RESTORE` 二次確認、`bot_health.json` 驗收與失敗自動回滾）。
+
+### 功能與使用體驗
+
+- [ ] **跨頻道「我的全部訂閱」總覽與清理**：於 `/subscriptions` 提供本頻道／跨頻道（僅自己可見）切換，讓使用者可跨伺服器與私訊一次檢視並退訂。
+- [ ] **單一使用者訂閱上限保護**：為各類訂閱設定可調整的每人筆數上限（Bot Owner 豁免），防止公開伺服器濫用拖慢資源。
+- [ ] **互動式 `/help` 分類導覽**：以僅自己可見的下拉分類選單整理所有斜線指令與右鍵選單用法。
+- [ ] **右鍵選單擴充**：
+  - [ ] 使用者右鍵：`查詢 ACGN 玩家檔案`（已綁定成員快速檢視 `/player` 面板）、`管理此成員本頻道訂閱`。
+  - [ ] 訊息右鍵：`查看此訊息股價圖表`、`快速訂閱此訊息標的`（或於 `解析 ACGN 連結` 面板延伸快捷按鈕）。
+
 ## 相關開源專案
 
 本機器人的資料查詢、即時串流協議與歷史排名資料參考並介接自以下開源社群專案：
