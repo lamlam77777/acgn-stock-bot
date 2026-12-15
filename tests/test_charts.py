@@ -1670,5 +1670,56 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bars1[0]["fetched_ts_ms"], 1_796_860_000_000)
         self.assertEqual(bars2[0]["fetched_ts_ms"], 1_796_860_000_000)
 
+    async def test_museum_disk_cache_clear_blocks_stale_in_flight_writes(self):
+        import os
+        import tempfile
+        import threading
+        from pathlib import Path
+        from ddp_client import ACGNStockClient
+
+        with tempfile.TemporaryDirectory() as td:
+            client = ACGNStockClient(museum_cache_dir=td)
+            # 1) 排隊中的舊寫入（generation 較舊）在 clear 後取得鎖時必須直接放棄，不可重新寫回快取
+            old_gen = client._museum_disk_generation
+            client._write_museum_disk_sync("museum:companies:round1", [{"_id": "c1"}], expected_generation=old_gen)
+            self.assertEqual(len(list(Path(td).rglob("*.json.gz"))), 1)
+
+            removed = client.clear_museum_disk_cache()
+            self.assertEqual(removed, 1)
+            self.assertEqual(list(Path(td).rglob("*.json.gz")), [])
+
+            # 模擬清除前就已排程的舊寫入執行緒在清除完成後才執行
+            client._write_museum_disk_sync("museum:companies:round1", [{"_id": "c_stale"}], expected_generation=old_gen)
+            self.assertEqual(list(Path(td).rglob("*.json.gz")), [])
+
+            # 2) 並發測試：寫檔進行中呼叫 clear_museum_disk_cache()，清除完成後磁碟上不可殘留檔案
+            write_started = threading.Event()
+            release_write = threading.Event()
+            orig_replace = os.replace
+
+            def _slow_replace(src_p, dst_p):
+                write_started.set()
+                release_write.wait(timeout=2.0)
+                return orig_replace(src_p, dst_p)
+
+            gen_now = client._museum_disk_generation
+            with patch("ddp_client.os.replace", side_effect=_slow_replace):
+                writer = threading.Thread(
+                    target=client._write_museum_disk_sync,
+                    args=("museum:companies:round2", [{"_id": "c2"}], gen_now),
+                )
+                writer.start()
+                self.assertTrue(write_started.wait(timeout=2.0))
+                clear_result: list[int] = []
+                cleaner = threading.Thread(target=lambda: clear_result.append(client.clear_museum_disk_cache()))
+                cleaner.start()
+                release_write.set()
+                writer.join(timeout=2.0)
+                cleaner.join(timeout=2.0)
+
+            self.assertEqual(clear_result, [1])
+            self.assertEqual(list(Path(td).rglob("*.json.gz")), [])
+            self.assertEqual(list(Path(td).rglob("*.tmp")), [])
+
 if __name__ == "__main__":
     unittest.main()

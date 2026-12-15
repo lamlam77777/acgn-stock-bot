@@ -27,6 +27,7 @@ import math
 import os
 import random
 import re
+import threading
 import time
 import uuid
 from collections import deque
@@ -614,6 +615,8 @@ class ACGNStockClient:
         self.museum_cache_dir: Path | None = (
             Path(museum_cache_dir).expanduser() if museum_cache_dir else None
         )
+        self._museum_disk_lock = threading.Lock()
+        self._museum_disk_generation: int = 0
         self._log = logging.getLogger("acgn-ddp-client")
 
     async def _get_http(self) -> aiohttp.ClientSession:
@@ -707,25 +710,33 @@ class ACGNStockClient:
             self._log.debug("讀取本地博物館快取失敗 (%s): %s", key, exc)
             return None
 
-    def _write_museum_disk_sync(self, key: str, value: Any) -> None:
-        """以原子寫入（暫存檔 + os.replace）將博物館資料壓縮存至本地磁碟。"""
+    def _write_museum_disk_sync(
+        self,
+        key: str,
+        value: Any,
+        expected_generation: int | None = None,
+    ) -> None:
+        """以同步鎖與原子寫入（暫存檔 + os.replace）將博物館資料壓縮存至本地磁碟。"""
         path = self._museum_disk_path(key)
         if not path:
             return
-        tmp_path: Path | None = None
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
-            with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=5) as f:
-                json.dump(value, f, ensure_ascii=False, separators=(",", ":"))
-            os.replace(tmp_path, path)
-        except Exception as exc:
-            self._log.warning("寫入本地博物館快取失敗 (%s): %s", key, exc)
-            if tmp_path and tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+        with self._museum_disk_lock:
+            if expected_generation is not None and self._museum_disk_generation != expected_generation:
+                return
+            tmp_path: Path | None = None
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+                with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=5) as f:
+                    json.dump(value, f, ensure_ascii=False, separators=(",", ":"))
+                os.replace(tmp_path, path)
+            except Exception as exc:
+                self._log.warning("寫入本地博物館快取失敗 (%s): %s", key, exc)
+                if tmp_path and tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
 
     async def _get_museum_cached(
         self,
@@ -748,7 +759,8 @@ class ACGNStockClient:
         """同時寫入記憶體 LRU 與本地壓縮磁碟快取（漸進式持久化，背景執行緒不阻塞事件迴圈）。"""
         self._set_cached(key, value, ttl=ttl)
         if self.museum_cache_dir:
-            await asyncio.to_thread(self._write_museum_disk_sync, key, value)
+            gen = self._museum_disk_generation
+            await asyncio.to_thread(self._write_museum_disk_sync, key, value, gen)
 
     def has_museum_disk_cache(self, key: str, max_age_sec: float | None = None) -> bool:
         """快速檢查本地磁碟是否已存在指定 museum:* 快取檔（O(1) stat，不載入記憶體）。"""
@@ -904,25 +916,33 @@ class ACGNStockClient:
         }
 
     def clear_museum_disk_cache(self) -> int:
-        """清除本地磁碟中的所有博物館快取檔案（*.json.gz），回傳清除檔案數。"""
-        if not self.museum_cache_dir or not self.museum_cache_dir.is_dir():
-            return 0
-        removed = 0
-        for p in list(self.museum_cache_dir.rglob("*.json.gz")):
-            try:
-                if p.is_file():
-                    p.unlink()
-                    removed += 1
-            except OSError:
-                pass
-        # 清理殘留的空子目錄（保留根目錄本身）
-        for d in sorted(self.museum_cache_dir.rglob("*"), key=lambda x: len(x.parts), reverse=True):
-            if d.is_dir():
+        """在同步鎖保護下清除本地磁碟中的所有博物館快取與殘留暫存檔，回傳清除快取檔案數。"""
+        with self._museum_disk_lock:
+            self._museum_disk_generation += 1
+            if not self.museum_cache_dir or not self.museum_cache_dir.is_dir():
+                return 0
+            removed = 0
+            for p in list(self.museum_cache_dir.rglob("*.json.gz")):
                 try:
-                    d.rmdir()
+                    if p.is_file():
+                        p.unlink()
+                        removed += 1
                 except OSError:
                     pass
-        return removed
+            for p in list(self.museum_cache_dir.rglob("*.tmp")):
+                try:
+                    if p.is_file():
+                        p.unlink()
+                except OSError:
+                    pass
+            # 清理殘留的空子目錄（保留根目錄本身）
+            for d in sorted(self.museum_cache_dir.rglob("*"), key=lambda x: len(x.parts), reverse=True):
+                if d.is_dir():
+                    try:
+                        d.rmdir()
+                    except OSError:
+                        pass
+            return removed
 
     def clear_museum_cache(self, include_disk: bool = False) -> int:
         """清除記憶體中的博物館快取（museum:*），可選同步清空本地磁碟快取，回傳清除筆數。"""
