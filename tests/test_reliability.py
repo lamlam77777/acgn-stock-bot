@@ -8529,5 +8529,96 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.get_vip_company_snapshot("comp_unsub"))
 
 
+    async def test_vip_embed_field_1024_char_limit_and_displayed_only_name_fetch(self) -> None:
+        """驗證 Lv.4 威脅與 Lv.5 名單 Embed 欄位嚴格不超過 Discord 1024 字元上限、跳脫名稱括號，且只查詢前 10 位顯示玩家名稱。"""
+        from unittest.mock import AsyncMock, patch
+
+        import acgnbot.vip_alerts as va_mod
+
+        # 1. Embed 欄位長度保護與 Markdown 括號跳脫
+        long_threats = [
+            {
+                "userId": f"uid_long_player_{i:02d}_abcdef1234",
+                "old_score": 100.0,
+                "new_score": 850.5 + i,
+                "delta": 120.25,
+                "gap_to_rank7": 15.5,
+                "is_new": False,
+            }
+            for i in range(15)
+        ]
+        long_names = {t["userId"]: f"超長玩家名稱[測試]{i:02d}_ABCDEFGHIJ" for i, t in enumerate(long_threats)}
+        embed = va_mod.build_rank7_lv4_threat_embed(
+            company_id="comp_len",
+            company_name="長名單公司",
+            rank7_user_id="u_r7",
+            rank7_player_name="第7名[守門]",
+            rank7_score=900.0,
+            threats=long_threats,
+            player_names=long_names,
+        )
+        field_val = embed.fields[0].value if hasattr(embed.fields[0], "value") else embed.fields[0]["value"]
+        self.assertLessEqual(len(field_val), 1024)
+        self.assertIn("…另有", field_val)
+        self.assertIn("\\[測試\\]", field_val)
+
+        # 2. 超過 10 位 Lv.4 威脅時，僅解析前 10 位顯示玩家與第 7 名名稱
+        self.store.bind_account(4601, "u_r7_cap", "守門員")
+        self.store.upsert_vip_alert(6601, 4601, "company", "comp_cap", "查名上限公司")
+        lv5_rows = [
+            {"_id": f"c5_{i}", "userId": ("u_r7_cap" if i == 7 else f"u_top{i}"), "level": 5, "score": 1000.0 - i * 5.0, "createdAt": {"$date": i}}
+            for i in range(1, 8)
+        ]
+        lv4_phase = {"step": 1}
+        fetched_name_uids: list[str] = []
+
+        async def _fake_titles(uid: str, max_pages: int = 5, use_cache: bool = True):
+            return [{"companyId": "comp_cap", "level": 5, "score": 965.0}]
+
+        async def _fake_vips(cid: str, level: int | None = None, offset: int = 0, use_cache: bool = True):
+            if level == 5:
+                return list(lv5_rows) if offset == 0 else []
+            if level == 4:
+                all_rows = [
+                    {
+                        "_id": f"c4_{i}",
+                        "userId": f"u_t{i:02d}",
+                        "level": 4,
+                        "score": (500.0 if lv4_phase["step"] == 1 else 600.0 + (20 - i)),
+                        "createdAt": {"$date": 100 + i},
+                    }
+                    for i in range(15)
+                ]
+                return all_rows[offset : offset + 10]
+            return []
+
+        async def _fake_user_info(uid: str, use_cache: bool = True):
+            fetched_name_uids.append(uid)
+            return {"name": f"名_{uid}"}
+
+        api = bot_mod.ACGNStockClient.__new__(bot_mod.ACGNStockClient)
+        api.get_user_vip_titles = _fake_titles  # type: ignore[method-assign]
+        api.get_company_vips = _fake_vips  # type: ignore[method-assign]
+        api.get_company_detail = AsyncMock(return_value={"_id": "comp_cap", "companyName": "查名上限公司", "capital": 500_000})  # type: ignore[method-assign]
+        api.get_user_info_http = _fake_user_info  # type: ignore[method-assign]
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.api = api
+        bot_inst.realtime = None
+        bot_inst.company_catalog = []
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._deliver_to_channel = AsyncMock(return_value=(object(), "ok"))  # type: ignore[method-assign]
+
+        with patch.object(va_mod, "bot", bot_inst):
+            await va_mod.run_vip_watch_cycle()
+            lv4_phase["step"] = 2
+            await va_mod.run_vip_watch_cycle()
+
+        # 15 位威脅中只應查前 10 位（u_r7_cap 已有綁定名稱不需查）
+        self.assertEqual(len(fetched_name_uids), 10)
+        self.assertNotIn("u_t14", fetched_name_uids)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -57,12 +57,42 @@ def _fmt_vip_score(score: float) -> str:
 
 
 def _format_player_link(user_id: str, display_name: str) -> str:
-    """產生玩家名稱與主站個人頁 Markdown 連結。"""
+    """產生玩家名稱與主站個人頁 Markdown 連結（跳脫名稱中的連結括號字元）。"""
     uid = str(user_id or "").strip()
-    name = (display_name or uid[:8] or "未知玩家").strip()
+    raw_name = (display_name or uid[:8] or "未知玩家").strip()
+    safe_name = raw_name.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
     if not uid or is_special_account_id(uid):
-        return name
-    return f"[{name}]({BASE_URL}/accountInfo/{uid})"
+        return safe_name
+    return f"[{safe_name}]({BASE_URL}/accountInfo/{uid})"
+
+
+def _join_embed_lines_within_limit(
+    lines: list[str],
+    *,
+    total_count: int,
+    overflow_fmt: str = "…另有 `{rem}` 位",
+    max_chars: int = 1024,
+) -> str:
+    """依 Discord Embed 欄位 1024 字元上限組裝多行內容，超出時自動收斂並附註剩餘人數。"""
+    kept: list[str] = []
+    used = 0
+    for idx, line in enumerate(lines):
+        rem_after = max(0, total_count - (idx + 1))
+        tail = overflow_fmt.format(rem=rem_after) if rem_after > 0 else ""
+        reserve = (len(tail) + 1) if tail else 0
+        sep = 1 if kept else 0
+        if kept and (used + sep + len(line) + reserve > max_chars):
+            break
+        if not kept and (len(line) + reserve > max_chars):
+            kept.append(line[: max(1, max_chars - reserve - 1)] + "…")
+            used = len(kept[0])
+            break
+        kept.append(line)
+        used += sep + len(line)
+    remaining = max(0, total_count - len(kept))
+    if remaining > 0:
+        kept.append(overflow_fmt.format(rem=remaining))
+    return "\n".join(kept)
 
 
 def normalize_lv5_entries(vips: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -357,11 +387,9 @@ def build_lv5_roster_change_embed(
             score = float(item.get("score") or 0.0)
             plink = _format_player_link(uid, player_names.get(uid, uid[:8]))
             enter_lines.append(f"• `#{rank}` {plink}｜分數 `{_fmt_vip_score(score)}`")
-        if len(entered) > 10:
-            enter_lines.append(f"…另有 `{len(entered) - 10}` 位")
         embed.add_field(
             name=f"🟢 新進榜（{len(entered)} 位）",
-            value="\n".join(enter_lines),
+            value=_join_embed_lines_within_limit(enter_lines, total_count=len(entered)),
             inline=False,
         )
 
@@ -373,11 +401,9 @@ def build_lv5_roster_change_embed(
             prev_score = float(item.get("score") or 0.0)
             plink = _format_player_link(uid, player_names.get(uid, uid[:8]))
             drop_lines.append(f"• 原 `#{prev_rank}` {plink}｜原分數 `{_fmt_vip_score(prev_score)}`")
-        if len(dropped) > 10:
-            drop_lines.append(f"…另有 `{len(dropped) - 10}` 位")
         embed.add_field(
             name=f"🔴 掉出名單（{len(dropped)} 位）",
-            value="\n".join(drop_lines),
+            value=_join_embed_lines_within_limit(drop_lines, total_count=len(dropped)),
             inline=False,
         )
 
@@ -442,12 +468,13 @@ def build_rank7_lv4_threat_embed(
             f"• {plink}｜`{delta_txt}` → 目前 `{_fmt_vip_score(new_sc)}`｜{gap_txt}"
         )
 
-    if len(threats) > 10:
-        threat_lines.append(f"…另有 `{len(threats) - 10}` 位分數上升或新進 Lv.4 玩家")
-
     embed.add_field(
         name=f"⚔️ 逼近中的 Lv.4 玩家（共 {len(threats)} 位）",
-        value="\n".join(threat_lines),
+        value=_join_embed_lines_within_limit(
+            threat_lines,
+            total_count=len(threats),
+            overflow_fmt="…另有 `{rem}` 位分數上升或新進 Lv.4 玩家",
+        ),
         inline=False,
     )
     if thumbnail_url and thumbnail_url.startswith(("http://", "https://")):
@@ -827,7 +854,7 @@ async def run_vip_watch_cycle() -> dict[str, int]:
             if roster_diff is not None:
                 diff_uids = {
                     str(e.get("userId") or "")
-                    for e in (roster_diff["entered"] + roster_diff["dropped"])
+                    for e in (roster_diff["entered"][:10] + roster_diff["dropped"][:10])
                     if e.get("userId")
                 }
                 player_names = await _resolve_vip_player_names(diff_uids, sem, extra_known=bound_acgn_names)
@@ -869,7 +896,7 @@ async def run_vip_watch_cycle() -> dict[str, int]:
                         float(rank7_entry["score"]),
                     )
                     if threats:
-                        threat_uids = {str(t["userId"]) for t in threats if t.get("userId")} | {rank7_uid}
+                        threat_uids = {str(t["userId"]) for t in threats[:10] if t.get("userId")} | {rank7_uid}
                         player_names = await _resolve_vip_player_names(
                             threat_uids,
                             sem,
