@@ -134,6 +134,12 @@ DB_AUTO_RESTORE_ON_STARTUP = os.getenv("DB_AUTO_RESTORE_ON_STARTUP", "true").str
     "no",
     "off",
 )
+DB_REQUIRE_EXISTING_ON_STARTUP = os.getenv("DB_REQUIRE_EXISTING_ON_STARTUP", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 GCS_BACKUP_BUCKET = os.getenv("GCS_BACKUP_BUCKET", "").strip().rstrip("/")
 
 try:

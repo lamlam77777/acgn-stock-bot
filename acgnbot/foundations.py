@@ -14,6 +14,7 @@ from acgnbot.config import (
     FOUNDATION_EXPIRE_SECONDS,
     FOUNDATION_NEED_USERS,
     SPECIAL_ACCOUNT_LABELS,
+    SUB_QUOTA_TYPE_LABELS,
 )
 from acgnbot.formatting import (
     _ejson_unix_sec,
@@ -27,7 +28,7 @@ from acgnbot.formatting import (
 )
 from acgnbot.fuzzy import _score_museum_company_match
 from ddp_client import BASE_URL
-from storage import normalize_foundation_auto_follow_types
+from storage import SubQuotaExceededError, normalize_foundation_auto_follow_types
 
 if TYPE_CHECKING:
     from bot import ACGNStockBot
@@ -614,6 +615,11 @@ class FoundationInvestSetupView(discord.ui.View):
             ) is not None
             self.is_existing = already_subscribed
             initial_sub_baseline = None if already_subscribed else invest_snap
+            eff_quota = (
+                await bot.get_effective_sub_quota(self.owner_id)
+                if hasattr(bot, "get_effective_sub_quota")
+                else 0
+            )
             try:
                 if hasattr(bot, "_upsert_foundation_invest_alert_with_baseline"):
                     await bot._run_db(
@@ -624,6 +630,7 @@ class FoundationInvestSetupView(discord.ui.View):
                         company_name=cname_final,
                         auto_follow_types=self.selected_types,
                         initial_sub_baseline=initial_sub_baseline,
+                        quota_limit=eff_quota,
                     )
                 else:
                     await bot._run_db(
@@ -634,7 +641,19 @@ class FoundationInvestSetupView(discord.ui.View):
                         company_name=cname_final,
                         auto_follow_types=self.selected_types,
                         initial_sub_baseline=initial_sub_baseline,
+                        quota_limit=eff_quota,
                     )
+            except SubQuotaExceededError as q_exc:
+                if hasattr(bot, "format_sub_quota_error"):
+                    q_msg = bot.format_sub_quota_error(q_exc.sub_type, q_exc.current, q_exc.limit)
+                else:
+                    lbl = SUB_QUOTA_TYPE_LABELS.get(q_exc.sub_type, q_exc.sub_type)
+                    q_msg = f"⛔ 您的「**{lbl}**」跨頻道訂閱已達上限（目前 `{q_exc.current}/{q_exc.limit}` 筆）。"
+                if deferred:
+                    await interaction.edit_original_response(content=q_msg, embed=None, view=None)
+                else:
+                    await interaction.response.edit_message(content=q_msg, embed=None, view=None)
+                return
             except Exception as save_exc:
                 log.warning("儲存新創投資追蹤與起始基準失敗 (%s): %s", self.foundation_id, save_exc)
                 err_msg = "⚠️ 儲存新創投資追蹤失敗（資料庫暫時忙碌），請稍後再試。"
@@ -662,10 +681,20 @@ class FoundationInvestSetupView(discord.ui.View):
             await bot.schedule_foundation_end_check_async(fdoc)
         summary = format_auto_follow_summary(self.selected_types)
         action_txt = "已更新" if self.is_existing else "已訂閱"
+        quota_warn = ""
+        if eff_quota > 0 and self.selected_types and hasattr(bot.store, "count_user_subscriptions_by_type"):
+            counts = await bot._run_db(bot.store.count_user_subscriptions_by_type, self.owner_id)
+            full_types = [ft for ft in self.selected_types if int(counts.get(ft, 0)) >= eff_quota]
+            if full_types:
+                full_lbl = "、".join(FOUNDATION_AUTO_FOLLOW_SHORT.get(ft, ft) for ft in full_types)
+                quota_warn = (
+                    f"\n• ⚠️ 提醒：您目前的 **{full_lbl}** 訂閱已達上限（`{eff_quota}` 筆），"
+                    "若上市結算時仍滿額，對應類型將自動略過轉追蹤。"
+                )
         ok_msg = (
             f"✅ {action_txt}本頻道對 **{cname_final}** 的**新創投資即時追蹤**！\n"
             f"• 有新投資人加入或既有人加碼時，將即時於本頻道 @通知你。\n"
-            f"• 上市後自動轉追蹤：**{summary}**（結算後將自動清理此新創投資追蹤）。"
+            f"• 上市後自動轉追蹤：**{summary}**（結算後將自動清理此新創投資追蹤）。{quota_warn}"
         )
         if deferred:
             await interaction.edit_original_response(content=ok_msg, embed=None, view=None)

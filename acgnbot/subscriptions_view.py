@@ -1279,21 +1279,33 @@ class CrossChannelUnsubscribeView(discord.ui.View):
             return
 
         values = interaction.data.get("values", []) if isinstance(interaction.data, dict) else []
-        removed_count = 0
-        need_realtime_sync = False
+        parsed_items: list[tuple[str, int, str]] = []
+        for raw in values:
+            parts = str(raw).split(":", 2)
+            if len(parts) < 3:
+                continue
+            kind, ch_raw, key = parts[0], parts[1], parts[2]
+            try:
+                ch_id = int(ch_raw)
+            except ValueError:
+                continue
+            parsed_items.append((kind, ch_id, key))
 
-        def _apply_removals() -> tuple[int, bool]:
+        deferred = False
+        if hasattr(bot, "_get_foundation_invest_lock"):
+            for kind, _ch_id, key in parsed_items:
+                if kind == "finv" and bot._get_foundation_invest_lock(key).locked():
+                    await interaction.response.defer()
+                    deferred = True
+                    break
+
+        non_finv_items = [(kind, ch_id, key) for kind, ch_id, key in parsed_items if kind != "finv"]
+        finv_items = [(ch_id, key) for kind, ch_id, key in parsed_items if kind == "finv"]
+
+        def _apply_non_finv_removals() -> tuple[int, bool]:
             cnt = 0
             rt = False
-            for raw in values:
-                parts = str(raw).split(":", 2)
-                if len(parts) < 3:
-                    continue
-                kind, ch_raw, key = parts[0], parts[1], parts[2]
-                try:
-                    ch_id = int(ch_raw)
-                except ValueError:
-                    continue
+            for kind, ch_id, key in non_finv_items:
                 ok = False
                 if kind == "sched":
                     ok = bot.store.remove_scheduled_sub(ch_id, self.owner_id, key)
@@ -1315,9 +1327,6 @@ class CrossChannelUnsubscribeView(discord.ui.View):
                 elif kind == "found":
                     ok = bot.store.remove_foundation_alert(ch_id, self.owner_id)
                     rt = rt or ok
-                elif kind == "finv":
-                    ok = bot.store.remove_foundation_invest_alert(ch_id, self.owner_id, key)
-                    rt = rt or ok
                 elif kind == "mkt":
                     ok = bot.store.remove_market_event_alert(ch_id, self.owner_id, key)
                     rt = rt or ok
@@ -1330,7 +1339,28 @@ class CrossChannelUnsubscribeView(discord.ui.View):
                     cnt += 1
             return (cnt, rt)
 
-        removed_count, need_realtime_sync = await bot._run_db(_apply_removals)
+        removed_count = 0
+        need_realtime_sync = False
+        if non_finv_items:
+            removed_count, need_realtime_sync = await bot._run_db(_apply_non_finv_removals)
+
+        settled_finvest_count = 0
+        for ch_id, key in finv_items:
+            if hasattr(bot, "remove_foundation_invest_alert_locked"):
+                removed_fi, settled_fi = await bot.remove_foundation_invest_alert_locked(
+                    ch_id,
+                    self.owner_id,
+                    key,
+                )
+                if removed_fi:
+                    removed_count += 1
+                    need_realtime_sync = True
+                elif settled_fi:
+                    settled_finvest_count += 1
+            elif await bot._run_db(bot.store.remove_foundation_invest_alert, ch_id, self.owner_id, key):
+                removed_count += 1
+                need_realtime_sync = True
+
         if need_realtime_sync:
             try:
                 await bot.sync_realtime_watchers()
@@ -1360,5 +1390,15 @@ class CrossChannelUnsubscribeView(discord.ui.View):
             if new_opts
             else None
         )
-        note = f"✅ 已成功跨頻道取消 **`{removed_count}`** 筆訂閱。" if removed_count > 0 else "ℹ️ 選取的訂閱已不存在或已被取消。"
-        await interaction.response.edit_message(content=note, embed=new_embed, view=new_view)
+        notes: list[str] = []
+        if removed_count > 0:
+            notes.append(f"✅ 已成功跨頻道取消 **`{removed_count}`** 筆訂閱。")
+        if settled_finvest_count > 0:
+            notes.append(f"ℹ️ 有 **`{settled_finvest_count}`** 筆新創投資追蹤剛完成結算並已自動清理。")
+        if not notes:
+            notes.append("ℹ️ 選取的訂閱已不存在或已被取消。")
+        note = "\n".join(notes)
+        if deferred:
+            await interaction.edit_original_response(content=note, embed=new_embed, view=new_view)
+        else:
+            await interaction.response.edit_message(content=note, embed=new_embed, view=new_view)

@@ -13090,5 +13090,190 @@ class TestContextMenuExtensions(unittest.IsolatedAsyncioTestCase):
             bot_mod.bot = orig_bot
 
 
+class TestBacklogP2ReviewFixes(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.store = SubscriptionStore(os.path.join(self._tmpdir.name, "p2.db"))
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    async def test_p2_1_foundation_invest_confirm_enforces_quota_and_warns_full_autofollow(self) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._owner_ids = set()
+        bot_inst._settled_foundation_ids = set()
+        bot_inst._foundation_invest_locks = {}
+        bot_inst._meta_json_lock = bot_mod.threading.Lock()
+        bot_inst.realtime = None
+        bot_inst.schedule_foundation_end_check_async = AsyncMock(return_value=1800000000)
+        bot_inst.is_bot_owner = AsyncMock(return_value=False)
+
+        fdoc_a = {"_id": "fid_a", "companyName": "新創A", "invest": [{"userId": "u1", "amount": 1000}]}
+        fdoc_b = {"_id": "fid_b", "companyName": "新創B", "invest": [{"userId": "u1", "amount": 1000}]}
+        # Already at foundation_invest quota=1
+        self.store.upsert_foundation_invest_alert(8801, 501, "fid_a", "新創A", ["price"])
+
+        orig_bot = bot_mod.bot
+        orig_found_bot = bot_mod._foundations_mod.bot
+        bot_mod.bot = bot_inst
+        bot_mod._foundations_mod.bot = bot_inst
+        try:
+            with patch.object(bot_mod, "USER_SUB_QUOTA_PER_TYPE", 1), patch.object(
+                bot_mod._foundations_mod, "_get_cached_active_foundation", side_effect=lambda fid: fdoc_b if fid == "fid_b" else fdoc_a
+            ):
+                # 1) Confirming 2nd foundation_invest while at quota=1 must be rejected
+                view_b = bot_mod.FoundationInvestSetupView(
+                    channel_id=8801,
+                    owner_id=501,
+                    foundation_id="fid_b",
+                    company_name="新創B",
+                    foundation=fdoc_b,
+                    current_auto_follow=("price",),
+                    is_existing=False,
+                )
+                edited: list[str] = []
+
+                async def _fake_edit(*, content=None, embed=None, view=None):
+                    edited.append(str(content or ""))
+
+                inter_b = types.SimpleNamespace(
+                    user=types.SimpleNamespace(id=501),
+                    response=types.SimpleNamespace(edit_message=_fake_edit, defer=AsyncMock()),
+                    edit_original_response=_fake_edit,
+                )
+                await view_b._on_confirm(inter_b)
+                self.assertEqual(len(edited), 1)
+                self.assertIn("已達上限", edited[-1])
+                self.assertIsNone(self.store.get_foundation_invest_alert(8801, 501, "fid_b"))
+
+                # 2) Free foundation_invest slot, fill price quota=1, then confirm fid_b with price+order -> succeeds with warning
+                self.store.remove_foundation_invest_alert(8801, 501, "fid_a")
+                self.store.upsert_price_alert(8801, 501, "comp_full", "已滿公司", 100, 100)
+                view_b.selected_types = ("price", "order")
+                await view_b._on_confirm(inter_b)
+                self.assertIsNotNone(self.store.get_foundation_invest_alert(8801, 501, "fid_b"))
+                self.assertIn("已訂閱", edited[-1])
+                self.assertIn("已達上限", edited[-1])
+                self.assertIn("股價", edited[-1])
+        finally:
+            bot_mod.bot = orig_bot
+            bot_mod._foundations_mod.bot = orig_found_bot
+
+    async def test_p2_1_foundation_ipo_auto_follow_respects_per_type_quota(self) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        # User 501 already has 1 price alert (at quota=1) and 0 order alerts
+        self.store.upsert_price_alert(8810, 501, "comp_existing", "既有公司", 50, 50)
+        self.store.upsert_foundation_invest_alert(8810, 501, "fid_ipo", "上市新創", ["price", "order"])
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._owner_ids = set()
+        bot_inst.is_bot_owner = AsyncMock(return_value=False)
+        bot_inst.sync_realtime_watchers = AsyncMock()
+        delivered: list[dict] = []
+
+        async def _fake_deliver(event_key, ch_id, *, content=None, embed=None, allowed_mentions=None, recipient_user_ids=None):
+            delivered.append({"event_key": event_key, "embed": embed, "recipients": list(recipient_user_ids or [])})
+            return True, "delivered"
+
+        bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[method-assign]
+
+        with patch.object(bot_mod, "USER_SUB_QUOTA_PER_TYPE", 1):
+            await bot_inst._handle_foundation_invest_settlement(
+                "fid_ipo",
+                cname="上市新創",
+                outcome="success",
+                company={"_id": "fid_ipo", "companyName": "上市新創", "lastPrice": 128, "listPrice": 128},
+                picture="",
+                end_ts=1800000000,
+            )
+
+        # price quota was full -> NOT added; order had space -> added; foundation_invest cleaned
+        self.assertEqual([a.company_id for a in self.store.list_channel_price_alerts(8810, user_id=501)], ["comp_existing"])
+        self.assertEqual([o.company_id for o in self.store.list_channel_order_alerts(8810, user_id=501)], ["fid_ipo"])
+        self.assertEqual(self.store.list_foundation_invest_alerts_by_foundation("fid_ipo"), [])
+        self.assertEqual(len(delivered), 1)
+        field_text = " ".join(
+            str(f["value"] if isinstance(f, dict) else f.value) for f in delivered[0]["embed"].fields
+        )
+        self.assertIn("因達配額上限略過", field_text)
+        self.assertIn("股價", field_text)
+
+    async def test_p2_3_cross_channel_unsubscribe_finv_uses_settlement_lock_and_reports_settled(self) -> None:
+        from unittest.mock import AsyncMock
+
+        self.store.upsert_foundation_invest_alert(8820, 601, "fid_lock", "鎖定新創", ["price"])
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._watchers_sync_dirty = False
+        bot_inst._foundation_invest_locks = {}
+        bot_inst._settled_foundation_ids = set()
+        bot_inst.get_channel = lambda cid: None  # type: ignore[method-assign]
+        bot_inst.sync_realtime_watchers = AsyncMock()
+
+        locked_calls: list[tuple[int, int, str]] = []
+        orig_locked_remove = bot_inst.remove_foundation_invest_alert_locked
+
+        async def _spy_locked_remove(channel_id: int, user_id: int, foundation_id: str) -> tuple[bool, bool]:
+            locked_calls.append((channel_id, user_id, foundation_id))
+            return await orig_locked_remove(channel_id, user_id, foundation_id)
+
+        bot_inst.remove_foundation_invest_alert_locked = _spy_locked_remove  # type: ignore[method-assign]
+
+        orig_bot = bot_mod.bot
+        orig_sv_bot = bot_mod._subscriptions_view_mod.bot
+        bot_mod.bot = bot_inst
+        bot_mod._subscriptions_view_mod.bot = bot_inst
+        try:
+            opts = bot_mod.build_cross_channel_unsubscribe_options(self.store, 601)
+            view = bot_mod.CrossChannelUnsubscribeView(601, opts)
+
+            deferred_called = False
+            edited_orig: list[str] = []
+
+            async def _fake_defer():
+                nonlocal deferred_called
+                deferred_called = True
+
+            async def _fake_edit_orig(*, content=None, embed=None, view=None):
+                edited_orig.append(str(content or ""))
+
+            inter = types.SimpleNamespace(
+                user=types.SimpleNamespace(id=601),
+                data={"values": ["finv:8820:fid_lock"]},
+                response=types.SimpleNamespace(defer=_fake_defer, edit_message=AsyncMock()),
+                edit_original_response=_fake_edit_orig,
+            )
+
+            # Hold settlement lock while _on_select starts -> simulate settlement completing under lock
+            lock = bot_inst._get_foundation_invest_lock("fid_lock")
+            await lock.acquire()
+            task = asyncio.create_task(view._on_select(inter))
+            await asyncio.sleep(0.02)
+            # While lock is held, _on_select must have deferred and be waiting
+            self.assertTrue(deferred_called)
+            self.assertEqual(edited_orig, [])
+            # Simulate settlement cleaning the alert and marking settled before releasing lock
+            self.store.remove_foundation_invest_alerts_by_foundation("fid_lock")
+            bot_inst._settled_foundation_ids.add("fid_lock")
+            lock.release()
+            await task
+
+            self.assertEqual(locked_calls, [(8820, 601, "fid_lock")])
+            self.assertEqual(len(edited_orig), 1)
+            self.assertIn("剛完成結算並已自動清理", edited_orig[0])
+            inter.response.edit_message.assert_not_awaited()
+        finally:
+            bot_mod.bot = orig_bot
+            bot_mod._subscriptions_view_mod.bot = orig_sv_bot
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -74,7 +74,7 @@ from ddp_client import (
     extract_museum_company_link,
     normalize_museum_round_title,
 )
-from storage import SavedUser, SubscriptionStore
+from storage import SavedUser, SubQuotaExceededError, SubscriptionStore
 
 load_dotenv()
 
@@ -116,6 +116,7 @@ from acgnbot.config import (  # noqa: E402
     VIP_PAGINATION_MAX_PAGES,
     VIP_POLL_CONCURRENCY,
     DB_AUTO_RESTORE_ON_STARTUP,
+    DB_REQUIRE_EXISTING_ON_STARTUP,
     DB_BACKUP_DIR,
     DB_BACKUP_INTERVAL_HOURS,
     DB_BACKUP_RETENTION_DAYS,
@@ -344,6 +345,7 @@ class ACGNStockBot(discord.Client):
             db_path,
             backup_dir=DB_BACKUP_DIR or None,
             auto_restore_on_startup=DB_AUTO_RESTORE_ON_STARTUP,
+            require_existing_db=DB_REQUIRE_EXISTING_ON_STARTUP,
         )
         self.blacklisted_user_ids: set[int] = self.store.list_blacklisted_user_ids()
         self.company_catalog: list[dict] = self._load_json_meta("cache_company_catalog")
@@ -574,6 +576,31 @@ class ACGNStockBot(discord.Client):
             return False
         return uid in self._owner_ids
 
+    async def get_effective_sub_quota(
+        self,
+        user_id: int,
+        *,
+        quota_override: int | None = None,
+    ) -> int:
+        """回傳使用者適用的單類跨頻道訂閱上限；設為 0 或 Bot 擁有者自動豁免回傳 0。"""
+        limit = USER_SUB_QUOTA_PER_TYPE if quota_override is None else int(quota_override)
+        if limit <= 0:
+            return 0
+        try:
+            if await self.is_bot_owner(user_id):
+                return 0
+        except AttributeError:
+            pass
+        return limit
+
+    @staticmethod
+    def format_sub_quota_error(sub_type: str, current: int, limit: int) -> str:
+        label = SUB_QUOTA_TYPE_LABELS.get(sub_type, sub_type)
+        return (
+            f"⛔ 您的「**{label}**」跨頻道訂閱已達上限（目前 `{current}/{limit}` 筆）。\n"
+            "請先使用 `/subscriptions`（選擇「我的全部跨頻道訂閱」）清理不需要的舊訂閱後再新增。"
+        )
+
     async def check_sub_quota_or_error(
         self,
         user_id: int,
@@ -586,14 +613,9 @@ class ACGNStockBot(discord.Client):
         quota_override: int | None = None,
     ) -> str | None:
         """檢查使用者單類訂閱跨頻道配額；Bot 擁有者與更新既存訂閱自動豁免。超限時回傳提示訊息，否則回傳 None。"""
-        limit = USER_SUB_QUOTA_PER_TYPE if quota_override is None else int(quota_override)
+        limit = await self.get_effective_sub_quota(user_id, quota_override=quota_override)
         if limit <= 0:
             return None
-        try:
-            if await self.is_bot_owner(user_id):
-                return None
-        except AttributeError:
-            pass
         allowed, current, eff_limit = await self._run_db(
             self.store.check_user_sub_quota,
             user_id,
@@ -606,11 +628,7 @@ class ACGNStockBot(discord.Client):
         )
         if allowed:
             return None
-        label = SUB_QUOTA_TYPE_LABELS.get(sub_type, sub_type)
-        return (
-            f"⛔ 您的「**{label}**」跨頻道訂閱已達上限（目前 `{current}/{eff_limit}` 筆）。\n"
-            "請先使用 `/subscriptions`（選擇「我的全部跨頻道訂閱」）清理不需要的舊訂閱後再新增。"
-        )
+        return self.format_sub_quota_error(sub_type, current, eff_limit)
 
     def is_blacklisted(self, user_id: int) -> bool:
         """O(1) 檢查使用者是否在全域黑名單內（環境變數擁有者與有效期限內之 Team 管理員豁免）。"""
@@ -4296,54 +4314,71 @@ class ACGNStockBot(discord.Client):
                         seen_order_ids = []
 
                 for sub in active_subs:
+                    eff_quota = await self.get_effective_sub_quota(sub.user_id)
                     applied: list[str] = []
+                    skipped_quota: list[str] = []
                     for ft in sub.auto_follow_types:
-                        if ft == "price":
-                            await self._run_db(
-                                self.store.upsert_price_alert,
-                                sub.channel_id,
-                                sub.user_id,
+                        try:
+                            if ft == "price":
+                                await self._run_db(
+                                    self.store.upsert_price_alert,
+                                    sub.channel_id,
+                                    sub.user_id,
+                                    fid,
+                                    cname_final,
+                                    init_last,
+                                    init_list,
+                                    quota_limit=eff_quota,
+                                )
+                                need_watcher_sync = True
+                                applied.append(ft)
+                            elif ft == "order":
+                                await self._run_db(
+                                    self.store.upsert_order_alert,
+                                    sub.channel_id,
+                                    sub.user_id,
+                                    fid,
+                                    cname_final,
+                                    "both",
+                                    seen_order_ids,
+                                    quota_limit=eff_quota,
+                                )
+                                need_watcher_sync = True
+                                applied.append(ft)
+                            elif ft == "trade":
+                                await self._run_db(
+                                    self.store.upsert_trade_alert,
+                                    sub.channel_id,
+                                    sub.user_id,
+                                    fid,
+                                    cname_final,
+                                    0,
+                                    quota_limit=eff_quota,
+                                )
+                                need_watcher_sync = True
+                                applied.append(ft)
+                            elif ft == "vip":
+                                await self._run_db(
+                                    self.store.upsert_vip_alert,
+                                    sub.channel_id,
+                                    sub.user_id,
+                                    "company",
+                                    fid,
+                                    cname_final,
+                                    quota_limit=eff_quota,
+                                )
+                                applied.append(ft)
+                        except SubQuotaExceededError as q_exc:
+                            skipped_quota.append(ft)
+                            log.warning(
+                                "新創上市自動轉追蹤因訂閱配額已滿略過 (fid=%s, user=%s, type=%s, %d/%d)",
                                 fid,
-                                cname_final,
-                                init_last,
-                                init_list,
-                            )
-                            need_watcher_sync = True
-                            applied.append(ft)
-                        elif ft == "order":
-                            await self._run_db(
-                                self.store.upsert_order_alert,
-                                sub.channel_id,
                                 sub.user_id,
-                                fid,
-                                cname_final,
-                                "both",
-                                seen_order_ids,
+                                ft,
+                                q_exc.current,
+                                q_exc.limit,
                             )
-                            need_watcher_sync = True
-                            applied.append(ft)
-                        elif ft == "trade":
-                            await self._run_db(
-                                self.store.upsert_trade_alert,
-                                sub.channel_id,
-                                sub.user_id,
-                                fid,
-                                cname_final,
-                                0,
-                            )
-                            need_watcher_sync = True
-                            applied.append(ft)
-                        elif ft == "vip":
-                            await self._run_db(
-                                self.store.upsert_vip_alert,
-                                sub.channel_id,
-                                sub.user_id,
-                                "company",
-                                fid,
-                                cname_final,
-                            )
-                            applied.append(ft)
-                    converted_by_channel[sub.channel_id].append((sub.user_id, applied))
+                    converted_by_channel[sub.channel_id].append((sub.user_id, applied, skipped_quota))
 
                 await self._run_db(self.store.remove_foundation_invest_alerts_by_foundation, fid)
                 await self._run_db(self._remove_foundation_invest_snapshot, fid)
@@ -4369,11 +4404,20 @@ class ACGNStockBot(discord.Client):
             thumb_url = company.get("pictureSmall") or company.get("pictureBig") or picture
             event_key = f"foundation_autofollow:{fid}:success"
             for ch_id, entries in converted_by_channel.items():
-                uids = [uid for uid, _ in entries]
-                lines = [
-                    f"• <@{uid}>：{format_auto_follow_summary(applied, short=False)}"
-                    for uid, applied in entries
-                ]
+                uids = [uid for uid, _, _ in entries]
+                lines: list[str] = []
+                for uid, applied, skipped_quota in entries:
+                    if applied:
+                        base_txt = format_auto_follow_summary(applied, short=False)
+                    elif skipped_quota:
+                        base_txt = "未建立（所選類型皆達訂閱上限）"
+                    else:
+                        base_txt = format_auto_follow_summary(applied, short=False)
+                    if skipped_quota:
+                        skip_txt = format_auto_follow_summary(skipped_quota, short=True)
+                        lines.append(f"• <@{uid}>：{base_txt}（⚠️ 因達配額上限略過：{skip_txt}）")
+                    else:
+                        lines.append(f"• <@{uid}>：{base_txt}")
                 embed = discord.Embed(
                     title=f"🎉 [新創上市・自動轉追蹤] {cname_final}",
                     url=f"{BASE_URL}/company/detail/{fid}",
@@ -4551,8 +4595,9 @@ class ACGNStockBot(discord.Client):
         company_name: str,
         auto_follow_types: tuple[str, ...] | list[str] | None = None,
         initial_sub_baseline: list[dict] | None = None,
+        quota_limit: int = 0,
     ) -> bool:
-        """在 _meta_json_lock 協調下，於單一 SQLite 交易原子寫入投資追蹤訂閱；僅新建訂閱時記錄起始基準，避免舊面板覆寫。"""
+        """在 _meta_json_lock 協調下，於單一 SQLite 交易原子檢查配額並寫入投資追蹤訂閱；僅新建訂閱時記錄起始基準，避免舊面板覆寫。"""
         fid_str = str(foundation_id or "").strip()
         if not fid_str:
             return False
@@ -4570,6 +4615,7 @@ class ACGNStockBot(discord.Client):
                 company_name=company_name,
                 auto_follow_types=auto_follow_types,
                 initial_sub_baseline=clean_base,
+                quota_limit=quota_limit,
             )
             if created and clean_base is not None:
                 self._foundation_sub_baselines.setdefault(fid_str, {})[
@@ -6131,22 +6177,23 @@ async def cmd_sub_schedule(
         await interaction.followup.send(f"找不到符合「{company}」的公司。")
         return
 
-    quota_err = await bot.check_sub_quota_or_error(
-        interaction.user.id,
-        "scheduled",
-        channel_id=interaction.channel_id,
-        existing_key=comp["_id"],
-    )
-    if quota_err:
-        await interaction.followup.send(quota_err, ephemeral=True)
+    eff_quota = await bot.get_effective_sub_quota(interaction.user.id)
+    try:
+        await bot._run_db(
+            bot.store.upsert_scheduled_sub,
+            channel_id=interaction.channel_id,
+            user_id=interaction.user.id,
+            company_id=comp["_id"],
+            company_name=comp.get("companyName", comp["_id"]),
+            interval_minutes=interval_minutes,
+            quota_limit=eff_quota,
+        )
+    except SubQuotaExceededError as q_exc:
+        await interaction.followup.send(
+            bot.format_sub_quota_error(q_exc.sub_type, q_exc.current, q_exc.limit),
+            ephemeral=True,
+        )
         return
-    await bot._run_db(bot.store.upsert_scheduled_sub, 
-        channel_id=interaction.channel_id,
-        user_id=interaction.user.id,
-        company_id=comp["_id"],
-        company_name=comp.get("companyName", comp["_id"]),
-        interval_minutes=interval_minutes,
-    )
     await bot.sync_realtime_watchers()
     await interaction.followup.send(
         f"已為 {interaction.user.mention} 訂閱 **{comp.get('companyName')}** 定時推播：每 `{interval_minutes}` 分鐘在本頻道 @通知。"
@@ -6193,23 +6240,24 @@ async def cmd_sub_price(interaction: discord.Interaction, company: str) -> None:
         await interaction.followup.send(f"找不到符合「{company}」的公司。")
         return
 
-    quota_err = await bot.check_sub_quota_or_error(
-        interaction.user.id,
-        "price",
-        channel_id=interaction.channel_id,
-        existing_key=comp["_id"],
-    )
-    if quota_err:
-        await interaction.followup.send(quota_err, ephemeral=True)
+    eff_quota = await bot.get_effective_sub_quota(interaction.user.id)
+    try:
+        await bot._run_db(
+            bot.store.upsert_price_alert,
+            channel_id=interaction.channel_id,
+            user_id=interaction.user.id,
+            company_id=comp["_id"],
+            company_name=comp.get("companyName", comp["_id"]),
+            last_price=comp.get("lastPrice"),
+            list_price=comp.get("listPrice"),
+            quota_limit=eff_quota,
+        )
+    except SubQuotaExceededError as q_exc:
+        await interaction.followup.send(
+            bot.format_sub_quota_error(q_exc.sub_type, q_exc.current, q_exc.limit),
+            ephemeral=True,
+        )
         return
-    await bot._run_db(bot.store.upsert_price_alert, 
-        channel_id=interaction.channel_id,
-        user_id=interaction.user.id,
-        company_id=comp["_id"],
-        company_name=comp.get("companyName", comp["_id"]),
-        last_price=comp.get("lastPrice"),
-        list_price=comp.get("listPrice"),
-    )
     await bot.sync_realtime_watchers()
     await interaction.followup.send(
         f"已為 {interaction.user.mention} 開啟 **{comp.get('companyName')}** 股價更新通知"
@@ -6281,24 +6329,26 @@ async def cmd_sub_target(
         return
 
     field_val = price_type.value if price_type else "lastPrice"
-    quota_err = await bot.check_sub_quota_or_error(
-        interaction.user.id,
-        "target",
-        channel_id=interaction.channel_id,
-    )
-    if quota_err:
-        await interaction.followup.send(quota_err, ephemeral=True)
+    eff_quota = await bot.get_effective_sub_quota(interaction.user.id)
+    try:
+        alert_id = await bot._run_db(
+            bot.store.add_target_price_alert,
+            channel_id=interaction.channel_id,
+            user_id=interaction.user.id,
+            company_id=comp["_id"],
+            company_name=comp.get("companyName", comp["_id"]),
+            price_field=field_val,
+            direction=direction.value,
+            target_price=target_price,
+            one_shot=one_shot,
+            quota_limit=eff_quota,
+        )
+    except SubQuotaExceededError as q_exc:
+        await interaction.followup.send(
+            bot.format_sub_quota_error(q_exc.sub_type, q_exc.current, q_exc.limit),
+            ephemeral=True,
+        )
         return
-    alert_id = await bot._run_db(bot.store.add_target_price_alert, 
-        channel_id=interaction.channel_id,
-        user_id=interaction.user.id,
-        company_id=comp["_id"],
-        company_name=comp.get("companyName", comp["_id"]),
-        price_field=field_val,
-        direction=direction.value,
-        target_price=target_price,
-        one_shot=one_shot,
-    )
     await bot.sync_realtime_watchers()
     mode_text = "單次觸發" if one_shot else "持續監控"
     await interaction.followup.send(
@@ -6371,23 +6421,24 @@ async def cmd_sub_orders(
     except Exception:
         seen_ids = []
 
-    quota_err = await bot.check_sub_quota_or_error(
-        interaction.user.id,
-        "order",
-        channel_id=interaction.channel_id,
-        existing_key=cid,
-    )
-    if quota_err:
-        await interaction.followup.send(quota_err, ephemeral=True)
+    eff_quota = await bot.get_effective_sub_quota(interaction.user.id)
+    try:
+        await bot._run_db(
+            bot.store.upsert_order_alert,
+            channel_id=interaction.channel_id,
+            user_id=interaction.user.id,
+            company_id=cid,
+            company_name=comp.get("companyName", cid),
+            watch_type=wtype,
+            seen_order_ids=seen_ids,
+            quota_limit=eff_quota,
+        )
+    except SubQuotaExceededError as q_exc:
+        await interaction.followup.send(
+            bot.format_sub_quota_error(q_exc.sub_type, q_exc.current, q_exc.limit),
+            ephemeral=True,
+        )
         return
-    await bot._run_db(bot.store.upsert_order_alert, 
-        channel_id=interaction.channel_id,
-        user_id=interaction.user.id,
-        company_id=cid,
-        company_name=comp.get("companyName", cid),
-        watch_type=wtype,
-        seen_order_ids=seen_ids,
-    )
     await bot._run_db(bot._record_log_watermark, cid, "order", created_ms=int(time.time() * 1000))
     await bot.sync_realtime_watchers()
     await interaction.followup.send(
@@ -6513,19 +6564,21 @@ async def cmd_sub_foundation(interaction: discord.Interaction) -> None:
         items = []
         seen_ids = []
 
-    quota_err = await bot.check_sub_quota_or_error(
-        interaction.user.id,
-        "foundation",
-        channel_id=interaction.channel_id,
-    )
-    if quota_err:
-        await interaction.followup.send(quota_err, ephemeral=True)
+    eff_quota = await bot.get_effective_sub_quota(interaction.user.id)
+    try:
+        await bot._run_db(
+            bot.store.upsert_foundation_alert,
+            channel_id=interaction.channel_id,
+            user_id=interaction.user.id,
+            seen_foundation_ids=seen_ids,
+            quota_limit=eff_quota,
+        )
+    except SubQuotaExceededError as q_exc:
+        await interaction.followup.send(
+            bot.format_sub_quota_error(q_exc.sub_type, q_exc.current, q_exc.limit),
+            ephemeral=True,
+        )
         return
-    await bot._run_db(bot.store.upsert_foundation_alert, 
-        channel_id=interaction.channel_id,
-        user_id=interaction.user.id,
-        seen_foundation_ids=seen_ids,
-    )
     await bot.sync_realtime_watchers()
     await interaction.followup.send(
         f"已為 {interaction.user.mention} 開啟本頻道的**新創計畫通知**（目前盤面已有 `{len(items)}` 筆進行中新創計畫），"
@@ -6720,22 +6773,23 @@ async def cmd_sub_trades(
         return
 
     cid = comp["_id"]
-    quota_err = await bot.check_sub_quota_or_error(
-        interaction.user.id,
-        "trade",
-        channel_id=interaction.channel_id,
-        existing_key=cid,
-    )
-    if quota_err:
-        await interaction.followup.send(quota_err, ephemeral=True)
+    eff_quota = await bot.get_effective_sub_quota(interaction.user.id)
+    try:
+        await bot._run_db(
+            bot.store.upsert_trade_alert,
+            channel_id=interaction.channel_id,
+            user_id=interaction.user.id,
+            company_id=cid,
+            company_name=comp.get("companyName", cid),
+            min_total=min_total,
+            quota_limit=eff_quota,
+        )
+    except SubQuotaExceededError as q_exc:
+        await interaction.followup.send(
+            bot.format_sub_quota_error(q_exc.sub_type, q_exc.current, q_exc.limit),
+            ephemeral=True,
+        )
         return
-    await bot._run_db(bot.store.upsert_trade_alert, 
-        channel_id=interaction.channel_id,
-        user_id=interaction.user.id,
-        company_id=cid,
-        company_name=comp.get("companyName", cid),
-        min_total=min_total,
-    )
     await bot._run_db(bot._record_log_watermark, cid, "trade", created_ms=int(time.time() * 1000))
     await bot.sync_realtime_watchers()
     cond_txt = f"成交總額 ≥ `${fmt_num(min_total)}`" if min_total > 0 else "全部成交"
@@ -6853,33 +6907,23 @@ async def cmd_sub_market_events(
     mode_val = notify_mode.value if notify_mode else "both"
     eff_lead = int(lead_minutes) if mode_val in ("both", "window_start") else 0
     target_events = list(MARKET_EVENT_ORDER) if event.value == "all" else [event.value]
-    new_needed = 0
-    for ev_key in target_events:
-        if not await bot._run_db(
-            bot.store.has_user_subscription,
-            "market_event",
-            interaction.channel_id,
-            interaction.user.id,
-            ev_key,
-        ):
-            new_needed += 1
-    if new_needed > 0:
-        quota_err = await bot.check_sub_quota_or_error(
-            interaction.user.id,
-            "market_event",
-            new_count=new_needed,
-        )
-        if quota_err:
-            await interaction.response.send_message(quota_err, ephemeral=True)
-            return
-    for ev_key in target_events:
-        await bot._run_db(bot.store.upsert_market_event_alert, 
+    eff_quota = await bot.get_effective_sub_quota(interaction.user.id)
+    try:
+        await bot._run_db(
+            bot.store.upsert_market_event_alerts_batch,
             channel_id=interaction.channel_id,
             user_id=interaction.user.id,
-            event_type=ev_key,
+            event_types=target_events,
             notify_mode=mode_val,
             lead_minutes=eff_lead,
+            quota_limit=eff_quota,
         )
+    except SubQuotaExceededError as q_exc:
+        await interaction.response.send_message(
+            bot.format_sub_quota_error(q_exc.sub_type, q_exc.current, q_exc.limit),
+            ephemeral=True,
+        )
+        return
     await bot.reschedule_market_window_reminders_async(target_events)
     ev_names = "、".join(str(MARKET_EVENT_META[k]["short"]) for k in target_events)
     mode_lbl = MARKET_NOTIFY_MODE_LABEL.get(mode_val, mode_val)
@@ -6971,21 +7015,21 @@ async def cmd_sub_vip(
                 ephemeral=True,
             )
             return
-        quota_err = await bot.check_sub_quota_or_error(
-            interaction.user.id,
-            "vip",
-            channel_id=interaction.channel_id,
-            existing_key=sc,
-        )
-        if quota_err:
-            await interaction.response.send_message(quota_err, ephemeral=True)
+        eff_quota = await bot.get_effective_sub_quota(interaction.user.id)
+        try:
+            await bot._run_db(
+                bot.store.upsert_vip_alert,
+                channel_id=interaction.channel_id,
+                user_id=interaction.user.id,
+                scope=sc,
+                quota_limit=eff_quota,
+            )
+        except SubQuotaExceededError as q_exc:
+            await interaction.response.send_message(
+                bot.format_sub_quota_error(q_exc.sub_type, q_exc.current, q_exc.limit),
+                ephemeral=True,
+            )
             return
-        await bot._run_db(
-            bot.store.upsert_vip_alert,
-            channel_id=interaction.channel_id,
-            user_id=interaction.user.id,
-            scope=sc,
-        )
         scope_lbl = VIP_ALERT_SCOPE_LABEL.get(sc, sc)
         await interaction.response.send_message(
             f"已為 {interaction.user.mention} 開啟本頻道的 **VIP 監察通知（{scope_lbl}）**（綁定帳號：**{bound.acgn_user_name}**）。\n"
@@ -7010,24 +7054,23 @@ async def cmd_sub_vip(
     cid = str(comp["_id"])
     cname = str(comp.get("companyName") or cid)
     bound = await bot._run_db(bot.store.get_bound_account, interaction.user.id)
-    quota_err = await bot.check_sub_quota_or_error(
-        interaction.user.id,
-        "vip",
-        channel_id=interaction.channel_id,
-        existing_key="company",
-        existing_extra_key=cid,
-    )
-    if quota_err:
-        await interaction.followup.send(quota_err, ephemeral=True)
+    eff_quota = await bot.get_effective_sub_quota(interaction.user.id)
+    try:
+        await bot._run_db(
+            bot.store.upsert_vip_alert,
+            channel_id=interaction.channel_id,
+            user_id=interaction.user.id,
+            scope="company",
+            company_id=cid,
+            company_name=cname,
+            quota_limit=eff_quota,
+        )
+    except SubQuotaExceededError as q_exc:
+        await interaction.followup.send(
+            bot.format_sub_quota_error(q_exc.sub_type, q_exc.current, q_exc.limit),
+            ephemeral=True,
+        )
         return
-    await bot._run_db(
-        bot.store.upsert_vip_alert,
-        channel_id=interaction.channel_id,
-        user_id=interaction.user.id,
-        scope="company",
-        company_id=cid,
-        company_name=cname,
-    )
     if bound:
         mode_note = (
             f"已綁定 **{bound.acgn_user_name}**：同步追蹤個人實際升級／Lv.5 降級、整體 Lv.5 名單進出，"
@@ -8913,24 +8956,24 @@ class QuickSubscribeCompanyView(discord.ui.View):
     async def btn_sub_price(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
         if not await self._guard(interaction):
             return
-        quota_err = await bot.check_sub_quota_or_error(
-            interaction.user.id,
-            "price",
-            channel_id=self.channel_id,
-            existing_key=self.company_id,
-        )
-        if quota_err:
-            await interaction.response.send_message(quota_err, ephemeral=True)
+        eff_quota = await bot.get_effective_sub_quota(interaction.user.id)
+        try:
+            await bot._run_db(
+                bot.store.upsert_price_alert,
+                channel_id=self.channel_id,
+                user_id=interaction.user.id,
+                company_id=self.company_id,
+                company_name=self.company_name,
+                last_price=self.last_price,
+                list_price=self.list_price,
+                quota_limit=eff_quota,
+            )
+        except SubQuotaExceededError as q_exc:
+            await interaction.response.send_message(
+                bot.format_sub_quota_error(q_exc.sub_type, q_exc.current, q_exc.limit),
+                ephemeral=True,
+            )
             return
-        await bot._run_db(
-            bot.store.upsert_price_alert,
-            channel_id=self.channel_id,
-            user_id=interaction.user.id,
-            company_id=self.company_id,
-            company_name=self.company_name,
-            last_price=self.last_price,
-            list_price=self.list_price,
-        )
         await bot.sync_realtime_watchers()
         await interaction.response.send_message(
             f"✅ 已於本頻道為您開啟 **{self.company_name}** 的**股價變動即時通知**。",
@@ -8941,24 +8984,24 @@ class QuickSubscribeCompanyView(discord.ui.View):
     async def btn_sub_orders(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
         if not await self._guard(interaction):
             return
-        quota_err = await bot.check_sub_quota_or_error(
-            interaction.user.id,
-            "order",
-            channel_id=self.channel_id,
-            existing_key=self.company_id,
-        )
-        if quota_err:
-            await interaction.response.send_message(quota_err, ephemeral=True)
+        eff_quota = await bot.get_effective_sub_quota(interaction.user.id)
+        try:
+            await bot._run_db(
+                bot.store.upsert_order_alert,
+                channel_id=self.channel_id,
+                user_id=interaction.user.id,
+                company_id=self.company_id,
+                company_name=self.company_name,
+                watch_type="both",
+                seen_order_ids=[],
+                quota_limit=eff_quota,
+            )
+        except SubQuotaExceededError as q_exc:
+            await interaction.response.send_message(
+                bot.format_sub_quota_error(q_exc.sub_type, q_exc.current, q_exc.limit),
+                ephemeral=True,
+            )
             return
-        await bot._run_db(
-            bot.store.upsert_order_alert,
-            channel_id=self.channel_id,
-            user_id=interaction.user.id,
-            company_id=self.company_id,
-            company_name=self.company_name,
-            watch_type="both",
-            seen_order_ids=[],
-        )
         await bot.sync_realtime_watchers()
         await interaction.response.send_message(
             f"✅ 已於本頻道為您開啟 **{self.company_name}** 的**新掛單追蹤（買／賣單）**。",
@@ -8969,23 +9012,23 @@ class QuickSubscribeCompanyView(discord.ui.View):
     async def btn_sub_trades(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
         if not await self._guard(interaction):
             return
-        quota_err = await bot.check_sub_quota_or_error(
-            interaction.user.id,
-            "trade",
-            channel_id=self.channel_id,
-            existing_key=self.company_id,
-        )
-        if quota_err:
-            await interaction.response.send_message(quota_err, ephemeral=True)
+        eff_quota = await bot.get_effective_sub_quota(interaction.user.id)
+        try:
+            await bot._run_db(
+                bot.store.upsert_trade_alert,
+                channel_id=self.channel_id,
+                user_id=interaction.user.id,
+                company_id=self.company_id,
+                company_name=self.company_name,
+                min_total=0,
+                quota_limit=eff_quota,
+            )
+        except SubQuotaExceededError as q_exc:
+            await interaction.response.send_message(
+                bot.format_sub_quota_error(q_exc.sub_type, q_exc.current, q_exc.limit),
+                ephemeral=True,
+            )
             return
-        await bot._run_db(
-            bot.store.upsert_trade_alert,
-            channel_id=self.channel_id,
-            user_id=interaction.user.id,
-            company_id=self.company_id,
-            company_name=self.company_name,
-            min_total=0,
-        )
         await bot._run_db(bot._record_log_watermark, self.company_id, "trade", created_ms=int(time.time() * 1000))
         await bot.sync_realtime_watchers()
         await interaction.response.send_message(

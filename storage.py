@@ -191,6 +191,16 @@ _CORRUPTION_SQLITE_MARKERS = (
 )
 
 
+class SubQuotaExceededError(Exception):
+    """使用者單類跨頻道訂閱超過上限時於原子寫入交易內拋出。"""
+
+    def __init__(self, sub_type: str, current: int, limit: int) -> None:
+        self.sub_type = str(sub_type)
+        self.current = int(current)
+        self.limit = int(limit)
+        super().__init__(f"Subscription quota exceeded for {self.sub_type}: {self.current}/{self.limit}")
+
+
 class SubscriptionStore:
     def __init__(
         self,
@@ -198,6 +208,7 @@ class SubscriptionStore:
         *,
         backup_dir: str | Path | None = None,
         auto_restore_on_startup: bool = True,
+        require_existing_db: bool = False,
     ) -> None:
         self.db_path = str(db_path)
         if backup_dir is not None and str(backup_dir).strip():
@@ -206,10 +217,60 @@ class SubscriptionStore:
             self.backup_dir = Path("db_backups")
         else:
             self.backup_dir = Path(self.db_path).resolve().parent / "db_backups"
+        self.require_existing_db = bool(require_existing_db)
         self.last_restore_info: dict[str, Any] | None = None
-        if auto_restore_on_startup and self.db_path != ":memory:":
-            self._maybe_auto_restore_on_startup()
+        if self.db_path != ":memory:":
+            if auto_restore_on_startup:
+                self._maybe_auto_restore_on_startup()
+            elif self.require_existing_db:
+                self._assert_existing_db_present()
         self._init_db()
+        self._mark_db_initialized()
+
+    def _initialized_sentinel_paths(self) -> list[Path]:
+        if self.db_path == ":memory:":
+            return []
+        db_file = Path(self.db_path)
+        return [
+            db_file.parent / f".{db_file.name}.initialized",
+            self.backup_dir / ".db_initialized",
+        ]
+
+    def _has_initialized_sentinel(self) -> bool:
+        return any(p.exists() for p in self._initialized_sentinel_paths())
+
+    def _mark_db_initialized(self) -> None:
+        if self.db_path == ":memory:":
+            return
+        db_file = Path(self.db_path)
+        primary_sentinel = db_file.parent / f".{db_file.name}.initialized"
+        targets = [primary_sentinel]
+        if self.backup_dir.exists():
+            targets.append(self.backup_dir / ".db_initialized")
+        for sentinel in targets:
+            if not sentinel.exists():
+                try:
+                    sentinel.write_text("1\n", encoding="utf-8")
+                except OSError as exc:
+                    _storage_log.warning("寫入資料庫初始化標記檔失敗 (%s): %s", sentinel, exc)
+
+    def _assert_existing_db_present(self) -> None:
+        db_file = Path(self.db_path)
+        if not db_file.exists():
+            _storage_log.critical("已啟用 require_existing_db，但 SQLite 主資料庫遺失：%s", db_file)
+            raise RuntimeError(
+                f"SQLite 主資料庫遺失（{db_file}），且已啟用 require_existing_db，已中止啟動以避免建立空資料庫。"
+            )
+        try:
+            size = db_file.stat().st_size
+        except OSError as exc:
+            _storage_log.warning("啟動檢查資料庫檔案狀態失敗: %s", exc)
+            return
+        if size == 0:
+            _storage_log.critical("已啟用 require_existing_db，但 SQLite 主資料庫為 0 bytes 空檔：%s", db_file)
+            raise RuntimeError(
+                f"SQLite 主資料庫為空檔（0 bytes：{db_file}），且已啟用 require_existing_db，已中止啟動以避免建立空資料庫。"
+            )
 
     @staticmethod
     def _sha256_file(file_path: Path) -> str:
@@ -329,6 +390,18 @@ class SubscriptionStore:
 
         if not db_file.exists():
             if not backups:
+                has_sentinel = self._has_initialized_sentinel()
+                if self.require_existing_db or has_sentinel:
+                    _storage_log.critical(
+                        "偵測到已部署／已初始化之 SQLite 主資料庫遺失（%s）且備份目錄 %s 無可用備份，已中止啟動。",
+                        db_file,
+                        self.backup_dir,
+                    )
+                    raise RuntimeError(
+                        f"SQLite 主資料庫遺失（{db_file}），且備份目錄 {self.backup_dir} 無任何可用備份"
+                        f"（require_existing_db={self.require_existing_db}, initialized_sentinel={has_sentinel}），"
+                        "已中止啟動以避免靜默建立空資料庫。"
+                    )
                 return  # 全新初始化，無備份可還原
             reason = "missing_db_with_backups"
         else:
@@ -339,6 +412,18 @@ class SubscriptionStore:
                 return
             if size == 0:
                 if not backups:
+                    has_sentinel = self._has_initialized_sentinel()
+                    if self.require_existing_db or has_sentinel:
+                        _storage_log.critical(
+                            "偵測到已部署／已初始化之 SQLite 主資料庫為 0 bytes 空檔（%s）且備份目錄 %s 無可用備份，已中止啟動。",
+                            db_file,
+                            self.backup_dir,
+                        )
+                        raise RuntimeError(
+                            f"SQLite 主資料庫為空檔（0 bytes：{db_file}），且備份目錄 {self.backup_dir} 無任何可用備份"
+                            f"（require_existing_db={self.require_existing_db}, initialized_sentinel={has_sentinel}），"
+                            "已中止啟動以避免靜默建立空資料庫。"
+                        )
                     return
                 reason = "empty_zero_byte_db"
             else:
@@ -459,6 +544,12 @@ class SubscriptionStore:
                     except OSError:
                         pass
 
+        try:
+            sentinel = bdir / ".db_initialized"
+            if not sentinel.exists():
+                sentinel.write_text("1\n", encoding="utf-8")
+        except OSError:
+            pass
         pruned = self._prune_old_backups(bdir, prefix=safe_prefix, retention_days=retention_days)
         return {
             "path": str(final_gz),
@@ -514,6 +605,23 @@ class SubscriptionStore:
         try:
             with conn:
                 yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _connect_immediate(self) -> Iterator[sqlite3.Connection]:
+        """開啟 SQLite 連線並立即取得寫入鎖（BEGIN IMMEDIATE），確保配額檢查與寫入具備原子性。"""
+        conn = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
         finally:
             conn.close()
 
@@ -1874,9 +1982,21 @@ class SubscriptionStore:
         company_id: str,
         company_name: str,
         interval_minutes: int,
+        *,
+        quota_limit: int = 0,
     ) -> None:
         now = time.time()
-        with self._connect() as conn:
+        conn_ctx = self._connect_immediate() if int(quota_limit) > 0 else self._connect()
+        with conn_ctx as conn:
+            if int(quota_limit) > 0:
+                self._enforce_quota_conn(
+                    conn,
+                    user_id,
+                    "scheduled",
+                    quota_limit,
+                    channel_id=channel_id,
+                    existing_key=company_id,
+                )
             conn.execute(
                 """
                 INSERT INTO scheduled_subs (channel_id, user_id, company_id, company_name, interval_minutes, last_sent_ts)
@@ -1967,8 +2087,20 @@ class SubscriptionStore:
         company_name: str,
         last_price: int | None,
         list_price: int | None,
+        *,
+        quota_limit: int = 0,
     ) -> None:
-        with self._connect() as conn:
+        conn_ctx = self._connect_immediate() if int(quota_limit) > 0 else self._connect()
+        with conn_ctx as conn:
+            if int(quota_limit) > 0:
+                self._enforce_quota_conn(
+                    conn,
+                    user_id,
+                    "price",
+                    quota_limit,
+                    channel_id=channel_id,
+                    existing_key=company_id,
+                )
             conn.execute(
                 """
                 INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price)
@@ -2065,8 +2197,19 @@ class SubscriptionStore:
         direction: str,
         target_price: int,
         one_shot: bool = True,
+        *,
+        quota_limit: int = 0,
     ) -> int:
-        with self._connect() as conn:
+        conn_ctx = self._connect_immediate() if int(quota_limit) > 0 else self._connect()
+        with conn_ctx as conn:
+            if int(quota_limit) > 0:
+                self._enforce_quota_conn(
+                    conn,
+                    user_id,
+                    "target",
+                    quota_limit,
+                    channel_id=channel_id,
+                )
             cur = conn.execute(
                 """
                 INSERT INTO target_price_alerts (
@@ -2196,9 +2339,21 @@ class SubscriptionStore:
         company_name: str,
         watch_type: str = "both",
         seen_order_ids: list[str] | None = None,
+        *,
+        quota_limit: int = 0,
     ) -> None:
         seen_json = json.dumps(list(seen_order_ids or []), ensure_ascii=False)
-        with self._connect() as conn:
+        conn_ctx = self._connect_immediate() if int(quota_limit) > 0 else self._connect()
+        with conn_ctx as conn:
+            if int(quota_limit) > 0:
+                self._enforce_quota_conn(
+                    conn,
+                    user_id,
+                    "order",
+                    quota_limit,
+                    channel_id=channel_id,
+                    existing_key=company_id,
+                )
             conn.execute(
                 """
                 INSERT INTO order_alerts (channel_id, user_id, company_id, company_name, watch_type, seen_order_ids)
@@ -2305,9 +2460,20 @@ class SubscriptionStore:
         channel_id: int,
         user_id: int,
         seen_foundation_ids: list[str] | None = None,
+        *,
+        quota_limit: int = 0,
     ) -> None:
         seen_json = json.dumps(list(seen_foundation_ids or []), ensure_ascii=False)
-        with self._connect() as conn:
+        conn_ctx = self._connect_immediate() if int(quota_limit) > 0 else self._connect()
+        with conn_ctx as conn:
+            if int(quota_limit) > 0:
+                self._enforce_quota_conn(
+                    conn,
+                    user_id,
+                    "foundation",
+                    quota_limit,
+                    channel_id=channel_id,
+                )
             conn.execute(
                 """
                 INSERT INTO foundation_alerts (channel_id, user_id, seen_foundation_ids)
@@ -2399,6 +2565,7 @@ class SubscriptionStore:
         auto_follow_types: Iterable[str] | None = None,
         *,
         initial_sub_baseline: list[dict] | None = None,
+        quota_limit: int = 0,
     ) -> bool:
         """寫入或更新新創投資追蹤訂閱；僅在首次建立訂閱時寫入 initial_sub_baseline，並回傳是否為新建。"""
         fid = str(foundation_id or "").strip()
@@ -2415,7 +2582,17 @@ class SubscriptionStore:
                 for i in initial_sub_baseline
                 if isinstance(i, dict) and str(i.get("userId") or "").strip()
             ]
-        with self._connect() as conn:
+        conn_ctx = self._connect_immediate() if int(quota_limit) > 0 else self._connect()
+        with conn_ctx as conn:
+            if int(quota_limit) > 0:
+                self._enforce_quota_conn(
+                    conn,
+                    user_id,
+                    "foundation_invest",
+                    quota_limit,
+                    channel_id=channel_id,
+                    existing_key=fid,
+                )
             existing_row = conn.execute(
                 """
                 SELECT 1 FROM foundation_invest_alerts
@@ -2616,8 +2793,20 @@ class SubscriptionStore:
         company_id: str,
         company_name: str,
         min_total: int = 0,
+        *,
+        quota_limit: int = 0,
     ) -> None:
-        with self._connect() as conn:
+        conn_ctx = self._connect_immediate() if int(quota_limit) > 0 else self._connect()
+        with conn_ctx as conn:
+            if int(quota_limit) > 0:
+                self._enforce_quota_conn(
+                    conn,
+                    user_id,
+                    "trade",
+                    quota_limit,
+                    channel_id=channel_id,
+                    existing_key=company_id,
+                )
             conn.execute(
                 """
                 INSERT INTO trade_alerts (channel_id, user_id, company_id, company_name, min_total)
@@ -2698,9 +2887,21 @@ class SubscriptionStore:
         event_type: str,
         notify_mode: str = "both",
         lead_minutes: int = 0,
+        *,
+        quota_limit: int = 0,
     ) -> None:
         lead = max(0, min(60, int(lead_minutes)))
-        with self._connect() as conn:
+        conn_ctx = self._connect_immediate() if int(quota_limit) > 0 else self._connect()
+        with conn_ctx as conn:
+            if int(quota_limit) > 0:
+                self._enforce_quota_conn(
+                    conn,
+                    user_id,
+                    "market_event",
+                    quota_limit,
+                    channel_id=channel_id,
+                    existing_key=event_type,
+                )
             conn.execute(
                 """
                 INSERT INTO market_event_alerts (channel_id, user_id, event_type, notify_mode, lead_minutes)
@@ -2709,8 +2910,53 @@ class SubscriptionStore:
                     notify_mode = excluded.notify_mode,
                     lead_minutes = excluded.lead_minutes
                 """,
-                (channel_id, user_id, event_type, notify_mode, lead),
+                (int(channel_id), int(user_id), event_type, notify_mode, lead),
             )
+
+    def upsert_market_event_alerts_batch(
+        self,
+        channel_id: int,
+        user_id: int,
+        event_types: Iterable[str],
+        notify_mode: str = "both",
+        lead_minutes: int = 0,
+        *,
+        quota_limit: int = 0,
+    ) -> None:
+        """於單一交易內原子檢查配額並批次寫入多筆系統市場事件訂閱。"""
+        ev_list = list(dict.fromkeys(str(e).strip() for e in event_types if str(e).strip()))
+        if not ev_list:
+            return
+        lead = max(0, min(60, int(lead_minutes)))
+        cid = int(channel_id)
+        uid = int(user_id)
+        conn_ctx = self._connect_immediate() if int(quota_limit) > 0 else self._connect()
+        with conn_ctx as conn:
+            if int(quota_limit) > 0:
+                new_needed = sum(
+                    1
+                    for ev in ev_list
+                    if not self._has_user_subscription_conn(conn, "market_event", cid, uid, ev)
+                )
+                if new_needed > 0:
+                    self._enforce_quota_conn(
+                        conn,
+                        uid,
+                        "market_event",
+                        quota_limit,
+                        new_count=new_needed,
+                    )
+            for ev in ev_list:
+                conn.execute(
+                    """
+                    INSERT INTO market_event_alerts (channel_id, user_id, event_type, notify_mode, lead_minutes)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(channel_id, user_id, event_type) DO UPDATE SET
+                        notify_mode = excluded.notify_mode,
+                        lead_minutes = excluded.lead_minutes
+                    """,
+                    (cid, uid, ev, notify_mode, lead),
+                )
 
     def remove_market_event_alert(self, channel_id: int, user_id: int, event_type: str) -> bool:
         with self._connect() as conn:
@@ -2797,6 +3043,8 @@ class SubscriptionStore:
         scope: str,
         company_id: str = "",
         company_name: str = "",
+        *,
+        quota_limit: int = 0,
     ) -> None:
         """新增或更新頻道內使用者的 VIP 監察訂閱（all_vip / all_holdings / company）。"""
         sc = str(scope or "").strip()
@@ -2807,7 +3055,18 @@ class SubscriptionStore:
             raise ValueError("company_id is required when scope == 'company'")
         cname = (str(company_name or "").strip() or cid) if sc == "company" else ""
         now = time.time()
-        with self._connect() as conn:
+        conn_ctx = self._connect_immediate() if int(quota_limit) > 0 else self._connect()
+        with conn_ctx as conn:
+            if int(quota_limit) > 0:
+                self._enforce_quota_conn(
+                    conn,
+                    user_id,
+                    "vip",
+                    quota_limit,
+                    channel_id=channel_id,
+                    existing_key=sc,
+                    existing_extra_key=cid,
+                )
             conn.execute(
                 """
                 INSERT INTO vip_alerts (channel_id, user_id, scope, company_id, company_name, created_at)
@@ -4634,6 +4893,94 @@ class SubscriptionStore:
                 counts[stype] = int(row["cnt"] or 0) if row is not None else 0
         return counts
 
+    def _count_user_subscriptions_for_type_conn(
+        self,
+        conn: sqlite3.Connection,
+        user_id: int,
+        sub_type: str,
+    ) -> int:
+        if sub_type not in self.SUB_TYPE_TABLE_MAP:
+            raise ValueError(f"Unknown sub_type: {sub_type!r}")
+        tbl = self.SUB_TYPE_TABLE_MAP[sub_type]
+        uid = int(user_id)
+        if sub_type == "target":
+            row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM {tbl} WHERE user_id = ? AND triggered = 0",
+                (uid,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM {tbl} WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+        return int(row["cnt"] or 0) if row is not None else 0
+
+    def _has_user_subscription_conn(
+        self,
+        conn: sqlite3.Connection,
+        sub_type: str,
+        channel_id: int,
+        user_id: int,
+        key: str = "",
+        extra_key: str = "",
+    ) -> bool:
+        cid = int(channel_id)
+        uid = int(user_id)
+        if sub_type == "target":
+            return False
+        if sub_type in ("scheduled", "price", "order", "trade"):
+            tbl = self.SUB_TYPE_TABLE_MAP[sub_type]
+            row = conn.execute(
+                f"SELECT 1 FROM {tbl} WHERE channel_id = ? AND user_id = ? AND company_id = ? LIMIT 1",
+                (cid, uid, str(key)),
+            ).fetchone()
+        elif sub_type == "foundation":
+            row = conn.execute(
+                "SELECT 1 FROM foundation_alerts WHERE channel_id = ? AND user_id = ? LIMIT 1",
+                (cid, uid),
+            ).fetchone()
+        elif sub_type == "foundation_invest":
+            row = conn.execute(
+                "SELECT 1 FROM foundation_invest_alerts WHERE channel_id = ? AND user_id = ? AND foundation_id = ? LIMIT 1",
+                (cid, uid, str(key)),
+            ).fetchone()
+        elif sub_type == "market_event":
+            row = conn.execute(
+                "SELECT 1 FROM market_event_alerts WHERE channel_id = ? AND user_id = ? AND event_type = ? LIMIT 1",
+                (cid, uid, str(key)),
+            ).fetchone()
+        elif sub_type == "vip":
+            row = conn.execute(
+                "SELECT 1 FROM vip_alerts WHERE channel_id = ? AND user_id = ? AND scope = ? AND company_id = ? LIMIT 1",
+                (cid, uid, str(key), str(extra_key)),
+            ).fetchone()
+        else:
+            return False
+        return row is not None
+
+    def _enforce_quota_conn(
+        self,
+        conn: sqlite3.Connection,
+        user_id: int,
+        sub_type: str,
+        quota_limit: int,
+        *,
+        channel_id: int = 0,
+        existing_key: str = "",
+        existing_extra_key: str = "",
+        new_count: int = 1,
+    ) -> None:
+        limit = max(0, int(quota_limit))
+        if limit == 0:
+            return
+        if channel_id > 0 and int(new_count) == 1 and self._has_user_subscription_conn(
+            conn, sub_type, channel_id, user_id, existing_key, existing_extra_key
+        ):
+            return
+        current = self._count_user_subscriptions_for_type_conn(conn, user_id, sub_type)
+        if current + max(0, int(new_count)) > limit:
+            raise SubQuotaExceededError(sub_type, current, limit)
+
     def has_user_subscription(
         self,
         sub_type: str,
@@ -4643,40 +4990,10 @@ class SubscriptionStore:
         extra_key: str = "",
     ) -> bool:
         """檢查指定使用者於該頻道是否已存在相同鍵值之訂閱（用於更新既存訂閱時豁免配額檢查）。"""
-        cid = int(channel_id)
-        uid = int(user_id)
         if sub_type == "target":
             return False
         with self._connect() as conn:
-            if sub_type in ("scheduled", "price", "order", "trade"):
-                tbl = self.SUB_TYPE_TABLE_MAP[sub_type]
-                row = conn.execute(
-                    f"SELECT 1 FROM {tbl} WHERE channel_id = ? AND user_id = ? AND company_id = ? LIMIT 1",
-                    (cid, uid, str(key)),
-                ).fetchone()
-            elif sub_type == "foundation":
-                row = conn.execute(
-                    "SELECT 1 FROM foundation_alerts WHERE channel_id = ? AND user_id = ? LIMIT 1",
-                    (cid, uid),
-                ).fetchone()
-            elif sub_type == "foundation_invest":
-                row = conn.execute(
-                    "SELECT 1 FROM foundation_invest_alerts WHERE channel_id = ? AND user_id = ? AND foundation_id = ? LIMIT 1",
-                    (cid, uid, str(key)),
-                ).fetchone()
-            elif sub_type == "market_event":
-                row = conn.execute(
-                    "SELECT 1 FROM market_event_alerts WHERE channel_id = ? AND user_id = ? AND event_type = ? LIMIT 1",
-                    (cid, uid, str(key)),
-                ).fetchone()
-            elif sub_type == "vip":
-                row = conn.execute(
-                    "SELECT 1 FROM vip_alerts WHERE channel_id = ? AND user_id = ? AND scope = ? AND company_id = ? LIMIT 1",
-                    (cid, uid, str(key), str(extra_key)),
-                ).fetchone()
-            else:
-                return False
-        return row is not None
+            return self._has_user_subscription_conn(conn, sub_type, channel_id, user_id, key, extra_key)
 
     def check_user_sub_quota(
         self,

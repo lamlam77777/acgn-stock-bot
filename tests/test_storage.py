@@ -14,7 +14,7 @@ from pathlib import Path
 import time
 import unittest
 
-from storage import SubscriptionStore
+from storage import SubQuotaExceededError, SubscriptionStore
 
 
 class TestSubscriptionStore(unittest.TestCase):
@@ -1216,6 +1216,105 @@ class TestSubscriptionStore(unittest.TestCase):
         allowed_inf, _, lim3 = self.store.check_user_sub_quota(uid, "price", 0, channel_id=1001, existing_key="c3")
         self.assertTrue(allowed_inf)
         self.assertEqual(lim3, 0)
+
+
+    def test_atomic_quota_prevents_concurrent_oversubscription(self) -> None:
+        import threading
+
+        uid = 77901
+        self.store.upsert_price_alert(1001, uid, "c1", "公司1", 10, 10, quota_limit=2)
+
+        barrier = threading.Barrier(2)
+        results: list[str] = []
+        res_lock = threading.Lock()
+
+        def _worker(cid: str) -> None:
+            barrier.wait()
+            try:
+                self.store.upsert_price_alert(1001, uid, cid, f"公司{cid}", 20, 20, quota_limit=2)
+                outcome = "ok"
+            except SubQuotaExceededError:
+                outcome = "quota"
+            with res_lock:
+                results.append(outcome)
+
+        t1 = threading.Thread(target=_worker, args=("c2",))
+        t2 = threading.Thread(target=_worker, args=("c3",))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+        self.assertEqual(sorted(results), ["ok", "quota"])
+        self.assertEqual(self.store.count_user_subscriptions_by_type(uid)["price"], 2)
+
+        # Updating existing c1 at limit=2 must still succeed
+        self.store.upsert_price_alert(1001, uid, "c1", "公司1更新", 99, 99, quota_limit=2)
+        self.assertEqual(self.store.count_user_subscriptions_by_type(uid)["price"], 2)
+
+        # Batch market events: 3 new events with quota_limit=2 must fail atomically with 0 inserted
+        with self.assertRaises(SubQuotaExceededError):
+            self.store.upsert_market_event_alerts_batch(
+                1001,
+                uid,
+                ["price_update", "high_release", "low_release"],
+                quota_limit=2,
+            )
+        self.assertEqual(self.store.count_user_subscriptions_by_type(uid)["market_event"], 0)
+
+        # 2 new events succeed, and updating them again at quota_limit=2 also succeeds
+        self.store.upsert_market_event_alerts_batch(
+            1001,
+            uid,
+            ["price_update", "high_release"],
+            quota_limit=2,
+        )
+        self.assertEqual(self.store.count_user_subscriptions_by_type(uid)["market_event"], 2)
+        self.store.upsert_market_event_alerts_batch(
+            1001,
+            uid,
+            ["price_update", "high_release"],
+            notify_mode="triggered",
+            quota_limit=2,
+        )
+        self.assertEqual(self.store.count_user_subscriptions_by_type(uid)["market_event"], 2)
+
+    def test_missing_or_empty_db_aborts_on_deployed_sentinel_or_require_existing(self) -> None:
+        # 1) Fresh install with require_existing_db=False succeeds and writes initialized sentinel
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "prod.db"
+            bdir = Path(td) / "backups"
+            s1 = SubscriptionStore(db_path, backup_dir=bdir, auto_restore_on_startup=True)
+            s1.upsert_price_alert(1001, 101, "c1", "公司1", 10, 10)
+            sentinel = Path(td) / ".prod.db.initialized"
+            self.assertTrue(sentinel.exists())
+
+            # Remove main DB (no backups exist) -> sentinel must abort startup instead of creating empty DB
+            for suffix in ("", "-wal", "-shm"):
+                p = Path(f"{db_path}{suffix}")
+                if p.exists():
+                    p.unlink()
+            with self.assertRaises(RuntimeError):
+                SubscriptionStore(db_path, backup_dir=bdir, auto_restore_on_startup=True)
+            self.assertFalse(db_path.exists())
+
+            # 0-byte DB file with sentinel and no backups -> must also abort
+            db_path.write_bytes(b"")
+            with self.assertRaises(RuntimeError):
+                SubscriptionStore(db_path, backup_dir=bdir, auto_restore_on_startup=True)
+
+        # 2) Even on a completely fresh directory (no sentinel), require_existing_db=True must abort
+        with tempfile.TemporaryDirectory() as td2:
+            db_path2 = Path(td2) / "missing.db"
+            bdir2 = Path(td2) / "backups"
+            with self.assertRaises(RuntimeError):
+                SubscriptionStore(
+                    db_path2,
+                    backup_dir=bdir2,
+                    auto_restore_on_startup=True,
+                    require_existing_db=True,
+                )
+            self.assertFalse(db_path2.exists())
 
 
 if __name__ == "__main__":
