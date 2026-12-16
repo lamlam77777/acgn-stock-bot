@@ -12766,5 +12766,329 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIn("股價變動通知：`2` 筆", mixed_fields)
         self.assertEqual(self.store.list_pending_new_round_unsub_notices(), [])
 
+
+class TestZombieSubscriptionCleanup(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self._tmpdir.name, "zombie.db")
+        self.store = SubscriptionStore(self.db_path)
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def _make_bot(self) -> bot_mod.ACGNStockBot:
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._watchers_sync_dirty = False
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._user_delivery_locks = {}
+        bot_inst._user_delivery_lock_guard = threading.Lock()
+        bot_inst._delivery_lock_stripes = [asyncio.Lock() for _ in range(16)]
+        bot_inst._in_flight_events = set()
+        return bot_inst
+
+    async def test_guild_channel_and_thread_delete_events_clean_subs_and_sync_watchers(self) -> None:
+        bot_inst = self._make_bot()
+        sync_calls = 0
+
+        async def fake_sync() -> None:
+            nonlocal sync_calls
+            sync_calls += 1
+
+        bot_inst.sync_realtime_watchers = fake_sync  # type: ignore[method-assign]
+
+        self.store.upsert_price_alert(5001, 101, "c1", "公司A", 100, 100)
+        self.store.upsert_trade_alert(5002, 101, "c1", "公司A", 10)
+        self.store.upsert_order_alert(5003, 101, "c1", "公司A", "both")
+        self.store.upsert_scheduled_sub(5004, 101, "c1", "公司A", 60)
+        self.store.upsert_price_alert(5999, 101, "c1", "公司A", 100, 100)
+
+        # on_guild_remove cleans channels + threads
+        guild = types.SimpleNamespace(
+            id=888,
+            channels=[types.SimpleNamespace(id=5001)],
+            threads=[types.SimpleNamespace(id=5002)],
+        )
+        await bot_inst.on_guild_remove(guild)
+        self.assertEqual(self.store.list_channel_price_alerts(5001), [])
+        self.assertEqual(self.store.list_channel_trade_alerts(5002), [])
+        self.assertEqual(sync_calls, 1)
+
+        # on_guild_channel_delete cleans channel + child threads
+        ch = types.SimpleNamespace(id=5003, threads=[types.SimpleNamespace(id=5004)])
+        await bot_inst.on_guild_channel_delete(ch)
+        self.assertEqual(self.store.list_channel_order_alerts(5003), [])
+        self.assertEqual(self.store.list_channel_scheduled_subs(5004), [])
+        self.assertEqual(sync_calls, 2)
+
+        # on_raw_thread_delete cleans uncached thread
+        self.store.upsert_price_alert(5005, 101, "c1", "公司A", 100, 100)
+        await bot_inst.on_raw_thread_delete(types.SimpleNamespace(thread_id=5005))
+        self.assertEqual(self.store.list_channel_price_alerts(5005), [])
+        self.assertEqual(sync_calls, 3)
+
+        # Unrelated channel preserved
+        self.assertEqual(len(self.store.list_channel_price_alerts(5999)), 1)
+
+    async def test_404_unknown_channel_cleans_subs_while_403_forbidden_preserves_subs(self) -> None:
+        bot_inst = self._make_bot()
+        sync_calls = 0
+
+        async def fake_sync() -> None:
+            nonlocal sync_calls
+            sync_calls += 1
+
+        bot_inst.sync_realtime_watchers = fake_sync  # type: ignore[method-assign]
+
+        self.store.upsert_price_alert(6001, 201, "c1", "公司A", 100, 100)
+        self.store.upsert_price_alert(6002, 201, "c1", "公司A", 100, 100)
+
+        class _FakeResp:
+            def __init__(self, status: int) -> None:
+                self.status = status
+                self.reason = "error"
+
+        async def fake_fetch(cid: int):
+            if cid == 6001:
+                raise bot_mod.discord.NotFound(_FakeResp(404), {"code": 10003, "message": "Unknown Channel"})
+            raise bot_mod.discord.Forbidden(_FakeResp(403), {"code": 50001, "message": "Missing Access"})
+
+        bot_inst.get_channel = lambda _cid: None  # type: ignore[method-assign]
+        bot_inst.fetch_channel = fake_fetch  # type: ignore[method-assign]
+
+        embed = bot_mod.discord.Embed(title="test")
+        _, st_404 = await bot_inst._send_channel_notification(6001, embed=embed)
+        self.assertEqual(st_404, "permanent")
+        self.assertEqual(self.store.list_channel_price_alerts(6001), [])
+        self.assertEqual(sync_calls, 1)
+
+        _, st_403 = await bot_inst._send_channel_notification(6002, embed=embed)
+        self.assertEqual(st_403, "permanent")
+        # 403 MUST NOT delete subscriptions!
+        self.assertEqual(len(self.store.list_channel_price_alerts(6002)), 1)
+        self.assertEqual(sync_calls, 1)
+
+
+
+class TestCrossChannelMySubscriptions(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.store = SubscriptionStore(os.path.join(self._tmpdir.name, "cross.db"))
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    async def test_cross_channel_embed_options_and_multiselect_unsubscribe(self) -> None:
+        import acgnbot.subscriptions_view as sv_mod
+
+        uid = 55001
+        self.store.upsert_price_alert(1001, uid, "c1", "公司甲", 10, 10)
+        self.store.upsert_trade_alert(1002, uid, "c2", "公司乙", 500)
+        self.store.upsert_vip_alert(1002, uid, "all_vip")
+
+        ch_labels = {1001: "ServerA / #ch-1001", 1002: "ServerA / #ch-1002"}
+        emb = sv_mod.build_user_cross_channel_embed(self.store, uid, channel_labels=ch_labels)
+        self.assertIn("2", emb.description or "")
+        self.assertIn("3", emb.description or "")
+        opts = sv_mod.build_cross_channel_unsubscribe_options(self.store, uid, channel_labels=ch_labels)
+        self.assertEqual(len(opts), 3)
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._watchers_sync_dirty = False
+        synced = 0
+
+        async def fake_sync() -> None:
+            nonlocal synced
+            synced += 1
+
+        bot_inst.sync_realtime_watchers = fake_sync  # type: ignore[method-assign]
+        orig_bot = sv_mod.bot
+        sv_mod.install(bot=bot_inst)
+        try:
+            view = sv_mod.CrossChannelUnsubscribeView(uid, opts, channel_labels=ch_labels)
+            edited: dict[str, object] = {}
+
+            async def fake_edit(**kwargs):
+                edited.update(kwargs)
+
+            inter = types.SimpleNamespace(
+                user=types.SimpleNamespace(id=uid),
+                data={"values": ["price:1001:c1", "vip:1002:all_vip:"]},
+                response=types.SimpleNamespace(edit_message=fake_edit),
+            )
+            await view._on_select(inter)
+            self.assertEqual(synced, 1)
+            self.assertEqual(self.store.list_channel_price_alerts(1001), [])
+            self.assertEqual(self.store.list_channel_vip_alerts(1002), [])
+            self.assertEqual(len(self.store.list_channel_trade_alerts(1002)), 1)
+            self.assertIn("2", str(edited.get("content") or ""))
+        finally:
+            sv_mod.install(bot=orig_bot)
+
+
+
+class TestPerUserSubQuota(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.store = SubscriptionStore(os.path.join(self._tmpdir.name, "quota.db"))
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    async def test_bot_quota_enforces_for_regular_user_and_exempts_owner(self) -> None:
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+
+        async def fake_is_owner(uid: int, *, force_refresh: bool = False) -> bool:
+            return uid == 999
+
+        bot_inst.is_bot_owner = fake_is_owner  # type: ignore[method-assign]
+
+        self.store.upsert_trade_alert(1001, 101, "c1", "公司A", 0)
+        self.store.upsert_trade_alert(1002, 101, "c2", "公司B", 0)
+        self.store.upsert_trade_alert(1001, 999, "c1", "公司A", 0)
+        self.store.upsert_trade_alert(1002, 999, "c2", "公司B", 0)
+
+        # Regular user at quota=2: new sub rejected, existing update allowed
+        err_new = await bot_inst.check_sub_quota_or_error(101, "trade", channel_id=1001, existing_key="c3", quota_override=2)
+        self.assertIsNotNone(err_new)
+        self.assertIn("2/2", err_new or "")
+
+        err_upd = await bot_inst.check_sub_quota_or_error(101, "trade", channel_id=1001, existing_key="c1", quota_override=2)
+        self.assertIsNone(err_upd)
+
+        # Bot owner is always exempt
+        err_owner = await bot_inst.check_sub_quota_or_error(999, "trade", channel_id=1001, existing_key="c3", quota_override=2)
+        self.assertIsNone(err_owner)
+
+
+
+class TestInteractiveHelpGuide(unittest.IsolatedAsyncioTestCase):
+    async def test_all_help_categories_render_and_dropdown_switches_category(self) -> None:
+        from acgnbot.help_view import HELP_CATEGORY_ORDER, HelpCategoryView, build_help_embed
+
+        for cat in HELP_CATEGORY_ORDER:
+            emb = build_help_embed(cat)
+            self.assertTrue(bool(emb.title))
+            self.assertGreaterEqual(len(emb.fields), 1)
+        # Alerts category explicitly notes season-cleared vs preserved
+        alerts_emb = build_help_embed("alerts")
+        field_names = " ".join((f["name"] if isinstance(f, dict) else f.name) for f in alerts_emb.fields)
+        self.assertIn("換賽季自動清除", field_names)
+        self.assertIn("跨賽季保留", field_names)
+
+        view = HelpCategoryView(owner_id=42, current_category="overview")
+        edited: dict[str, object] = {}
+
+        async def fake_edit(**kwargs):
+            edited.update(kwargs)
+
+        # Other user rejected
+        rejected: dict[str, object] = {}
+
+        async def fake_send(*args, **kwargs):
+            rejected["args"] = args
+            rejected["kwargs"] = kwargs
+
+        inter_other = types.SimpleNamespace(
+            user=types.SimpleNamespace(id=99),
+            data={"values": ["market"]},
+            response=types.SimpleNamespace(send_message=fake_send, edit_message=fake_edit),
+        )
+        await view._on_select(inter_other)
+        self.assertTrue(rejected.get("kwargs", {}).get("ephemeral"))
+
+        # Owner switches to market
+        inter_owner = types.SimpleNamespace(
+            user=types.SimpleNamespace(id=42),
+            data={"values": ["market"]},
+            response=types.SimpleNamespace(send_message=fake_send, edit_message=fake_edit),
+        )
+        await view._on_select(inter_owner)
+        self.assertIn("行情查詢", edited["embed"].title)
+
+
+
+class TestContextMenuExtensions(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.store = SubscriptionStore(os.path.join(self._tmpdir.name, "ctx.db"))
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    async def test_extract_message_acgn_target_from_url_embed_and_catalog_text(self) -> None:
+        # 1) Direct company URL in content
+        msg_url = types.SimpleNamespace(
+            content="快看這家 https://acgn-stock.com/company/detail/CompId12345678901 漲停了",
+            embeds=[],
+        )
+        self.assertEqual(bot_mod._extract_message_acgn_target(msg_url, company_catalog=[]), ("company", "CompId12345678901"))
+
+        # 2) Foundation URL inside embed
+        emb = types.SimpleNamespace(
+            url="https://acgn-stock.com/foundation/view/FoundId1234567890",
+            title="新創通知",
+            description="",
+            fields=[],
+        )
+        msg_emb = types.SimpleNamespace(content="", embeds=[emb])
+        self.assertEqual(bot_mod._extract_message_acgn_target(msg_emb, company_catalog=[]), ("foundation", "FoundId1234567890"))
+
+        # 3) Plain company name fallback from catalog (longest match wins)
+        catalog = [
+            {"_id": "c_short", "companyName": "星光"},
+            {"_id": "c_long", "companyName": "星光重工股份有限公司"},
+        ]
+        msg_txt = types.SimpleNamespace(content="剛剛星光重工股份有限公司成交一大筆", embeds=[])
+        self.assertEqual(bot_mod._extract_message_acgn_target(msg_txt, company_catalog=catalog), ("company", "c_long"))
+
+    async def test_quick_subscribe_company_view_enforces_quota_and_creates_subs(self) -> None:
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst._owner_ids = set()
+        bot_inst._watchers_sync_dirty = False
+        synced = 0
+
+        async def fake_sync() -> None:
+            nonlocal synced
+            synced += 1
+
+        async def fake_is_owner(uid: int, *, force_refresh: bool = False) -> bool:
+            return False
+
+        bot_inst.sync_realtime_watchers = fake_sync  # type: ignore[method-assign]
+        bot_inst.is_bot_owner = fake_is_owner  # type: ignore[method-assign]
+
+        orig_bot = bot_mod.bot
+        bot_mod.bot = bot_inst
+        try:
+            view = bot_mod.QuickSubscribeCompanyView(
+                owner_id=301,
+                channel_id=7001,
+                company_id="comp_q1",
+                company_name="快訂公司",
+                last_price=50,
+                list_price=50,
+            )
+            sent: list[dict[str, object]] = []
+
+            async def fake_send(*args, **kwargs):
+                sent.append({"args": args, "kwargs": kwargs})
+
+            inter = types.SimpleNamespace(
+                user=types.SimpleNamespace(id=301),
+                response=types.SimpleNamespace(send_message=fake_send),
+            )
+            await view.btn_sub_price(inter, None)
+            self.assertEqual(synced, 1)
+            self.assertEqual(len(self.store.list_channel_price_alerts(7001, user_id=301)), 1)
+            self.assertTrue(sent[-1]["kwargs"].get("ephemeral"))
+        finally:
+            bot_mod.bot = orig_bot
+
+
 if __name__ == "__main__":
     unittest.main()

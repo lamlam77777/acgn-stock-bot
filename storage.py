@@ -17,7 +17,13 @@ SQLite 持久化儲存模組（SubscriptionStore）。
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
+import logging
+import os
+import re
+import shutil
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -162,10 +168,343 @@ class BlacklistedUser:
     created_at: float
 
 
+_storage_log = logging.getLogger("acgn-bot.storage")
+_BACKUP_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_TRANSIENT_SQLITE_MARKERS = (
+    "database is locked",
+    "database is busy",
+    "database table is locked",
+    "no space left",
+    "disk full",
+    "disk i/o error",
+    "readonly",
+    "read-only",
+    "permission denied",
+    "unable to open database file",
+)
+_CORRUPTION_SQLITE_MARKERS = (
+    "database disk image is malformed",
+    "file is not a database",
+    "file is encrypted",
+    "malformed",
+    "corrupt",
+)
+
+
 class SubscriptionStore:
-    def __init__(self, db_path: str | Path = "acgn_bot.db") -> None:
+    def __init__(
+        self,
+        db_path: str | Path = "acgn_bot.db",
+        *,
+        backup_dir: str | Path | None = None,
+        auto_restore_on_startup: bool = True,
+    ) -> None:
         self.db_path = str(db_path)
+        if backup_dir is not None and str(backup_dir).strip():
+            self.backup_dir = Path(str(backup_dir).strip())
+        elif self.db_path == ":memory:":
+            self.backup_dir = Path("db_backups")
+        else:
+            self.backup_dir = Path(self.db_path).resolve().parent / "db_backups"
+        self.last_restore_info: dict[str, Any] | None = None
+        if auto_restore_on_startup and self.db_path != ":memory:":
+            self._maybe_auto_restore_on_startup()
         self._init_db()
+
+    @staticmethod
+    def _sha256_file(file_path: Path) -> str:
+        h = hashlib.sha256()
+        with open(file_path, "rb") as fp:
+            while True:
+                chunk = fp.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+
+    @staticmethod
+    def _is_transient_sqlite_error(exc: BaseException) -> bool:
+        msg = str(exc).lower()
+        return any(m in msg for m in _TRANSIENT_SQLITE_MARKERS)
+
+    @staticmethod
+    def _is_definite_corruption_error(exc: BaseException) -> bool:
+        msg = str(exc).lower()
+        if any(m in msg for m in _TRANSIENT_SQLITE_MARKERS):
+            return False
+        return any(m in msg for m in _CORRUPTION_SQLITE_MARKERS)
+
+    @classmethod
+    def _verify_sqlite_file(cls, db_file: Path, *, quick: bool = False) -> tuple[str, str]:
+        """檢查 SQLite 檔案狀態，回傳 (status, detail)，status 為 'ok' | 'corrupted' | 'transient'。"""
+        pragma = "PRAGMA quick_check" if quick else "PRAGMA integrity_check"
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(str(db_file), timeout=10.0)
+            rows = conn.execute(pragma).fetchall()
+            if rows and len(rows) == 1 and str(rows[0][0]).strip().lower() == "ok":
+                return ("ok", "ok")
+            detail = "; ".join(str(r[0]) for r in rows[:5]) if rows else "empty check result"
+            return ("corrupted", detail)
+        except sqlite3.DatabaseError as exc:
+            if cls._is_transient_sqlite_error(exc):
+                return ("transient", str(exc))
+            if cls._is_definite_corruption_error(exc):
+                return ("corrupted", str(exc))
+            return ("transient", str(exc))
+        except OSError as exc:
+            return ("transient", str(exc))
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def list_backups(self, *, backup_dir: str | Path | None = None) -> list[dict[str, Any]]:
+        """列出可用本地 .db.gz 備份（由新到舊排序）。"""
+        bdir = Path(backup_dir) if backup_dir is not None else self.backup_dir
+        if not bdir.is_dir():
+            return []
+        items: list[dict[str, Any]] = []
+        for p in bdir.iterdir():
+            if not p.is_file() or not p.name.endswith(".db.gz"):
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            items.append(
+                {
+                    "filename": p.name,
+                    "path": str(p),
+                    "size_bytes": int(st.st_size),
+                    "mtime": float(st.st_mtime),
+                    "has_sha256": (p.parent / f"{p.name}.sha256").is_file(),
+                }
+            )
+        items.sort(key=lambda x: (x["mtime"], x["filename"]), reverse=True)
+        return items
+
+    def _quarantine_db_files(self, db_file: Path, *, subdir_name: str) -> Path:
+        """將主資料庫與伴隨的 -wal/-shm 檔案隔離至備份隔離區，避免殘留 WAL 污染還原後資料庫。"""
+        qdir = self.backup_dir / "corrupted" / subdir_name
+        qdir.mkdir(parents=True, exist_ok=True)
+        for suffix in ("", "-wal", "-shm"):
+            src = Path(f"{db_file}{suffix}")
+            if src.exists():
+                dst = qdir / src.name
+                try:
+                    shutil.move(str(src), str(dst))
+                except OSError:
+                    os.replace(str(src), str(dst))
+        return qdir
+
+    def _verify_and_extract_backup(self, gz_path: Path, tmp_out: Path) -> tuple[bool, str]:
+        """驗證 .sha256（若存在）、解壓至 tmp_out 並執行完整 PRAGMA integrity_check。"""
+        sha_file = gz_path.parent / f"{gz_path.name}.sha256"
+        if sha_file.is_file():
+            try:
+                expected = sha_file.read_text(encoding="utf-8").strip().split()[0].lower()
+            except Exception as exc:
+                return (False, f"cannot read sha256: {exc}")
+            actual = self._sha256_file(gz_path).lower()
+            if actual != expected:
+                return (False, f"sha256 mismatch ({actual[:12]} != {expected[:12]})")
+        try:
+            with gzip.open(gz_path, "rb") as gfp, open(tmp_out, "wb") as out_fp:
+                shutil.copyfileobj(gfp, out_fp, length=65536)
+        except Exception as exc:
+            return (False, f"gzip extract failed: {exc}")
+        status, detail = self._verify_sqlite_file(tmp_out, quick=False)
+        if status != "ok":
+            return (False, f"integrity_check failed ({status}): {detail}")
+        return (True, "ok")
+
+    def _maybe_auto_restore_on_startup(self) -> None:
+        """僅於啟動時偵測到明確損毀或空檔／遺失（且有合法備份）時自動還原；絕不於 locked/ENOSPC 等暫時錯誤觸發。"""
+        db_file = Path(self.db_path)
+        backups = self.list_backups()
+        reason: str | None = None
+
+        if not db_file.exists():
+            if not backups:
+                return  # 全新初始化，無備份可還原
+            reason = "missing_db_with_backups"
+        else:
+            try:
+                size = db_file.stat().st_size
+            except OSError as exc:
+                _storage_log.warning("啟動檢查資料庫檔案狀態失敗（視為暫時錯誤，不觸發自動還原）: %s", exc)
+                return
+            if size == 0:
+                if not backups:
+                    return
+                reason = "empty_zero_byte_db"
+            else:
+                status, detail = self._verify_sqlite_file(db_file, quick=True)
+                if status == "ok":
+                    return
+                if status == "transient":
+                    _storage_log.warning(
+                        "啟動資料庫健康檢查遇暫時性錯誤，略過自動還原並交由後續連線處理: %s",
+                        detail,
+                    )
+                    return
+                reason = f"corrupted:{detail}"
+
+        if not backups:
+            raise RuntimeError(
+                f"SQLite 資料庫已損毀（{reason}），但備份目錄 {self.backup_dir} 無任何可用備份，已中止啟動。"
+            )
+
+        ts_tag = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+        last_err = "no candidate succeeded"
+        for item in backups:
+            cand = Path(item["path"])
+            tmp_out = self.backup_dir / f".restore_verify_{ts_tag}_{os.getpid()}.tmp"
+            try:
+                ok, err_detail = self._verify_and_extract_backup(cand, tmp_out)
+                if not ok:
+                    last_err = f"{cand.name}: {err_detail}"
+                    _storage_log.warning("備份檔驗證失敗，改試次新備份 (%s): %s", cand.name, err_detail)
+                    continue
+                qdir = self._quarantine_db_files(db_file, subdir_name=f"{ts_tag}_{os.getpid()}")
+                db_file.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(str(tmp_out), str(db_file))
+                self.last_restore_info = {
+                    "backup_name": cand.name,
+                    "reason": reason,
+                    "quarantine_dir": str(qdir),
+                    "restored_at": time.time(),
+                }
+                _storage_log.warning(
+                    "偵測到 SQLite 資料庫異常 (%s)，已自動從備份 %s 還原並隔離舊檔至 %s",
+                    reason,
+                    cand.name,
+                    qdir,
+                )
+                return
+            finally:
+                if tmp_out.exists():
+                    try:
+                        tmp_out.unlink()
+                    except OSError:
+                        pass
+
+        raise RuntimeError(
+            f"SQLite 資料庫異常（{reason}），嘗試 {len(backups)} 份備份皆驗證失敗（最後錯誤：{last_err}），已中止啟動。"
+        )
+
+    def create_hot_backup(
+        self,
+        *,
+        prefix: str = "daily",
+        retention_days: int = 7,
+        backup_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """以 SQLite Online Backup API 建立 WAL 安全的熱備份（.db.gz + .sha256）並執行保留天數清理。"""
+        safe_prefix = re.sub(r"[^A-Za-z0-9_-]+", "_", str(prefix or "daily").strip())[:32] or "daily"
+        if not _BACKUP_PREFIX_RE.match(safe_prefix):
+            safe_prefix = "daily"
+        bdir = Path(backup_dir) if backup_dir is not None else self.backup_dir
+        bdir.mkdir(parents=True, exist_ok=True)
+
+        ts_tag = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+        base_name = f"{safe_prefix}_{ts_tag}_{int(time.time() * 1000) % 1000:03d}"
+        tmp_db = bdir / f".{base_name}.db.tmp"
+        tmp_gz = bdir / f".{base_name}.db.gz.tmp"
+        tmp_sha = bdir / f".{base_name}.db.gz.sha256.tmp"
+        final_gz = bdir / f"{base_name}.db.gz"
+        final_sha = bdir / f"{base_name}.db.gz.sha256"
+
+        src_conn: sqlite3.Connection | None = None
+        dst_conn: sqlite3.Connection | None = None
+        try:
+            src_conn = sqlite3.connect(self.db_path, timeout=30.0)
+            dst_conn = sqlite3.connect(str(tmp_db), timeout=30.0)
+            src_conn.backup(dst_conn, pages=100, sleep=0.05)
+            src_conn.close()
+            src_conn = None
+
+            check_rows = dst_conn.execute("PRAGMA integrity_check").fetchall()
+            dst_conn.close()
+            dst_conn = None
+            if not (check_rows and len(check_rows) == 1 and str(check_rows[0][0]).strip().lower() == "ok"):
+                raise RuntimeError(f"Hot backup integrity_check failed: {check_rows[:3]}")
+
+            with open(tmp_db, "rb") as in_fp, gzip.open(tmp_gz, "wb", compresslevel=6) as gz_fp:
+                shutil.copyfileobj(in_fp, gz_fp, length=65536)
+            digest = self._sha256_file(tmp_gz)
+            tmp_sha.write_text(f"{digest}  {final_gz.name}\n", encoding="utf-8")
+
+            os.replace(str(tmp_gz), str(final_gz))
+            os.replace(str(tmp_sha), str(final_sha))
+            size_bytes = int(final_gz.stat().st_size)
+        finally:
+            if src_conn is not None:
+                try:
+                    src_conn.close()
+                except Exception:
+                    pass
+            if dst_conn is not None:
+                try:
+                    dst_conn.close()
+                except Exception:
+                    pass
+            for p in (tmp_db, tmp_gz, tmp_sha):
+                if p.exists():
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+
+        pruned = self._prune_old_backups(bdir, prefix=safe_prefix, retention_days=retention_days)
+        return {
+            "path": str(final_gz),
+            "sha256_path": str(final_sha),
+            "filename": final_gz.name,
+            "sha256": digest,
+            "size_bytes": size_bytes,
+            "pruned": pruned,
+            "prefix": safe_prefix,
+        }
+
+    @staticmethod
+    def _prune_old_backups(bdir: Path, *, prefix: str, retention_days: int) -> int:
+        """清理過期備份：daily_* 依天數保留（至少保留最新 1 份）；manual_/pre_round_ 保留最新 10 份。"""
+        now = time.time()
+        matched = sorted(
+            [p for p in bdir.iterdir() if p.is_file() and p.name.startswith(f"{prefix}_") and p.name.endswith(".db.gz")],
+            key=lambda p: (p.stat().st_mtime, p.name),
+            reverse=True,
+        )
+        pruned = 0
+        if prefix == "daily":
+            cutoff = now - max(1, int(retention_days)) * 86400.0
+            for idx, p in enumerate(matched):
+                if idx == 0:
+                    continue  # 至少保留最新 1 份
+                try:
+                    if p.stat().st_mtime < cutoff:
+                        p.unlink()
+                        sha_p = p.parent / f"{p.name}.sha256"
+                        if sha_p.exists():
+                            sha_p.unlink()
+                        pruned += 1
+                except OSError:
+                    pass
+        else:
+            for p in matched[10:]:
+                try:
+                    p.unlink()
+                    sha_p = p.parent / f"{p.name}.sha256"
+                    if sha_p.exists():
+                        sha_p.unlink()
+                    pruned += 1
+                except OSError:
+                    pass
+        return pruned
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -4006,3 +4345,360 @@ class SubscriptionStore:
                     conn, str(bind_row["acgn_user_id"])
                 )
         return total
+
+    def remove_channels_subscriptions(self, channel_ids: list[int] | set[int] | tuple[int, ...]) -> dict[str, int]:
+        """清除指定頻道集合在所有 9 張訂閱表中的訂閱與 pending 待補發紀錄，並清理未監控的 VIP 快照。"""
+        cids = sorted({int(c) for c in channel_ids if int(c) > 0})
+        if not cids:
+            return {"total_subs": 0, "pruned_pending": 0}
+        sub_tables = (
+            "scheduled_subs",
+            "price_alerts",
+            "target_price_alerts",
+            "order_alerts",
+            "trade_alerts",
+            "foundation_alerts",
+            "foundation_invest_alerts",
+            "market_event_alerts",
+            "vip_alerts",
+        )
+        total_subs = 0
+        pruned_pending = 0
+        affected_acgn_ids: set[str] = set()
+        chunk_size = 400
+        with self._connect() as conn:
+            for start in range(0, len(cids), chunk_size):
+                chunk = cids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                vip_rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT b.acgn_user_id
+                    FROM vip_alerts v
+                    INNER JOIN user_bindings b ON b.discord_user_id = v.user_id
+                    WHERE v.channel_id IN ({placeholders})
+                    """,
+                    chunk,
+                ).fetchall()
+                for row in vip_rows:
+                    aid = str(row["acgn_user_id"] or "").strip()
+                    if aid:
+                        affected_acgn_ids.add(aid)
+                for tbl in sub_tables:
+                    cur = conn.execute(
+                        f"DELETE FROM {tbl} WHERE channel_id IN ({placeholders})",
+                        chunk,
+                    )
+                    total_subs += int(cur.rowcount or 0)
+                cur_pending = conn.execute(
+                    f"DELETE FROM notification_deliveries WHERE status = 'pending' AND channel_id IN ({placeholders})",
+                    chunk,
+                )
+                pruned_pending += int(cur_pending.rowcount or 0)
+            for aid in sorted(affected_acgn_ids):
+                self._cleanup_vip_user_snapshot_if_unmonitored_conn(conn, aid)
+        return {"total_subs": total_subs, "pruned_pending": pruned_pending}
+
+    def remove_channel_subscriptions(self, channel_id: int) -> dict[str, int]:
+        """清除單一頻道在所有訂閱表中的訂閱與 pending 待補發紀錄。"""
+        return self.remove_channels_subscriptions([int(channel_id)])
+
+    @staticmethod
+    def _parse_seen_ids(raw: Any) -> list[str]:
+        if not raw:
+            return []
+        try:
+            data = json.loads(str(raw))
+            if isinstance(data, list):
+                return [str(x) for x in data]
+        except Exception:
+            pass
+        return []
+
+    def get_user_all_subscriptions(self, user_id: int) -> dict[str, list[Any]]:
+        """跨所有伺服器與頻道查詢指定使用者的全部 9 類有效訂閱。"""
+        uid = int(user_id)
+        with self._connect() as conn:
+            sched_rows = conn.execute(
+                """
+                SELECT channel_id, user_id, company_id, company_name, interval_minutes, last_sent_ts
+                FROM scheduled_subs
+                WHERE user_id = ?
+                ORDER BY channel_id ASC, company_name ASC
+                """,
+                (uid,),
+            ).fetchall()
+            price_rows = conn.execute(
+                """
+                SELECT channel_id, user_id, company_id, company_name, last_price, list_price
+                FROM price_alerts
+                WHERE user_id = ?
+                ORDER BY channel_id ASC, company_name ASC
+                """,
+                (uid,),
+            ).fetchall()
+            target_rows = conn.execute(
+                """
+                SELECT id, channel_id, user_id, company_id, company_name, price_field, direction, target_price, one_shot, triggered
+                FROM target_price_alerts
+                WHERE user_id = ? AND triggered = 0
+                ORDER BY channel_id ASC, company_name ASC, id ASC
+                """,
+                (uid,),
+            ).fetchall()
+            order_rows = conn.execute(
+                """
+                SELECT channel_id, user_id, company_id, company_name, watch_type, seen_order_ids
+                FROM order_alerts
+                WHERE user_id = ?
+                ORDER BY channel_id ASC, company_name ASC
+                """,
+                (uid,),
+            ).fetchall()
+            trade_rows = conn.execute(
+                """
+                SELECT channel_id, user_id, company_id, company_name, min_total
+                FROM trade_alerts
+                WHERE user_id = ?
+                ORDER BY channel_id ASC, company_name ASC
+                """,
+                (uid,),
+            ).fetchall()
+            found_rows = conn.execute(
+                """
+                SELECT channel_id, user_id, seen_foundation_ids
+                FROM foundation_alerts
+                WHERE user_id = ?
+                ORDER BY channel_id ASC
+                """,
+                (uid,),
+            ).fetchall()
+            finv_rows = conn.execute(
+                """
+                SELECT channel_id, user_id, foundation_id, company_name, auto_follow_types, created_at
+                FROM foundation_invest_alerts
+                WHERE user_id = ?
+                ORDER BY channel_id ASC, created_at ASC
+                """,
+                (uid,),
+            ).fetchall()
+            mkt_rows = conn.execute(
+                """
+                SELECT channel_id, user_id, event_type, notify_mode, lead_minutes
+                FROM market_event_alerts
+                WHERE user_id = ?
+                ORDER BY channel_id ASC, event_type ASC
+                """,
+                (uid,),
+            ).fetchall()
+            vip_rows = conn.execute(
+                """
+                SELECT channel_id, user_id, scope, company_id, company_name, created_at
+                FROM vip_alerts
+                WHERE user_id = ?
+                ORDER BY channel_id ASC, scope ASC, company_name ASC
+                """,
+                (uid,),
+            ).fetchall()
+
+        return {
+            "scheduled": [
+                ScheduledSub(
+                    channel_id=int(r["channel_id"]),
+                    user_id=int(r["user_id"]),
+                    company_id=str(r["company_id"]),
+                    company_name=str(r["company_name"]),
+                    interval_minutes=int(r["interval_minutes"]),
+                    last_sent_ts=float(r["last_sent_ts"]),
+                )
+                for r in sched_rows
+            ],
+            "price": [
+                PriceAlertSub(
+                    channel_id=int(r["channel_id"]),
+                    user_id=int(r["user_id"]),
+                    company_id=str(r["company_id"]),
+                    company_name=str(r["company_name"]),
+                    last_price=r["last_price"],
+                    list_price=r["list_price"],
+                )
+                for r in price_rows
+            ],
+            "target": [
+                TargetPriceAlert(
+                    id=int(r["id"]),
+                    channel_id=int(r["channel_id"]),
+                    user_id=int(r["user_id"]),
+                    company_id=str(r["company_id"]),
+                    company_name=str(r["company_name"]),
+                    price_field=str(r["price_field"]),
+                    direction=str(r["direction"]),
+                    target_price=int(r["target_price"]),
+                    one_shot=bool(r["one_shot"]),
+                    triggered=bool(r["triggered"]),
+                )
+                for r in target_rows
+            ],
+            "order": [
+                OrderAlertSub(
+                    channel_id=int(r["channel_id"]),
+                    user_id=int(r["user_id"]),
+                    company_id=str(r["company_id"]),
+                    company_name=str(r["company_name"]),
+                    watch_type=str(r["watch_type"]),
+                    seen_order_ids=self._parse_seen_ids(r["seen_order_ids"]),
+                )
+                for r in order_rows
+            ],
+            "trade": [
+                TradeAlertSub(
+                    channel_id=int(r["channel_id"]),
+                    user_id=int(r["user_id"]),
+                    company_id=str(r["company_id"]),
+                    company_name=str(r["company_name"]),
+                    min_total=int(r["min_total"]),
+                )
+                for r in trade_rows
+            ],
+            "foundation": [
+                FoundationAlertSub(
+                    channel_id=int(r["channel_id"]),
+                    user_id=int(r["user_id"]),
+                    seen_foundation_ids=self._parse_seen_ids(r["seen_foundation_ids"]),
+                )
+                for r in found_rows
+            ],
+            "foundation_invest": [
+                FoundationInvestAlertSub(
+                    channel_id=int(r["channel_id"]),
+                    user_id=int(r["user_id"]),
+                    foundation_id=str(r["foundation_id"]),
+                    company_name=str(r["company_name"]),
+                    auto_follow_types=normalize_foundation_auto_follow_types(
+                        self._parse_seen_ids(r["auto_follow_types"])
+                    ),
+                    created_at=float(r["created_at"]),
+                )
+                for r in finv_rows
+            ],
+            "market_event": [
+                MarketEventAlertSub(
+                    channel_id=int(r["channel_id"]),
+                    user_id=int(r["user_id"]),
+                    event_type=str(r["event_type"]),
+                    notify_mode=str(r["notify_mode"]),
+                    lead_minutes=int(r["lead_minutes"]),
+                )
+                for r in mkt_rows
+            ],
+            "vip": [
+                VipAlertSub(
+                    channel_id=int(r["channel_id"]),
+                    user_id=int(r["user_id"]),
+                    scope=str(r["scope"]),
+                    company_id=str(r["company_id"]),
+                    company_name=str(r["company_name"]),
+                    created_at=float(r["created_at"]),
+                )
+                for r in vip_rows
+            ],
+        }
+
+    SUB_TYPE_TABLE_MAP: dict[str, str] = {
+        "scheduled": "scheduled_subs",
+        "price": "price_alerts",
+        "target": "target_price_alerts",
+        "order": "order_alerts",
+        "trade": "trade_alerts",
+        "foundation": "foundation_alerts",
+        "foundation_invest": "foundation_invest_alerts",
+        "market_event": "market_event_alerts",
+        "vip": "vip_alerts",
+    }
+
+    def count_user_subscriptions_by_type(self, user_id: int) -> dict[str, int]:
+        """統計指定使用者跨所有頻道的各類有效訂閱筆數。"""
+        uid = int(user_id)
+        counts: dict[str, int] = {}
+        with self._connect() as conn:
+            for stype, tbl in self.SUB_TYPE_TABLE_MAP.items():
+                if stype == "target":
+                    row = conn.execute(
+                        f"SELECT COUNT(*) AS cnt FROM {tbl} WHERE user_id = ? AND triggered = 0",
+                        (uid,),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        f"SELECT COUNT(*) AS cnt FROM {tbl} WHERE user_id = ?",
+                        (uid,),
+                    ).fetchone()
+                counts[stype] = int(row["cnt"] or 0) if row is not None else 0
+        return counts
+
+    def has_user_subscription(
+        self,
+        sub_type: str,
+        channel_id: int,
+        user_id: int,
+        key: str = "",
+        extra_key: str = "",
+    ) -> bool:
+        """檢查指定使用者於該頻道是否已存在相同鍵值之訂閱（用於更新既存訂閱時豁免配額檢查）。"""
+        cid = int(channel_id)
+        uid = int(user_id)
+        if sub_type == "target":
+            return False
+        with self._connect() as conn:
+            if sub_type in ("scheduled", "price", "order", "trade"):
+                tbl = self.SUB_TYPE_TABLE_MAP[sub_type]
+                row = conn.execute(
+                    f"SELECT 1 FROM {tbl} WHERE channel_id = ? AND user_id = ? AND company_id = ? LIMIT 1",
+                    (cid, uid, str(key)),
+                ).fetchone()
+            elif sub_type == "foundation":
+                row = conn.execute(
+                    "SELECT 1 FROM foundation_alerts WHERE channel_id = ? AND user_id = ? LIMIT 1",
+                    (cid, uid),
+                ).fetchone()
+            elif sub_type == "foundation_invest":
+                row = conn.execute(
+                    "SELECT 1 FROM foundation_invest_alerts WHERE channel_id = ? AND user_id = ? AND foundation_id = ? LIMIT 1",
+                    (cid, uid, str(key)),
+                ).fetchone()
+            elif sub_type == "market_event":
+                row = conn.execute(
+                    "SELECT 1 FROM market_event_alerts WHERE channel_id = ? AND user_id = ? AND event_type = ? LIMIT 1",
+                    (cid, uid, str(key)),
+                ).fetchone()
+            elif sub_type == "vip":
+                row = conn.execute(
+                    "SELECT 1 FROM vip_alerts WHERE channel_id = ? AND user_id = ? AND scope = ? AND company_id = ? LIMIT 1",
+                    (cid, uid, str(key), str(extra_key)),
+                ).fetchone()
+            else:
+                return False
+        return row is not None
+
+    def check_user_sub_quota(
+        self,
+        user_id: int,
+        sub_type: str,
+        quota_limit: int,
+        *,
+        channel_id: int = 0,
+        existing_key: str = "",
+        existing_extra_key: str = "",
+        new_count: int = 1,
+    ) -> tuple[bool, int, int]:
+        """檢查使用者單類訂閱是否仍在配額內，回傳 (allowed, current_count, quota_limit)。"""
+        if sub_type not in self.SUB_TYPE_TABLE_MAP:
+            raise ValueError(f"Unknown sub_type: {sub_type!r}")
+        limit = max(0, int(quota_limit))
+        counts = self.count_user_subscriptions_by_type(user_id)
+        current = int(counts.get(sub_type, 0))
+        if limit == 0:
+            return (True, current, 0)
+        if channel_id > 0 and new_count == 1 and self.has_user_subscription(
+            sub_type, channel_id, user_id, existing_key, existing_extra_key
+        ):
+            return (True, current, limit)
+        return ((current + max(0, int(new_count))) <= limit, current, limit)

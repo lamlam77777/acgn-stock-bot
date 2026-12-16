@@ -730,6 +730,19 @@ async def open_foundation_invest_setup(
         interaction.user.id,
         fid,
     )
+    if existing is None and hasattr(bot, "check_sub_quota_or_error"):
+        quota_err = await bot.check_sub_quota_or_error(
+            interaction.user.id,
+            "foundation_invest",
+            channel_id=interaction.channel_id,
+            existing_key=fid,
+        )
+        if quota_err:
+            if use_followup:
+                await interaction.followup.send(quota_err, ephemeral=True)
+            else:
+                await interaction.response.send_message(quota_err, ephemeral=True)
+            return
     fdoc = _get_cached_active_foundation(fid)
     if fdoc is None:
         # 即使帶有舊卡片快照，若已不在即時快取中仍向即時清單確認是否尚未結算

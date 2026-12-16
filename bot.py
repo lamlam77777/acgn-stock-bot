@@ -48,6 +48,7 @@ import asyncio
 import contextlib
 import gc
 import hashlib
+import io
 import json
 import logging  # noqa: F401  # 保留供 tests 透過 bot_mod.logging 存取
 import math
@@ -105,15 +106,28 @@ from acgnbot.config import (  # noqa: E402
     RANK_SYNC_HOURS,
     SCHEDULE_CHECK_SECONDS,
     SPECIAL_ACCOUNT_LABELS,
+    SUB_QUOTA_TYPE_LABELS,
     TZ_HKT,
     USER_ROLE_BADGES,
+    USER_SUB_QUOTA_PER_TYPE,
     VIP_ALERT_SCOPES,
     VIP_ALERT_SCOPE_LABEL,
     VIP_LV5_MAX_SLOTS,
     VIP_PAGINATION_MAX_PAGES,
     VIP_POLL_CONCURRENCY,
+    DB_AUTO_RESTORE_ON_STARTUP,
+    DB_BACKUP_DIR,
+    DB_BACKUP_INTERVAL_HOURS,
+    DB_BACKUP_RETENTION_DAYS,
     DDP_DISCONNECT_GRACE_SEC,
+    GCS_BACKUP_BUCKET,
     VIP_WATCH_MINUTES,
+)
+from acgnbot.help_view import (  # noqa: E402
+    HELP_CATEGORY_META,
+    HELP_CATEGORY_ORDER,
+    HelpCategoryView,
+    build_help_embed,
 )
 from acgnbot.formatting import (  # noqa: E402
     _build_push_content,
@@ -236,7 +250,11 @@ from acgnbot.company_views import (  # noqa: E402
 )
 import acgnbot.subscriptions_view as _subscriptions_view_mod  # noqa: E402
 from acgnbot.subscriptions_view import (  # noqa: E402
+    CrossChannelUnsubscribeView,
     UnsubscribeView,
+    _resolve_channel_label,
+    build_cross_channel_unsubscribe_options,
+    build_user_cross_channel_embed,
     _fetch_guild_member_checked,
     _is_discord_moderator,
     _list_channel_subscriber_ids,
@@ -322,7 +340,11 @@ class ACGNStockBot(discord.Client):
             museum_cache_dir=museum_cache_dir,
             on_rate_limited=self._on_rate_limited,
         )
-        self.store = SubscriptionStore(db_path)
+        self.store = SubscriptionStore(
+            db_path,
+            backup_dir=DB_BACKUP_DIR or None,
+            auto_restore_on_startup=DB_AUTO_RESTORE_ON_STARTUP,
+        )
         self.blacklisted_user_ids: set[int] = self.store.list_blacklisted_user_ids()
         self.company_catalog: list[dict] = self._load_json_meta("cache_company_catalog")
         self._persisted_company_catalog: list[dict] | None = [dict(c) for c in self.company_catalog]
@@ -552,6 +574,44 @@ class ACGNStockBot(discord.Client):
             return False
         return uid in self._owner_ids
 
+    async def check_sub_quota_or_error(
+        self,
+        user_id: int,
+        sub_type: str,
+        *,
+        channel_id: int = 0,
+        existing_key: str = "",
+        existing_extra_key: str = "",
+        new_count: int = 1,
+        quota_override: int | None = None,
+    ) -> str | None:
+        """檢查使用者單類訂閱跨頻道配額；Bot 擁有者與更新既存訂閱自動豁免。超限時回傳提示訊息，否則回傳 None。"""
+        limit = USER_SUB_QUOTA_PER_TYPE if quota_override is None else int(quota_override)
+        if limit <= 0:
+            return None
+        try:
+            if await self.is_bot_owner(user_id):
+                return None
+        except AttributeError:
+            pass
+        allowed, current, eff_limit = await self._run_db(
+            self.store.check_user_sub_quota,
+            user_id,
+            sub_type,
+            limit,
+            channel_id=channel_id,
+            existing_key=existing_key,
+            existing_extra_key=existing_extra_key,
+            new_count=new_count,
+        )
+        if allowed:
+            return None
+        label = SUB_QUOTA_TYPE_LABELS.get(sub_type, sub_type)
+        return (
+            f"⛔ 您的「**{label}**」跨頻道訂閱已達上限（目前 `{current}/{eff_limit}` 筆）。\n"
+            "請先使用 `/subscriptions`（選擇「我的全部跨頻道訂閱」）清理不需要的舊訂閱後再新增。"
+        )
+
     def is_blacklisted(self, user_id: int) -> bool:
         """O(1) 檢查使用者是否在全域黑名單內（環境變數擁有者與有效期限內之 Team 管理員豁免）。"""
         uid = int(user_id)
@@ -711,6 +771,7 @@ class ACGNStockBot(discord.Client):
         self.scheduled_push_loop.start()
         self.ddp_sync_watchdog_loop.start()
         self.vip_watch_loop.start()
+        self.daily_db_backup_loop.start()
         asyncio.create_task(self._preload_museum_rounds())
         asyncio.create_task(self._preload_fsc_members())
         asyncio.create_task(self._bootstrap_foundation_schedules())
@@ -988,6 +1049,120 @@ class ACGNStockBot(discord.Client):
         _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
         await self._send_system_status_notice(embed)
 
+        restore_info = self.store.last_restore_info
+        if isinstance(restore_info, dict) and "backup_name" in restore_info and restore_info["backup_name"]:
+            r_embed = discord.Embed(
+                title="⚠️ [系統警報] 啟動時偵測到資料庫異常並已自動還原",
+                color=discord.Color.orange(),
+                description="Bot 啟動前檢查到 SQLite 主資料庫異常，已自動隔離損毀檔案並從最新驗證通過的熱備份還原。",
+            )
+            r_embed.add_field(name="還原來源備份", value=f"`{restore_info['backup_name']}`", inline=False)
+            r_reason = str(restore_info["reason"])[:200] if "reason" in restore_info and restore_info["reason"] else ""
+            r_qdir = str(restore_info["quarantine_dir"]) if "quarantine_dir" in restore_info and restore_info["quarantine_dir"] else ""
+            r_embed.add_field(name="觸發原因", value=f"`{r_reason}`", inline=False)
+            r_embed.add_field(name="隔離目錄", value=f"`{r_qdir}`", inline=False)
+            _set_timed_footer(r_embed, "ACGN Stock Bot 資料庫防護")
+            await self._send_system_status_notice(r_embed)
+            await self._notify_owners_dm(r_embed)
+
+    async def _notify_owners_dm(self, embed: discord.Embed) -> None:
+        """嘗試以私訊通知所有 Bot 擁有者（僅用於高嚴重度系統警報，例如啟動自動還原）。"""
+        owner_ids: set[int] = set(self._get_env_owner_ids())
+        cached_owners = self._owner_ids
+        if cached_owners is None:
+            try:
+                await self.is_bot_owner(0)
+            except Exception:
+                pass
+            cached_owners = self._owner_ids
+        if cached_owners:
+            owner_ids.update(cached_owners)
+        for oid in sorted(owner_ids):
+            try:
+                user = self.get_user(oid) or await self.fetch_user(oid)
+                if user is not None:
+                    await user.send(embed=embed)
+            except Exception as exc:
+                log.warning("私訊通知 Bot 擁有者 %s 失敗: %s", oid, exc)
+
+    async def _sync_backup_to_gcs(self, gz_path: str, sha_path: str) -> tuple[bool, str | None]:
+        """若設定 GCS_BACKUP_BUCKET，使用 VM Service Account 透過 gcloud storage cp 異地同步。"""
+        bucket = str(GCS_BACKUP_BUCKET or "").strip().rstrip("/")
+        if not bucket:
+            return (False, None)
+        dest = f"{bucket}/" if bucket.startswith("gs://") else f"gs://{bucket}/"
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "gcloud",
+                "storage",
+                "cp",
+                gz_path,
+                sha_path,
+                dest,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=60.0)
+            if proc.returncode == 0:
+                return (True, None)
+            err_txt = (stderr_b or b"").decode("utf-8", errors="replace").strip()[:300]
+            return (False, err_txt or f"exit code {proc.returncode}")
+        except FileNotFoundError:
+            return (False, "gcloud CLI 未安裝")
+        except asyncio.TimeoutError:
+            return (False, "gcloud storage cp 超時 (60s)")
+        except Exception as exc:
+            return (False, str(exc)[:300])
+
+    async def run_db_backup(self, *, prefix: str = "daily") -> dict[str, Any]:
+        """背景執行 SQLite 線上熱備份，並視設定同步至 GCS。"""
+        info = await asyncio.to_thread(
+            self.store.create_hot_backup,
+            prefix=prefix,
+            retention_days=DB_BACKUP_RETENTION_DAYS,
+        )
+        gcs_enabled = bool(str(GCS_BACKUP_BUCKET or "").strip())
+        gcs_synced = False
+        gcs_error: str | None = None
+        if gcs_enabled:
+            gcs_synced, gcs_error = await self._sync_backup_to_gcs(
+                str(info["path"]),
+                str(info["sha256_path"]),
+            )
+            if not gcs_synced and gcs_error:
+                log.warning("SQLite 熱備份異地同步 GCS 失敗 (%s): %s", info["filename"], gcs_error)
+        info["gcs_enabled"] = gcs_enabled
+        info["gcs_synced"] = gcs_synced
+        info["gcs_error"] = gcs_error
+        return info
+
+    @tasks.loop(hours=DB_BACKUP_INTERVAL_HOURS)
+    async def daily_db_backup_loop(self) -> None:
+        try:
+            existing = await self._run_db(self.store.list_backups)
+            now = time.time()
+            recent_daily = [
+                b for b in existing
+                if str(b.get("filename", "")).startswith("daily_")
+                and (now - float(b.get("mtime") or 0.0)) < max(3600.0, DB_BACKUP_INTERVAL_HOURS * 1800.0)
+            ]
+            if recent_daily:
+                return
+            info = await self.run_db_backup(prefix="daily")
+            log.info(
+                "每日 SQLite 熱備份完成：%s (%.1f KB, pruned=%d, gcs=%s)",
+                info["filename"],
+                float(info["size_bytes"]) / 1024.0,
+                int(info["pruned"]),
+                "ok" if info.get("gcs_synced") else ("disabled" if not info.get("gcs_enabled") else "failed"),
+            )
+        except Exception as exc:
+            log.warning("每日 SQLite 熱備份排程失敗: %s", exc)
+
+    @daily_db_backup_loop.before_loop
+    async def _before_daily_db_backup_loop(self) -> None:
+        await self.wait_until_ready()
+
     def _write_health_status(self, *, discord_ready: bool | None = None) -> None:
         """原子寫入應用層健康狀態檔（供部署腳本確認 Discord Ready 與 DDP Connected）。"""
         if discord_ready is not None:
@@ -1024,6 +1199,67 @@ class ACGNStockBot(discord.Client):
 
     async def on_resumed(self) -> None:
         self._write_health_status(discord_ready=True)
+
+    async def _cleanup_dead_channels(self, channel_ids: list[int] | set[int] | tuple[int, ...], *, reason: str) -> int:
+        """自動清理已刪除頻道／討論串或退群伺服器的殭屍訂閱並同步 DDP 監控。"""
+        cids = sorted({int(c) for c in channel_ids if int(c) > 0})
+        if not cids:
+            return 0
+        try:
+            res = await self._run_db(self.store.remove_channels_subscriptions, cids)
+        except Exception as exc:
+            log.warning("自動清理失效頻道訂閱失敗 (%s, 頻道數=%d): %s", reason, len(cids), exc)
+            return 0
+        total_subs = int(res.get("total_subs", 0) or 0)
+        pruned_pending = int(res.get("pruned_pending", 0) or 0)
+        if total_subs > 0 or pruned_pending > 0:
+            log.info(
+                "已自動清理失效頻道訂閱 (%s)：頻道=%d、移除訂閱=%d、清除待補發=%d",
+                reason,
+                len(cids),
+                total_subs,
+                pruned_pending,
+            )
+        if total_subs > 0:
+            try:
+                await self.sync_realtime_watchers()
+            except Exception as exc:
+                self._watchers_sync_dirty = True
+                log.warning("清理失效頻道訂閱後同步即時監控失敗 (%s)，已標記背景重試: %s", reason, exc)
+        return total_subs
+
+    async def on_guild_remove(self, guild: discord.Guild) -> None:
+        cids = [
+            int(ch.id)
+            for ch in (getattr(guild, "channels", None) or ())
+            if getattr(ch, "id", None)
+        ]
+        cids.extend(
+            int(th.id)
+            for th in (getattr(guild, "threads", None) or ())
+            if getattr(th, "id", None)
+        )
+        await self._cleanup_dead_channels(cids, reason=f"guild_remove:{getattr(guild, 'id', 0)}")
+
+    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
+        cids: list[int] = []
+        if getattr(channel, "id", None):
+            cids.append(int(channel.id))
+        cids.extend(
+            int(th.id)
+            for th in (getattr(channel, "threads", None) or ())
+            if getattr(th, "id", None)
+        )
+        await self._cleanup_dead_channels(cids, reason=f"channel_delete:{getattr(channel, 'id', 0)}")
+
+    async def on_thread_delete(self, thread: discord.Thread) -> None:
+        if getattr(thread, "id", None):
+            await self._cleanup_dead_channels([int(thread.id)], reason=f"thread_delete:{int(thread.id)}")
+
+    async def on_raw_thread_delete(self, payload: discord.RawThreadDeleteEvent) -> None:
+        tid = getattr(payload, "thread_id", None)
+        if tid:
+            await self._cleanup_dead_channels([int(tid)], reason=f"raw_thread_delete:{int(tid)}")
 
     async def _on_realtime_connection_state(
         self,
@@ -1867,7 +2103,14 @@ class ACGNStockBot(discord.Client):
             else "已開始"
         )
 
-        # 偵測到新賽季：清理非保留資料（同交易持久化通知 outbox）、更新賽季紀錄，並排定 30 天後自動更新博物館
+        # 換賽季清理前先建立一份 pre_round 熱備份，避免賽季切換異常時無法回溯
+        try:
+            pre_info = await self.run_db_backup(prefix="pre_round")
+            log.info("換賽季清理前已建立熱備份：%s (%.1f KB)", pre_info["filename"], float(pre_info["size_bytes"]) / 1024.0)
+        except Exception as bk_exc:
+            log.warning("換賽季前建立熱備份失敗（不阻斷換季清理）: %s", bk_exc)
+
+                # 偵測到新賽季：清理非保留資料（同交易持久化通知 outbox）、更新賽季紀錄，並排定 30 天後自動更新博物館
         stats = await self._run_db(
             self.store.cleanup_for_new_round,
             saved_round_id,
@@ -3057,7 +3300,15 @@ class ACGNStockBot(discord.Client):
                         allowed_mentions=allowed_mentions,
                     )
                 return (msg_obj, "ok")
-            except (discord.NotFound, discord.Forbidden):
+            except discord.NotFound as exc:
+                err_code = getattr(exc, "code", None)
+                if err_code in (None, 10003, 10004):
+                    await self._cleanup_dead_channels(
+                        [channel_id],
+                        reason=f"discord_404_{err_code or 'unknown_channel'}",
+                    )
+                return (None, "permanent")
+            except discord.Forbidden:
                 return (None, "permanent")
             except Exception as exc:
                 last_exc = exc
@@ -5880,6 +6131,15 @@ async def cmd_sub_schedule(
         await interaction.followup.send(f"找不到符合「{company}」的公司。")
         return
 
+    quota_err = await bot.check_sub_quota_or_error(
+        interaction.user.id,
+        "scheduled",
+        channel_id=interaction.channel_id,
+        existing_key=comp["_id"],
+    )
+    if quota_err:
+        await interaction.followup.send(quota_err, ephemeral=True)
+        return
     await bot._run_db(bot.store.upsert_scheduled_sub, 
         channel_id=interaction.channel_id,
         user_id=interaction.user.id,
@@ -5933,6 +6193,15 @@ async def cmd_sub_price(interaction: discord.Interaction, company: str) -> None:
         await interaction.followup.send(f"找不到符合「{company}」的公司。")
         return
 
+    quota_err = await bot.check_sub_quota_or_error(
+        interaction.user.id,
+        "price",
+        channel_id=interaction.channel_id,
+        existing_key=comp["_id"],
+    )
+    if quota_err:
+        await interaction.followup.send(quota_err, ephemeral=True)
+        return
     await bot._run_db(bot.store.upsert_price_alert, 
         channel_id=interaction.channel_id,
         user_id=interaction.user.id,
@@ -6012,6 +6281,14 @@ async def cmd_sub_target(
         return
 
     field_val = price_type.value if price_type else "lastPrice"
+    quota_err = await bot.check_sub_quota_or_error(
+        interaction.user.id,
+        "target",
+        channel_id=interaction.channel_id,
+    )
+    if quota_err:
+        await interaction.followup.send(quota_err, ephemeral=True)
+        return
     alert_id = await bot._run_db(bot.store.add_target_price_alert, 
         channel_id=interaction.channel_id,
         user_id=interaction.user.id,
@@ -6094,6 +6371,15 @@ async def cmd_sub_orders(
     except Exception:
         seen_ids = []
 
+    quota_err = await bot.check_sub_quota_or_error(
+        interaction.user.id,
+        "order",
+        channel_id=interaction.channel_id,
+        existing_key=cid,
+    )
+    if quota_err:
+        await interaction.followup.send(quota_err, ephemeral=True)
+        return
     await bot._run_db(bot.store.upsert_order_alert, 
         channel_id=interaction.channel_id,
         user_id=interaction.user.id,
@@ -6227,6 +6513,14 @@ async def cmd_sub_foundation(interaction: discord.Interaction) -> None:
         items = []
         seen_ids = []
 
+    quota_err = await bot.check_sub_quota_or_error(
+        interaction.user.id,
+        "foundation",
+        channel_id=interaction.channel_id,
+    )
+    if quota_err:
+        await interaction.followup.send(quota_err, ephemeral=True)
+        return
     await bot._run_db(bot.store.upsert_foundation_alert, 
         channel_id=interaction.channel_id,
         user_id=interaction.user.id,
@@ -6426,6 +6720,15 @@ async def cmd_sub_trades(
         return
 
     cid = comp["_id"]
+    quota_err = await bot.check_sub_quota_or_error(
+        interaction.user.id,
+        "trade",
+        channel_id=interaction.channel_id,
+        existing_key=cid,
+    )
+    if quota_err:
+        await interaction.followup.send(quota_err, ephemeral=True)
+        return
     await bot._run_db(bot.store.upsert_trade_alert, 
         channel_id=interaction.channel_id,
         user_id=interaction.user.id,
@@ -6550,6 +6853,25 @@ async def cmd_sub_market_events(
     mode_val = notify_mode.value if notify_mode else "both"
     eff_lead = int(lead_minutes) if mode_val in ("both", "window_start") else 0
     target_events = list(MARKET_EVENT_ORDER) if event.value == "all" else [event.value]
+    new_needed = 0
+    for ev_key in target_events:
+        if not await bot._run_db(
+            bot.store.has_user_subscription,
+            "market_event",
+            interaction.channel_id,
+            interaction.user.id,
+            ev_key,
+        ):
+            new_needed += 1
+    if new_needed > 0:
+        quota_err = await bot.check_sub_quota_or_error(
+            interaction.user.id,
+            "market_event",
+            new_count=new_needed,
+        )
+        if quota_err:
+            await interaction.response.send_message(quota_err, ephemeral=True)
+            return
     for ev_key in target_events:
         await bot._run_db(bot.store.upsert_market_event_alert, 
             channel_id=interaction.channel_id,
@@ -6649,6 +6971,15 @@ async def cmd_sub_vip(
                 ephemeral=True,
             )
             return
+        quota_err = await bot.check_sub_quota_or_error(
+            interaction.user.id,
+            "vip",
+            channel_id=interaction.channel_id,
+            existing_key=sc,
+        )
+        if quota_err:
+            await interaction.response.send_message(quota_err, ephemeral=True)
+            return
         await bot._run_db(
             bot.store.upsert_vip_alert,
             channel_id=interaction.channel_id,
@@ -6679,6 +7010,16 @@ async def cmd_sub_vip(
     cid = str(comp["_id"])
     cname = str(comp.get("companyName") or cid)
     bound = await bot._run_db(bot.store.get_bound_account, interaction.user.id)
+    quota_err = await bot.check_sub_quota_or_error(
+        interaction.user.id,
+        "vip",
+        channel_id=interaction.channel_id,
+        existing_key="company",
+        existing_extra_key=cid,
+    )
+    if quota_err:
+        await interaction.followup.send(quota_err, ephemeral=True)
+        return
     await bot._run_db(
         bot.store.upsert_vip_alert,
         channel_id=interaction.channel_id,
@@ -6856,25 +7197,90 @@ async def cmd_unsubscribe(
     )
 
 
-@bot.tree.command(name="subscriptions", description="列出本頻道所有訂閱，並附互動選單可直接取消自己的訂閱")
-@app_commands.allowed_installs(guilds=True, users=False)
-@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
-async def cmd_subscriptions(interaction: discord.Interaction) -> None:
-    embed = await asyncio.to_thread(build_subscriptions_embed, bot.store, interaction.channel_id)
-    options = await asyncio.to_thread(build_unsubscribe_options, 
-        bot.store, interaction.channel_id, interaction.user.id, category="all"
-    )
-    if options:
-        view = UnsubscribeView(
-            interaction.channel_id,
+@bot.tree.command(
+    name="help",
+    description="開啟互動式指令指南與功能分類導覽（私密顯示）",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(
+    topic="直接跳至指定功能分類（預設顯示總覽與快速上手）",
+)
+@app_commands.choices(
+    topic=[
+        app_commands.Choice(name="🧭 總覽與快速上手", value="overview"),
+        app_commands.Choice(name="📈 行情查詢與圖表", value="market"),
+        app_commands.Choice(name="👤 帳號綁定、持股與 VIP", value="account"),
+        app_commands.Choice(name="🔔 即時警報與訂閱管理", value="alerts"),
+        app_commands.Choice(name="🏛️ 賽季報表與歷史博物館", value="museum"),
+        app_commands.Choice(name="🖱️ 右鍵選單與進階技巧", value="menus"),
+    ]
+)
+async def cmd_help(
+    interaction: discord.Interaction,
+    topic: app_commands.Choice[str] | None = None,
+) -> None:
+    cat = topic.value if topic is not None else "overview"
+    embed = build_help_embed(cat)
+    view = HelpCategoryView(interaction.user.id, current_category=cat)
+    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+
+@bot.tree.command(
+    name="subscriptions",
+    description="列出本頻道訂閱，或以私密面板查看並管理自己的跨頻道全部訂閱",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(
+    scope="查看範圍：channel=本頻道所有訂閱（預設）；mine=我的全部跨頻道訂閱（僅自己可見）",
+)
+@app_commands.choices(
+    scope=[
+        app_commands.Choice(name="本頻道所有訂閱（公開）", value="channel"),
+        app_commands.Choice(name="我的全部跨頻道訂閱（私密）", value="mine"),
+    ]
+)
+async def cmd_subscriptions(
+    interaction: discord.Interaction,
+    scope: app_commands.Choice[str] | None = None,
+) -> None:
+    chosen_scope = scope.value if scope is not None else ("mine" if interaction.guild_id is None else "channel")
+    if chosen_scope == "mine" or interaction.guild_id is None:
+        embed = await asyncio.to_thread(
+            build_user_cross_channel_embed,
+            bot.store,
             interaction.user.id,
-            options,
-            category="all",
-            refresh_channel_embed=True,
         )
-        await interaction.response.send_message(embed=embed, view=view)
-    else:
-        await interaction.response.send_message(embed=embed)
+        opts = await asyncio.to_thread(
+            build_cross_channel_unsubscribe_options,
+            bot.store,
+            interaction.user.id,
+        )
+        if opts:
+            view = CrossChannelUnsubscribeView(interaction.user.id, opts)
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+        return
+
+    embed = await asyncio.to_thread(build_subscriptions_embed, bot.store, interaction.channel_id)
+    options = await asyncio.to_thread(
+        build_unsubscribe_options,
+        bot.store,
+        interaction.channel_id,
+        interaction.user.id,
+        category="all",
+    )
+    view = UnsubscribeView(
+        interaction.channel_id,
+        interaction.user.id,
+        options,
+        category="all",
+        refresh_channel_embed=True,
+        show_cross_channel_button=True,
+    )
+    await interaction.response.send_message(embed=embed, view=view)
 
 
 @bot.tree.command(
@@ -7227,6 +7633,86 @@ async def cmd_db_optimize(
     )
     _set_timed_footer(embed)
     await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+def _read_file_bytes(file_path: str) -> bytes:
+    with open(file_path, "rb") as fp:
+        return fp.read()
+
+
+@bot.tree.command(
+    name="db_backup",
+    description="立即建立 SQLite 線上熱備份（.db.gz + SHA-256）並可下載副本（限 Bot 擁有者）",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(
+    attach_file="是否將備份壓縮檔（.db.gz）作為私密附件回傳供下載（預設 True；超過 8 MB 時略過附件）",
+)
+async def cmd_db_backup(
+    interaction: discord.Interaction,
+    attach_file: bool = True,
+) -> None:
+    if not await bot.is_bot_owner(interaction.user.id):
+        await interaction.response.send_message(
+            "⛔ 此指令僅限 Bot 擁有者使用。", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    try:
+        info = await bot.run_db_backup(prefix="manual")
+        recent = await bot._run_db(bot.store.list_backups)
+    except Exception as exc:
+        await interaction.followup.send(_format_safe_error("建立資料庫熱備份", exc), ephemeral=True)
+        return
+
+    size_bytes = int(info["size_bytes"])
+    size_kb = size_bytes / 1024.0
+    gcs_txt = (
+        "✅ 已同步至 GCS"
+        if info.get("gcs_synced")
+        else (f"⚠️ 同步失敗：`{info.get('gcs_error')}`" if info.get("gcs_enabled") else "未啟用（未設定 `GCS_BACKUP_BUCKET`）")
+    )
+    recent_lines = [
+        f"• `{b['filename']}` ({float(b['size_bytes']) / 1024.0:.1f} KB)"
+        for b in recent[:5]
+    ]
+    embed = discord.Embed(
+        title="💾 SQLite 線上熱備份完成",
+        color=discord.Color.green(),
+    )
+    embed.add_field(
+        name="本次備份",
+        value=(
+            f"• 檔名：`{info['filename']}`\n"
+            f"• 大小：`{size_kb:.1f} KB`｜已清理舊檔：`{info['pruned']}` 份\n"
+            f"• SHA-256：`{str(info['sha256'])[:24]}…`\n"
+            f"• 異地同步（GCS）：{gcs_txt}"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name=f"本地最新備份（共 {len(recent)} 份）",
+        value="\n".join(recent_lines) if recent_lines else "（無）",
+        inline=False,
+    )
+    _set_timed_footer(embed, "ACGN Stock Bot 資料庫備份")
+
+    file_obj: discord.File | None = None
+    if attach_file and size_bytes <= 8 * 1024 * 1024:
+        try:
+            raw_bytes = await asyncio.to_thread(_read_file_bytes, str(info["path"]))
+            file_obj = discord.File(io.BytesIO(raw_bytes), filename=str(info["filename"]))
+        except Exception as exc:
+            embed.add_field(name="附件提示", value=f"⚠️ 讀取備份附件失敗：{exc}", inline=False)
+    elif attach_file:
+        embed.add_field(name="附件提示", value="ℹ️ 備份檔超過 8 MB，請直接從 VM `db_backups/` 或 GCS 下載。", inline=False)
+
+    if file_obj is not None:
+        await interaction.followup.send(embed=embed, file=file_obj, ephemeral=True)
+    else:
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 async def blacklist_user_autocomplete(
@@ -8336,6 +8822,375 @@ async def on_app_command_error(
         await interaction.followup.send(msg, ephemeral=True)
     else:
         await interaction.response.send_message(msg, ephemeral=True)
+
+
+
+def _extract_message_acgn_target(
+    message: discord.Message,
+    *,
+    company_catalog: list[dict] | None = None,
+) -> tuple[str, str] | None:
+    """從 Discord 訊息（文字、連結、Embeds）偵測第一個 ACGN 公司或新創標的，回傳 ('company'|'foundation', id_or_name)。"""
+    # 1) 先用現有訊息連結抽取器（含 content 與 embeds 內網址）
+    for kind, ident in _extract_links_from_message(message):
+        if kind in ("company", "foundation") and str(ident).strip():
+            return (str(kind), str(ident).strip())
+
+    # 2) 掃描 embeds 的 url / title / description / fields
+    text_chunks: list[str] = []
+    if getattr(message, "content", None):
+        text_chunks.append(str(message.content))
+    for emb in (getattr(message, "embeds", None) or ()):
+        if getattr(emb, "url", None):
+            for kind, ident in extract_acgn_links(str(emb.url)):
+                if kind in ("company", "foundation") and str(ident).strip():
+                    return (str(kind), str(ident).strip())
+        for attr in ("title", "description"):
+            val = getattr(emb, attr, None)
+            if val:
+                text_chunks.append(str(val))
+                for kind, ident in extract_acgn_links(str(val)):
+                    if kind in ("company", "foundation") and str(ident).strip():
+                        return (str(kind), str(ident).strip())
+        for fld in (getattr(emb, "fields", None) or ()):
+            fval = fld.get("value") if isinstance(fld, dict) else getattr(fld, "value", None)
+            if fval:
+                text_chunks.append(str(fval))
+                for kind, ident in extract_acgn_links(str(fval)):
+                    if kind in ("company", "foundation") and str(ident).strip():
+                        return (str(kind), str(ident).strip())
+
+    # 3) Fallback：以公司選單快取名稱比對（最長名稱優先，至少 2 字）
+    catalog = company_catalog if company_catalog is not None else getattr(bot, "company_catalog", [])
+    combined = "\n".join(text_chunks)
+    if combined and catalog:
+        candidates = sorted(
+            (
+                (str(c.get("companyName") or "").strip(), str(c.get("_id") or "").strip())
+                for c in catalog
+                if str(c.get("companyName") or "").strip() and str(c.get("_id") or "").strip()
+            ),
+            key=lambda x: len(x[0]),
+            reverse=True,
+        )
+        for cname, cid in candidates:
+            if len(cname) >= 2 and cname in combined:
+                return ("company", cid)
+    return None
+
+
+class QuickSubscribeCompanyView(discord.ui.View):
+    """訊息右鍵「快速訂閱此訊息標的」的公司一鍵訂閱面板（僅呼叫者可操作）。"""
+
+    def __init__(
+        self,
+        *,
+        owner_id: int,
+        channel_id: int,
+        company_id: str,
+        company_name: str,
+        last_price: int | None = None,
+        list_price: int | None = None,
+    ) -> None:
+        super().__init__(timeout=180)
+        self.owner_id = int(owner_id)
+        self.channel_id = int(channel_id)
+        self.company_id = str(company_id)
+        self.company_name = str(company_name)
+        self.last_price = last_price
+        self.list_price = list_price
+
+    async def _guard(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("⛔ 此快速訂閱面板僅限開啟者本人操作。", ephemeral=True)
+            return False
+        if bot.is_blacklisted(interaction.user.id) and not await bot.is_bot_owner(interaction.user.id):
+            await interaction.response.send_message("⛔ 您目前位於黑名單中，無法設定推播訂閱。", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="📈 訂閱股價變動", style=discord.ButtonStyle.primary, row=0)
+    async def btn_sub_price(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        if not await self._guard(interaction):
+            return
+        quota_err = await bot.check_sub_quota_or_error(
+            interaction.user.id,
+            "price",
+            channel_id=self.channel_id,
+            existing_key=self.company_id,
+        )
+        if quota_err:
+            await interaction.response.send_message(quota_err, ephemeral=True)
+            return
+        await bot._run_db(
+            bot.store.upsert_price_alert,
+            channel_id=self.channel_id,
+            user_id=interaction.user.id,
+            company_id=self.company_id,
+            company_name=self.company_name,
+            last_price=self.last_price,
+            list_price=self.list_price,
+        )
+        await bot.sync_realtime_watchers()
+        await interaction.response.send_message(
+            f"✅ 已於本頻道為您開啟 **{self.company_name}** 的**股價變動即時通知**。",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="📋 訂閱新掛單", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_sub_orders(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        if not await self._guard(interaction):
+            return
+        quota_err = await bot.check_sub_quota_or_error(
+            interaction.user.id,
+            "order",
+            channel_id=self.channel_id,
+            existing_key=self.company_id,
+        )
+        if quota_err:
+            await interaction.response.send_message(quota_err, ephemeral=True)
+            return
+        await bot._run_db(
+            bot.store.upsert_order_alert,
+            channel_id=self.channel_id,
+            user_id=interaction.user.id,
+            company_id=self.company_id,
+            company_name=self.company_name,
+            watch_type="both",
+            seen_order_ids=[],
+        )
+        await bot.sync_realtime_watchers()
+        await interaction.response.send_message(
+            f"✅ 已於本頻道為您開啟 **{self.company_name}** 的**新掛單追蹤（買／賣單）**。",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="🤝 訂閱即時成交", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_sub_trades(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        if not await self._guard(interaction):
+            return
+        quota_err = await bot.check_sub_quota_or_error(
+            interaction.user.id,
+            "trade",
+            channel_id=self.channel_id,
+            existing_key=self.company_id,
+        )
+        if quota_err:
+            await interaction.response.send_message(quota_err, ephemeral=True)
+            return
+        await bot._run_db(
+            bot.store.upsert_trade_alert,
+            channel_id=self.channel_id,
+            user_id=interaction.user.id,
+            company_id=self.company_id,
+            company_name=self.company_name,
+            min_total=0,
+        )
+        await bot._run_db(bot._record_log_watermark, self.company_id, "trade", created_ms=int(time.time() * 1000))
+        await bot.sync_realtime_watchers()
+        await interaction.response.send_message(
+            f"✅ 已於本頻道為您開啟 **{self.company_name}** 的**即時成交追蹤**。",
+            ephemeral=True,
+        )
+
+
+@bot.tree.context_menu(name="查詢 ACGN 玩家檔案")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.checks.cooldown(1, 5.0)
+async def ctx_lookup_player_profile(
+    interaction: discord.Interaction,
+    user: discord.User,
+) -> None:
+    bound = await bot._run_db(bot.store.get_bound_account, user.id)
+    if not bound:
+        await interaction.response.send_message(
+            f"ℹ️ {user.mention} 尚未綁定 ACGN 帳號，無法查詢玩家檔案。",
+            ephemeral=True,
+        )
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        embed, err = await build_holdings_embed(bot.api, bot.store, bound.acgn_user_id, limit=10)
+    except Exception:
+        err_id = f"ERR-{secrets.token_hex(3).upper()}"
+        log.exception("[%s] 右鍵查詢玩家檔案失敗 (discord_uid=%s)", err_id, user.id)
+        await interaction.followup.send(
+            f"查詢玩家資料時發生錯誤，請稍後再試（錯誤代碼：`{err_id}`）。",
+            ephemeral=True,
+        )
+        return
+    if not embed:
+        await interaction.followup.send(err or "無法取得該玩家資料。", ephemeral=True)
+        return
+    await interaction.followup.send(
+        embed=embed,
+        view=HoldingsActionView(bound.acgn_user_id, limit=10, ephemeral=True),
+        ephemeral=True,
+    )
+
+
+@bot.tree.context_menu(name="管理此成員本頻道訂閱")
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+async def ctx_manage_member_channel_subs(
+    interaction: discord.Interaction,
+    member: discord.Member,
+) -> None:
+    if interaction.guild_id is None or interaction.channel_id is None:
+        await interaction.response.send_message("⛔ 此功能僅限伺服器頻道內使用。", ephemeral=True)
+        return
+    is_owner = await bot.is_bot_owner(interaction.user.id)
+    is_mod = _is_discord_moderator(interaction.user)
+    if not is_owner and not is_mod:
+        await interaction.response.send_message(
+            "⛔ 僅限伺服器管理員／頻道管理員或 Bot 擁有者可管理其他成員的頻道訂閱。",
+            ephemeral=True,
+        )
+        return
+    if not is_owner and member.id != interaction.user.id and _is_discord_moderator(member):
+        await interaction.response.send_message(
+            "⛔ 無法跨權管理同為管理人員的成員訂閱。",
+            ephemeral=True,
+        )
+        return
+
+    options = await asyncio.to_thread(
+        build_unsubscribe_options,
+        bot.store,
+        interaction.channel_id,
+        member.id,
+        category="all",
+    )
+    if not options:
+        await interaction.response.send_message(
+            f"ℹ️ {member.mention} 目前在本頻道沒有任何有效訂閱。",
+            ephemeral=True,
+        )
+        return
+    embed = discord.Embed(
+        title=f"🛡️ 管理成員本頻道訂閱 — {member.display_name}",
+        color=discord.Color.orange(),
+        description=f"{member.mention} 目前在本頻道共有 **`{len(options)}`** 筆訂閱，請於下方選取要代為取消的項目。",
+    )
+    _set_timed_footer(embed, "ACGN Stock Bot 頻道訂閱管理")
+    view = UnsubscribeView(
+        interaction.channel_id,
+        interaction.user.id,
+        options,
+        category="all",
+        target_user_id=member.id,
+        target_label=member.display_name,
+    )
+    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+
+@bot.tree.context_menu(name="查看此訊息股價圖表")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.checks.cooldown(1, 5.0)
+async def ctx_view_message_chart(
+    interaction: discord.Interaction,
+    message: discord.Message,
+) -> None:
+    target = _extract_message_acgn_target(message)
+    if not target or target[0] != "company":
+        await interaction.response.send_message(
+            "ℹ️ 這則訊息中找不到可辨識的 ACGN 上市公司連結或名稱。",
+            ephemeral=True,
+        )
+        return
+    _, cid = target
+    await interaction.response.defer(ephemeral=True)
+    try:
+        data = await bot.api.resolve_company(cid)
+        if not data:
+            await interaction.followup.send("找不到對應的公司資料，可能已下市或屬於上一賽季。", ephemeral=True)
+            return
+        embed, file = await build_company_chart_message(
+            bot.api,
+            data,
+            chart_type="line",
+            timeframe="24h",
+            store=bot.store,
+        )
+        view = CompanyChartView(
+            company_id=str(data["_id"]),
+            requester_id=interaction.user.id,
+            chart_type="line",
+            timeframe="24h",
+        )
+        await interaction.followup.send(embed=embed, file=file, view=view, ephemeral=True)
+    except Exception as exc:
+        err_id = f"ERR-{secrets.token_hex(3).upper()}"
+        log.exception("[%s] 右鍵查看股價圖表失敗 (cid=%s): %s", err_id, cid, exc)
+        await interaction.followup.send(f"產生圖表失敗，請稍後再試（錯誤代碼：`{err_id}`）。", ephemeral=True)
+
+
+@bot.tree.context_menu(name="快速訂閱此訊息標的")
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+@app_commands.checks.cooldown(1, 5.0)
+async def ctx_quick_subscribe_message_target(
+    interaction: discord.Interaction,
+    message: discord.Message,
+) -> None:
+    if interaction.guild_id is None or interaction.channel_id is None:
+        await interaction.response.send_message("⛔ 快速訂閱僅支援於伺服器頻道內使用。", ephemeral=True)
+        return
+    target = _extract_message_acgn_target(message)
+    if not target:
+        await interaction.response.send_message(
+            "ℹ️ 這則訊息中找不到可辨識的 ACGN 公司或新創連結／名稱。",
+            ephemeral=True,
+        )
+        return
+    kind, ident = target
+    await interaction.response.defer(ephemeral=True)
+    if kind == "foundation":
+        fdoc = None
+        try:
+            items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=True)
+            for item in items:
+                if str(item.get("_id") or "") == ident:
+                    fdoc = item
+                    break
+        except Exception:
+            fdoc = None
+        cname = str((fdoc or {}).get("companyName") or ident)
+        await open_foundation_invest_setup(
+            interaction,
+            fid=ident,
+            cname=cname,
+            foundation=fdoc,
+            use_followup=True,
+        )
+        return
+
+    comp = await bot.api.resolve_company(ident, use_cache=False)
+    if not comp:
+        await interaction.followup.send("找不到對應的公司資料，可能已下市或屬於上一賽季。", ephemeral=True)
+        return
+    cid = str(comp["_id"])
+    cname = str(comp.get("companyName") or cid)
+    embed = discord.Embed(
+        title=f"⚡ 快速訂閱 — {cname}",
+        color=discord.Color.blurple(),
+        description=(
+            f"請點選下方按鈕，即可在本頻道一鍵訂閱 **{cname}** 的即時推播通知：\n"
+            f"• 最新成交價：`{fmt_num(comp.get('lastPrice'))}`｜參考價：`{fmt_num(comp.get('listPrice'))}`"
+        ),
+    )
+    _set_timed_footer(embed, "ACGN Stock Bot 快速訂閱")
+    view = QuickSubscribeCompanyView(
+        owner_id=interaction.user.id,
+        channel_id=interaction.channel_id,
+        company_id=cid,
+        company_name=cname,
+        last_price=comp.get("lastPrice"),
+        list_price=comp.get("listPrice"),
+    )
+    await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
 
 if __name__ == "__main__":

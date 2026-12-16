@@ -10,6 +10,7 @@ import json
 import os
 import sqlite3
 import tempfile
+from pathlib import Path
 import time
 import unittest
 
@@ -981,6 +982,240 @@ class TestSubscriptionStore(unittest.TestCase):
                 conn.execute("DROP TABLE foundation_invest_alerts")
             fc_preview = fc_store.optimize_database(dry_run=True)
             self.assertEqual(fc_preview["deleted_stale_foundations"], 0)
+
+
+
+    def test_remove_channels_subscriptions_clears_all_9_tables_pending_and_vip_snapshots(self) -> None:
+        ch_dead = 91001
+        ch_keep = 91002
+        u1 = 71001
+        u2 = 71002
+
+        self.store.bind_account(u1, "acgn_u1", "玩家一")
+        self.store.bind_account(u2, "acgn_u2", "玩家二")
+        with self.store._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO vip_user_monitors (acgn_user_id, initialized_at, holdings_json, updated_at) VALUES (?, 100.0, '{}', 100.0)",
+                ("acgn_u1",),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO vip_user_monitors (acgn_user_id, initialized_at, holdings_json, updated_at) VALUES (?, 100.0, '{}', 100.0)",
+                ("acgn_u2",),
+            )
+
+        # Populate all 9 tables for ch_dead and ch_keep
+        for ch in (ch_dead, ch_keep):
+            self.store.upsert_scheduled_sub(ch, u1, "c1", "公司A", 60)
+            self.store.upsert_price_alert(ch, u1, "c1", "公司A", 100, 100)
+            self.store.add_target_price_alert(ch, u1, "c1", "公司A", "lastPrice", "above", 100)
+            self.store.upsert_order_alert(ch, u1, "c1", "公司A", "both")
+            self.store.upsert_trade_alert(ch, u1, "c1", "公司A", 10)
+            self.store.upsert_foundation_alert(ch, u1)
+            self.store.upsert_foundation_invest_alert(ch, u1, "fid1", "新創A")
+            self.store.upsert_market_event_alert(ch, u1, "dividend")
+        # VIP alerts: u1 only on ch_dead; u2 on both ch_dead and ch_keep
+        self.store.upsert_vip_alert(ch_dead, u1, "all_vip")
+        self.store.upsert_vip_alert(ch_dead, u2, "all_vip")
+        self.store.upsert_vip_alert(ch_keep, u2, "all_vip")
+
+        # Pending vs delivered notification_deliveries
+        self.store.mark_notification_delivery("ev_p1", ch_dead, "pending", payload_json='{"a":1}')
+        self.store.mark_notification_delivery("ev_d1", ch_dead, "delivered")
+        self.store.mark_notification_delivery("ev_p2", ch_keep, "pending", payload_json='{"a":2}')
+
+        res = self.store.remove_channels_subscriptions([ch_dead])
+        self.assertEqual(res["total_subs"], 10)  # 8 for u1 + 2 vip_alerts (u1 & u2)
+        self.assertEqual(res["pruned_pending"], 1)
+
+        # ch_keep untouched
+        self.assertEqual(len(self.store.list_channel_scheduled_subs(ch_keep)), 1)
+        self.assertEqual(len(self.store.list_channel_vip_alerts(ch_keep)), 1)
+        # ch_dead cleared across all 9 tables
+        self.assertEqual(self.store.list_channel_scheduled_subs(ch_dead), [])
+        self.assertEqual(self.store.list_channel_price_alerts(ch_dead), [])
+        self.assertEqual(self.store.list_channel_target_price_alerts(ch_dead), [])
+        self.assertEqual(self.store.list_channel_order_alerts(ch_dead), [])
+        self.assertEqual(self.store.list_channel_trade_alerts(ch_dead), [])
+        self.assertEqual(self.store.list_channel_foundation_alerts(ch_dead), [])
+        self.assertEqual(self.store.list_channel_foundation_invest_alerts(ch_dead), [])
+        self.assertEqual(self.store.list_channel_market_event_alerts(ch_dead), [])
+        self.assertEqual(self.store.list_channel_vip_alerts(ch_dead), [])
+
+        # u1 VIP monitor cleaned (no remaining vip_alerts); u2 VIP monitor kept (still on ch_keep)
+        with self.store._connect() as conn:
+            mon_ids = {r["acgn_user_id"] for r in conn.execute("SELECT acgn_user_id FROM vip_user_monitors").fetchall()}
+        self.assertNotIn("acgn_u1", mon_ids)
+        self.assertIn("acgn_u2", mon_ids)
+
+        # Pending delivery for ch_dead pruned; delivered for ch_dead & pending for ch_keep retained
+        with self.store._connect() as conn:
+            rows = conn.execute(
+                "SELECT event_key, channel_id, status FROM notification_deliveries ORDER BY event_key"
+            ).fetchall()
+        self.assertEqual(
+            [(r["event_key"], int(r["channel_id"]), r["status"]) for r in rows],
+            [("ev_d1", ch_dead, "delivered"), ("ev_p2", ch_keep, "pending")],
+        )
+
+        # Chunking > 400 channel IDs works cleanly
+        many_res = self.store.remove_channels_subscriptions(list(range(92000, 92500)))
+        self.assertEqual(many_res, {"total_subs": 0, "pruned_pending": 0})
+
+
+
+    def test_hot_backup_integrity_and_retention(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "live.db"
+            bdir = Path(td) / "backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            store.upsert_price_alert(1001, 2001, "c1", "公司甲", 50, 50)
+            store.set_meta("current_round_id", "round_backup_test")
+
+            info = store.create_hot_backup(prefix="daily", retention_days=7)
+            gz_path = Path(info["path"])
+            sha_path = Path(info["sha256_path"])
+            self.assertTrue(gz_path.is_file())
+            self.assertTrue(sha_path.is_file())
+            self.assertGreater(info["size_bytes"], 0)
+            self.assertEqual(sha_path.read_text(encoding="utf-8").split()[0], info["sha256"])
+
+            # Create an old daily backup (10 days old) + a pre_round backup (20 days old)
+            old_daily = bdir / "daily_20200101_000000_000.db.gz"
+            old_daily.write_bytes(gz_path.read_bytes())
+            old_daily_sha = bdir / f"{old_daily.name}.sha256"
+            old_daily_sha.write_text("deadbeef  old\n", encoding="utf-8")
+            old_ts = time.time() - 10 * 86400
+            os.utime(old_daily, (old_ts, old_ts))
+
+            pre_round = bdir / "pre_round_20200101_000000_000.db.gz"
+            pre_round.write_bytes(gz_path.read_bytes())
+            os.utime(pre_round, (old_ts, old_ts))
+
+            info2 = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertEqual(info2["pruned"], 1)
+            self.assertFalse(old_daily.exists())
+            self.assertFalse(old_daily_sha.exists())
+            # pre_round snapshot is not pruned by daily retention
+            self.assertTrue(pre_round.exists())
+
+    def test_startup_auto_restore_on_corruption_quarantines_wal_and_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "corrupt_test.db"
+            bdir = Path(td) / "db_backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            store.upsert_price_alert(3001, 4001, "c_keep", "保留公司", 88, 88)
+            bk1 = store.create_hot_backup(prefix="daily", retention_days=7)
+
+            # Create a newer backup whose .sha256 is intentionally tampered so startup falls back to bk1
+            time.sleep(0.02)
+            bk2 = store.create_hot_backup(prefix="daily", retention_days=7)
+            Path(bk2["sha256_path"]).write_text("0" * 64 + f"  {bk2['filename']}\n", encoding="utf-8")
+
+            # Corrupt main DB AND plant stale -wal / -shm files
+            db_path.write_bytes(b"NOT_A_VALID_SQLITE_HEADER_GARBAGE" * 100)
+            wal_path = Path(f"{db_path}-wal")
+            shm_path = Path(f"{db_path}-shm")
+            wal_path.write_bytes(b"POISON_WAL_BYTES")
+            shm_path.write_bytes(b"POISON_SHM_BYTES")
+
+            restored = SubscriptionStore(db_path, backup_dir=bdir, auto_restore_on_startup=True)
+            self.assertIsNotNone(restored.last_restore_info)
+            self.assertEqual(restored.last_restore_info["backup_name"], bk1["filename"])
+            # Quarantined corrupted DB; verify _quarantine_db_files also moves -wal/-shm when present
+            qdir = Path(restored.last_restore_info["quarantine_dir"])
+            self.assertTrue((qdir / db_path.name).is_file())
+            dummy_db = Path(td) / "wal_q.db"
+            dummy_db.write_bytes(b"db")
+            Path(f"{dummy_db}-wal").write_bytes(b"wal")
+            Path(f"{dummy_db}-shm").write_bytes(b"shm")
+            qdir2 = restored._quarantine_db_files(dummy_db, subdir_name="wal_check")
+            self.assertTrue((qdir2 / "wal_q.db").is_file())
+            self.assertTrue((qdir2 / "wal_q.db-wal").is_file())
+            self.assertTrue((qdir2 / "wal_q.db-shm").is_file())
+            self.assertFalse(Path(f"{dummy_db}-wal").exists())
+            # Data restored intact!
+            alerts = restored.list_channel_price_alerts(3001)
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0].company_id, "c_keep")
+
+    def test_startup_auto_restore_skips_transient_error_and_aborts_if_all_backups_invalid(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "locked_test.db"
+            bdir = Path(td) / "db_backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            store.upsert_price_alert(4001, 5001, "c_live", "線上公司", 99, 99)
+            bk = store.create_hot_backup(prefix="daily", retention_days=7)
+
+            # Simulate transient error during startup quick_check: MUST NOT restore
+            orig_verify = SubscriptionStore._verify_sqlite_file
+            try:
+                SubscriptionStore._verify_sqlite_file = classmethod(lambda cls, p, quick=False: ("transient", "database is locked"))
+                s2 = SubscriptionStore(db_path, backup_dir=bdir, auto_restore_on_startup=True)
+                self.assertIsNone(s2.last_restore_info)
+            finally:
+                SubscriptionStore._verify_sqlite_file = orig_verify
+
+            # Corrupt DB AND corrupt the only backup -> MUST raise RuntimeError
+            db_path.write_bytes(b"CORRUPTED_BYTES" * 100)
+            Path(bk["path"]).write_bytes(b"NOT_GZIP")
+            with self.assertRaises(RuntimeError):
+                SubscriptionStore(db_path, backup_dir=bdir, auto_restore_on_startup=True)
+
+
+
+    def test_get_user_all_subscriptions_spans_multiple_channels_and_all_9_tables(self) -> None:
+        uid = 88101
+        other = 88102
+        ch1, ch2 = 30101, 30102
+        self.store.upsert_scheduled_sub(ch1, uid, "c1", "公司1", 30)
+        self.store.upsert_price_alert(ch1, uid, "c1", "公司1", 10, 10)
+        self.store.add_target_price_alert(ch1, uid, "c1", "公司1", "lastPrice", "above", 20)
+        self.store.upsert_order_alert(ch2, uid, "c2", "公司2", "buy")
+        self.store.upsert_trade_alert(ch2, uid, "c2", "公司2", 100)
+        self.store.upsert_foundation_alert(ch2, uid)
+        self.store.upsert_foundation_invest_alert(ch2, uid, "fid_x", "新創X")
+        self.store.upsert_market_event_alert(ch1, uid, "price_update")
+        self.store.upsert_vip_alert(ch2, uid, "all_vip")
+        # Other user's sub should not appear
+        self.store.upsert_price_alert(ch1, other, "c9", "他人公司", 5, 5)
+
+        res = self.store.get_user_all_subscriptions(uid)
+        self.assertEqual(len(res["scheduled"]), 1)
+        self.assertEqual(len(res["price"]), 1)
+        self.assertEqual(len(res["target"]), 1)
+        self.assertEqual(len(res["order"]), 1)
+        self.assertEqual(len(res["trade"]), 1)
+        self.assertEqual(len(res["foundation"]), 1)
+        self.assertEqual(len(res["foundation_invest"]), 1)
+        self.assertEqual(len(res["market_event"]), 1)
+        self.assertEqual(len(res["vip"]), 1)
+        self.assertEqual(res["order"][0].channel_id, ch2)
+
+
+
+    def test_user_sub_quota_counts_allows_existing_update_and_blocks_new_over_limit(self) -> None:
+        uid = 77201
+        self.store.upsert_price_alert(1001, uid, "c1", "公司1", 10, 10)
+        self.store.upsert_price_alert(1002, uid, "c2", "公司2", 20, 20)
+
+        counts = self.store.count_user_subscriptions_by_type(uid)
+        self.assertEqual(counts["price"], 2)
+        self.assertEqual(counts["trade"], 0)
+
+        # At limit=2: new company blocked
+        allowed_new, cur, lim = self.store.check_user_sub_quota(uid, "price", 2, channel_id=1001, existing_key="c3")
+        self.assertFalse(allowed_new)
+        self.assertEqual((cur, lim), (2, 2))
+
+        # At limit=2: updating existing (1001, c1) is ALLOWED
+        allowed_upd, cur2, lim2 = self.store.check_user_sub_quota(uid, "price", 2, channel_id=1001, existing_key="c1")
+        self.assertTrue(allowed_upd)
+        self.assertEqual((cur2, lim2), (2, 2))
+
+        # limit=0 means unlimited
+        allowed_inf, _, lim3 = self.store.check_user_sub_quota(uid, "price", 0, channel_id=1001, existing_key="c3")
+        self.assertTrue(allowed_inf)
+        self.assertEqual(lim3, 0)
 
 
 if __name__ == "__main__":

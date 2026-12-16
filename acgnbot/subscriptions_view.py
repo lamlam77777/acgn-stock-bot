@@ -508,6 +508,7 @@ class UnsubscribeView(discord.ui.View):
         target_label: str | None = None,
         mod_member_options: list[discord.SelectOption] | None = None,
         page: int = 0,
+        show_cross_channel_button: bool = False,
     ) -> None:
         super().__init__(timeout=180)
         self.channel_id = channel_id
@@ -517,6 +518,7 @@ class UnsubscribeView(discord.ui.View):
         self.category = category
         self.refresh_channel_embed = refresh_channel_embed
         self.mod_member_options = list(mod_member_options or [])
+        self.show_cross_channel_button = bool(show_cross_channel_button)
         self.all_options = list(options)
         self.total_pages = max(1, (len(self.all_options) + self.PAGE_SIZE - 1) // self.PAGE_SIZE) if self.all_options else 0
         self.page = max(0, min(int(page), self.total_pages - 1)) if self.total_pages else 0
@@ -591,6 +593,16 @@ class UnsubscribeView(discord.ui.View):
             )
             next_btn.callback = self._on_next_page
             self.add_item(next_btn)
+            next_row += 1
+
+        if self.show_cross_channel_button and next_row <= 4:
+            cross_btn = discord.ui.Button(
+                label="🌐 我的全部跨頻道訂閱（私密）",
+                style=discord.ButtonStyle.primary,
+                row=next_row,
+            )
+            cross_btn.callback = self._on_open_cross_channel
+            self.add_item(cross_btn)
 
     async def _switch_page(self, interaction: discord.Interaction, new_page: int) -> None:
         if interaction.user.id != self.owner_id:
@@ -609,6 +621,7 @@ class UnsubscribeView(discord.ui.View):
             target_label=self.target_label,
             mod_member_options=self.mod_member_options,
             page=new_page,
+            show_cross_channel_button=self.show_cross_channel_button,
         )
         await interaction.response.edit_message(view=new_view)
 
@@ -675,6 +688,24 @@ class UnsubscribeView(discord.ui.View):
             view=view,
             ephemeral=True,
         )
+
+    async def _on_open_cross_channel(self, interaction: discord.Interaction) -> None:
+        uid = interaction.user.id
+        embed = await asyncio.to_thread(
+            build_user_cross_channel_embed,
+            bot.store,
+            uid,
+        )
+        opts = await asyncio.to_thread(
+            build_cross_channel_unsubscribe_options,
+            bot.store,
+            uid,
+        )
+        if opts:
+            view = CrossChannelUnsubscribeView(uid, opts)
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, ephemeral=True)
 
     async def _on_select(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.owner_id:
@@ -985,3 +1016,349 @@ async def channel_vip_alert_autocomplete(
     except Exception as exc:
         log.warning("channel_vip_alert_autocomplete 發生例外: %s", exc)
         return []
+
+
+def _resolve_channel_label(channel_id: int) -> str:
+    """將頻道 ID 轉為易讀名稱（伺服器 / #頻道 或私訊）。"""
+    cid = int(channel_id)
+    ch = bot.get_channel(cid) if bot is not None else None
+    if ch is None:
+        return f"頻道 {cid}"
+    guild = getattr(ch, "guild", None)
+    ch_name = getattr(ch, "name", None)
+    if guild is not None and ch_name:
+        return f"{guild.name} / #{ch_name}"
+    if ch_name:
+        return f"#{ch_name}"
+    return f"私訊 ({cid})"
+
+
+def build_user_cross_channel_embed(
+    store: SubscriptionStore,
+    user_id: int,
+    *,
+    channel_labels: dict[int, str] | None = None,
+) -> discord.Embed:
+    """建立使用者的跨伺服器／跨頻道訂閱總覽（限私密顯示）。"""
+    all_subs = store.get_user_all_subscriptions(user_id)
+    by_channel: dict[int, list[str]] = {}
+    total = 0
+
+    def _add(ch_id: int, text: str) -> None:
+        nonlocal total
+        total += 1
+        by_channel.setdefault(int(ch_id), []).append(text)
+
+    for a in all_subs["price"]:
+        _add(a.channel_id, f"📈 股價：{a.company_name}")
+    for t in all_subs["target"]:
+        sym = "≥" if t.direction == "above" else "≤"
+        _add(t.channel_id, f"🎯 到價：{t.company_name} {sym} ${fmt_num(t.target_price)}")
+    for o in all_subs["order"]:
+        w = ORDER_WATCH_LABEL.get(o.watch_type, o.watch_type)
+        _add(o.channel_id, f"📋 掛單：{o.company_name}（{w}）")
+    for tr in all_subs["trade"]:
+        min_s = f" ≥${fmt_num(tr.min_total)}" if tr.min_total > 0 else ""
+        _add(tr.channel_id, f"🤝 成交：{tr.company_name}{min_s}")
+    for s in all_subs["scheduled"]:
+        _add(s.channel_id, f"⏰ 定時：{s.company_name}（每 {_fmt_interval_label(s.interval_minutes)}）")
+    for f in all_subs["foundation"]:
+        _add(f.channel_id, "🚀 新創計畫即時通知")
+    for fi in all_subs["foundation_invest"]:
+        _add(fi.channel_id, f"💰 新創投資：{fi.company_name}")
+    for m in all_subs["market_event"]:
+        meta = MARKET_EVENT_META.get(m.event_type, {})
+        lbl = str(meta.get("short") or m.event_type)
+        _add(m.channel_id, f"🏛️ 市場事件：{lbl}")
+    for v in all_subs["vip"]:
+        lbl = v.company_name if v.scope == "company" else VIP_ALERT_SCOPE_LABEL.get(v.scope, v.scope)
+        _add(v.channel_id, f"👑 VIP：{lbl}")
+
+    embed = discord.Embed(
+        title="🌐 我的全部跨頻道訂閱",
+        color=discord.Color.blurple(),
+        description=(
+            f"您目前在 **`{len(by_channel)}`** 個頻道共有 **`{total}`** 筆有效訂閱（僅您自己可見）。"
+            if total > 0
+            else "您目前在任何伺服器或頻道都沒有有效訂閱。"
+        ),
+    )
+    shown_channels = 0
+    for ch_id in sorted(by_channel.keys()):
+        if shown_channels >= 12:
+            remain = len(by_channel) - shown_channels
+            embed.add_field(
+                name="其他頻道",
+                value=f"…另有 `{remain}` 個頻道未全部展開，請使用下方選單分頁檢視與退訂。",
+                inline=False,
+            )
+            break
+        lines = by_channel[ch_id]
+        raw_lbl = channel_labels[ch_id] if (channel_labels and ch_id in channel_labels) else _resolve_channel_label(ch_id)
+        ch_label = truncate_label(raw_lbl, 80)
+        body_lines: list[str] = []
+        used_len = 0
+        for ln in lines:
+            if used_len + len(ln) + 1 > 920:
+                body_lines.append(f"…其餘 {len(lines) - len(body_lines)} 筆")
+                break
+            body_lines.append(ln)
+            used_len += len(ln) + 1
+        embed.add_field(
+            name=f"📌 {ch_label}（{len(lines)} 筆）",
+            value="\n".join(body_lines),
+            inline=False,
+        )
+        shown_channels += 1
+    _set_timed_footer(embed, "ACGN Stock Bot 跨頻道訂閱管理")
+    return embed
+
+
+def build_cross_channel_unsubscribe_options(
+    store: SubscriptionStore,
+    user_id: int,
+    *,
+    channel_labels: dict[int, str] | None = None,
+) -> list[discord.SelectOption]:
+    """建立跨頻道多選退訂下拉選單選項（value 編碼包含 channel_id）。"""
+    all_subs = store.get_user_all_subscriptions(user_id)
+    opts: list[discord.SelectOption] = []
+
+    def _desc(ch_id: int, extra: str = "") -> str:
+        ch_lbl = channel_labels[ch_id] if (channel_labels and ch_id in channel_labels) else _resolve_channel_label(ch_id)
+        txt = f"{ch_lbl}｜{extra}" if extra else ch_lbl
+        return truncate_label(txt, 100)
+
+    for a in all_subs["price"]:
+        opts.append(discord.SelectOption(
+            label=truncate_label(f"[股價] {a.company_name}", 100),
+            value=f"price:{a.channel_id}:{a.company_id}",
+            description=_desc(a.channel_id),
+        ))
+    for t in all_subs["target"]:
+        sym = "≥" if t.direction == "above" else "≤"
+        opts.append(discord.SelectOption(
+            label=truncate_label(f"[到價] {t.company_name} {sym}${fmt_num(t.target_price)}", 100),
+            value=f"target:{t.channel_id}:{t.id}",
+            description=_desc(t.channel_id, f"#{t.id}"),
+        ))
+    for o in all_subs["order"]:
+        w = ORDER_WATCH_LABEL.get(o.watch_type, o.watch_type)
+        opts.append(discord.SelectOption(
+            label=truncate_label(f"[掛單] {o.company_name}", 100),
+            value=f"order:{o.channel_id}:{o.company_id}",
+            description=_desc(o.channel_id, w),
+        ))
+    for tr in all_subs["trade"]:
+        min_s = f"≥${fmt_num(tr.min_total)}" if tr.min_total > 0 else "全部"
+        opts.append(discord.SelectOption(
+            label=truncate_label(f"[成交] {tr.company_name}", 100),
+            value=f"trade:{tr.channel_id}:{tr.company_id}",
+            description=_desc(tr.channel_id, min_s),
+        ))
+    for s in all_subs["scheduled"]:
+        opts.append(discord.SelectOption(
+            label=truncate_label(f"[定時] {s.company_name}", 100),
+            value=f"sched:{s.channel_id}:{s.company_id}",
+            description=_desc(s.channel_id, f"每 {_fmt_interval_label(s.interval_minutes)}"),
+        ))
+    for f in all_subs["foundation"]:
+        opts.append(discord.SelectOption(
+            label="[新創] 新創計畫即時通知",
+            value=f"found:{f.channel_id}:all",
+            description=_desc(f.channel_id),
+        ))
+    for fi in all_subs["foundation_invest"]:
+        opts.append(discord.SelectOption(
+            label=truncate_label(f"[新創投資] {fi.company_name}", 100),
+            value=f"finv:{fi.channel_id}:{fi.foundation_id}",
+            description=_desc(fi.channel_id),
+        ))
+    for m in all_subs["market_event"]:
+        meta = MARKET_EVENT_META.get(m.event_type, {})
+        lbl = str(meta.get("short") or m.event_type)
+        opts.append(discord.SelectOption(
+            label=truncate_label(f"[市場事件] {lbl}", 100),
+            value=f"mkt:{m.channel_id}:{m.event_type}",
+            description=_desc(m.channel_id),
+        ))
+    for v in all_subs["vip"]:
+        lbl = v.company_name if v.scope == "company" else VIP_ALERT_SCOPE_LABEL.get(v.scope, v.scope)
+        opts.append(discord.SelectOption(
+            label=truncate_label(f"[VIP] {lbl}", 100),
+            value=f"vip:{v.channel_id}:{v.scope}:{v.company_id}",
+            description=_desc(v.channel_id),
+        ))
+    return opts
+
+
+class CrossChannelUnsubscribeView(discord.ui.View):
+    """跨伺服器／跨頻道個人訂閱分頁多選退訂面板（僅私密顯示）。"""
+
+    PAGE_SIZE = 25
+
+    def __init__(
+        self,
+        owner_id: int,
+        options: list[discord.SelectOption],
+        *,
+        page: int = 0,
+        channel_labels: dict[int, str] | None = None,
+    ) -> None:
+        super().__init__(timeout=180)
+        self.owner_id = int(owner_id)
+        self.all_options = list(options)
+        self._channel_labels = channel_labels
+        self.total_pages = max(1, (len(self.all_options) + self.PAGE_SIZE - 1) // self.PAGE_SIZE) if self.all_options else 0
+        self.page = max(0, min(int(page), self.total_pages - 1)) if self.total_pages else 0
+
+        if self.all_options:
+            start = self.page * self.PAGE_SIZE
+            page_opts = self.all_options[start : start + self.PAGE_SIZE]
+            ph = "選取要跨頻道取消的訂閱（可多選）…"
+            if self.total_pages > 1:
+                ph = f"{ph}（第 {self.page + 1}/{self.total_pages} 頁）"
+            sel = discord.ui.Select(
+                placeholder=truncate_label(ph, 150),
+                min_values=1,
+                max_values=len(page_opts),
+                options=page_opts,
+                row=0,
+            )
+            sel.callback = self._on_select
+            self.add_item(sel)
+
+        if self.all_options and self.total_pages > 1:
+            prev_btn = discord.ui.Button(
+                label="⬅️ 上一頁",
+                style=discord.ButtonStyle.secondary,
+                disabled=(self.page <= 0),
+                row=1,
+            )
+            prev_btn.callback = self._on_prev
+            self.add_item(prev_btn)
+
+            page_btn = discord.ui.Button(
+                label=f"第 {self.page + 1} / {self.total_pages} 頁（共 {len(self.all_options)} 項）",
+                style=discord.ButtonStyle.secondary,
+                disabled=True,
+                row=1,
+            )
+            self.add_item(page_btn)
+
+            next_btn = discord.ui.Button(
+                label="下一頁 ➡️",
+                style=discord.ButtonStyle.secondary,
+                disabled=(self.page >= self.total_pages - 1),
+                row=1,
+            )
+            next_btn.callback = self._on_next
+            self.add_item(next_btn)
+
+    async def _switch_page(self, interaction: discord.Interaction, new_page: int) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("⛔ 僅限開啟此面板的使用者操作。", ephemeral=True)
+            return
+        new_view = CrossChannelUnsubscribeView(
+            self.owner_id,
+            self.all_options,
+            page=new_page,
+            channel_labels=self._channel_labels,
+        )
+        await interaction.response.edit_message(view=new_view)
+
+    async def _on_prev(self, interaction: discord.Interaction) -> None:
+        await self._switch_page(interaction, self.page - 1)
+
+    async def _on_next(self, interaction: discord.Interaction) -> None:
+        await self._switch_page(interaction, self.page + 1)
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("⛔ 僅限開啟此面板的使用者操作。", ephemeral=True)
+            return
+
+        values = interaction.data.get("values", []) if isinstance(interaction.data, dict) else []
+        removed_count = 0
+        need_realtime_sync = False
+
+        def _apply_removals() -> tuple[int, bool]:
+            cnt = 0
+            rt = False
+            for raw in values:
+                parts = str(raw).split(":", 2)
+                if len(parts) < 3:
+                    continue
+                kind, ch_raw, key = parts[0], parts[1], parts[2]
+                try:
+                    ch_id = int(ch_raw)
+                except ValueError:
+                    continue
+                ok = False
+                if kind == "sched":
+                    ok = bot.store.remove_scheduled_sub(ch_id, self.owner_id, key)
+                elif kind == "price":
+                    ok = bot.store.remove_price_alert(ch_id, self.owner_id, key)
+                    rt = rt or ok
+                elif kind == "target":
+                    try:
+                        ok = bot.store.remove_target_price_alert(ch_id, self.owner_id, int(key))
+                    except ValueError:
+                        ok = False
+                    rt = rt or ok
+                elif kind == "order":
+                    ok = bot.store.remove_order_alert(ch_id, self.owner_id, key)
+                    rt = rt or ok
+                elif kind == "trade":
+                    ok = bot.store.remove_trade_alert(ch_id, self.owner_id, key)
+                    rt = rt or ok
+                elif kind == "found":
+                    ok = bot.store.remove_foundation_alert(ch_id, self.owner_id)
+                    rt = rt or ok
+                elif kind == "finv":
+                    ok = bot.store.remove_foundation_invest_alert(ch_id, self.owner_id, key)
+                    rt = rt or ok
+                elif kind == "mkt":
+                    ok = bot.store.remove_market_event_alert(ch_id, self.owner_id, key)
+                    rt = rt or ok
+                elif kind == "vip":
+                    vparts = key.split(":", 1)
+                    vscope = vparts[0]
+                    vcid = vparts[1] if len(vparts) > 1 else ""
+                    ok = bot.store.remove_vip_alert(ch_id, self.owner_id, vscope, vcid)
+                if ok:
+                    cnt += 1
+            return (cnt, rt)
+
+        removed_count, need_realtime_sync = await bot._run_db(_apply_removals)
+        if need_realtime_sync:
+            try:
+                await bot.sync_realtime_watchers()
+            except Exception as exc:
+                bot._watchers_sync_dirty = True
+                log.warning("跨頻道退訂後同步即時監控失敗，已標記背景重試: %s", exc)
+
+        new_embed = await asyncio.to_thread(
+            build_user_cross_channel_embed,
+            bot.store,
+            self.owner_id,
+            channel_labels=self._channel_labels,
+        )
+        new_opts = await asyncio.to_thread(
+            build_cross_channel_unsubscribe_options,
+            bot.store,
+            self.owner_id,
+            channel_labels=self._channel_labels,
+        )
+        new_view = (
+            CrossChannelUnsubscribeView(
+                self.owner_id,
+                new_opts,
+                page=self.page,
+                channel_labels=self._channel_labels,
+            )
+            if new_opts
+            else None
+        )
+        note = f"✅ 已成功跨頻道取消 **`{removed_count}`** 筆訂閱。" if removed_count > 0 else "ℹ️ 選取的訂閱已不存在或已被取消。"
+        await interaction.response.edit_message(content=note, embed=new_embed, view=new_view)
