@@ -10,10 +10,11 @@ import json
 import os
 import sqlite3
 import tempfile
+from pathlib import Path
 import time
 import unittest
 
-from storage import SubscriptionStore
+from storage import SubQuotaExceededError, SubscriptionStore
 
 
 class TestSubscriptionStore(unittest.TestCase):
@@ -284,13 +285,30 @@ class TestSubscriptionStore(unittest.TestCase):
         real = self.store.optimize_database(dead_channel_ids={999}, dry_run=False)
         self.assertEqual(real["integrity"], "ok")
         self.assertEqual(real["deleted_orphan_roster_prefs"], 2)
-        self.assertEqual(real["indexes_ensured"], 12)
+        self.assertEqual(real["indexes_ensured"], 13)
 
         second = self.store.optimize_database(dead_channel_ids={999}, dry_run=False)
         self.assertEqual(second["deleted_triggered_targets"], 0)
         self.assertEqual(second["deleted_orphan_roster_prefs"], 0)
 
 
+
+    def test_channel_guilds_persistence_and_cleanup(self):
+        self.store.upsert_channel_guild(6101, 801)
+        self.store.upsert_channel_guilds_batch([(6102, 801), (6201, 802), (0, 801), (6103, 0)])
+        self.assertEqual(sorted(self.store.get_channel_ids_by_guild(801)), [6101, 6102])
+        self.assertEqual(self.store.get_channel_ids_by_guild(802), [6201])
+
+        # Updating an existing channel_id overwrites guild_id
+        self.store.upsert_channel_guild(6102, 802)
+        self.assertEqual(self.store.get_channel_ids_by_guild(801), [6101])
+        self.assertEqual(sorted(self.store.get_channel_ids_by_guild(802)), [6102, 6201])
+
+        # remove_channels_subscriptions cleans up channel_guilds entries too
+        self.store.upsert_price_alert(6101, 10, "c1", "公司1", 50, 50)
+        res = self.store.remove_channels_subscriptions([6101])
+        self.assertEqual(res["total_subs"], 1)
+        self.assertEqual(self.store.get_channel_ids_by_guild(801), [])
     def test_per_channel_notification_deliveries_and_prune(self) -> None:
         ev = "trade:c1:t_100"
         # 頻道 A 送達、頻道 B 暫時失敗（pending）、頻道 C 永久失效（permanent）
@@ -981,6 +999,451 @@ class TestSubscriptionStore(unittest.TestCase):
                 conn.execute("DROP TABLE foundation_invest_alerts")
             fc_preview = fc_store.optimize_database(dry_run=True)
             self.assertEqual(fc_preview["deleted_stale_foundations"], 0)
+
+
+
+    def test_remove_channels_subscriptions_clears_all_9_tables_pending_and_vip_snapshots(self) -> None:
+        ch_dead = 91001
+        ch_keep = 91002
+        u1 = 71001
+        u2 = 71002
+
+        self.store.bind_account(u1, "acgn_u1", "玩家一")
+        self.store.bind_account(u2, "acgn_u2", "玩家二")
+        with self.store._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO vip_user_monitors (acgn_user_id, initialized_at, holdings_json, updated_at) VALUES (?, 100.0, '{}', 100.0)",
+                ("acgn_u1",),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO vip_user_monitors (acgn_user_id, initialized_at, holdings_json, updated_at) VALUES (?, 100.0, '{}', 100.0)",
+                ("acgn_u2",),
+            )
+
+        # Populate all 9 tables for ch_dead and ch_keep
+        for ch in (ch_dead, ch_keep):
+            self.store.upsert_scheduled_sub(ch, u1, "c1", "公司A", 60)
+            self.store.upsert_price_alert(ch, u1, "c1", "公司A", 100, 100)
+            self.store.add_target_price_alert(ch, u1, "c1", "公司A", "lastPrice", "above", 100)
+            self.store.upsert_order_alert(ch, u1, "c1", "公司A", "both")
+            self.store.upsert_trade_alert(ch, u1, "c1", "公司A", 10)
+            self.store.upsert_foundation_alert(ch, u1)
+            self.store.upsert_foundation_invest_alert(ch, u1, "fid1", "新創A")
+            self.store.upsert_market_event_alert(ch, u1, "dividend")
+        # VIP alerts: u1 only on ch_dead; u2 on both ch_dead and ch_keep
+        self.store.upsert_vip_alert(ch_dead, u1, "all_vip")
+        self.store.upsert_vip_alert(ch_dead, u2, "all_vip")
+        self.store.upsert_vip_alert(ch_keep, u2, "all_vip")
+
+        # Pending vs delivered notification_deliveries
+        self.store.mark_notification_delivery("ev_p1", ch_dead, "pending", payload_json='{"a":1}')
+        self.store.mark_notification_delivery("ev_d1", ch_dead, "delivered")
+        self.store.mark_notification_delivery("ev_p2", ch_keep, "pending", payload_json='{"a":2}')
+
+        res = self.store.remove_channels_subscriptions([ch_dead])
+        self.assertEqual(res["total_subs"], 10)  # 8 for u1 + 2 vip_alerts (u1 & u2)
+        self.assertEqual(res["pruned_pending"], 1)
+
+        # ch_keep untouched
+        self.assertEqual(len(self.store.list_channel_scheduled_subs(ch_keep)), 1)
+        self.assertEqual(len(self.store.list_channel_vip_alerts(ch_keep)), 1)
+        # ch_dead cleared across all 9 tables
+        self.assertEqual(self.store.list_channel_scheduled_subs(ch_dead), [])
+        self.assertEqual(self.store.list_channel_price_alerts(ch_dead), [])
+        self.assertEqual(self.store.list_channel_target_price_alerts(ch_dead), [])
+        self.assertEqual(self.store.list_channel_order_alerts(ch_dead), [])
+        self.assertEqual(self.store.list_channel_trade_alerts(ch_dead), [])
+        self.assertEqual(self.store.list_channel_foundation_alerts(ch_dead), [])
+        self.assertEqual(self.store.list_channel_foundation_invest_alerts(ch_dead), [])
+        self.assertEqual(self.store.list_channel_market_event_alerts(ch_dead), [])
+        self.assertEqual(self.store.list_channel_vip_alerts(ch_dead), [])
+
+        # u1 VIP monitor cleaned (no remaining vip_alerts); u2 VIP monitor kept (still on ch_keep)
+        with self.store._connect() as conn:
+            mon_ids = {r["acgn_user_id"] for r in conn.execute("SELECT acgn_user_id FROM vip_user_monitors").fetchall()}
+        self.assertNotIn("acgn_u1", mon_ids)
+        self.assertIn("acgn_u2", mon_ids)
+
+        # Pending delivery for ch_dead pruned; delivered for ch_dead & pending for ch_keep retained
+        with self.store._connect() as conn:
+            rows = conn.execute(
+                "SELECT event_key, channel_id, status FROM notification_deliveries ORDER BY event_key"
+            ).fetchall()
+        self.assertEqual(
+            [(r["event_key"], int(r["channel_id"]), r["status"]) for r in rows],
+            [("ev_d1", ch_dead, "delivered"), ("ev_p2", ch_keep, "pending")],
+        )
+
+        # Chunking > 400 channel IDs works cleanly
+        many_res = self.store.remove_channels_subscriptions(list(range(92000, 92500)))
+        self.assertEqual(many_res, {"total_subs": 0, "pruned_pending": 0})
+
+
+
+    def test_hot_backup_integrity_and_retention(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "live.db"
+            bdir = Path(td) / "backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            store.upsert_price_alert(1001, 2001, "c1", "公司甲", 50, 50)
+            store.set_meta("current_round_id", "round_backup_test")
+
+            info = store.create_hot_backup(prefix="daily", retention_days=7)
+            gz_path = Path(info["path"])
+            sha_path = Path(info["sha256_path"])
+            self.assertTrue(gz_path.is_file())
+            self.assertTrue(sha_path.is_file())
+            self.assertGreater(info["size_bytes"], 0)
+            self.assertEqual(sha_path.read_text(encoding="utf-8").split()[0], info["sha256"])
+
+            # Create an old daily backup (10 days old) + a pre_round backup (20 days old)
+            old_daily = bdir / "daily_20200101_000000_000.db.gz"
+            old_daily.write_bytes(gz_path.read_bytes())
+            old_daily_sha = bdir / f"{old_daily.name}.sha256"
+            old_daily_sha.write_text("deadbeef  old\n", encoding="utf-8")
+            old_ts = time.time() - 10 * 86400
+            os.utime(old_daily, (old_ts, old_ts))
+
+            pre_round = bdir / "pre_round_20200101_000000_000.db.gz"
+            pre_round.write_bytes(gz_path.read_bytes())
+            os.utime(pre_round, (old_ts, old_ts))
+
+            info2 = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertEqual(info2["pruned"], 1)
+            self.assertFalse(old_daily.exists())
+            self.assertFalse(old_daily_sha.exists())
+            # pre_round snapshot is not pruned by daily retention
+            self.assertTrue(pre_round.exists())
+
+    def test_startup_auto_restore_on_corruption_quarantines_wal_and_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "corrupt_test.db"
+            bdir = Path(td) / "db_backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            store.upsert_price_alert(3001, 4001, "c_keep", "保留公司", 88, 88)
+            bk1 = store.create_hot_backup(prefix="daily", retention_days=7)
+
+            # Create a newer backup whose .sha256 is intentionally tampered so startup falls back to bk1
+            time.sleep(0.02)
+            bk2 = store.create_hot_backup(prefix="daily", retention_days=7)
+            Path(bk2["sha256_path"]).write_text("0" * 64 + f"  {bk2['filename']}\n", encoding="utf-8")
+
+            # Corrupt main DB AND plant stale -wal / -shm files
+            db_path.write_bytes(b"NOT_A_VALID_SQLITE_HEADER_GARBAGE" * 100)
+            wal_path = Path(f"{db_path}-wal")
+            shm_path = Path(f"{db_path}-shm")
+            wal_path.write_bytes(b"POISON_WAL_BYTES")
+            shm_path.write_bytes(b"POISON_SHM_BYTES")
+
+            restored = SubscriptionStore(db_path, backup_dir=bdir, auto_restore_on_startup=True)
+            self.assertIsNotNone(restored.last_restore_info)
+            self.assertEqual(restored.last_restore_info["backup_name"], bk1["filename"])
+            # Quarantined corrupted DB; verify _quarantine_db_files also moves -wal/-shm when present
+            qdir = Path(restored.last_restore_info["quarantine_dir"])
+            self.assertTrue((qdir / db_path.name).is_file())
+            dummy_db = Path(td) / "wal_q.db"
+            dummy_db.write_bytes(b"db")
+            Path(f"{dummy_db}-wal").write_bytes(b"wal")
+            Path(f"{dummy_db}-shm").write_bytes(b"shm")
+            qdir2 = restored._quarantine_db_files(dummy_db, subdir_name="wal_check")
+            self.assertTrue((qdir2 / "wal_q.db").is_file())
+            self.assertTrue((qdir2 / "wal_q.db-wal").is_file())
+            self.assertTrue((qdir2 / "wal_q.db-shm").is_file())
+            self.assertFalse(Path(f"{dummy_db}-wal").exists())
+            # Data restored intact!
+            alerts = restored.list_channel_price_alerts(3001)
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0].company_id, "c_keep")
+
+    def test_p2_auto_restore_handles_cross_filesystem_exdev(self) -> None:
+        import errno
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as db_td, tempfile.TemporaryDirectory() as bak_td:
+            db_path = Path(db_td) / "prod.db"
+            bak_dir = Path(bak_td) / "external_backups"
+            store = SubscriptionStore(db_path=str(db_path), backup_dir=str(bak_dir))
+            store.upsert_price_alert(8101, 101, "c_exdev", "跨磁碟測試公司", 250, 250)
+            store.create_hot_backup(prefix="daily")
+
+            # 損毀原資料庫以觸發啟動自動還原
+            db_path.write_bytes(b"corrupted-not-sqlite")
+            orig_replace = os.replace
+
+            def fake_replace(src, dst):
+                if Path(src).parent.resolve() != Path(dst).parent.resolve():
+                    raise OSError(errno.EXDEV, "Invalid cross-device link", str(src), str(dst))
+                return orig_replace(src, dst)
+
+            with patch("storage.os.replace", side_effect=fake_replace):
+                restored = SubscriptionStore(db_path=str(db_path), backup_dir=str(bak_dir))
+
+            self.assertIsNotNone(restored.last_restore_info)
+            alerts = restored.list_channel_price_alerts(8101)
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0].company_id, "c_exdev")
+            qdir = Path(restored.last_restore_info["quarantine_dir"])
+            self.assertTrue((qdir / "prod.db").is_file())
+
+    def test_startup_auto_restore_skips_transient_error_and_aborts_if_all_backups_invalid(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "locked_test.db"
+            bdir = Path(td) / "db_backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            store.upsert_price_alert(4001, 5001, "c_live", "線上公司", 99, 99)
+            bk = store.create_hot_backup(prefix="daily", retention_days=7)
+
+            # Simulate transient error during startup quick_check: MUST NOT restore
+            orig_verify = SubscriptionStore._verify_sqlite_file
+            try:
+                SubscriptionStore._verify_sqlite_file = classmethod(lambda cls, p, quick=False: ("transient", "database is locked"))
+                s2 = SubscriptionStore(db_path, backup_dir=bdir, auto_restore_on_startup=True)
+                self.assertIsNone(s2.last_restore_info)
+            finally:
+                SubscriptionStore._verify_sqlite_file = orig_verify
+
+            # Corrupt DB AND corrupt the only backup -> MUST raise RuntimeError
+            db_path.write_bytes(b"CORRUPTED_BYTES" * 100)
+            Path(bk["path"]).write_bytes(b"NOT_GZIP")
+            with self.assertRaises(RuntimeError):
+                SubscriptionStore(db_path, backup_dir=bdir, auto_restore_on_startup=True)
+
+
+
+    def test_get_user_all_subscriptions_spans_multiple_channels_and_all_9_tables(self) -> None:
+        uid = 88101
+        other = 88102
+        ch1, ch2 = 30101, 30102
+        self.store.upsert_scheduled_sub(ch1, uid, "c1", "公司1", 30)
+        self.store.upsert_price_alert(ch1, uid, "c1", "公司1", 10, 10)
+        self.store.add_target_price_alert(ch1, uid, "c1", "公司1", "lastPrice", "above", 20)
+        self.store.upsert_order_alert(ch2, uid, "c2", "公司2", "buy")
+        self.store.upsert_trade_alert(ch2, uid, "c2", "公司2", 100)
+        self.store.upsert_foundation_alert(ch2, uid)
+        self.store.upsert_foundation_invest_alert(ch2, uid, "fid_x", "新創X")
+        self.store.upsert_market_event_alert(ch1, uid, "price_update")
+        self.store.upsert_vip_alert(ch2, uid, "all_vip")
+        # Other user's sub should not appear
+        self.store.upsert_price_alert(ch1, other, "c9", "他人公司", 5, 5)
+
+        res = self.store.get_user_all_subscriptions(uid)
+        self.assertEqual(len(res["scheduled"]), 1)
+        self.assertEqual(len(res["price"]), 1)
+        self.assertEqual(len(res["target"]), 1)
+        self.assertEqual(len(res["order"]), 1)
+        self.assertEqual(len(res["trade"]), 1)
+        self.assertEqual(len(res["foundation"]), 1)
+        self.assertEqual(len(res["foundation_invest"]), 1)
+        self.assertEqual(len(res["market_event"]), 1)
+        self.assertEqual(len(res["vip"]), 1)
+        self.assertEqual(res["order"][0].channel_id, ch2)
+
+
+
+    def test_user_sub_quota_counts_allows_existing_update_and_blocks_new_over_limit(self) -> None:
+        uid = 77201
+        self.store.upsert_price_alert(1001, uid, "c1", "公司1", 10, 10)
+        self.store.upsert_price_alert(1002, uid, "c2", "公司2", 20, 20)
+
+        counts = self.store.count_user_subscriptions_by_type(uid)
+        self.assertEqual(counts["price"], 2)
+        self.assertEqual(counts["trade"], 0)
+
+        # At limit=2: new company blocked
+        allowed_new, cur, lim = self.store.check_user_sub_quota(uid, "price", 2, channel_id=1001, existing_key="c3")
+        self.assertFalse(allowed_new)
+        self.assertEqual((cur, lim), (2, 2))
+
+        # At limit=2: updating existing (1001, c1) is ALLOWED
+        allowed_upd, cur2, lim2 = self.store.check_user_sub_quota(uid, "price", 2, channel_id=1001, existing_key="c1")
+        self.assertTrue(allowed_upd)
+        self.assertEqual((cur2, lim2), (2, 2))
+
+        # limit=0 means unlimited
+        allowed_inf, _, lim3 = self.store.check_user_sub_quota(uid, "price", 0, channel_id=1001, existing_key="c3")
+        self.assertTrue(allowed_inf)
+        self.assertEqual(lim3, 0)
+
+
+    def test_atomic_quota_prevents_concurrent_oversubscription(self) -> None:
+        import threading
+
+        uid = 77901
+        self.store.upsert_price_alert(1001, uid, "c1", "公司1", 10, 10, quota_limit=2)
+
+        barrier = threading.Barrier(2)
+        results: list[str] = []
+        res_lock = threading.Lock()
+
+        def _worker(cid: str) -> None:
+            barrier.wait()
+            try:
+                self.store.upsert_price_alert(1001, uid, cid, f"公司{cid}", 20, 20, quota_limit=2)
+                outcome = "ok"
+            except SubQuotaExceededError:
+                outcome = "quota"
+            with res_lock:
+                results.append(outcome)
+
+        t1 = threading.Thread(target=_worker, args=("c2",))
+        t2 = threading.Thread(target=_worker, args=("c3",))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+        self.assertEqual(sorted(results), ["ok", "quota"])
+        self.assertEqual(self.store.count_user_subscriptions_by_type(uid)["price"], 2)
+
+        # Updating existing c1 at limit=2 must still succeed
+        self.store.upsert_price_alert(1001, uid, "c1", "公司1更新", 99, 99, quota_limit=2)
+        self.assertEqual(self.store.count_user_subscriptions_by_type(uid)["price"], 2)
+
+        # Batch market events: 3 new events with quota_limit=2 must fail atomically with 0 inserted
+        with self.assertRaises(SubQuotaExceededError):
+            self.store.upsert_market_event_alerts_batch(
+                1001,
+                uid,
+                ["price_update", "high_release", "low_release"],
+                quota_limit=2,
+            )
+        self.assertEqual(self.store.count_user_subscriptions_by_type(uid)["market_event"], 0)
+
+        # 2 new events succeed, and updating them again at quota_limit=2 also succeeds
+        self.store.upsert_market_event_alerts_batch(
+            1001,
+            uid,
+            ["price_update", "high_release"],
+            quota_limit=2,
+        )
+        self.assertEqual(self.store.count_user_subscriptions_by_type(uid)["market_event"], 2)
+        self.store.upsert_market_event_alerts_batch(
+            1001,
+            uid,
+            ["price_update", "high_release"],
+            notify_mode="triggered",
+            quota_limit=2,
+        )
+        self.assertEqual(self.store.count_user_subscriptions_by_type(uid)["market_event"], 2)
+
+    def test_missing_or_empty_db_aborts_on_deployed_sentinel_or_require_existing(self) -> None:
+        # 1) Fresh install with require_existing_db=False succeeds and writes initialized sentinel
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "prod.db"
+            bdir = Path(td) / "backups"
+            s1 = SubscriptionStore(db_path, backup_dir=bdir, auto_restore_on_startup=True)
+            s1.upsert_price_alert(1001, 101, "c1", "公司1", 10, 10)
+            sentinel = Path(td) / ".prod.db.initialized"
+            self.assertTrue(sentinel.exists())
+
+            # Remove main DB (no backups exist) -> sentinel must abort startup instead of creating empty DB
+            for suffix in ("", "-wal", "-shm"):
+                p = Path(f"{db_path}{suffix}")
+                if p.exists():
+                    p.unlink()
+            with self.assertRaises(RuntimeError):
+                SubscriptionStore(db_path, backup_dir=bdir, auto_restore_on_startup=True)
+            self.assertFalse(db_path.exists())
+
+            # 0-byte DB file with sentinel and no backups -> must also abort
+            db_path.write_bytes(b"")
+            with self.assertRaises(RuntimeError):
+                SubscriptionStore(db_path, backup_dir=bdir, auto_restore_on_startup=True)
+
+        # 2) Even on a completely fresh directory (no sentinel), require_existing_db=True must abort
+        with tempfile.TemporaryDirectory() as td2:
+            db_path2 = Path(td2) / "missing.db"
+            bdir2 = Path(td2) / "backups"
+            with self.assertRaises(RuntimeError):
+                SubscriptionStore(
+                    db_path2,
+                    backup_dir=bdir2,
+                    auto_restore_on_startup=True,
+                    require_existing_db=True,
+                )
+            self.assertFalse(db_path2.exists())
+
+
+    def test_bound_display_name_set_clear_and_lookup(self):
+        # Unbound user returns None
+        self.assertIsNone(self.store.set_bound_display_name(9991, "Alice"))
+        self.assertEqual(self.store.get_all_bound_display_names(), {})
+
+        status, conflicts = self.store.force_bind_account(
+            discord_user_id=9991,
+            acgn_user_id="acgn_u1",
+            acgn_user_name="5210e90f48@gmail.com",
+            overwrite=True,
+        )
+        self.assertEqual(status, "ok")
+        self.assertEqual(conflicts, [])
+
+        # Set display name with extra spaces/newlines and >40 chars
+        updated = self.store.set_bound_display_name(
+            9991,
+            "  Hang   Gor\n" + "X" * 50,
+        )
+        self.assertIsNotNone(updated)
+        self.assertEqual(len(updated.display_name), 40)
+        self.assertTrue(updated.display_name.startswith("Hang   Gor "))
+
+        # Set concise display name
+        updated2 = self.store.set_bound_display_name(9991, "  Hang Gor  ")
+        self.assertIsNotNone(updated2)
+        self.assertEqual(updated2.display_name, "Hang Gor")
+        self.assertEqual(self.store.get_all_bound_display_names(), {"acgn_u1": "Hang Gor"})
+        fetched = self.store.get_bound_account(9991)
+        self.assertIsNotNone(fetched)
+        self.assertEqual(fetched.display_name, "Hang Gor")
+        by_acgn = self.store.get_bound_account_by_acgn_id("acgn_u1")
+        self.assertIsNotNone(by_acgn)
+        self.assertEqual(by_acgn.display_name, "Hang Gor")
+
+        # Clear display name
+        cleared = self.store.set_bound_display_name(9991, "   ")
+        self.assertIsNotNone(cleared)
+        self.assertEqual(cleared.display_name, "")
+        self.assertEqual(self.store.get_all_bound_display_names(), {})
+
+    def test_bound_display_name_schema_migration(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "legacy.db"
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute(
+                    """
+                    CREATE TABLE user_bindings (
+                        discord_user_id INTEGER PRIMARY KEY,
+                        acgn_user_id TEXT NOT NULL UNIQUE,
+                        acgn_user_name TEXT NOT NULL DEFAULT '',
+                        updated_at REAL NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO user_bindings (discord_user_id, acgn_user_id, acgn_user_name, updated_at) VALUES (?, ?, ?, ?)",
+                    (12345, "legacy_u1", "old@gmail.com", 1700000000.0),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            migrated = SubscriptionStore(db_path, auto_restore_on_startup=False)
+            acct = migrated.get_bound_account(12345)
+            self.assertIsNotNone(acct)
+            self.assertEqual(acct.acgn_user_id, "legacy_u1")
+            self.assertEqual(acct.display_name, "")
+            updated = migrated.set_bound_display_name(12345, "老玩家")
+            self.assertIsNotNone(updated)
+            self.assertEqual(updated.display_name, "老玩家")
+
+    def test_get_user_roster_aliases_isolation(self):
+        self.store.set_user_roster_pref(1001, "u_a", alias="大佬A")
+        self.store.set_user_roster_pref(1001, "u_b", alias="   ")
+        self.store.set_user_roster_pref(2002, "u_a", alias="別人的備註")
+        self.assertEqual(self.store.get_user_roster_aliases(1001), {"u_a": "大佬A"})
+        self.assertEqual(self.store.get_user_roster_aliases(2002), {"u_a": "別人的備註"})
+        self.assertEqual(self.store.get_user_roster_aliases(9999), {})
 
 
 if __name__ == "__main__":

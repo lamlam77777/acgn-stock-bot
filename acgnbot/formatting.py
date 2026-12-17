@@ -83,11 +83,15 @@ def format_user_display(
     roles: list[str] | None = None,
     fsc_member_ids: set[str] | None = None,
     user_roles_map: dict[str, list[str]] | None = None,
+    custom_display_names: dict[str, str] | None = None,
+    personal_aliases: dict[str, str] | None = None,
 ) -> str:
     """
     統一格式化帳號顯示名稱：
     - !system → ⚙️ [系統]
     - !FSC    → 🏛️ [金管會]
+    - 若已綁定玩家自訂公開顯示名稱（custom_display_names），優先顯示該名稱
+    - 若查詢者或單人訂閱通知具備個人名冊別稱（personal_aliases），前置顯示「別稱（原名）」
     - 金管會成員或系統權限組帳號會自動加上對應徽章標示
     """
     uid_str = str(uid or "").strip()
@@ -96,7 +100,19 @@ def format_user_display(
     if uid_str.startswith("!"):
         return f"⚙️ [系統:{uid_str[1:]}]"
 
-    base = (raw_name or "").strip() or (uid_str[:8] if uid_str else "未知")
+    pub_custom = (
+        str(custom_display_names.get(uid_str) or "").strip()
+        if (custom_display_names and uid_str)
+        else ""
+    )
+    base = pub_custom or (raw_name or "").strip() or (uid_str[:8] if uid_str else "未知")
+    alias = (
+        str(personal_aliases.get(uid_str) or "").strip()
+        if (personal_aliases and uid_str)
+        else ""
+    )
+    if alias and alias.lower() != base.lower():
+        base = f"{alias}（{base}）"
     badges: list[str] = []
     role_set = set(roles or [])
     if user_roles_map and uid_str in user_roles_map:
@@ -111,6 +127,18 @@ def format_user_display(
     if badges:
         return f"{base} [{'・'.join(badges)}]"
     return base
+
+
+def escape_markdown_link_label(text: str) -> str:
+    """跳脫 Markdown 連結標籤中的反斜線與括號字元，避免使用者顯示名稱注入外部連結。"""
+    return (
+        str(text)
+        .replace("\\", "\\\\")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace("(", "\\(")
+        .replace(")", "\\)")
+    )
 
 
 def fmt_num(val: int | float | None, decimals: int = 0) -> str:

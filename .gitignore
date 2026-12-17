@@ -8,6 +8,8 @@
 *.db-wal
 *.db-shm
 *.db-journal
+.*.db.initialized
+db_backups/
 
 # 歷史博物館本地壓縮快取
 museum_cache/

@@ -1,0 +1,259 @@
+name: Restore ACGN Stock Bot SQLite DB
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "執行模式（list_only 僅列出備份；restore_local 本地還原；restore_gcs 從 GCS 下載還原）"
+        required: true
+        default: "list_only"
+        type: choice
+        options:
+          - list_only
+          - restore_local
+          - restore_gcs
+      backup_file:
+        description: "欲還原的備份檔名（例如 daily_20261215_000000_000.db.gz；list_only 時可留空）"
+        required: false
+        default: ""
+        type: string
+      confirm:
+        description: "安全確認碼：執行還原時請手動輸入 RESTORE（list_only 時留空）"
+        required: false
+        default: ""
+        type: string
+      gcs_bucket:
+        description: "選填：覆寫 GCS Bucket（例如 gs://acgn-bot-backups；留空將讀取 VM .env 的 GCS_BACKUP_BUCKET）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-gcp-main
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: Verify branch, actor & inputs
+    runs-on: ubuntu-latest
+    permissions: {}
+
+    steps:
+      - name: Enforce main branch and owner actor
+        env:
+          MODE: ${{ inputs.mode }}
+          BACKUP_FILE: ${{ inputs.backup_file }}
+          CONFIRM: ${{ inputs.confirm }}
+          GCS_BUCKET: ${{ inputs.gcs_bucket }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Refusing to run DB restore on non-main ref: ${GITHUB_REF}"
+            exit 1
+          fi
+          if [ "${GITHUB_ACTOR}" != "lamlam77777" ]; then
+            echo "::error::Unauthorized actor: ${GITHUB_ACTOR}. Only repository owner lamlam77777 may run DB restore."
+            exit 1
+          fi
+          if [ -n "${GCS_BUCKET}" ]; then
+            if ! printf '%s' "${GCS_BUCKET}" | grep -Eq '^gs://[a-z0-9][a-z0-9._-]{1,61}[a-z0-9](/[A-Za-z0-9._/-]+)?$'; then
+              echo "::error::Invalid gcs_bucket format: ${GCS_BUCKET}"
+              exit 1
+            fi
+          fi
+          if [ "${MODE}" != "list_only" ]; then
+            if [ "${CONFIRM}" != "RESTORE" ]; then
+              echo "::error::Confirmation failed. Please type RESTORE in the confirm input to proceed."
+              exit 1
+            fi
+            if [ -z "${BACKUP_FILE}" ]; then
+              echo "::error::backup_file is required when mode is ${MODE}."
+              exit 1
+            fi
+            if ! printf '%s' "${BACKUP_FILE}" | grep -Eq '^[A-Za-z0-9._-]+\.db\.gz$' || printf '%s' "${BACKUP_FILE}" | grep -q '\.\.'; then
+              echo "::error::Invalid backup_file name: ${BACKUP_FILE}"
+              exit 1
+            fi
+          fi
+          echo "Guard passed: mode=${MODE}, backup_file=${BACKUP_FILE:-<none>}"
+
+  restore:
+    name: Execute DB backup list / restore on GCP VM
+    needs: guard
+    if: ${{ github.ref == 'refs/heads/main' && github.actor == 'lamlam77777' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+
+    steps:
+      - name: Run DB restore on GCP VM via SSH
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
+        env:
+          MODE: ${{ inputs.mode }}
+          BACKUP_FILE: ${{ inputs.backup_file }}
+          GCS_BUCKET_INPUT: ${{ inputs.gcs_bucket }}
+        with:
+          host: ${{ secrets.GCP_HOST }}
+          username: ${{ secrets.GCP_USER }}
+          key: ${{ secrets.GCP_SSH_KEY }}
+          port: 22
+          envs: MODE,BACKUP_FILE,GCS_BUCKET_INPUT
+          script: |
+            set -euo pipefail
+            cd ~
+
+            DB_PATH="acgn_bot.db"
+            BACKUP_DIR=""
+            GCS_BUCKET="${GCS_BUCKET_INPUT:-}"
+            if [ -f ".env" ]; then
+              # 使用與 Bot 相同的 python-dotenv 解析 .env（正確處理引號、空白與 export 語法）
+              {
+                IFS= read -r -d '' ENV_DB_PATH
+                IFS= read -r -d '' ENV_BACKUP_DIR
+                IFS= read -r -d '' ENV_GCS_BUCKET
+              } < <(./venv/bin/python -c 'import sys; from dotenv import dotenv_values; vals = dotenv_values(".env"); sys.stdout.write("\0".join((vals.get(k) or "") for k in ("DB_PATH", "DB_BACKUP_DIR", "GCS_BACKUP_BUCKET")) + "\0")')
+              [ -n "$ENV_DB_PATH" ] && DB_PATH="$ENV_DB_PATH"
+              [ -n "$ENV_BACKUP_DIR" ] && BACKUP_DIR="$ENV_BACKUP_DIR"
+              [ -z "$GCS_BUCKET" ] && [ -n "$ENV_GCS_BUCKET" ] && GCS_BUCKET="$ENV_GCS_BUCKET"
+            fi
+            if [ -z "$BACKUP_DIR" ]; then
+              DB_PARENT_DIR="$(dirname "$DB_PATH")"
+              if [ "$DB_PARENT_DIR" = "." ] || [ -z "$DB_PARENT_DIR" ]; then
+                BACKUP_DIR="db_backups"
+              else
+                BACKUP_DIR="${DB_PARENT_DIR}/db_backups"
+              fi
+            fi
+            GCS_BUCKET="${GCS_BUCKET%/}"
+            mkdir -p "$BACKUP_DIR"
+
+            if [ "$MODE" = "list_only" ]; then
+              echo "=== Local backups in ${BACKUP_DIR} ==="
+              ls -lh --time-style=long-iso "${BACKUP_DIR}"/*.db.gz 2>/dev/null || echo "(no local .db.gz backups found)"
+              if [ -n "$GCS_BUCKET" ]; then
+                echo ""
+                echo "=== GCS backups in ${GCS_BUCKET} ==="
+                gcloud storage ls -l "${GCS_BUCKET}/*.db.gz" 2>/dev/null || echo "(failed to list GCS or no backups found)"
+              else
+                echo ""
+                echo "(GCS_BACKUP_BUCKET not configured)"
+              fi
+              exit 0
+            fi
+
+            # 嚴格驗證檔名，防止路徑穿越
+            if ! printf '%s' "$BACKUP_FILE" | grep -Eq '^[A-Za-z0-9._-]+\.db\.gz$' || printf '%s' "$BACKUP_FILE" | grep -q '\.\.'; then
+              echo "Invalid backup filename: $BACKUP_FILE"
+              exit 1
+            fi
+
+            TARGET_GZ="${BACKUP_DIR}/${BACKUP_FILE}"
+            TARGET_SHA="${TARGET_GZ}.sha256"
+            if [ "$MODE" = "restore_gcs" ]; then
+              if [ -z "$GCS_BUCKET" ]; then
+                echo "GCS_BACKUP_BUCKET is empty; cannot run restore_gcs."
+                exit 1
+              fi
+              echo "Downloading ${BACKUP_FILE} from ${GCS_BUCKET} ..."
+              gcloud storage cp "${GCS_BUCKET}/${BACKUP_FILE}" "$TARGET_GZ"
+              gcloud storage cp "${GCS_BUCKET}/${BACKUP_FILE}.sha256" "$TARGET_SHA" || true
+            fi
+
+            if [ ! -f "$TARGET_GZ" ]; then
+              echo "Backup file not found: $TARGET_GZ"
+              exit 1
+            fi
+
+            # 停機前先驗 SHA-256 與完整 SQLite integrity_check
+            if [ -f "$TARGET_SHA" ]; then
+              echo "Verifying SHA-256 checksum..."
+              (cd "$BACKUP_DIR" && sha256sum -c "$(basename "$TARGET_SHA")")
+            else
+              echo "Warning: .sha256 file not found; proceeding with gzip + SQLite integrity_check."
+            fi
+
+            TS="$(date -u +%Y%m%d_%H%M%S)"
+            STAGE_DB="${BACKUP_DIR}/.restore_stage_${TS}.db"
+            PRE_RESTORE_DIR="${BACKUP_DIR}/pre_restore_${TS}"
+
+            cleanup_stage() {
+              rm -f "$STAGE_DB" || true
+            }
+            trap cleanup_stage EXIT
+
+            echo "Decompressing and running PRAGMA integrity_check before stopping service..."
+            gzip -dc "$TARGET_GZ" > "$STAGE_DB"
+            ./venv/bin/python -c 'import sqlite3, sys; conn = sqlite3.connect(sys.argv[1]); rows = conn.execute("PRAGMA integrity_check").fetchall(); conn.close(); ok = len(rows) == 1 and str(rows[0][0]).lower() == "ok"; print("integrity_check:", rows[:3]); sys.exit(0 if ok else 1)' "$STAGE_DB"
+
+            # 驗證通過後才停機並隔離舊檔（含 -wal/-shm），同時設定失敗自動回滾
+            # 嚴格追蹤停機／隔離／放置狀態，確保未完成隔離前絕不刪除原始資料庫
+            STOPPED_SERVICE=0
+            MOVED_ANY_OLD=0
+            OLD_DB_ISOLATED=0
+            NEW_DB_PLACED=0
+
+            rollback() {
+              echo "Restore failed! Rollback state: stopped=${STOPPED_SERVICE}, moved_any=${MOVED_ANY_OLD}, isolated=${OLD_DB_ISOLATED}, placed=${NEW_DB_PLACED}"
+              if [ "$NEW_DB_PLACED" -eq 1 ] && [ "$OLD_DB_ISOLATED" -eq 1 ]; then
+                sudo systemctl stop acgn-bot || true
+                rm -f "$DB_PATH" "${DB_PATH}-wal" "${DB_PATH}-shm" || true
+              fi
+              if [ "$OLD_DB_ISOLATED" -eq 1 ] || [ "$MOVED_ANY_OLD" -eq 1 ]; then
+                echo "Restoring original DB files from ${PRE_RESTORE_DIR} ..."
+                for suffix in "" "-wal" "-shm"; do
+                  if [ -f "${PRE_RESTORE_DIR}/$(basename "${DB_PATH}${suffix}")" ] && [ ! -e "${DB_PATH}${suffix}" ]; then
+                    mv "${PRE_RESTORE_DIR}/$(basename "${DB_PATH}${suffix}")" "${DB_PATH}${suffix}" || true
+                  fi
+                done
+              else
+                echo "Original DB was not yet isolated; preserving original DB untouched."
+              fi
+              if [ "$STOPPED_SERVICE" -eq 1 ]; then
+                sudo systemctl start acgn-bot || true
+              fi
+              rm -f "$STAGE_DB" || true
+              exit 1
+            }
+            trap rollback ERR
+
+            echo "Stopping acgn-bot service..."
+            sudo systemctl stop acgn-bot
+            STOPPED_SERVICE=1
+
+            mkdir -p "$PRE_RESTORE_DIR"
+            for suffix in "" "-wal" "-shm"; do
+              if [ -f "${DB_PATH}${suffix}" ]; then
+                mv "${DB_PATH}${suffix}" "${PRE_RESTORE_DIR}/"
+                MOVED_ANY_OLD=1
+              fi
+            done
+            OLD_DB_ISOLATED=1
+
+            mv "$STAGE_DB" "$DB_PATH"
+            NEW_DB_PLACED=1
+            echo "Restored ${BACKUP_FILE} to ${DB_PATH}. Starting acgn-bot..."
+            sudo systemctl start acgn-bot
+
+            READY=0
+            for i in $(seq 1 15); do
+              sleep 2
+              sudo systemctl is-active --quiet acgn-bot
+              MAIN_PID="$(systemctl show -p MainPID --value acgn-bot)"
+              if ./venv/bin/python -c 'import json, os, sys; pid = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 0; d = json.load(open("bot_health.json", encoding="utf-8")) if pid > 0 and os.path.exists("bot_health.json") else {}; desired = int(d.get("desired_subs") or 0); ready = int(d.get("ready_subs") or 0); failed = int(d.get("failed_subs") or 0); state = str(d.get("ddp_resub_state") or ""); full_ok = failed == 0 and bool(d.get("ddp_subs_synced")); batch_ok = failed == 0 and desired > 18 and ready >= 18 and state == "syncing"; ok = int(d.get("pid") or 0) == pid and bool(d.get("discord_ready")) and bool(d.get("ddp_connected")) and (full_ok or batch_ok); sys.exit(0 if ok else 1)' "$MAIN_PID"; then
+                READY=1
+                echo "App readiness check passed (PID=$MAIN_PID, attempt $i/15)."
+                cat bot_health.json 2>/dev/null || true
+                echo ""
+                break
+              fi
+            done
+            if [ "$READY" -ne 1 ]; then
+              echo "App readiness check failed after restore!"
+              cat bot_health.json 2>/dev/null || echo "(missing)"
+              false
+            fi
+
+            trap - ERR EXIT
+            echo "DB restore succeeded from ${BACKUP_FILE}. Previous DB quarantined at ${PRE_RESTORE_DIR}."

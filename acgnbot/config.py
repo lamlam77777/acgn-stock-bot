@@ -118,3 +118,43 @@ VIP_ALERT_SCOPE_LABEL = {
 
 CATCHUP_MAX_AGE_SEC = 6 * 3600
 CATCHUP_MAX_ITEMS_PER_COMPANY = 8
+
+DB_BACKUP_DIR = os.getenv("DB_BACKUP_DIR", "").strip()
+try:
+    DB_BACKUP_RETENTION_DAYS = max(1, min(90, int(os.getenv("DB_BACKUP_RETENTION_DAYS", "7"))))
+except ValueError:
+    DB_BACKUP_RETENTION_DAYS = 7
+try:
+    DB_BACKUP_INTERVAL_HOURS = max(1, min(168, int(os.getenv("DB_BACKUP_INTERVAL_HOURS", "24"))))
+except ValueError:
+    DB_BACKUP_INTERVAL_HOURS = 24
+DB_AUTO_RESTORE_ON_STARTUP = os.getenv("DB_AUTO_RESTORE_ON_STARTUP", "true").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+DB_REQUIRE_EXISTING_ON_STARTUP = os.getenv("DB_REQUIRE_EXISTING_ON_STARTUP", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+GCS_BACKUP_BUCKET = os.getenv("GCS_BACKUP_BUCKET", "").strip().rstrip("/")
+
+try:
+    USER_SUB_QUOTA_PER_TYPE = max(0, min(500, int(os.getenv("USER_SUB_QUOTA_PER_TYPE", "30"))))
+except ValueError:
+    USER_SUB_QUOTA_PER_TYPE = 30
+
+SUB_QUOTA_TYPE_LABELS: dict[str, str] = {
+    "scheduled": "定時推播訂閱",
+    "price": "股價變動通知",
+    "target": "指定價位通知",
+    "order": "新掛單追蹤",
+    "trade": "即時成交追蹤",
+    "foundation": "新創計畫通知",
+    "foundation_invest": "新創投資追蹤",
+    "market_event": "系統市場事件通知",
+    "vip": "VIP 監察通知",
+}
