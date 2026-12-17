@@ -1993,12 +1993,32 @@ class OwnershipPendingSellTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(total, 130)
         self.assertEqual(status, "complete")
 
-        # Repeated identical mixed page stops immediately instead of looping to max_pages
-        api_repeat = SimpleNamespace(get_company_orders=AsyncMock(return_value=page0))
+        # Repeated identical mixed page stops immediately and marks status as "partial" (showing （以上）)
+        api_repeat = SimpleNamespace(
+            get_company_directors=AsyncMock(return_value=[{"userId": "u1", "stocks": 200}]),
+            get_company_orders=AsyncMock(return_value=page0),
+            get_user_info_http=AsyncMock(return_value={"name": "股東甲"}),
+        )
         total_rep, status_rep = await charts_mod._fetch_pending_sell_shares(api_repeat, "c_rep", max_pages=5)
         self.assertEqual(total_rep, 110)
-        self.assertEqual(status_rep, "complete")
+        self.assertEqual(status_rep, "partial")
         self.assertEqual(api_repeat.get_company_orders.await_count, 2)
+
+        emb_rep, f_rep = await build_ownership_donut_message(
+            api_repeat, {"_id": "c_rep", "companyName": "重複分頁公司", "totalRelease": 500}
+        )
+        f_rep.close()
+        footer_rep = emb_rep.footer.get("text", "") if isinstance(emb_rep.footer, dict) else (getattr(emb_rep.footer, "text", "") or "")
+        self.assertIn("掛賣中 110 股（以上）", footer_rep)
+
+        # Reordered/overlapping non-identical page with 0 new records also marks status as "partial"
+        page1_reordered = list(reversed(page0))
+        async def overlap_reordered(cid, side, offset=0):
+            return page0 if offset == 0 else page1_reordered
+        api_overlap = SimpleNamespace(get_company_orders=AsyncMock(side_effect=overlap_reordered))
+        total_ov, status_ov = await charts_mod._fetch_pending_sell_shares(api_overlap, "c_ov", max_pages=5)
+        self.assertEqual(total_ov, 110)
+        self.assertEqual(status_ov, "partial")
 
 if __name__ == "__main__":
     unittest.main()

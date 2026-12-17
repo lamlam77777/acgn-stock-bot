@@ -1784,6 +1784,7 @@ async def _fetch_pending_sell_shares(
             break
 
         if page_idx > 0 and page == prev_page:
+            status = "partial"
             break
         prev_page = list(page)
 
@@ -1819,6 +1820,7 @@ async def _fetch_pending_sell_shares(
 
         seen_prev_idless.update(page_idless)
         if added_new == 0:
+            status = "partial"
             break
         if len(page) < page_size:
             break
