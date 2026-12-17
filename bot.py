@@ -357,6 +357,7 @@ class ACGNStockBot(discord.Client):
         self.museum_rounds: list[dict] = self._load_json_meta("cache_museum_rounds")
         self._museum_rounds_from_preload: bool = False
         self._museum_migration_lock: asyncio.Lock | None = None
+        self._museum_cache_lock: asyncio.Lock | None = None
         for _r in self.museum_rounds:
             if isinstance(_r, dict) and _r.get("title"):
                 _r["title"] = normalize_museum_round_title(str(_r["title"]), _r.get("num"))
@@ -894,8 +895,20 @@ class ACGNStockBot(discord.Client):
                 verified_keys.append(rkey)
 
             await self._run_db(self._save_verified_museum_round_keys, verified_keys)
+            if not verified_keys and unready_keys:
+                silent_keys = [
+                    k for k in unready_keys if not (legacy_overdue and k == latest_key)
+                ]
+                if silent_keys:
+                    existing_silent = await self._run_db(self._load_silent_museum_baseline_keys)
+                    await self._run_db(self._save_silent_museum_baseline_keys, existing_silent | set(silent_keys))
             if unready_keys and not existing_pending:
                 await self._run_db(self.store.set_meta, "museum_pending_round_key", unready_keys[0])
+
+    def _get_museum_cache_lock(self) -> asyncio.Lock:
+        if self._museum_cache_lock is None:
+            self._museum_cache_lock = asyncio.Lock()
+        return self._museum_cache_lock
 
     async def _preload_museum_rounds(self) -> None:
         try:
@@ -904,9 +917,19 @@ class ACGNStockBot(discord.Client):
             await self._migrate_legacy_museum_baseline()
 
             fetched_rounds = await self.api.get_museum_rounds(use_cache=True)
-            await self._run_db(self._save_json_meta, "cache_museum_rounds", fetched_rounds)
-            self._museum_rounds_from_preload = True
-            self.museum_rounds = fetched_rounds
+            async with self._get_museum_cache_lock():
+                verified_baseline = await self._run_db(self._load_verified_museum_round_keys)
+                if verified_baseline is not None:
+                    publish_rounds = [
+                        r
+                        for r in fetched_rounds
+                        if isinstance(r, dict) and str(r.get("round") or "").strip() in verified_baseline
+                    ]
+                else:
+                    publish_rounds = fetched_rounds
+                    self._museum_rounds_from_preload = True
+                await self._run_db(self._save_json_meta, "cache_museum_rounds", publish_rounds)
+                self.museum_rounds = publish_rounds
             log.info("已載入歷史博物館賽季清單，共 %d 期。", len(self.museum_rounds))
         except Exception as exc:
             log.warning("預載歷史博物館賽季清單失敗: %s", exc)
@@ -2186,6 +2209,27 @@ class ACGNStockBot(discord.Client):
         cleaned = sorted({str(x).strip() for x in keys if str(x).strip()})
         self.store.set_meta("museum_verified_rounds_json", json.dumps(cleaned, ensure_ascii=False))
 
+    def _load_silent_museum_baseline_keys(self) -> set[str]:
+        """讀取初始化全面故障時需靜默補齊基準（不重複公告）的賽季鍵集合。"""
+        raw = (self.store.get_meta("museum_silent_baseline_rounds_json") or "").strip()
+        if not raw:
+            return set()
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return set()
+        if not isinstance(parsed, list):
+            return set()
+        return {str(x).strip() for x in parsed if isinstance(x, str) and str(x).strip()}
+
+    def _save_silent_museum_baseline_keys(self, keys: list[str] | set[str]) -> None:
+        """持久化初始化需靜默補齊基準的賽季鍵清單；清空時寫回空字串。"""
+        cleaned = sorted({str(x).strip() for x in keys if str(x).strip()})
+        self.store.set_meta(
+            "museum_silent_baseline_rounds_json",
+            json.dumps(cleaned, ensure_ascii=False) if cleaned else "",
+        )
+
     def _load_pending_museum_announcements(self) -> list[dict]:
         """讀取持久化待發送博物館公告佇列（相容舊版單一 dict 格式）。"""
         raw = (self.store.get_meta("museum_pending_announce_json") or "").strip()
@@ -2395,12 +2439,19 @@ class ACGNStockBot(discord.Client):
                 verified_init_rounds.append(cand)
                 verified_init_keys.append(rkey)
 
-            await self._run_db(self._save_verified_museum_round_keys, verified_init_keys)
-            if verified_init_keys:
+            async with self._get_museum_cache_lock():
+                await self._run_db(self._save_verified_museum_round_keys, verified_init_keys)
+                self._museum_rounds_from_preload = False
                 self.museum_rounds = verified_init_rounds
                 await self._run_db(self._save_json_meta, "cache_museum_rounds", verified_init_rounds)
-                if hasattr(self.api, "_set_museum_cached"):
+                if verified_init_keys and hasattr(self.api, "_set_museum_cached"):
                     await self.api._set_museum_cached("museum:rounds", verified_init_rounds, ttl=21600.0)
+                if not verified_init_keys and unready_init_keys:
+                    existing_silent = await self._run_db(self._load_silent_museum_baseline_keys)
+                    await self._run_db(
+                        self._save_silent_museum_baseline_keys,
+                        existing_silent | set(unready_init_keys),
+                    )
 
             if not unready_init_keys:
                 if new_etag:
@@ -2426,12 +2477,14 @@ class ACGNStockBot(discord.Client):
         ]
         if not target_rounds:
             # sites.ts 有非新增賽季的調整（例如註解、標題修正或待驗證賽季已被移除／disabled），靜默同步不發公告
-            if verified_baseline is None:
-                await self._run_db(self._save_verified_museum_round_keys, known_keys)
-            self.museum_rounds = rounds
-            await self._run_db(self._save_json_meta, "cache_museum_rounds", rounds)
-            if hasattr(self.api, "_set_museum_cached"):
-                await self.api._set_museum_cached("museum:rounds", rounds, ttl=21600.0)
+            async with self._get_museum_cache_lock():
+                if verified_baseline is None:
+                    await self._run_db(self._save_verified_museum_round_keys, known_keys)
+                self._museum_rounds_from_preload = False
+                self.museum_rounds = rounds
+                await self._run_db(self._save_json_meta, "cache_museum_rounds", rounds)
+                if hasattr(self.api, "_set_museum_cached"):
+                    await self.api._set_museum_cached("museum:rounds", rounds, ttl=21600.0)
             if new_etag:
                 await self._run_db(self.store.set_meta, "museum_sites_etag", new_etag)
             await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
@@ -2490,14 +2543,24 @@ class ACGNStockBot(discord.Client):
         committed_keys = (known_keys - still_pending_set) | verified_keys
         committed_rounds = [r for r in rounds if str(r.get("round") or "") in committed_keys]
 
-        existing_queue = await self._run_db(self._load_pending_museum_announcements)
-        await self._run_db(self._save_pending_museum_announcements, existing_queue + verified_rounds)
+        silent_baseline_keys = await self._run_db(self._load_silent_museum_baseline_keys)
+        announce_rounds = [
+            r for r in verified_rounds if str(r.get("round") or "").strip() not in silent_baseline_keys
+        ]
+        if announce_rounds:
+            existing_queue = await self._run_db(self._load_pending_museum_announcements)
+            await self._run_db(self._save_pending_museum_announcements, existing_queue + announce_rounds)
 
-        await self._run_db(self._save_verified_museum_round_keys, committed_keys)
-        self.museum_rounds = committed_rounds
-        await self._run_db(self._save_json_meta, "cache_museum_rounds", committed_rounds)
-        if hasattr(self.api, "_set_museum_cached"):
-            await self.api._set_museum_cached("museum:rounds", committed_rounds, ttl=21600.0)
+        async with self._get_museum_cache_lock():
+            await self._run_db(self._save_verified_museum_round_keys, committed_keys)
+            if silent_baseline_keys:
+                remaining_silent = silent_baseline_keys - verified_keys
+                await self._run_db(self._save_silent_museum_baseline_keys, remaining_silent)
+            self._museum_rounds_from_preload = False
+            self.museum_rounds = committed_rounds
+            await self._run_db(self._save_json_meta, "cache_museum_rounds", committed_rounds)
+            if hasattr(self.api, "_set_museum_cached"):
+                await self.api._set_museum_cached("museum:rounds", committed_rounds, ttl=21600.0)
 
         if still_pending:
             # 尚有其他新賽季未就緒：保留待重試賽季，且不推進 ETag 以便 10 分鐘後繼續補齊
@@ -2518,11 +2581,12 @@ class ACGNStockBot(discord.Client):
         if MUSEUM_PREFETCH_ENABLED:
             self.start_museum_prefetch(initial_delay=5.0)
 
-        await self._run_db(self.store.set_meta, "museum_last_announce_try_ts", str(int(now)))
-        try:
-            await self._flush_pending_museum_announcement(prefetched=prefetched)
-        except Exception as ann_exc:
-            log.warning("發送歷史博物館自動更新公告失敗，已保留 outbox 將於 10 分鐘後重試: %s", ann_exc)
+        if announce_rounds:
+            await self._run_db(self.store.set_meta, "museum_last_announce_try_ts", str(int(now)))
+            try:
+                await self._flush_pending_museum_announcement(prefetched=prefetched)
+            except Exception as ann_exc:
+                log.warning("發送歷史博物館自動更新公告失敗，已保留 outbox 將於 10 分鐘後重試: %s", ann_exc)
         return True
 
     def _compute_next_round_wake(self, end_sec: int | None, now_ts: float | None = None) -> tuple[float, str]:

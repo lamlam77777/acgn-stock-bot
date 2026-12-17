@@ -13201,8 +13201,8 @@ export const siteList = {
 
         # 1) 啟動預載搶先在 Discord Ready / ETag 檢查之前執行並取得含 round37 的最新清單
         await bot_inst._preload_museum_rounds()
-        self.assertEqual([r["round"] for r in bot_inst.museum_rounds], ["round37", "round36"])
-        # 已驗證基準必須凍結為舊基準 round36，絕不可被預載覆寫為含 round37
+        # 已驗證基準凍結為 round36，展示快取亦不得提前暴露尚未驗證的 round37
+        self.assertEqual([r["round"] for r in bot_inst.museum_rounds], ["round36"])
         self.assertEqual(bot_inst._load_verified_museum_round_keys(), {"round36"})
 
         # 2) Discord Ready 後首次 ETag 檢查：round37 尚未部署 -> 不可靜默略過，須建立 pending 且維持舊基準與舊 ETag
@@ -13561,7 +13561,7 @@ export const siteList = {
         self.assertEqual(self.store.get_meta("museum_sites_etag") or "", "")
         self.assertEqual(sent_payloads, [])
 
-        # 3) 服務恢復後重試 -> 必須重新驗證全部三期並完成基準提交、推進 ETag、清除 pending 與補發公告
+        # 3) 服務恢復後重試 -> 必須重新驗證全部三期並靜默補齊基準、推進 ETag、清除 pending，不可重複公告歷史賽季
         service_up["active"] = True
         with (
             patch.object(bot_mod, "build_museum_top3_embeds", return_value=[]),
@@ -13572,12 +13572,9 @@ export const siteList = {
         self.assertEqual(bot_inst._load_verified_museum_round_keys(), {"round36", "round37", "round38"})
         self.assertEqual([r["round"] for r in bot_inst.museum_rounds], ["round38", "round37", "round36"])
         self.assertEqual(self.store.get_meta("museum_pending_round_key"), "")
+        self.assertEqual(self.store.get_meta("museum_silent_baseline_rounds_json"), "")
         self.assertEqual(self.store.get_meta("museum_sites_etag"), '"etag-38"')
-        self.assertEqual(len(sent_payloads), 3)
-        joined = "\n".join(sent_payloads)
-        self.assertIn("round36", joined)
-        self.assertIn("round37", joined)
-        self.assertIn("round38", joined)
+        self.assertEqual(sent_payloads, [])
 
     async def test_museum_fresh_db_preload_race_during_etag_fetch_still_verifies_every_round(self):
         """競態回歸：全新空資料庫啟動時若預載在 ETag HTTP 等待期間搶先寫入展示快取，仍須逐期驗證公司資料不可跳過。"""
@@ -13662,6 +13659,130 @@ export const siteList = {
         self.assertEqual(self.store.get_meta("museum_sites_etag"), '"etag-38"')
         self.assertEqual(len(sent_payloads), 1)
         self.assertIn("round37", sent_payloads[0])
+
+    async def test_museum_fresh_db_all_rounds_fail_recovers_silently_and_announces_only_new_round(self):
+        """P2-1 回歸：全新空資料庫首次建基準遇上游全面故障時，恢復後舊期別須靜默補齊，僅真正新增期別發公告。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        self.store.set_meta("system_status_notify", '{"channel_id": 9113, "user_id": 713}')
+        r36 = {"round": "round36", "num": 36, "year": 2026, "title": "第 36 賽季"}
+        r37 = {"round": "round37", "num": 37, "year": 2026, "title": "第 37 賽季"}
+        r38 = {"round": "round38", "num": 38, "year": 2026, "title": "第 38 賽季"}
+        r39 = {"round": "round39", "num": 39, "year": 2026, "title": "第 39 賽季"}
+
+        sent_payloads: list[str] = []
+
+        class _FakeChannel(bot_mod.discord.abc.Messageable):
+            async def _get_channel(self):
+                return self
+
+            async def send(self, content=None, **kwargs):
+                sent_payloads.append(content or "")
+                return SimpleNamespace(id=5620 + len(sent_payloads))
+
+        service_up = {"active": False}
+
+        async def fake_companies(round_key: str, use_cache: bool = True):
+            if not service_up["active"]:
+                raise RuntimeError("HTTP 503 outage")
+            return [{"_id": f"c_{round_key}", "companyName": f"{round_key}冠軍", "totalValue": 500000, "lastPrice": 500}]
+
+        check_mock = AsyncMock(
+            side_effect=[
+                {"status": "ok", "etag": '"etag-38"', "rounds": [r38, r37, r36]},
+                {"status": "ok", "etag": '"etag-39"', "rounds": [r39, r38, r37, r36]},
+            ]
+        )
+
+        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst.store = self.store
+        bot_inst.museum_rounds = []
+        bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
+        bot_inst.get_channel = lambda cid: _FakeChannel() if cid == 9113 else None  # type: ignore[method-assign]
+        bot_inst.api = SimpleNamespace(
+            check_museum_sites_update=check_mock,
+            get_museum_round_companies=AsyncMock(side_effect=fake_companies),
+            get_museum_round_users=AsyncMock(return_value={}),
+            _set_museum_cached=AsyncMock(),
+        )
+
+        # 1) 全新空資料庫首次檢查遇全面故障 -> 保存空基準 [] 與靜默補齊清單，不推進 ETag、不發公告
+        changed1 = await bot_inst._check_and_run_museum_refresh(force=True)
+        self.assertFalse(changed1)
+        self.assertEqual(self.store.get_meta("museum_verified_rounds_json"), "[]")
+        self.assertEqual(bot_inst._load_silent_museum_baseline_keys(), {"round36", "round37", "round38"})
+        self.assertEqual(self.store.get_meta("museum_pending_round_key"), "round38")
+        self.assertEqual(self.store.get_meta("museum_sites_etag") or "", "")
+        self.assertEqual(sent_payloads, [])
+
+        # 2) 服務恢復且 sites.ts 新增 round39 -> round36/37/38 靜默補齊，僅 round39 發公告
+        service_up["active"] = True
+        with (
+            patch.object(bot_mod, "build_museum_top3_embeds", return_value=[]),
+            patch.object(bot_mod, "MuseumTop3View", return_value=None),
+        ):
+            changed2 = await bot_inst._check_and_run_museum_refresh(force=True)
+        self.assertTrue(changed2)
+        self.assertEqual(bot_inst._load_verified_museum_round_keys(), {"round36", "round37", "round38", "round39"})
+        self.assertEqual(self.store.get_meta("museum_silent_baseline_rounds_json"), "")
+        self.assertEqual(self.store.get_meta("museum_pending_round_key"), "")
+        self.assertEqual(self.store.get_meta("museum_sites_etag"), '"etag-39"')
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertIn("round39", sent_payloads[0])
+
+    async def test_museum_preload_finishing_after_etag_check_does_not_reintroduce_unverified_round(self):
+        """P2-2 反向競態回歸：ETag 檢查先排除未部署 round37 並提交快取後，較晚完成的預載不得將 round37 寫回展示快取。"""
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        r36 = {"round": "round36", "num": 36, "year": 2026, "title": "第 36 賽季"}
+        r37 = {"round": "round37", "num": 37, "year": 2026, "title": "第 37 賽季"}
+        r38 = {"round": "round38", "num": 38, "year": 2026, "title": "第 38 賽季"}
+
+        preload_fetch_started = asyncio.Event()
+        resume_preload_fetch = asyncio.Event()
+
+        async def fake_get_rounds(use_cache: bool = True):
+            preload_fetch_started.set()
+            await resume_preload_fetch.wait()
+            return [r38, r37, r36]
+
+        async def fake_companies(round_key: str, use_cache: bool = True):
+            if round_key == "round37":
+                raise RuntimeError("HTTP 404")
+            return [{"_id": f"c_{round_key}", "companyName": f"{round_key}冠軍", "totalValue": 400000, "lastPrice": 400}]
+
+        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst.store = self.store
+        bot_inst.museum_rounds = []
+        bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
+        bot_inst.api = SimpleNamespace(
+            get_museum_rounds=AsyncMock(side_effect=fake_get_rounds),
+            check_museum_sites_update=AsyncMock(return_value={"status": "ok", "etag": '"etag-38"', "rounds": [r38, r37, r36]}),
+            get_museum_round_companies=AsyncMock(side_effect=fake_companies),
+            get_museum_round_users=AsyncMock(return_value={}),
+            _set_museum_cached=AsyncMock(),
+        )
+
+        # 1) 啟動預載並暫停於 get_museum_rounds() 等待回應
+        preload_task = asyncio.create_task(bot_inst._preload_museum_rounds())
+        await preload_fetch_started.wait()
+
+        # 2) ETag 檢查搶先完成：驗證 round38/round36 並排除未部署的 round37
+        changed = await bot_inst._check_and_run_museum_refresh(force=True)
+        self.assertFalse(changed)
+        self.assertEqual(bot_inst._load_verified_museum_round_keys(), {"round36", "round38"})
+        self.assertEqual([r["round"] for r in bot_inst.museum_rounds], ["round38", "round36"])
+        self.assertEqual(self.store.get_meta("museum_pending_round_key"), "round37")
+
+        # 3) 較晚完成的預載恢復寫入：必須依已驗證基準過濾，不可將未就緒的 round37 寫回記憶體或 SQLite 展示快取
+        resume_preload_fetch.set()
+        await preload_task
+        self.assertEqual([r["round"] for r in bot_inst.museum_rounds], ["round38", "round36"])
+        persisted_display = bot_inst._load_json_meta("cache_museum_rounds")
+        self.assertEqual([r["round"] for r in persisted_display], ["round38", "round36"])
 
     async def test_museum_sites_initial_baseline_verifies_each_round_individually(self):
         """P2-2 首次基準回歸：空資料庫首次同步時若 round38/round36 已部署而 round37 未就緒，不得將 round37 標記為已驗證。"""
