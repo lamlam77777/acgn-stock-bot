@@ -355,6 +355,8 @@ class ACGNStockBot(discord.Client):
         self._persisted_company_catalog: list[dict] | None = [dict(c) for c in self.company_catalog]
         self.api.register_company_thumbnails(self.company_catalog)
         self.museum_rounds: list[dict] = self._load_json_meta("cache_museum_rounds")
+        self._museum_rounds_from_preload: bool = False
+        self._museum_migration_lock: asyncio.Lock | None = None
         for _r in self.museum_rounds:
             if isinstance(_r, dict) and _r.get("title"):
                 _r["title"] = normalize_museum_round_title(str(_r["title"]), _r.get("num"))
@@ -830,67 +832,70 @@ class ACGNStockBot(discord.Client):
 
     async def _migrate_legacy_museum_baseline(self, *, legacy_overdue: bool = False) -> None:
         """從舊版升級且尚未建立已驗證基準時，逐期驗證舊展示快取所有賽季再凍結基準。"""
-        existing_verified = await self._run_db(self._load_verified_museum_round_keys)
-        if existing_verified is not None:
-            return
-        prev_cached = await self._run_db(self._load_json_meta, "cache_museum_rounds")
-        prev_valid = [
-            r
-            for r in prev_cached
-            if isinstance(r, dict) and str(r.get("round") or "").strip()
-        ]
-        if not prev_valid:
-            return
+        if self._museum_migration_lock is None:
+            self._museum_migration_lock = asyncio.Lock()
+        async with self._museum_migration_lock:
+            existing_verified = await self._run_db(self._load_verified_museum_round_keys)
+            if existing_verified is not None:
+                return
+            prev_cached = await self._run_db(self._load_json_meta, "cache_museum_rounds")
+            prev_valid = [
+                r
+                for r in prev_cached
+                if isinstance(r, dict) and str(r.get("round") or "").strip()
+            ]
+            if not prev_valid:
+                return
 
-        if not legacy_overdue:
-            raw_legacy_due = (await self._run_db(self.store.get_meta, "museum_refresh_due_ts") or "").strip()
-            if raw_legacy_due:
-                try:
-                    legacy_overdue = float(raw_legacy_due) <= time.time()
-                except ValueError:
-                    legacy_overdue = False
+            if not legacy_overdue:
+                raw_legacy_due = (await self._run_db(self.store.get_meta, "museum_refresh_due_ts") or "").strip()
+                if raw_legacy_due:
+                    try:
+                        legacy_overdue = float(raw_legacy_due) <= time.time()
+                    except ValueError:
+                        legacy_overdue = False
 
-        prev_valid.sort(key=lambda r: int(r.get("num") or 0), reverse=True)
-        latest_key = str(prev_valid[0]["round"]).strip()
-        existing_pending = (await self._run_db(self.store.get_meta, "museum_pending_round_key") or "").strip()
+            prev_valid.sort(key=lambda r: int(r.get("num") or 0), reverse=True)
+            latest_key = str(prev_valid[0]["round"]).strip()
+            existing_pending = (await self._run_db(self.store.get_meta, "museum_pending_round_key") or "").strip()
 
-        verified_keys: list[str] = []
-        unready_keys: list[str] = []
-        can_verify = hasattr(self.api, "get_museum_round_companies")
+            verified_keys: list[str] = []
+            unready_keys: list[str] = []
+            can_verify = hasattr(self.api, "get_museum_round_companies")
 
-        for cand in prev_valid:
-            rkey = str(cand["round"]).strip()
-            if not rkey:
-                continue
-            if existing_pending and rkey == existing_pending:
-                unready_keys.append(rkey)
-                continue
-            if legacy_overdue and rkey == latest_key:
-                unready_keys.append(rkey)
-                continue
-            if can_verify:
-                try:
-                    cand_companies = await self.api.get_museum_round_companies(rkey, use_cache=False)
-                except Exception as exc:
-                    log.info(
-                        "舊版博物館快取遷移時賽季 %s 站點資料尚未就緒（%s），排除於基準並轉為待重試。",
-                        rkey,
-                        exc,
-                    )
+            for cand in prev_valid:
+                rkey = str(cand["round"]).strip()
+                if not rkey:
+                    continue
+                if existing_pending and rkey == existing_pending:
                     unready_keys.append(rkey)
                     continue
-                if not cand_companies:
-                    log.info(
-                        "舊版博物館快取遷移時賽季 %s 公司清單為空，排除於基準並轉為待重試。",
-                        rkey,
-                    )
+                if legacy_overdue and rkey == latest_key:
                     unready_keys.append(rkey)
                     continue
-            verified_keys.append(rkey)
+                if can_verify:
+                    try:
+                        cand_companies = await self.api.get_museum_round_companies(rkey, use_cache=False)
+                    except Exception as exc:
+                        log.info(
+                            "舊版博物館快取遷移時賽季 %s 站點資料尚未就緒（%s），排除於基準並轉為待重試。",
+                            rkey,
+                            exc,
+                        )
+                        unready_keys.append(rkey)
+                        continue
+                    if not cand_companies:
+                        log.info(
+                            "舊版博物館快取遷移時賽季 %s 公司清單為空，排除於基準並轉為待重試。",
+                            rkey,
+                        )
+                        unready_keys.append(rkey)
+                        continue
+                verified_keys.append(rkey)
 
-        await self._run_db(self._save_verified_museum_round_keys, verified_keys)
-        if unready_keys and not existing_pending:
-            await self._run_db(self.store.set_meta, "museum_pending_round_key", unready_keys[0])
+            await self._run_db(self._save_verified_museum_round_keys, verified_keys)
+            if unready_keys and not existing_pending:
+                await self._run_db(self.store.set_meta, "museum_pending_round_key", unready_keys[0])
 
     async def _preload_museum_rounds(self) -> None:
         try:
@@ -900,6 +905,7 @@ class ACGNStockBot(discord.Client):
 
             fetched_rounds = await self.api.get_museum_rounds(use_cache=True)
             await self._run_db(self._save_json_meta, "cache_museum_rounds", fetched_rounds)
+            self._museum_rounds_from_preload = True
             self.museum_rounds = fetched_rounds
             log.info("已載入歷史博物館賽季清單，共 %d 期。", len(self.museum_rounds))
         except Exception as exc:
@@ -2328,6 +2334,7 @@ class ACGNStockBot(discord.Client):
             if (now - last_check_ts) < min_wait:
                 return False
 
+        pre_check_memory_rounds = [] if getattr(self, "_museum_rounds_from_preload", False) else list(self.museum_rounds or [])
         saved_etag = (await self._run_db(self.store.get_meta, "museum_sites_etag") or "").strip()
         check_res = await self.api.check_museum_sites_update(etag="" if pending_round_key else saved_etag)
         status = str(check_res.get("status") or "")
@@ -2349,12 +2356,11 @@ class ACGNStockBot(discord.Client):
         if verified_baseline is not None:
             known_keys = verified_baseline
         else:
-            known_rounds = [
-                r
-                for r in (list(self.museum_rounds or []) or await self._run_db(self._load_json_meta, "cache_museum_rounds"))
+            known_keys = {
+                str(r["round"]).strip()
+                for r in pre_check_memory_rounds
                 if isinstance(r, dict) and str(r.get("round") or "").strip()
-            ]
-            known_keys = {str(r["round"]).strip() for r in known_rounds}
+            }
             if pending_round_key:
                 known_keys.discard(pending_round_key)
 
