@@ -1750,14 +1750,20 @@ async def _fetch_pending_sell_shares(
     api: Any,
     company_id: str,
     *,
-    max_pages: int = 20,
+    max_pages: int = 3,
+    cache_ttl: float = 30.0,
 ) -> tuple[int, str]:
     """分頁抓取公司未成交賣單並合計掛賣中股數，回傳 (pending_sell_shares, status)。
 
     status 取值：
-    - ``"complete"``：完整抓完所有賣單分頁（含無掛賣單回傳 0）。
-    - ``"partial"``：已抓到第 1 頁，但後續分頁失敗或達 ``max_pages`` 上限而截斷。
+    - ``"complete"``：單頁即完整取得（``len(page0) < 10`` 或無掛賣單），屬單次訂閱原子快照。
+    - ``"partial"``：跨頁讀取（offset 無伺服器快照保證）、後續分頁失敗、重複頁或達 ``max_pages`` 上限。
     - ``"unavailable"``：未提供訂單查詢介面，或第 1 頁查詢即失敗。
+
+    配額與快取策略：
+    - 預設 ``max_pages=3``（最多 3 次 ``companyOrders`` 訂閱），避免單次圖表操作耗盡全域 18/60s DDP 配額。
+    - 分頁查詢一律強制 ``use_cache=False``（若實作支援），避免混用不同時間點的單頁快取。
+    - 若 ``api`` 提供 ``_get_cached`` / ``_set_cached``，則於彙總層快取結果 ``cache_ttl`` 秒以吸收連點請求。
 
     註：依 ACGN-stock 官方伺服器實作（``createOrder.js`` / ``retrieveOrder.js``），
     下賣單時會即時從 ``dbDirectors.stocks`` 扣除賣單股數，撤單時才補回；
@@ -1766,6 +1772,22 @@ async def _fetch_pending_sell_shares(
     """
     if not hasattr(api, "get_company_orders"):
         return 0, "unavailable"
+
+    agg_cache_key = f"ownershipPendingSell:{company_id}:{max_pages}"
+    get_cached = getattr(api, "_get_cached", None)
+    set_cached = getattr(api, "_set_cached", None)
+    if callable(get_cached) and cache_ttl > 0:
+        cached = get_cached(agg_cache_key)
+        if isinstance(cached, tuple) and len(cached) == 2:
+            return int(cached[0]), str(cached[1])
+
+    async def _fetch_page(offset: int) -> Any:
+        try:
+            return await api.get_company_orders(company_id, "sell", offset=offset, use_cache=False)
+        except TypeError as exc:
+            if "use_cache" not in str(exc):
+                raise
+            return await api.get_company_orders(company_id, "sell", offset=offset)
 
     total_sell = 0
     seen_ids: set[str] = set()
@@ -1776,16 +1798,20 @@ async def _fetch_pending_sell_shares(
 
     for page_idx in range(max_pages):
         try:
-            page = await api.get_company_orders(company_id, "sell", offset=page_idx * page_size)
+            page = await _fetch_page(page_idx * page_size)
         except Exception:
             status = "unavailable" if page_idx == 0 else "partial"
             break
         if not page:
+            if page_idx > 0:
+                status = "partial"
             break
 
-        if page_idx > 0 and page == prev_page:
+        if page_idx > 0:
+            # companyOrders 以即時 skip/limit 排序且無伺服器快照游標，跨頁結果一律保守標示 partial。
             status = "partial"
-            break
+            if page == prev_page:
+                break
         prev_page = list(page)
 
         page_idless: set[tuple[Any, ...]] = set()
@@ -1826,6 +1852,9 @@ async def _fetch_pending_sell_shares(
             break
         if page_idx == max_pages - 1:
             status = "partial"
+
+    if callable(set_cached) and cache_ttl > 0 and status != "unavailable":
+        set_cached(agg_cache_key, (total_sell, status), ttl=cache_ttl)
 
     return total_sell, status
 

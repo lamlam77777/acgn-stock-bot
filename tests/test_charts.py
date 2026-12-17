@@ -1903,8 +1903,7 @@ class OwnershipPendingSellTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(slice_map["其他股東"], 265)
         self.assertIn("掛賣中：13.5%", str(captured["subtitle"]))
         footer_txt = emb.footer.get("text", "") if isinstance(emb.footer, dict) else (getattr(emb.footer, "text", "") or "")
-        self.assertIn("掛賣中 135 股", footer_txt)
-        self.assertNotIn("（以上）", footer_txt)
+        self.assertIn("掛賣中 135 股（以上）", footer_txt)
 
     async def test_ownership_donut_first_page_error_shows_unavailable_and_all_sell_edge(self):
         # 1) Page 0 fetch fails -> still renders chart, and footer explicitly marks pending sell data unavailable
@@ -1949,7 +1948,7 @@ class OwnershipPendingSellTests(unittest.IsolatedAsyncioTestCase):
         )
         f.close()
         footer_txt = emb.footer.get("text", "") if isinstance(emb.footer, dict) else (getattr(emb.footer, "text", "") or "")
-        self.assertIn("掛賣中 1,000 股（以上）", footer_txt)
+        self.assertIn("掛賣中 150 股（以上）", footer_txt)
 
         # 2) Error on page 1 (after page 0 succeeds) returns partial status while keeping page 0 total
         async def fail_on_page1(cid, side, offset=0):
@@ -1991,7 +1990,7 @@ class OwnershipPendingSellTests(unittest.IsolatedAsyncioTestCase):
         total, status = await charts_mod._fetch_pending_sell_shares(api_mixed, "c_mix")
         # 8*10 + 15 + 15 + 20 = 130 (dup s7 and dup u_noid on page 1 not double-counted)
         self.assertEqual(total, 130)
-        self.assertEqual(status, "complete")
+        self.assertEqual(status, "partial")
 
         # Repeated identical mixed page stops immediately and marks status as "partial" (showing （以上）)
         api_repeat = SimpleNamespace(
@@ -2019,6 +2018,45 @@ class OwnershipPendingSellTests(unittest.IsolatedAsyncioTestCase):
         total_ov, status_ov = await charts_mod._fetch_pending_sell_shares(api_overlap, "c_ov", max_pages=5)
         self.assertEqual(total_ov, 110)
         self.assertEqual(status_ov, "partial")
+
+    async def test_fetch_pending_sell_shares_quota_cap_uncached_pages_and_agg_cache(self):
+        import acgnbot.charts as charts_mod
+
+        # 1) Single short page (< 10) is a single-subscription atomic snapshot -> "complete"
+        api_single = SimpleNamespace(
+            get_company_orders=AsyncMock(
+                return_value=[{"_id": "only1", "userId": "u1", "orderType": "賣出", "amount": 40, "done": 10}]
+            )
+        )
+        total_s, status_s = await charts_mod._fetch_pending_sell_shares(api_single, "c_single")
+        self.assertEqual(total_s, 30)
+        self.assertEqual(status_s, "complete")
+
+        # 2) Default max_pages caps DDP calls at 3, always passes use_cache=False, and caches aggregate result
+        calls: list[tuple[int, object]] = []
+        cache_store: dict[str, tuple[int, str]] = {}
+
+        async def fake_orders(cid, side, offset=0, use_cache=True):
+            calls.append((offset, use_cache))
+            return [
+                {"_id": f"o_{offset}_{i}", "userId": f"u_{i}", "orderType": "賣出", "amount": 10, "done": 0}
+                for i in range(10)
+            ]
+
+        api_cached = SimpleNamespace(
+            get_company_orders=AsyncMock(side_effect=fake_orders),
+            _get_cached=lambda k: cache_store.get(k),
+            _set_cached=lambda k, v, ttl=30.0: cache_store.__setitem__(k, v),
+        )
+        total_1, status_1 = await charts_mod._fetch_pending_sell_shares(api_cached, "c_quota")
+        self.assertEqual(total_1, 300)
+        self.assertEqual(status_1, "partial")
+        self.assertEqual(calls, [(0, False), (10, False), (20, False)])
+
+        # Second call hits aggregate cache -> zero extra DDP calls
+        total_2, status_2 = await charts_mod._fetch_pending_sell_shares(api_cached, "c_quota")
+        self.assertEqual((total_2, status_2), (300, "partial"))
+        self.assertEqual(len(calls), 3)
 
 if __name__ == "__main__":
     unittest.main()
