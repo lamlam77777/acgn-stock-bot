@@ -954,13 +954,10 @@ class ACGNStockBot(discord.Client):
             log.warning("預載歷史博物館賽季清單失敗: %s", exc)
 
     async def get_verified_museum_rounds(self, *, timeout: float | None = None) -> list[dict]:
-        """統一取得已驗證的博物館賽季清單；空基準 [] 或未初始化時絕不回退暴露原始 sites.ts。"""
-        if self.museum_rounds and not self._museum_rounds_from_preload:
-            return self.museum_rounds
-
+        """統一取得已驗證的博物館賽季清單；先核對已驗證基準，且在鎖內重讀最新狀態避免舊快照覆蓋新賽季。"""
         verified_baseline = await self._run_db(self._load_verified_museum_round_keys)
         if verified_baseline is None:
-            # 尚未完成首次基準驗證，等待驗證完成前不直接提供未驗證清單
+            # 尚未完成首次基準建立或舊版遷移，不可回傳未驗證的記憶體／舊快取清單
             return []
         if not verified_baseline:
             # 已初始化為空基準 []（所有賽季資料均尚未就緒），不得回退呼叫 get_museum_rounds()
@@ -969,36 +966,73 @@ class ACGNStockBot(discord.Client):
                 self._museum_rounds_from_preload = False
             return []
 
-        persisted = await self._run_db(self._load_json_meta, "cache_museum_rounds")
-        filtered = [
-            r
-            for r in persisted
-            if isinstance(r, dict) and str(r.get("round") or "").strip() in verified_baseline
-        ]
-        if not filtered:
-            coro = self.api.get_museum_rounds(use_cache=True)
-            fetched = await (asyncio.wait_for(coro, timeout=timeout) if timeout is not None else coro)
-            filtered = [
+        # 僅在記憶體清單與已驗證基準完全一致（無未驗證期別、也無漏掉新期別）時走快速路徑
+        if self.museum_rounds and not self._museum_rounds_from_preload:
+            mem_keys = {
+                str(r.get("round") or "").strip()
+                for r in self.museum_rounds
+                if isinstance(r, dict) and str(r.get("round") or "").strip()
+            }
+            if mem_keys == verified_baseline:
+                return self.museum_rounds
+
+        # 先在鎖內檢查最新的 SQLite 展示快取與基準，避免無謂網路呼叫或舊快照競態
+        async with self._get_museum_cache_lock():
+            latest_verified = await self._run_db(self._load_verified_museum_round_keys)
+            if latest_verified is None:
+                return []
+            if not latest_verified:
+                self.museum_rounds = []
+                self._museum_rounds_from_preload = False
+                return []
+            persisted = await self._run_db(self._load_json_meta, "cache_museum_rounds")
+            persisted_filtered = [
                 r
-                for r in fetched
-                if isinstance(r, dict) and str(r.get("round") or "").strip() in verified_baseline
+                for r in persisted
+                if isinstance(r, dict) and str(r.get("round") or "").strip() in latest_verified
             ]
+            persisted_keys = {str(r["round"]).strip() for r in persisted_filtered}
+            if persisted_keys == latest_verified:
+                self.museum_rounds = persisted_filtered
+                self._museum_rounds_from_preload = False
+                return persisted_filtered
+
+        # 僅當 SQLite 展示快取缺少部分已驗證賽季時才從 API 補抓，並在鎖內以最新基準與最新 SQLite 快取合併
+        coro = self.api.get_museum_rounds(use_cache=True)
+        fetched = await (asyncio.wait_for(coro, timeout=timeout) if timeout is not None else coro)
 
         async with self._get_museum_cache_lock():
             latest_verified = await self._run_db(self._load_verified_museum_round_keys)
             if latest_verified is None:
                 return []
-            filtered = [
-                r
-                for r in filtered
-                if isinstance(r, dict) and str(r.get("round") or "").strip() in latest_verified
-            ]
-            self.museum_rounds = filtered
+            if not latest_verified:
+                self.museum_rounds = []
+                self._museum_rounds_from_preload = False
+                if hasattr(self.api, "_set_museum_cached"):
+                    await self.api._set_museum_cached("museum:rounds", [], ttl=21600.0)
+                return []
+
+            latest_persisted = await self._run_db(self._load_json_meta, "cache_museum_rounds")
+            by_key: dict[str, dict] = {}
+            for r in fetched:
+                if isinstance(r, dict):
+                    rk = str(r.get("round") or "").strip()
+                    if rk and rk in latest_verified:
+                        by_key[rk] = r
+            # 以鎖內最新 SQLite 展示快取為優先，避免舊快照覆蓋 ETag 剛提交的新賽季
+            for r in latest_persisted:
+                if isinstance(r, dict):
+                    rk = str(r.get("round") or "").strip()
+                    if rk and rk in latest_verified:
+                        by_key[rk] = r
+
+            final_rounds = sorted(by_key.values(), key=lambda r: int(r.get("num") or 0), reverse=True)
+            self.museum_rounds = final_rounds
             self._museum_rounds_from_preload = False
-            await self._run_db(self._save_json_meta, "cache_museum_rounds", filtered)
+            await self._run_db(self._save_json_meta, "cache_museum_rounds", final_rounds)
             if hasattr(self.api, "_set_museum_cached"):
-                await self.api._set_museum_cached("museum:rounds", filtered, ttl=21600.0)
-        return filtered
+                await self.api._set_museum_cached("museum:rounds", final_rounds, ttl=21600.0)
+        return final_rounds
 
     def is_museum_prefetch_running(self) -> bool:
         return bool(self._museum_prefetch_task and not self._museum_prefetch_task.done())

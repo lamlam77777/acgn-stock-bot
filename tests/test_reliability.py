@@ -14149,6 +14149,95 @@ export const siteList = {
             disk_after = await real_api._get_museum_cached("museum:rounds", ttl=21600.0, disk_max_age=86400.0)
             self.assertEqual([r["round"] for r in (disk_after or [])], ["round36"])
 
+    async def test_museum_getter_does_not_expose_legacy_cache_before_migration(self):
+        """P2-1 回歸：舊版資料庫已有非空 cache_museum_rounds 且未建立基準時，即使 _museum_rounds_from_preload=False 也不可暴露未驗證賽季。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        r36 = {"round": "round36", "num": 36, "year": 2026, "title": "第 36 賽季"}
+        r37 = {"round": "round37", "num": 37, "year": 2026, "title": "第 37 賽季"}
+        self.store.set_meta("cache_museum_rounds", bot_mod.json.dumps([r37, r36], ensure_ascii=False))
+
+        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst.store = self.store
+        bot_inst.museum_rounds = [r37, r36]
+        bot_inst._museum_rounds_from_preload = False
+        bot_inst.api = SimpleNamespace(
+            get_museum_rounds=AsyncMock(return_value=[r37, r36]),
+            _set_museum_cached=AsyncMock(),
+        )
+
+        # 尚未建立 museum_verified_rounds_json -> 不可走記憶體快速路徑暴露舊快取
+        self.assertEqual(await bot_inst.get_verified_museum_rounds(), [])
+        bot_inst.api.get_museum_rounds.assert_not_awaited()
+
+        # 若基準僅含 round36 而記憶體殘留 [r37, r36] -> 亦不可走快速路徑，須回傳過濾後的 [r36]
+        self.store.set_meta("museum_verified_rounds_json", bot_mod.json.dumps(["round36"]))
+        filtered = await bot_inst.get_verified_museum_rounds()
+        self.assertEqual([r["round"] for r in filtered], ["round36"])
+        self.assertEqual([r["round"] for r in bot_inst.museum_rounds], ["round36"])
+
+    async def test_museum_getter_concurrent_with_etag_update_does_not_overwrite_newer_round(self):
+        """P2-2 競態回歸：Getter 取得舊基準後暫停，ETag 檢查提交 round37，恢復 Getter 不得用舊快照覆蓋 round37。"""
+        import asyncio
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import AsyncMock
+
+        r36 = {"round": "round36", "num": 36, "year": 2026, "title": "第 36 賽季"}
+        r37 = {"round": "round37", "num": 37, "year": 2026, "title": "第 37 賽季"}
+        self.store.set_meta("museum_verified_rounds_json", bot_mod.json.dumps(["round36"]))
+        self.store.set_meta("cache_museum_rounds", "[]")
+        self.store.set_meta("museum_sites_etag", '"etag-36"')
+
+        getter_fetch_started = asyncio.Event()
+        resume_getter_fetch = asyncio.Event()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            real_api = bot_mod.ACGNStockClient(museum_cache_dir=Path(tmpdir))
+
+            async def _stale_get_rounds(use_cache: bool = True):
+                getter_fetch_started.set()
+                await resume_getter_fetch.wait()
+                # 模擬 Getter 拿到較舊快照（僅含 round36）並寫入 DDP 快取
+                await real_api._set_museum_cached("museum:rounds", [r36], ttl=21600.0)
+                return [r36]
+
+            real_api.get_museum_rounds = AsyncMock(side_effect=_stale_get_rounds)  # type: ignore[method-assign]
+            real_api.check_museum_sites_update = AsyncMock(  # type: ignore[method-assign]
+                return_value={"status": "ok", "etag": '"etag-37"', "rounds": [r37, r36]}
+            )
+            real_api.get_museum_round_companies = AsyncMock(  # type: ignore[method-assign]
+                return_value=[{"_id": "c37", "companyName": "第37期冠軍", "totalValue": 700000, "lastPrice": 700}]
+            )
+            real_api.get_museum_round_users = AsyncMock(return_value={})  # type: ignore[method-assign]
+
+            bot_inst = bot_mod.ACGNStockBot()
+            bot_inst.store = self.store
+            bot_inst.museum_rounds = []
+            bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
+            bot_inst.api = real_api
+
+            # 1) 啟動 Getter（讀到舊基準 {round36} 且因展示快取為空進入 get_museum_rounds 並暫停）
+            getter_task = asyncio.create_task(bot_inst.get_verified_museum_rounds())
+            await getter_fetch_started.wait()
+
+            # 2) ETag 檢查搶先驗證並提交 round37
+            changed = await bot_inst._check_and_run_museum_refresh(force=True)
+            self.assertTrue(changed)
+            self.assertEqual(bot_inst._load_verified_museum_round_keys(), {"round36", "round37"})
+
+            # 3) 恢復 Getter -> 必須保留最新 SQLite 狀態，不可用舊快照 [r36] 覆蓋 round37
+            resume_getter_fetch.set()
+            result_rounds = await getter_task
+            self.assertEqual([r["round"] for r in result_rounds], ["round37", "round36"])
+            self.assertEqual([r["round"] for r in bot_inst.museum_rounds], ["round37", "round36"])
+            self.assertEqual([r["round"] for r in bot_inst._load_json_meta("cache_museum_rounds")], ["round37", "round36"])
+            self.assertEqual([r["round"] for r in (real_api._get_cached("museum:rounds") or [])], ["round37", "round36"])
+            real_api._cache.clear()
+            disk_rounds = await real_api._get_museum_cached("museum:rounds", ttl=21600.0, disk_max_age=86400.0)
+            self.assertEqual([r["round"] for r in (disk_rounds or [])], ["round37", "round36"])
+
     async def test_museum_sites_initial_baseline_verifies_each_round_individually(self):
         """P2-2 首次基準回歸：空資料庫首次同步時若 round38/round36 已部署而 round37 未就緒，不得將 round37 標記為已驗證。"""
         from types import SimpleNamespace
