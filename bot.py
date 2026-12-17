@@ -2092,48 +2092,64 @@ class ACGNStockBot(discord.Client):
         await asyncio.sleep(20.0)
 
     # ---------- 背景任務 0C：依官方賽季起訖時間自動排程換季清理與博物館 sites.ts 更新偵測 ----------
+    def _load_pending_museum_announcements(self) -> list[dict]:
+        """讀取持久化待發送博物館公告佇列（相容舊版單一 dict 格式）。"""
+        raw = (self.store.get_meta("museum_pending_announce_json") or "").strip()
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except Exception as exc:
+            log.warning("博物館待發送公告 outbox JSON 解析失敗，已重置異常內容: %s", exc)
+            self.store.set_meta("museum_pending_announce_json", "")
+            return []
+        items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+        valid: list[dict] = []
+        seen: set[str] = set()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            rkey = str(item.get("round") or "").strip()
+            if not rkey or rkey in seen:
+                continue
+            seen.add(rkey)
+            valid.append(item)
+        if not valid:
+            self.store.set_meta("museum_pending_announce_json", "")
+        return valid
+
+    def _save_pending_museum_announcements(self, queue: list[dict]) -> None:
+        """持久化待發送博物館公告佇列（依 round 去重，空佇列則清除 meta）。"""
+        deduped: list[dict] = []
+        seen: set[str] = set()
+        for item in queue:
+            if not isinstance(item, dict):
+                continue
+            rkey = str(item.get("round") or "").strip()
+            if not rkey or rkey in seen:
+                continue
+            seen.add(rkey)
+            deduped.append(item)
+        if not deduped:
+            self.store.set_meta("museum_pending_announce_json", "")
+        else:
+            self.store.set_meta("museum_pending_announce_json", json.dumps(deduped, ensure_ascii=False))
+
     async def _flush_pending_museum_announcement(
         self,
         *,
-        companies: list[dict] | None = None,
-        user_map: dict[str, str] | None = None,
+        prefetched: dict[str, tuple[list[dict], dict[str, str]]] | None = None,
     ) -> bool:
-        """補發持久化中的歷史博物館新賽季更新公告；僅在成功送達（或未開啟系統通知）後清除 outbox。"""
-        raw_outbox = (await self._run_db(self.store.get_meta, "museum_pending_announce_json") or "").strip()
-        if not raw_outbox:
-            return False
-        try:
-            latest = json.loads(raw_outbox)
-        except Exception:
-            await self._run_db(self.store.set_meta, "museum_pending_announce_json", "")
-            return False
-        if not isinstance(latest, dict) or not latest.get("round"):
-            await self._run_db(self.store.set_meta, "museum_pending_announce_json", "")
+        """依序補發持久化中的歷史博物館新賽季更新公告；每期成功送達後才從 outbox 移除。"""
+        queue = await self._run_db(self._load_pending_museum_announcements)
+        if not queue:
             return False
 
         sys_cfg = await self._run_db(self.get_system_notify_config)
         if not sys_cfg:
             log.info("未開啟系統監控通知頻道，略過發送歷史博物館自動更新公告")
-            await self._run_db(self.store.set_meta, "museum_pending_announce_json", "")
+            await self._run_db(self._save_pending_museum_announcements, [])
             return False
-
-        round_key = str(latest["round"])
-        if companies is None or user_map is None:
-            companies, user_map = await asyncio.gather(
-                self.api.get_museum_round_companies(round_key, use_cache=True),
-                self.api.get_museum_round_users(round_key, use_cache=True),
-            )
-        if not companies:
-            raise RuntimeError(f"博物館補發公告時公司清單為空 ({round_key})")
-
-        embeds = build_museum_top3_embeds(
-            latest,
-            companies,
-            sort_key="totalValue",
-            title_prefix="[自動更新] ",
-            user_map=user_map,
-        )
-        view = MuseumTop3View(latest, companies, active_tab="totalValue", user_map=user_map)
 
         ch_id = sys_cfg["channel_id"]
         uid = sys_cfg.get("user_id") or 0
@@ -2142,20 +2158,43 @@ class ACGNStockBot(discord.Client):
         if not isinstance(channel, discord.abc.Messageable):
             raise RuntimeError(f"系統監控頻道 {ch_id} 無法發送訊息")
 
-        await channel.send(
-            content=(
-                f"📢 [博物館自動更新] 偵測到歷史博物館已新增 **{latest.get('title') or round_key}**"
-                f"（`{round_key}`），已更新賽季清單與最新一期歷史前 3 名{mention_suffix}"
-            ),
-            embeds=embeds,
-            view=view,
-            allowed_mentions=discord.AllowedMentions(users=True),
-        )
-        await self._run_db(self.store.set_meta, "museum_pending_announce_json", "")
-        return True
+        sent_any = False
+        for idx, latest in enumerate(queue):
+            round_key = str(latest["round"])
+            if prefetched and round_key in prefetched:
+                companies, user_map = prefetched[round_key]
+            else:
+                companies, user_map = await asyncio.gather(
+                    self.api.get_museum_round_companies(round_key, use_cache=True),
+                    self.api.get_museum_round_users(round_key, use_cache=True),
+                )
+            if not companies:
+                raise RuntimeError(f"博物館補發公告時公司清單為空 ({round_key})")
+
+            embeds = build_museum_top3_embeds(
+                latest,
+                companies,
+                sort_key="totalValue",
+                title_prefix="[自動更新] ",
+                user_map=user_map,
+            )
+            view = MuseumTop3View(latest, companies, active_tab="totalValue", user_map=user_map)
+            await channel.send(
+                content=(
+                    f"📢 [博物館自動更新] 偵測到歷史博物館已新增 **{latest.get('title') or round_key}**"
+                    f"（`{round_key}`），已更新賽季清單與最新一期歷史前 3 名{mention_suffix}"
+                ),
+                embeds=embeds,
+                view=view,
+                allowed_mentions=discord.AllowedMentions(users=True),
+            )
+            sent_any = True
+            await self._run_db(self._save_pending_museum_announcements, queue[idx + 1 :])
+
+        return sent_any
 
     async def _check_and_run_museum_refresh(self, *, force: bool = False) -> bool:
-        """透過 ETag 輕量檢查博物館 sites.ts；發現新賽季且站點資料就緒後自動更新快取並可靠發送公告。"""
+        """透過 ETag 輕量檢查博物館 sites.ts；逐期驗證新賽季資料就緒後才提交快取並可靠發送公告。"""
         now = time.time()
         legacy_due = await self._run_db(self.store.get_meta, "museum_refresh_due_ts")
         if legacy_due:
@@ -2232,7 +2271,7 @@ class ACGNStockBot(discord.Client):
             log.info("首次同步歷史博物館 sites.ts 基線（共 %d 期，最新：%s）", len(rounds), rounds[0]["round"])
             return False
 
-        # 若有 pending_round_key，即使該賽季已出現在快取中也必須重新驗證其公司與玩家資料
+        # 若有 pending_round_key，即使該賽季已出現在快取中也必須重新驗證；同時收集所有尚未確認的新賽季並依期別由舊到新逐期處理
         target_rounds = [
             r
             for r in rounds
@@ -2252,54 +2291,85 @@ class ACGNStockBot(discord.Client):
                 await self._run_db(self.store.set_meta, "museum_pending_round_key", "")
             return False
 
-        latest = target_rounds[0]
-        try:
-            companies, user_map = await asyncio.gather(
-                self.api.get_museum_round_companies(latest["round"], use_cache=False),
-                self.api.get_museum_round_users(latest["round"], use_cache=False),
+        target_rounds.sort(
+            key=lambda r: (
+                0 if (pending_round_key and str(r.get("round") or "") == pending_round_key) else 1,
+                int(r.get("num") or 0),
             )
-        except Exception as fetch_exc:
-            log.info(
-                "偵測到博物館 sites.ts 新增賽季 %s，但站點資料尚未就緒（%s），將於 10 分鐘後重試。",
-                latest["round"],
-                fetch_exc,
-            )
-            await self._run_db(self.store.set_meta, "museum_pending_round_key", latest["round"])
-            await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
-            return False
-
-        if not companies:
-            log.info(
-                "偵測到博物館 sites.ts 新增賽季 %s，但公司清單仍為空，將於 10 分鐘後重試。",
-                latest["round"],
-            )
-            await self._run_db(self.store.set_meta, "museum_pending_round_key", latest["round"])
-            await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
-            return False
-
-        # 新賽季資料已驗證通過：先持久化公告 outbox，再提交賽季快取與 ETag，確保公告失敗時能可靠重試
-        await self._run_db(
-            self.store.set_meta,
-            "museum_pending_announce_json",
-            json.dumps(latest, ensure_ascii=False),
         )
-        self.museum_rounds = rounds
-        await self._run_db(self._save_json_meta, "cache_museum_rounds", rounds)
-        if hasattr(self.api, "_set_museum_cached"):
-            await self.api._set_museum_cached("museum:rounds", rounds, ttl=21600.0)
-        if new_etag:
-            await self._run_db(self.store.set_meta, "museum_sites_etag", new_etag)
-        await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
-        if pending_round_key:
-            await self._run_db(self.store.set_meta, "museum_pending_round_key", "")
 
-        log.info("已透過 sites.ts 自動更新歷史博物館清單（共 %d 期），新增賽季：%s", len(rounds), latest["round"])
+        verified_rounds: list[dict] = []
+        still_pending: list[str] = []
+        prefetched: dict[str, tuple[list[dict], dict[str, str]]] = {}
+
+        for cand in target_rounds:
+            rkey = str(cand["round"])
+            try:
+                companies, user_map = await asyncio.gather(
+                    self.api.get_museum_round_companies(rkey, use_cache=False),
+                    self.api.get_museum_round_users(rkey, use_cache=False),
+                )
+            except Exception as fetch_exc:
+                log.info(
+                    "偵測到博物館 sites.ts 新增賽季 %s，但站點資料尚未就緒（%s），將於 10 分鐘後重試。",
+                    rkey,
+                    fetch_exc,
+                )
+                still_pending.append(rkey)
+                continue
+
+            if not companies:
+                log.info(
+                    "偵測到博物館 sites.ts 新增賽季 %s，但公司清單仍為空，將於 10 分鐘後重試。",
+                    rkey,
+                )
+                still_pending.append(rkey)
+                continue
+
+            verified_rounds.append(cand)
+            prefetched[rkey] = (companies, user_map)
+
+        if not verified_rounds:
+            await self._run_db(self.store.set_meta, "museum_pending_round_key", still_pending[0])
+            await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
+            return False
+
+        # 僅將「已驗證通過的賽季 + 既有已確認賽季」寫入正式快取，絕不將尚未就緒的賽季標記為已知
+        still_pending_set = set(still_pending)
+        verified_keys = {str(r["round"]) for r in verified_rounds}
+        committed_keys = (known_keys - still_pending_set) | verified_keys
+        committed_rounds = [r for r in rounds if str(r.get("round") or "") in committed_keys]
+
+        existing_queue = await self._run_db(self._load_pending_museum_announcements)
+        await self._run_db(self._save_pending_museum_announcements, existing_queue + verified_rounds)
+
+        self.museum_rounds = committed_rounds
+        await self._run_db(self._save_json_meta, "cache_museum_rounds", committed_rounds)
+        if hasattr(self.api, "_set_museum_cached"):
+            await self.api._set_museum_cached("museum:rounds", committed_rounds, ttl=21600.0)
+
+        if still_pending:
+            # 尚有其他新賽季未就緒：保留待重試賽季，且不推進 ETag 以便 10 分鐘後繼續補齊
+            await self._run_db(self.store.set_meta, "museum_pending_round_key", still_pending[0])
+        else:
+            if new_etag:
+                await self._run_db(self.store.set_meta, "museum_sites_etag", new_etag)
+            if pending_round_key:
+                await self._run_db(self.store.set_meta, "museum_pending_round_key", "")
+        await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
+
+        log.info(
+            "已透過 sites.ts 自動更新歷史博物館清單（共 %d 期），本次驗證新增：%s%s",
+            len(committed_rounds),
+            ", ".join(str(r["round"]) for r in verified_rounds),
+            f"（待部署重試：{', '.join(still_pending)}）" if still_pending else "",
+        )
         if MUSEUM_PREFETCH_ENABLED:
             self.start_museum_prefetch(initial_delay=5.0)
 
         await self._run_db(self.store.set_meta, "museum_last_announce_try_ts", str(int(now)))
         try:
-            await self._flush_pending_museum_announcement(companies=companies, user_map=user_map)
+            await self._flush_pending_museum_announcement(prefetched=prefetched)
         except Exception as ann_exc:
             log.warning("發送歷史博物館自動更新公告失敗，已保留 outbox 將於 10 分鐘後重試: %s", ann_exc)
         return True
