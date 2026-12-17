@@ -285,13 +285,30 @@ class TestSubscriptionStore(unittest.TestCase):
         real = self.store.optimize_database(dead_channel_ids={999}, dry_run=False)
         self.assertEqual(real["integrity"], "ok")
         self.assertEqual(real["deleted_orphan_roster_prefs"], 2)
-        self.assertEqual(real["indexes_ensured"], 12)
+        self.assertEqual(real["indexes_ensured"], 13)
 
         second = self.store.optimize_database(dead_channel_ids={999}, dry_run=False)
         self.assertEqual(second["deleted_triggered_targets"], 0)
         self.assertEqual(second["deleted_orphan_roster_prefs"], 0)
 
 
+
+    def test_channel_guilds_persistence_and_cleanup(self):
+        self.store.upsert_channel_guild(6101, 801)
+        self.store.upsert_channel_guilds_batch([(6102, 801), (6201, 802), (0, 801), (6103, 0)])
+        self.assertEqual(sorted(self.store.get_channel_ids_by_guild(801)), [6101, 6102])
+        self.assertEqual(self.store.get_channel_ids_by_guild(802), [6201])
+
+        # Updating an existing channel_id overwrites guild_id
+        self.store.upsert_channel_guild(6102, 802)
+        self.assertEqual(self.store.get_channel_ids_by_guild(801), [6101])
+        self.assertEqual(sorted(self.store.get_channel_ids_by_guild(802)), [6102, 6201])
+
+        # remove_channels_subscriptions cleans up channel_guilds entries too
+        self.store.upsert_price_alert(6101, 10, "c1", "公司1", 50, 50)
+        res = self.store.remove_channels_subscriptions([6101])
+        self.assertEqual(res["total_subs"], 1)
+        self.assertEqual(self.store.get_channel_ids_by_guild(801), [])
     def test_per_channel_notification_deliveries_and_prune(self) -> None:
         ev = "trade:c1:t_100"
         # 頻道 A 送達、頻道 B 暫時失敗（pending）、頻道 C 永久失效（permanent）

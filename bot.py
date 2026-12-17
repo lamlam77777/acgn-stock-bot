@@ -348,6 +348,7 @@ class ACGNStockBot(discord.Client):
             require_existing_db=DB_REQUIRE_EXISTING_ON_STARTUP,
         )
         self.blacklisted_user_ids: set[int] = self.store.list_blacklisted_user_ids()
+        self._channel_guild_cache: dict[int, int] = {}
         self.company_catalog: list[dict] = self._load_json_meta("cache_company_catalog")
         self._persisted_company_catalog: list[dict] | None = [dict(c) for c in self.company_catalog]
         self.api.register_company_thumbnails(self.company_catalog)
@@ -1215,9 +1216,49 @@ class ACGNStockBot(discord.Client):
         except Exception as exc:
             log.debug("寫入健康狀態檔 %s 失敗: %s", health_path, exc)
 
+    async def _record_channel_guild(self, channel_id: int | None, guild_id: int | None) -> None:
+        """持久化頻道／討論串所屬伺服器 ID（記憶體快取去重，避免重複寫入 SQLite）。"""
+        cid = int(channel_id or 0)
+        gid = int(guild_id or 0)
+        if cid <= 0 or gid <= 0:
+            return
+        if not hasattr(self, "_channel_guild_cache"):
+            self._channel_guild_cache = {}
+        if self._channel_guild_cache.get(cid) == gid:
+            return
+        try:
+            await self._run_db(self.store.upsert_channel_guild, cid, gid)
+            self._channel_guild_cache[cid] = gid
+        except Exception as exc:
+            log.debug("記錄頻道與伺服器對應失敗 (ch=%s, guild=%s): %s", cid, gid, exc)
+
+    async def on_interaction(self, interaction: discord.Interaction) -> None:
+        await self._record_channel_guild(
+            getattr(interaction, "channel_id", None),
+            getattr(interaction, "guild_id", None),
+        )
+
     async def on_ready(self) -> None:
         self._write_health_status(discord_ready=True)
         log.info("Discord Gateway 已就緒：%s (PID=%d)", self.user, os.getpid())
+        if not hasattr(self, "_channel_guild_cache"):
+            self._channel_guild_cache = {}
+        pairs: list[tuple[int, int]] = []
+        for g in (getattr(self, "guilds", None) or ()):
+            gid = int(getattr(g, "id", 0) or 0)
+            if gid <= 0:
+                continue
+            for obj in tuple(getattr(g, "channels", None) or ()) + tuple(getattr(g, "threads", None) or ()):
+                cid = int(getattr(obj, "id", 0) or 0)
+                if cid > 0 and self._channel_guild_cache.get(cid) != gid:
+                    pairs.append((cid, gid))
+        if pairs:
+            try:
+                await self._run_db(self.store.upsert_channel_guilds_batch, pairs)
+                for cid, gid in pairs:
+                    self._channel_guild_cache[cid] = gid
+            except Exception as exc:
+                log.warning("啟動時回填頻道與伺服器對應表失敗: %s", exc)
 
     async def on_disconnect(self) -> None:
         self._write_health_status(discord_ready=False)
@@ -1235,6 +1276,9 @@ class ACGNStockBot(discord.Client):
         except Exception as exc:
             log.warning("自動清理失效頻道訂閱失敗 (%s, 頻道數=%d): %s", reason, len(cids), exc)
             return 0
+        if hasattr(self, "_channel_guild_cache") and isinstance(self._channel_guild_cache, dict):
+            for cid in cids:
+                self._channel_guild_cache.pop(cid, None)
         total_subs = int(res.get("total_subs", 0) or 0)
         pruned_pending = int(res.get("pruned_pending", 0) or 0)
         if total_subs > 0 or pruned_pending > 0:
@@ -1254,6 +1298,7 @@ class ACGNStockBot(discord.Client):
         return total_subs
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
+        gid = int(getattr(guild, "id", 0) or 0)
         cids = [
             int(ch.id)
             for ch in (getattr(guild, "channels", None) or ())
@@ -1264,7 +1309,13 @@ class ACGNStockBot(discord.Client):
             for th in (getattr(guild, "threads", None) or ())
             if getattr(th, "id", None)
         )
-        await self._cleanup_dead_channels(cids, reason=f"guild_remove:{getattr(guild, 'id', 0)}")
+        if gid > 0:
+            try:
+                persisted = await self._run_db(self.store.get_channel_ids_by_guild, gid)
+                cids.extend(persisted)
+            except Exception as exc:
+                log.warning("退群清理查詢持久化頻道對應失敗 (guild=%s): %s", gid, exc)
+        await self._cleanup_dead_channels(cids, reason=f"guild_remove:{gid}")
 
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
         cids: list[int] = []

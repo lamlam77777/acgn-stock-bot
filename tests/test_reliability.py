@@ -13082,7 +13082,11 @@ class TestContextMenuExtensions(unittest.IsolatedAsyncioTestCase):
                 user=types.SimpleNamespace(id=301),
                 response=types.SimpleNamespace(send_message=fake_send),
             )
-            await view.btn_sub_price(inter, None)
+            btn = view.btn_sub_price
+            if hasattr(btn, "callback") and callable(btn.callback):
+                await btn.callback(inter)
+            else:
+                await btn(inter, None)
             self.assertEqual(synced, 1)
             self.assertEqual(len(self.store.list_channel_price_alerts(7001, user_id=301)), 1)
             self.assertTrue(sent[-1]["kwargs"].get("ephemeral"))
@@ -13097,6 +13101,49 @@ class TestBacklogP2ReviewFixes(unittest.IsolatedAsyncioTestCase):
 
     def tearDown(self) -> None:
         self._tmpdir.cleanup()
+
+    async def test_p3_on_guild_remove_cleans_archived_threads_via_persisted_channel_guild(self) -> None:
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._watchers_sync_dirty = False
+        bot_inst._channel_guild_cache = {}
+        sync_calls = 0
+
+        async def fake_sync() -> None:
+            nonlocal sync_calls
+            sync_calls += 1
+
+        bot_inst.sync_realtime_watchers = fake_sync  # type: ignore[method-assign]
+
+        # 1) User interacts in an archived thread (7701) inside guild 901 -> persisted to channel_guilds
+        inter = types.SimpleNamespace(channel_id=7701, guild_id=901)
+        await bot_inst.on_interaction(inter)
+        self.assertEqual(self.store.get_channel_ids_by_guild(901), [7701])
+
+        # Subscribe in archived thread 7701 (guild 901), active channel 7702 (guild 901), and another guild 902 (7799)
+        self.store.upsert_price_alert(7701, 101, "c1", "公司A", 100, 100)
+        self.store.upsert_trade_alert(7701, 101, "c1", "公司A", 5)
+        self.store.upsert_order_alert(7702, 101, "c1", "公司A", "both")
+        self.store.upsert_price_alert(7799, 101, "c1", "公司A", 100, 100)
+        self.store.upsert_channel_guild(7799, 902)
+
+        # 2) Simulate guild 901 removal where Discord cache only has active channel 7702
+        #    (archived thread 7701 is NOT in guild.channels or guild.threads)
+        guild_901 = types.SimpleNamespace(
+            id=901,
+            channels=[types.SimpleNamespace(id=7702)],
+            threads=[],
+        )
+        await bot_inst.on_guild_remove(guild_901)
+
+        # Archived thread 7701 and active channel 7702 must both be cleaned; guild 902 (7799) untouched
+        self.assertEqual(self.store.list_channel_price_alerts(7701), [])
+        self.assertEqual(self.store.list_channel_trade_alerts(7701), [])
+        self.assertEqual(self.store.list_channel_order_alerts(7702), [])
+        self.assertEqual(self.store.get_channel_ids_by_guild(901), [])
+        self.assertEqual(len(self.store.list_channel_price_alerts(7799)), 1)
+        self.assertEqual(self.store.get_channel_ids_by_guild(902), [7799])
+        self.assertEqual(sync_calls, 1)
 
     async def test_p2_1_foundation_invest_confirm_enforces_quota_and_warns_full_autofollow(self) -> None:
         from unittest.mock import AsyncMock, patch

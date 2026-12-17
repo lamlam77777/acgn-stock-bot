@@ -892,6 +892,15 @@ class SubscriptionStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS channel_guilds (
+                    channel_id INTEGER PRIMARY KEY,
+                    guild_id INTEGER NOT NULL,
+                    updated_at REAL NOT NULL DEFAULT 0
+                )
+                """
+            )
 
             if "holdings_json" not in self._table_columns(conn, "vip_user_monitors"):
                 conn.execute(
@@ -4291,6 +4300,7 @@ class SubscriptionStore:
             "CREATE INDEX IF NOT EXISTS idx_foundation_invest_fid ON foundation_invest_alerts(foundation_id)",
             "CREATE INDEX IF NOT EXISTS idx_foundation_invest_ch_user ON foundation_invest_alerts(channel_id, user_id)",
             "CREATE INDEX IF NOT EXISTS idx_company_daily_prices_day ON company_daily_prices(day_ms)",
+            "CREATE INDEX IF NOT EXISTS idx_channel_guilds_guild_id ON channel_guilds(guild_id)",
         ]
         for ddl in index_ddls:
             conn.execute(ddl)
@@ -4721,6 +4731,10 @@ class SubscriptionStore:
                     chunk,
                 )
                 pruned_pending += int(cur_pending.rowcount or 0)
+                conn.execute(
+                    f"DELETE FROM channel_guilds WHERE channel_id IN ({placeholders})",
+                    chunk,
+                )
             for aid in sorted(affected_acgn_ids):
                 self._cleanup_vip_user_snapshot_if_unmonitored_conn(conn, aid)
         return {"total_subs": total_subs, "pruned_pending": pruned_pending}
@@ -4728,6 +4742,60 @@ class SubscriptionStore:
     def remove_channel_subscriptions(self, channel_id: int) -> dict[str, int]:
         """清除單一頻道在所有訂閱表中的訂閱與 pending 待補發紀錄。"""
         return self.remove_channels_subscriptions([int(channel_id)])
+
+    def upsert_channel_guild(self, channel_id: int, guild_id: int) -> None:
+        """持久化頻道／討論串與所屬伺服器的對應關係，避免封存討論串離開快取後無法於退群時清理。"""
+        cid = int(channel_id)
+        gid = int(guild_id)
+        if cid <= 0 or gid <= 0:
+            return
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO channel_guilds (channel_id, guild_id, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(channel_id) DO UPDATE SET
+                    guild_id = excluded.guild_id,
+                    updated_at = excluded.updated_at
+                """,
+                (cid, gid, now),
+            )
+
+    def upsert_channel_guilds_batch(self, pairs: list[tuple[int, int]]) -> int:
+        """批次持久化 (channel_id, guild_id) 對應關係，回傳寫入筆數。"""
+        now = time.time()
+        cleaned = [
+            (int(cid), int(gid), now)
+            for cid, gid in pairs
+            if int(cid) > 0 and int(gid) > 0
+        ]
+        if not cleaned:
+            return 0
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO channel_guilds (channel_id, guild_id, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(channel_id) DO UPDATE SET
+                    guild_id = excluded.guild_id,
+                    updated_at = excluded.updated_at
+                """,
+                cleaned,
+            )
+        return len(cleaned)
+
+    def get_channel_ids_by_guild(self, guild_id: int) -> list[int]:
+        """取得指定伺服器所有曾持久化紀錄的頻道與討論串 ID（含已封存討論串）。"""
+        gid = int(guild_id)
+        if gid <= 0:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT channel_id FROM channel_guilds WHERE guild_id = ?",
+                (gid,),
+            ).fetchall()
+        return [int(r["channel_id"]) for r in rows if int(r["channel_id"]) > 0]
 
     @staticmethod
     def _parse_seen_ids(raw: Any) -> list[str]:
