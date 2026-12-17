@@ -235,11 +235,11 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
         (f"🎯 指定價位通知（{len(targets)}）", target_lines),
         (f"📋 新買賣單追蹤（{len(order_subs)}）", order_lines),
         (f"🤝 即時成交追蹤（{len(trade_subs)}）", trade_lines),
-        (f"⏰ 定時推播通知（{len(sched)}）", sched_lines),
-        (f"⚡ 系統市場事件（{len(market_subs)}）", market_lines),
-        (f"🌱 新創計畫通知（{len(found_subs)}）", found_lines),
-        (f"💰 新創投資追蹤（{len(found_invest_subs)}）", found_invest_lines),
         (f"👑 VIP 監察通知（{len(vip_subs)}）", vip_lines),
+        (f"⏰ 定時推播通知（{len(sched)}）", sched_lines),
+        (f"💰 新創投資追蹤（{len(found_invest_subs)}）", found_invest_lines),
+        (f"🌱 新創計畫通知（{len(found_subs)}）", found_lines),
+        (f"⚡ 系統市場事件（{len(market_subs)}）", market_lines),
     ]
 
     for sec_name, sec_lines in sections:
@@ -320,63 +320,6 @@ def build_unsubscribe_options(
                 )
             )
 
-    if category in ("all", "sched"):
-        sched = sorted(
-            store.list_channel_scheduled_subs(channel_id, user_id=user_id),
-            key=lambda s: (s.company_name, s.interval_minutes),
-        )
-        for s in sched:
-            options.append(
-                discord.SelectOption(
-                    label=truncate_label(f"[定時] {s.company_name}"),
-                    description=truncate_label(f"每 {s.interval_minutes} 分鐘推播"),
-                    value=f"sched:{s.company_id}",
-                )
-            )
-
-    if category in ("all", "market"):
-        market_subs = sorted(
-            store.list_channel_market_event_alerts(channel_id, user_id=user_id),
-            key=lambda m: MARKET_EVENT_ORDER.index(m.event_type) if m.event_type in MARKET_EVENT_ORDER else 99,
-        )
-        for m in market_subs:
-            ev_short = MARKET_EVENT_META.get(m.event_type, {}).get("short", m.event_type)
-            mode_lbl = MARKET_NOTIFY_MODE_LABEL.get(m.notify_mode, m.notify_mode)
-            lead_txt = f"（提早 {m.lead_minutes} 分）" if (m.lead_minutes > 0 and m.notify_mode in ("both", "window_start")) else ""
-            options.append(
-                discord.SelectOption(
-                    label=truncate_label(f"[系統事件] {ev_short}"),
-                    description=truncate_label(f"目前模式：{mode_lbl}{lead_txt}"),
-                    value=f"mkt:{m.event_type}",
-                )
-            )
-
-    if category in ("all", "foundation"):
-        if store.list_channel_foundation_alerts(channel_id, user_id=user_id):
-            options.append(
-                discord.SelectOption(
-                    label="[新創計畫] 新公司發起通知",
-                    description="取消本頻道的新創計畫 @通知",
-                    value="foundation:all",
-                )
-            )
-
-    if category in ("all", "foundation_invest"):
-        fi_subs = sorted(
-            store.list_channel_foundation_invest_alerts(channel_id, user_id=user_id),
-            key=lambda fi: (fi.company_name, fi.foundation_id),
-        )
-        for fi in fi_subs:
-            af_short = format_auto_follow_summary(fi.auto_follow_types, short=True)
-            desc = f"上市自動轉追蹤：{af_short}" if fi.auto_follow_types else "僅追蹤新創投資異動（不自動轉追蹤）"
-            options.append(
-                discord.SelectOption(
-                    label=truncate_label(f"[新創投資] {fi.company_name}"),
-                    description=truncate_label(desc),
-                    value=f"finvest:{fi.foundation_id}"[:100],
-                )
-            )
-
     if category in ("all", "vip"):
         vip_subs = sorted(
             store.list_channel_vip_alerts(channel_id, user_id=user_id),
@@ -399,6 +342,63 @@ def build_unsubscribe_options(
                     label=truncate_label(lbl),
                     description=truncate_label(desc),
                     value=f"vip:{v.scope}:{v.company_id}"[:100],
+                )
+            )
+
+    if category in ("all", "sched"):
+        sched = sorted(
+            store.list_channel_scheduled_subs(channel_id, user_id=user_id),
+            key=lambda s: (s.company_name, s.interval_minutes),
+        )
+        for s in sched:
+            options.append(
+                discord.SelectOption(
+                    label=truncate_label(f"[定時] {s.company_name}"),
+                    description=truncate_label(f"每 {s.interval_minutes} 分鐘推播"),
+                    value=f"sched:{s.company_id}",
+                )
+            )
+
+    if category in ("all", "foundation_invest"):
+        fi_subs = sorted(
+            store.list_channel_foundation_invest_alerts(channel_id, user_id=user_id),
+            key=lambda fi: (fi.company_name, fi.foundation_id),
+        )
+        for fi in fi_subs:
+            af_short = format_auto_follow_summary(fi.auto_follow_types, short=True)
+            desc = f"上市自動轉追蹤：{af_short}" if fi.auto_follow_types else "僅追蹤新創投資異動（不自動轉追蹤）"
+            options.append(
+                discord.SelectOption(
+                    label=truncate_label(f"[新創投資] {fi.company_name}"),
+                    description=truncate_label(desc),
+                    value=f"finvest:{fi.foundation_id}"[:100],
+                )
+            )
+
+    if category in ("all", "foundation"):
+        if store.list_channel_foundation_alerts(channel_id, user_id=user_id):
+            options.append(
+                discord.SelectOption(
+                    label="[新創計畫] 新公司發起通知",
+                    description="取消本頻道的新創計畫 @通知",
+                    value="foundation:all",
+                )
+            )
+
+    if category in ("all", "market"):
+        market_subs = sorted(
+            store.list_channel_market_event_alerts(channel_id, user_id=user_id),
+            key=lambda m: MARKET_EVENT_ORDER.index(m.event_type) if m.event_type in MARKET_EVENT_ORDER else 99,
+        )
+        for m in market_subs:
+            ev_short = MARKET_EVENT_META.get(m.event_type, {}).get("short", m.event_type)
+            mode_lbl = MARKET_NOTIFY_MODE_LABEL.get(m.notify_mode, m.notify_mode)
+            lead_txt = f"（提早 {m.lead_minutes} 分）" if (m.lead_minutes > 0 and m.notify_mode in ("both", "window_start")) else ""
+            options.append(
+                discord.SelectOption(
+                    label=truncate_label(f"[系統事件] {ev_short}"),
+                    description=truncate_label(f"目前模式：{mode_lbl}{lead_txt}"),
+                    value=f"mkt:{m.event_type}",
                 )
             )
 
@@ -1060,19 +1060,19 @@ def build_user_cross_channel_embed(
     for tr in all_subs["trade"]:
         min_s = f" ≥${fmt_num(tr.min_total)}" if tr.min_total > 0 else ""
         _add(tr.channel_id, f"🤝 成交：{tr.company_name}{min_s}")
+    for v in all_subs["vip"]:
+        lbl = v.company_name if v.scope == "company" else VIP_ALERT_SCOPE_LABEL.get(v.scope, v.scope)
+        _add(v.channel_id, f"👑 VIP：{lbl}")
     for s in all_subs["scheduled"]:
         _add(s.channel_id, f"⏰ 定時：{s.company_name}（每 {_fmt_interval_label(s.interval_minutes)}）")
-    for f in all_subs["foundation"]:
-        _add(f.channel_id, "🚀 新創計畫即時通知")
     for fi in all_subs["foundation_invest"]:
         _add(fi.channel_id, f"💰 新創投資：{fi.company_name}")
+    for f in all_subs["foundation"]:
+        _add(f.channel_id, "🚀 新創計畫即時通知")
     for m in all_subs["market_event"]:
         meta = MARKET_EVENT_META.get(m.event_type, {})
         lbl = str(meta.get("short") or m.event_type)
         _add(m.channel_id, f"🏛️ 市場事件：{lbl}")
-    for v in all_subs["vip"]:
-        lbl = v.company_name if v.scope == "company" else VIP_ALERT_SCOPE_LABEL.get(v.scope, v.scope)
-        _add(v.channel_id, f"👑 VIP：{lbl}")
 
     embed = discord.Embed(
         title="🌐 我的全部跨頻道訂閱",
@@ -1185,23 +1185,30 @@ def build_cross_channel_unsubscribe_options(
             value=f"trade:{tr.channel_id}:{tr.company_id}",
             description=_desc(tr.channel_id, min_s),
         ))
+    for v in all_subs["vip"]:
+        lbl = v.company_name if v.scope == "company" else VIP_ALERT_SCOPE_LABEL.get(v.scope, v.scope)
+        opts.append(discord.SelectOption(
+            label=truncate_label(f"[VIP] {lbl}", 100),
+            value=f"vip:{v.channel_id}:{v.scope}:{v.company_id}",
+            description=_desc(v.channel_id),
+        ))
     for s in all_subs["scheduled"]:
         opts.append(discord.SelectOption(
             label=truncate_label(f"[定時] {s.company_name}", 100),
             value=f"sched:{s.channel_id}:{s.company_id}",
             description=_desc(s.channel_id, f"每 {_fmt_interval_label(s.interval_minutes)}"),
         ))
-    for f in all_subs["foundation"]:
-        opts.append(discord.SelectOption(
-            label="[新創] 新創計畫即時通知",
-            value=f"found:{f.channel_id}:all",
-            description=_desc(f.channel_id),
-        ))
     for fi in all_subs["foundation_invest"]:
         opts.append(discord.SelectOption(
             label=truncate_label(f"[新創投資] {fi.company_name}", 100),
             value=f"finv:{fi.channel_id}:{fi.foundation_id}",
             description=_desc(fi.channel_id),
+        ))
+    for f in all_subs["foundation"]:
+        opts.append(discord.SelectOption(
+            label="[新創] 新創計畫即時通知",
+            value=f"found:{f.channel_id}:all",
+            description=_desc(f.channel_id),
         ))
     for m in all_subs["market_event"]:
         meta = MARKET_EVENT_META.get(m.event_type, {})
@@ -1210,13 +1217,6 @@ def build_cross_channel_unsubscribe_options(
             label=truncate_label(f"[市場事件] {lbl}", 100),
             value=f"mkt:{m.channel_id}:{m.event_type}",
             description=_desc(m.channel_id),
-        ))
-    for v in all_subs["vip"]:
-        lbl = v.company_name if v.scope == "company" else VIP_ALERT_SCOPE_LABEL.get(v.scope, v.scope)
-        opts.append(discord.SelectOption(
-            label=truncate_label(f"[VIP] {lbl}", 100),
-            value=f"vip:{v.channel_id}:{v.scope}:{v.company_id}",
-            description=_desc(v.channel_id),
         ))
     return opts
 
