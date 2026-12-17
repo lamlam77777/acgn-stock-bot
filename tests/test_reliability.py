@@ -14238,6 +14238,155 @@ export const siteList = {
             disk_rounds = await real_api._get_museum_cached("museum:rounds", ttl=21600.0, disk_max_age=86400.0)
             self.assertEqual([r["round"] for r in (disk_rounds or [])], ["round37", "round36"])
 
+    async def test_museum_company_autocomplete_blocks_legacy_cache_before_migration(self):
+        """P2 回歸：舊版非空 SQLite 快取且尚未建立已驗證基準時，公司 autocomplete（指定賽季與跨賽季）必須返回空清單。"""
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        from acgnbot import museum as museum_mod
+
+        r36 = {"round": "round36", "num": 36, "year": 2026, "title": "第 36 賽季"}
+        r37 = {"round": "round37", "num": 37, "year": 2026, "title": "第 37 賽季"}
+        self.store.set_meta("cache_museum_rounds", bot_mod.json.dumps([r37, r36], ensure_ascii=False))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            real_api = bot_mod.ACGNStockClient(museum_cache_dir=Path(tmpdir))
+            await real_api._set_museum_cached(
+                "museum:companies:round37",
+                [{"_id": "c37", "companyName": "Alpha37", "lastPrice": 100}],
+                ttl=21600.0,
+            )
+            await real_api._set_museum_cached(
+                "museum:companies:round36",
+                [{"_id": "c36", "companyName": "Beta36", "lastPrice": 200}],
+                ttl=21600.0,
+            )
+            real_api.get_museum_round_companies = AsyncMock(  # type: ignore[method-assign]
+                return_value=[{"_id": "c37", "companyName": "Alpha37", "lastPrice": 100}]
+            )
+
+            bot_inst = bot_mod.ACGNStockBot()
+            bot_inst.store = self.store
+            bot_inst.museum_rounds = [r37, r36]
+            bot_inst._museum_rounds_from_preload = False
+            bot_inst.api = real_api
+
+            with patch.object(museum_mod, "bot", bot_inst):
+                inter_specific = SimpleNamespace(
+                    user=SimpleNamespace(id=1001),
+                    namespace=SimpleNamespace(round="round37"),
+                )
+                inter_all = SimpleNamespace(
+                    user=SimpleNamespace(id=1001),
+                    namespace=SimpleNamespace(round="all"),
+                )
+                self.assertEqual(await museum_mod.museum_company_autocomplete(inter_specific, ""), [])
+                self.assertEqual(await museum_mod.museum_company_autocomplete(inter_all, ""), [])
+                real_api.get_museum_round_companies.assert_not_awaited()
+
+    async def test_museum_company_autocomplete_filters_unverified_round_specific_and_cross_round(self):
+        """P2 回歸：基準僅含 round36 但舊快取另有 round37 時，指定賽季與跨賽季公司 autocomplete 都不得暴露 round37。"""
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        from acgnbot import museum as museum_mod
+
+        r36 = {"round": "round36", "num": 36, "year": 2026, "title": "第 36 賽季"}
+        r37 = {"round": "round37", "num": 37, "year": 2026, "title": "第 37 賽季"}
+        self.store.set_meta("museum_verified_rounds_json", bot_mod.json.dumps(["round36"]))
+        self.store.set_meta("cache_museum_rounds", bot_mod.json.dumps([r37, r36], ensure_ascii=False))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            real_api = bot_mod.ACGNStockClient(museum_cache_dir=Path(tmpdir))
+            c37_list = [{"_id": "c37", "companyName": "Alpha37", "lastPrice": 100, "totalValue": 500000}]
+            c36_list = [{"_id": "c36", "companyName": "Beta36", "lastPrice": 200, "totalValue": 400000}]
+            await real_api._set_museum_cached("museum:companies:round37", c37_list, ttl=21600.0)
+            await real_api._set_museum_cached("museum:companies:round36", c36_list, ttl=21600.0)
+
+            async def _get_cos(rkey: str, use_cache: bool = True):
+                return c37_list if rkey == "round37" else c36_list
+
+            real_api.get_museum_round_companies = AsyncMock(side_effect=_get_cos)  # type: ignore[method-assign]
+
+            bot_inst = bot_mod.ACGNStockBot()
+            bot_inst.store = self.store
+            bot_inst.museum_rounds = [r37, r36]
+            bot_inst._museum_rounds_from_preload = False
+            bot_inst.api = real_api
+
+            with patch.object(museum_mod, "bot", bot_inst):
+                # 指定未驗證的 round37 -> 不得回傳 round37 公司
+                inter_r37 = SimpleNamespace(
+                    user=SimpleNamespace(id=1002),
+                    namespace=SimpleNamespace(round="round37"),
+                )
+                choices_r37 = await museum_mod.museum_company_autocomplete(inter_r37, "Alpha")
+                self.assertEqual(choices_r37, [])
+
+                # 跨賽季搜尋 -> 只能回傳 round36 的 Beta36，不可出現 round37 的 Alpha37
+                inter_all = SimpleNamespace(
+                    user=SimpleNamespace(id=1002),
+                    namespace=SimpleNamespace(round="all"),
+                )
+                choices_all = await museum_mod.museum_company_autocomplete(inter_all, "")
+                self.assertTrue(choices_all)
+                self.assertTrue(all("round37" not in c.value and "Alpha37" not in c.name for c in choices_all))
+                self.assertTrue(any("Beta36" in c.name for c in choices_all))
+
+                # 指定已驗證的 round36 -> 正常回傳 Beta36
+                inter_r36 = SimpleNamespace(
+                    user=SimpleNamespace(id=1002),
+                    namespace=SimpleNamespace(round="round36"),
+                )
+                choices_r36 = await museum_mod.museum_company_autocomplete(inter_r36, "Beta")
+                self.assertEqual([c.value for c in choices_r36], ["c36"])
+
+    async def test_museum_getter_empty_baseline_rechecks_under_lock_without_wiping_new_round(self):
+        """P3 競態回歸：Getter 在鎖外讀到空基準後，鎖內重新核對基準；若 ETag 已提交新賽季，不得清空記憶體清單。"""
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        r37 = {"round": "round37", "num": 37, "year": 2026, "title": "第 37 賽季"}
+        self.store.set_meta("museum_verified_rounds_json", "[]")
+        self.store.set_meta("cache_museum_rounds", "[]")
+
+        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst.store = self.store
+        bot_inst.museum_rounds = []
+        bot_inst._museum_rounds_from_preload = False
+        bot_inst.api = SimpleNamespace(
+            get_museum_rounds=AsyncMock(return_value=[r37]),
+            _set_museum_cached=AsyncMock(),
+        )
+
+        # 模擬 ETag 更新持有快取鎖；Getter 先於鎖外讀到空基準，並阻塞於鎖外
+        lock = bot_inst._get_museum_cache_lock()
+        await lock.acquire()
+        try:
+            getter_task = asyncio.create_task(bot_inst.get_verified_museum_rounds())
+            await asyncio.sleep(0.05)
+            # 持有鎖期間完成 round37 提交
+            self.store.set_meta_many(
+                {
+                    "museum_verified_rounds_json": bot_mod.json.dumps(["round37"]),
+                    "cache_museum_rounds": bot_mod.json.dumps([r37], ensure_ascii=False),
+                }
+            )
+            bot_inst.museum_rounds = [r37]
+            bot_inst._museum_rounds_from_preload = False
+        finally:
+            lock.release()
+
+        result = await getter_task
+        self.assertEqual([r["round"] for r in result], ["round37"])
+        self.assertEqual([r["round"] for r in bot_inst.museum_rounds], ["round37"])
+        bot_inst.api.get_museum_rounds.assert_not_awaited()
+
     async def test_museum_sites_initial_baseline_verifies_each_round_individually(self):
         """P2-2 首次基準回歸：空資料庫首次同步時若 round38/round36 已部署而 round37 未就緒，不得將 round37 標記為已驗證。"""
         from types import SimpleNamespace

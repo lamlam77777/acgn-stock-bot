@@ -898,7 +898,10 @@ async def museum_company_autocomplete(
     """指定賽季時補全該季公司；留空或選 all 時於已快取的跨賽季清單即時補全（避免超時）。"""
     if bot.is_blacklisted(interaction.user.id):
         return []
-    rounds = bot.museum_rounds
+    try:
+        rounds = await bot.get_verified_museum_rounds(timeout=1.5)
+    except Exception:
+        return []
     if not rounds:
         return []
     ns_round = getattr(interaction.namespace, "round", None)

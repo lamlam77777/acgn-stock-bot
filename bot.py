@@ -959,15 +959,9 @@ class ACGNStockBot(discord.Client):
         if verified_baseline is None:
             # 尚未完成首次基準建立或舊版遷移，不可回傳未驗證的記憶體／舊快取清單
             return []
-        if not verified_baseline:
-            # 已初始化為空基準 []（所有賽季資料均尚未就緒），不得回退呼叫 get_museum_rounds()
-            async with self._get_museum_cache_lock():
-                self.museum_rounds = []
-                self._museum_rounds_from_preload = False
-            return []
 
-        # 僅在記憶體清單與已驗證基準完全一致（無未驗證期別、也無漏掉新期別）時走快速路徑
-        if self.museum_rounds and not self._museum_rounds_from_preload:
+        # 僅在基準非空且記憶體清單與已驗證基準完全一致（無未驗證期別、也無漏掉新期別）時走快速路徑
+        if verified_baseline and self.museum_rounds and not self._museum_rounds_from_preload:
             mem_keys = {
                 str(r.get("round") or "").strip()
                 for r in self.museum_rounds
@@ -976,12 +970,13 @@ class ACGNStockBot(discord.Client):
             if mem_keys == verified_baseline:
                 return self.museum_rounds
 
-        # 先在鎖內檢查最新的 SQLite 展示快取與基準，避免無謂網路呼叫或舊快照競態
+        # 先在鎖內重讀最新基準與 SQLite 展示快取，避免空基準短暫競態或舊快照覆蓋新賽季
         async with self._get_museum_cache_lock():
             latest_verified = await self._run_db(self._load_verified_museum_round_keys)
             if latest_verified is None:
                 return []
             if not latest_verified:
+                # 鎖內再次確認仍為空基準 []（所有賽季資料均尚未就緒），才清空記憶體清單並直接返回
                 self.museum_rounds = []
                 self._museum_rounds_from_preload = False
                 return []
