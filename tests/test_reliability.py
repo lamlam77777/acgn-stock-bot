@@ -13784,6 +13784,88 @@ export const siteList = {
         persisted_display = bot_inst._load_json_meta("cache_museum_rounds")
         self.assertEqual([r["round"] for r in persisted_display], ["round38", "round36"])
 
+    async def test_museum_outbox_and_verified_baseline_commit_atomic_and_crash_safe(self):
+        """崩潰一致性回歸：outbox 與已驗證基準須單一交易原子提交，且即使重啟遇殘留 outbox 亦不可重複公告。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        self.store.set_meta("system_status_notify", '{"channel_id": 9114, "user_id": 714}')
+        r38 = {"round": "round38", "num": 38, "year": 2026, "title": "第 38 賽季"}
+        r39 = {"round": "round39", "num": 39, "year": 2026, "title": "第 39 賽季"}
+        self.store.set_meta("museum_verified_rounds_json", bot_mod.json.dumps(["round38"]))
+        self.store.set_meta("museum_sites_etag", '"etag-38"')
+
+        sent_payloads: list[str] = []
+
+        class _FakeChannel(bot_mod.discord.abc.Messageable):
+            async def _get_channel(self):
+                return self
+
+            async def send(self, content=None, **kwargs):
+                sent_payloads.append(content or "")
+                return SimpleNamespace(id=5630 + len(sent_payloads))
+
+        bot1 = bot_mod.ACGNStockBot()
+        bot1.store = self.store
+        bot1.museum_rounds = [r38]
+        bot1.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
+        bot1.get_channel = lambda cid: _FakeChannel() if cid == 9114 else None  # type: ignore[method-assign]
+        bot1.api = SimpleNamespace(
+            check_museum_sites_update=AsyncMock(return_value={"status": "ok", "etag": '"etag-39"', "rounds": [r39, r38]}),
+            get_museum_round_companies=AsyncMock(
+                return_value=[{"_id": "c39", "companyName": "第39期冠軍", "totalValue": 900000, "lastPrice": 900}]
+            ),
+            get_museum_round_users=AsyncMock(return_value={}),
+            _set_museum_cached=AsyncMock(),
+        )
+
+        # 1) 模擬原子提交失敗（磁碟／交易中斷）-> outbox、基準與 ETag 皆不得部分寫入
+        with patch.object(self.store, "set_meta_many", side_effect=RuntimeError("simulated sqlite crash")):
+            with self.assertRaises(RuntimeError):
+                await bot1._check_and_run_museum_refresh(force=True)
+        self.assertEqual(self.store.get_meta("museum_pending_announce_json") or "", "")
+        self.assertEqual(bot1._load_verified_museum_round_keys(), {"round38"})
+        self.assertEqual(self.store.get_meta("museum_sites_etag"), '"etag-38"')
+        self.assertEqual(sent_payloads, [])
+
+        # 2) 模擬既有殘留狀態（outbox 已含 round39，但基準僅有 round38、ETag 仍為 etag-38）並重啟
+        self.store.set_meta("museum_pending_announce_json", bot_mod.json.dumps([r39], ensure_ascii=False))
+        bot2 = bot_mod.ACGNStockBot()
+        bot2.store = self.store
+        bot2.museum_rounds = [r38]
+        bot2.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
+        bot2.get_channel = lambda cid: _FakeChannel() if cid == 9114 else None  # type: ignore[method-assign]
+        bot2.api = SimpleNamespace(
+            check_museum_sites_update=AsyncMock(return_value={"status": "ok", "etag": '"etag-39"', "rounds": [r39, r38]}),
+            get_museum_round_companies=AsyncMock(
+                return_value=[{"_id": "c39", "companyName": "第39期冠軍", "totalValue": 900000, "lastPrice": 900}]
+            ),
+            get_museum_round_users=AsyncMock(return_value={}),
+            _set_museum_cached=AsyncMock(),
+        )
+
+        # 重啟後第 1 次檢查：補發 outbox 並原子補齊 round39 至已驗證基準
+        with (
+            patch.object(bot_mod, "build_museum_top3_embeds", return_value=[]),
+            patch.object(bot_mod, "MuseumTop3View", return_value=None),
+        ):
+            flushed = await bot2._check_and_run_museum_refresh(force=True)
+        self.assertTrue(flushed)
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertIn("round39", sent_payloads[0])
+        self.assertEqual(self.store.get_meta("museum_pending_announce_json"), "")
+        self.assertEqual(bot2._load_verified_museum_round_keys(), {"round38", "round39"})
+
+        # 後續再檢查相同 sites.ts -> round39 已在基準內，僅靜默同步 ETag，絕不重複公告
+        with (
+            patch.object(bot_mod, "build_museum_top3_embeds", return_value=[]),
+            patch.object(bot_mod, "MuseumTop3View", return_value=None),
+        ):
+            changed_again = await bot2._check_and_run_museum_refresh(force=True)
+        self.assertFalse(changed_again)
+        self.assertEqual(self.store.get_meta("museum_sites_etag"), '"etag-39"')
+        self.assertEqual(len(sent_payloads), 1)
+
     async def test_museum_sites_initial_baseline_verifies_each_round_individually(self):
         """P2-2 首次基準回歸：空資料庫首次同步時若 round38/round36 已部署而 round37 未就緒，不得將 round37 標記為已驗證。"""
         from types import SimpleNamespace

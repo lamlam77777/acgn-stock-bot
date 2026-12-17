@@ -2256,8 +2256,9 @@ class ACGNStockBot(discord.Client):
             self.store.set_meta("museum_pending_announce_json", "")
         return valid
 
-    def _save_pending_museum_announcements(self, queue: list[dict]) -> None:
-        """持久化待發送博物館公告佇列（依 round 去重，空佇列則清除 meta）。"""
+    @staticmethod
+    def _serialize_pending_museum_announcements(queue: list[dict]) -> str:
+        """序列化待發送博物館公告佇列（依 round 去重，空佇列回傳空字串）。"""
         deduped: list[dict] = []
         seen: set[str] = set()
         for item in queue:
@@ -2268,10 +2269,22 @@ class ACGNStockBot(discord.Client):
                 continue
             seen.add(rkey)
             deduped.append(item)
-        if not deduped:
-            self.store.set_meta("museum_pending_announce_json", "")
-        else:
-            self.store.set_meta("museum_pending_announce_json", json.dumps(deduped, ensure_ascii=False))
+        return json.dumps(deduped, ensure_ascii=False) if deduped else ""
+
+    def _save_pending_museum_announcements(self, queue: list[dict]) -> None:
+        """持久化待發送博物館公告佇列（依 round 去重，空佇列則清除 meta）。"""
+        self.store.set_meta("museum_pending_announce_json", self._serialize_pending_museum_announcements(queue))
+
+    def _complete_announced_museum_round(self, announced_key: str, remaining_queue: list[dict]) -> None:
+        """單一交易移除已送出公告並確保該賽季已記錄於已驗證基準，避免異常中斷後重複公告。"""
+        updates: dict[str, str] = {
+            "museum_pending_announce_json": self._serialize_pending_museum_announcements(remaining_queue)
+        }
+        verified = self._load_verified_museum_round_keys()
+        if announced_key and (verified is None or announced_key not in verified):
+            merged = sorted((verified or set()) | {announced_key})
+            updates["museum_verified_rounds_json"] = json.dumps(merged, ensure_ascii=False)
+        self.store.set_meta_many(updates)
 
     async def _flush_pending_museum_announcement(
         self,
@@ -2327,7 +2340,7 @@ class ACGNStockBot(discord.Client):
                 allowed_mentions=discord.AllowedMentions(users=True),
             )
             sent_any = True
-            await self._run_db(self._save_pending_museum_announcements, queue[idx + 1 :])
+            await self._run_db(self._complete_announced_museum_round, round_key, queue[idx + 1 :])
 
         return sent_any
 
@@ -2547,30 +2560,39 @@ class ACGNStockBot(discord.Client):
         announce_rounds = [
             r for r in verified_rounds if str(r.get("round") or "").strip() not in silent_baseline_keys
         ]
-        if announce_rounds:
-            existing_queue = await self._run_db(self._load_pending_museum_announcements)
-            await self._run_db(self._save_pending_museum_announcements, existing_queue + announce_rounds)
 
         async with self._get_museum_cache_lock():
-            await self._run_db(self._save_verified_museum_round_keys, committed_keys)
+            cleaned_committed = sorted({str(x).strip() for x in committed_keys if str(x).strip()})
+            meta_updates: dict[str, str] = {
+                "museum_verified_rounds_json": json.dumps(cleaned_committed, ensure_ascii=False),
+                "cache_museum_rounds": json.dumps(committed_rounds, ensure_ascii=False),
+                "museum_last_sites_check_ts": str(int(now)),
+            }
+            if announce_rounds:
+                existing_queue = await self._run_db(self._load_pending_museum_announcements)
+                meta_updates["museum_pending_announce_json"] = self._serialize_pending_museum_announcements(
+                    existing_queue + announce_rounds
+                )
             if silent_baseline_keys:
-                remaining_silent = silent_baseline_keys - verified_keys
-                await self._run_db(self._save_silent_museum_baseline_keys, remaining_silent)
+                remaining_silent = sorted({str(x).strip() for x in (silent_baseline_keys - verified_keys) if str(x).strip()})
+                meta_updates["museum_silent_baseline_rounds_json"] = (
+                    json.dumps(remaining_silent, ensure_ascii=False) if remaining_silent else ""
+                )
+            if still_pending:
+                # 尚有其他新賽季未就緒：保留待重試賽季，且不推進 ETag 以便 10 分鐘後繼續補齊
+                meta_updates["museum_pending_round_key"] = still_pending[0]
+            else:
+                if new_etag:
+                    meta_updates["museum_sites_etag"] = new_etag
+                if pending_round_key:
+                    meta_updates["museum_pending_round_key"] = ""
+
+            # 在單一 SQLite 交易內原子提交公告 outbox、已驗證基準、展示快取與 ETag，防止崩潰造成重複公告
+            await self._run_db(self.store.set_meta_many, meta_updates)
             self._museum_rounds_from_preload = False
             self.museum_rounds = committed_rounds
-            await self._run_db(self._save_json_meta, "cache_museum_rounds", committed_rounds)
             if hasattr(self.api, "_set_museum_cached"):
                 await self.api._set_museum_cached("museum:rounds", committed_rounds, ttl=21600.0)
-
-        if still_pending:
-            # 尚有其他新賽季未就緒：保留待重試賽季，且不推進 ETag 以便 10 分鐘後繼續補齊
-            await self._run_db(self.store.set_meta, "museum_pending_round_key", still_pending[0])
-        else:
-            if new_etag:
-                await self._run_db(self.store.set_meta, "museum_sites_etag", new_etag)
-            if pending_round_key:
-                await self._run_db(self.store.set_meta, "museum_pending_round_key", "")
-        await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
 
         log.info(
             "已透過 sites.ts 自動更新歷史博物館清單（共 %d 期），本次驗證新增：%s%s",
