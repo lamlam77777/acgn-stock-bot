@@ -13866,6 +13866,165 @@ export const siteList = {
         self.assertEqual(self.store.get_meta("museum_sites_etag"), '"etag-39"')
         self.assertEqual(len(sent_payloads), 1)
 
+    async def test_museum_initial_baseline_silent_marker_atomic_and_crash_safe(self):
+        """首次基準建立回歸：空基準 [] 與靜默補齊標記須單一交易原子提交，交易中斷重啟後不得重複公告歷史賽季。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        self.store.set_meta("system_status_notify", '{"channel_id": 9115, "user_id": 715}')
+        r36 = {"round": "round36", "num": 36, "year": 2026, "title": "第 36 賽季"}
+        r37 = {"round": "round37", "num": 37, "year": 2026, "title": "第 37 賽季"}
+        r38 = {"round": "round38", "num": 38, "year": 2026, "title": "第 38 賽季"}
+        all_rounds = [r38, r37, r36]
+
+        sent_payloads: list[str] = []
+
+        class _FakeChannel(bot_mod.discord.abc.Messageable):
+            async def _get_channel(self):
+                return self
+
+            async def send(self, content=None, **kwargs):
+                sent_payloads.append(content or "")
+                return SimpleNamespace(id=5700 + len(sent_payloads))
+
+        def _make_bot(companies_fn):
+            b = bot_mod.ACGNStockBot()
+            b.store = self.store
+            b.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
+            b.get_channel = lambda cid: _FakeChannel() if cid == 9115 else None  # type: ignore[method-assign]
+            b.api = SimpleNamespace(
+                check_museum_sites_update=AsyncMock(return_value={"status": "ok", "etag": '"etag-38"', "rounds": all_rounds}),
+                get_museum_round_companies=AsyncMock(side_effect=companies_fn),
+                get_museum_round_users=AsyncMock(return_value={}),
+                _set_museum_cached=AsyncMock(),
+            )
+            return b
+
+        # 1) 首次同步遇上游全面 503，且在提交階段中斷 -> 不得留下孤立的空基準 []
+        bot1 = _make_bot(lambda rkey, use_cache=False: (_ for _ in ()).throw(RuntimeError("HTTP 503")))
+        with patch.object(self.store, "set_meta_many", side_effect=RuntimeError("simulated crash before commit")):
+            with self.assertRaises(RuntimeError):
+                await bot1._check_and_run_museum_refresh(force=True)
+        self.assertIsNone(self.store.get_meta("museum_verified_rounds_json"))
+        self.assertIsNone(self.store.get_meta("museum_silent_baseline_rounds_json"))
+        self.assertIsNone(self.store.get_meta("museum_pending_round_key"))
+
+        # 2) 重啟後仍遇 503 -> 單一 set_meta_many 原子寫入空基準 []、靜默標記、pending 與展示快取
+        bot2 = _make_bot(lambda rkey, use_cache=False: (_ for _ in ()).throw(RuntimeError("HTTP 503")))
+        recorded_batches: list[dict[str, str]] = []
+        orig_set_meta_many = self.store.set_meta_many
+
+        def _spy_set_meta_many(items: dict[str, str]) -> None:
+            recorded_batches.append(dict(items))
+            orig_set_meta_many(items)
+
+        with patch.object(self.store, "set_meta_many", side_effect=_spy_set_meta_many):
+            changed = await bot2._check_and_run_museum_refresh(force=True)
+        self.assertFalse(changed)
+        self.assertEqual(len(recorded_batches), 1)
+        batch = recorded_batches[0]
+        self.assertEqual(batch.get("museum_verified_rounds_json"), "[]")
+        self.assertEqual(
+            bot_mod.json.loads(batch.get("museum_silent_baseline_rounds_json") or "[]"),
+            ["round36", "round37", "round38"],
+        )
+        self.assertEqual(batch.get("museum_pending_round_key"), "round38")
+        self.assertEqual(batch.get("cache_museum_rounds"), "[]")
+        self.assertIn("museum_last_sites_check_ts", batch)
+
+        # 3) 上游恢復後重啟補齊 -> 三期歷史賽季全數靜默補齊，絕不重複公告
+        bot3 = _make_bot(
+            lambda rkey, use_cache=False: [{"_id": f"c_{rkey}", "companyName": f"{rkey}冠軍", "totalValue": 500000, "lastPrice": 500}]
+        )
+        with (
+            patch.object(bot_mod, "build_museum_top3_embeds", return_value=[]),
+            patch.object(bot_mod, "MuseumTop3View", return_value=None),
+        ):
+            changed_recovered = await bot3._check_and_run_museum_refresh(force=True)
+        self.assertTrue(changed_recovered)
+        self.assertEqual(sent_payloads, [])
+        self.assertEqual(bot3._load_verified_museum_round_keys(), {"round36", "round37", "round38"})
+        self.assertEqual(self.store.get_meta("museum_silent_baseline_rounds_json"), "")
+
+    async def test_museum_legacy_migration_silent_marker_atomic_and_crash_safe(self):
+        """舊版遷移回歸：全面故障時空基準 [] 與靜默補齊標記須單一交易原子提交，中斷重啟後不重複公告歷史賽季。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        self.store.set_meta("system_status_notify", '{"channel_id": 9116, "user_id": 716}')
+        r36 = {"round": "round36", "num": 36, "year": 2026, "title": "第 36 賽季"}
+        r37 = {"round": "round37", "num": 37, "year": 2026, "title": "第 37 賽季"}
+        r38 = {"round": "round38", "num": 38, "year": 2026, "title": "第 38 賽季"}
+        all_rounds = [r38, r37, r36]
+        self.store.set_meta("cache_museum_rounds", bot_mod.json.dumps(all_rounds, ensure_ascii=False))
+
+        sent_payloads: list[str] = []
+
+        class _FakeChannel(bot_mod.discord.abc.Messageable):
+            async def _get_channel(self):
+                return self
+
+            async def send(self, content=None, **kwargs):
+                sent_payloads.append(content or "")
+                return SimpleNamespace(id=5750 + len(sent_payloads))
+
+        def _make_bot(companies_fn):
+            b = bot_mod.ACGNStockBot()
+            b.store = self.store
+            b.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
+            b.get_channel = lambda cid: _FakeChannel() if cid == 9116 else None  # type: ignore[method-assign]
+            b.api = SimpleNamespace(
+                check_museum_sites_update=AsyncMock(return_value={"status": "ok", "etag": '"etag-38"', "rounds": all_rounds}),
+                get_museum_round_companies=AsyncMock(side_effect=companies_fn),
+                get_museum_round_users=AsyncMock(return_value={}),
+                _set_museum_cached=AsyncMock(),
+            )
+            return b
+
+        # 1) 舊版遷移遇全面 503 且交易中斷 -> 不得留下孤立的空基準 []
+        bot1 = _make_bot(lambda rkey, use_cache=False: (_ for _ in ()).throw(RuntimeError("HTTP 503")))
+        with patch.object(self.store, "set_meta_many", side_effect=RuntimeError("simulated crash during migration")):
+            with self.assertRaises(RuntimeError):
+                await bot1._migrate_legacy_museum_baseline()
+        self.assertIsNone(self.store.get_meta("museum_verified_rounds_json"))
+        self.assertIsNone(self.store.get_meta("museum_silent_baseline_rounds_json"))
+        self.assertIsNone(self.store.get_meta("museum_pending_round_key"))
+
+        # 2) 重啟再次執行遷移（仍遇 503）-> 單一 set_meta_many 原子寫入全部遷移狀態
+        bot2 = _make_bot(lambda rkey, use_cache=False: (_ for _ in ()).throw(RuntimeError("HTTP 503")))
+        recorded_batches: list[dict[str, str]] = []
+        orig_set_meta_many = self.store.set_meta_many
+
+        def _spy_set_meta_many(items: dict[str, str]) -> None:
+            recorded_batches.append(dict(items))
+            orig_set_meta_many(items)
+
+        with patch.object(self.store, "set_meta_many", side_effect=_spy_set_meta_many):
+            await bot2._migrate_legacy_museum_baseline()
+        self.assertEqual(len(recorded_batches), 1)
+        batch = recorded_batches[0]
+        self.assertEqual(batch.get("museum_verified_rounds_json"), "[]")
+        self.assertEqual(
+            bot_mod.json.loads(batch.get("museum_silent_baseline_rounds_json") or "[]"),
+            ["round36", "round37", "round38"],
+        )
+        self.assertEqual(batch.get("museum_pending_round_key"), "round38")
+        self.assertEqual(batch.get("cache_museum_rounds"), "[]")
+
+        # 3) 上游恢復後進行檢查 -> 三期歷史賽季靜默補齊，絕不重複公告
+        bot3 = _make_bot(
+            lambda rkey, use_cache=False: [{"_id": f"c_{rkey}", "companyName": f"{rkey}冠軍", "totalValue": 500000, "lastPrice": 500}]
+        )
+        with (
+            patch.object(bot_mod, "build_museum_top3_embeds", return_value=[]),
+            patch.object(bot_mod, "MuseumTop3View", return_value=None),
+        ):
+            changed_recovered = await bot3._check_and_run_museum_refresh(force=True)
+        self.assertTrue(changed_recovered)
+        self.assertEqual(sent_payloads, [])
+        self.assertEqual(bot3._load_verified_museum_round_keys(), {"round36", "round37", "round38"})
+        self.assertEqual(self.store.get_meta("museum_silent_baseline_rounds_json"), "")
+
     async def test_museum_sites_initial_baseline_verifies_each_round_individually(self):
         """P2-2 首次基準回歸：空資料庫首次同步時若 round38/round36 已部署而 round37 未就緒，不得將 round37 標記為已驗證。"""
         from types import SimpleNamespace
