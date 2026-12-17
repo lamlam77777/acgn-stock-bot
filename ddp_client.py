@@ -2543,8 +2543,6 @@ class ACGNStockClient:
                             raise RuntimeError("博物館 sites.ts 文字內容超過上限")
 
                     rounds = self._parse_museum_sites_ts(text)
-                    if rounds:
-                        await self._set_museum_cached("museum:rounds", rounds, ttl=21600.0)
                     return {
                         "status": "ok",
                         "etag": resp_etag,

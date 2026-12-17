@@ -218,12 +218,15 @@ async def build_status_embed() -> discord.Embed:
 
     # 維運與監控
     museum_pending_round = (await bot._run_db(bot.store.get_meta, "museum_pending_round_key") or "").strip()
+    museum_pending_announce = (await bot._run_db(bot.store.get_meta, "museum_pending_announce_json") or "").strip()
     museum_last_check = (await bot._run_db(bot.store.get_meta, "museum_last_sites_check_ts") or "").strip()
     sys_cfg = await bot._run_db(bot.get_system_notify_config)
     if museum_pending_round:
         museum_due_line = (
             f"• **博物館自動更新**：偵測到 `{museum_pending_round}`，等待站點資料就緒重試中"
         )
+    elif museum_pending_announce:
+        museum_due_line = "• **博物館自動更新**：新賽季資料已更新，等待補發系統公告中"
     elif museum_last_check:
         try:
             last_ts = int(float(museum_last_check))

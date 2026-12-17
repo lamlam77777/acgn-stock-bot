@@ -2092,12 +2092,93 @@ class ACGNStockBot(discord.Client):
         await asyncio.sleep(20.0)
 
     # ---------- 背景任務 0C：依官方賽季起訖時間自動排程換季清理與博物館 sites.ts 更新偵測 ----------
+    async def _flush_pending_museum_announcement(
+        self,
+        *,
+        companies: list[dict] | None = None,
+        user_map: dict[str, str] | None = None,
+    ) -> bool:
+        """補發持久化中的歷史博物館新賽季更新公告；僅在成功送達（或未開啟系統通知）後清除 outbox。"""
+        raw_outbox = (await self._run_db(self.store.get_meta, "museum_pending_announce_json") or "").strip()
+        if not raw_outbox:
+            return False
+        try:
+            latest = json.loads(raw_outbox)
+        except Exception:
+            await self._run_db(self.store.set_meta, "museum_pending_announce_json", "")
+            return False
+        if not isinstance(latest, dict) or not latest.get("round"):
+            await self._run_db(self.store.set_meta, "museum_pending_announce_json", "")
+            return False
+
+        sys_cfg = await self._run_db(self.get_system_notify_config)
+        if not sys_cfg:
+            log.info("未開啟系統監控通知頻道，略過發送歷史博物館自動更新公告")
+            await self._run_db(self.store.set_meta, "museum_pending_announce_json", "")
+            return False
+
+        round_key = str(latest["round"])
+        if companies is None or user_map is None:
+            companies, user_map = await asyncio.gather(
+                self.api.get_museum_round_companies(round_key, use_cache=True),
+                self.api.get_museum_round_users(round_key, use_cache=True),
+            )
+        if not companies:
+            raise RuntimeError(f"博物館補發公告時公司清單為空 ({round_key})")
+
+        embeds = build_museum_top3_embeds(
+            latest,
+            companies,
+            sort_key="totalValue",
+            title_prefix="[自動更新] ",
+            user_map=user_map,
+        )
+        view = MuseumTop3View(latest, companies, active_tab="totalValue", user_map=user_map)
+
+        ch_id = sys_cfg["channel_id"]
+        uid = sys_cfg.get("user_id") or 0
+        mention_suffix = f" {format_mentions([uid])}" if uid else ""
+        channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
+        if not isinstance(channel, discord.abc.Messageable):
+            raise RuntimeError(f"系統監控頻道 {ch_id} 無法發送訊息")
+
+        await channel.send(
+            content=(
+                f"📢 [博物館自動更新] 偵測到歷史博物館已新增 **{latest.get('title') or round_key}**"
+                f"（`{round_key}`），已更新賽季清單與最新一期歷史前 3 名{mention_suffix}"
+            ),
+            embeds=embeds,
+            view=view,
+            allowed_mentions=discord.AllowedMentions(users=True),
+        )
+        await self._run_db(self.store.set_meta, "museum_pending_announce_json", "")
+        return True
+
     async def _check_and_run_museum_refresh(self, *, force: bool = False) -> bool:
-        """透過 ETag 輕量檢查博物館 sites.ts；發現新賽季且站點資料就緒後自動更新快取並發送公告。"""
+        """透過 ETag 輕量檢查博物館 sites.ts；發現新賽季且站點資料就緒後自動更新快取並可靠發送公告。"""
         now = time.time()
         legacy_due = await self._run_db(self.store.get_meta, "museum_refresh_due_ts")
         if legacy_due:
             await self._run_db(self.store.set_meta, "museum_refresh_due_ts", "")
+
+        pending_announce = (await self._run_db(self.store.get_meta, "museum_pending_announce_json") or "").strip()
+        if pending_announce:
+            raw_last_announce = (await self._run_db(self.store.get_meta, "museum_last_announce_try_ts") or "").strip()
+            last_announce_ts: float | None = None
+            if raw_last_announce:
+                try:
+                    last_announce_ts = float(raw_last_announce)
+                except ValueError:
+                    last_announce_ts = None
+            if force or last_announce_ts is None or (now - last_announce_ts) >= 540.0:
+                await self._run_db(self.store.set_meta, "museum_last_announce_try_ts", str(int(now)))
+                try:
+                    flushed = await self._flush_pending_museum_announcement()
+                    if flushed:
+                        return True
+                except Exception as ann_exc:
+                    log.warning("補發歷史博物館自動更新公告失敗，將於 10 分鐘後重試: %s", ann_exc)
+                    return False
 
         pending_round_key = (await self._run_db(self.store.get_meta, "museum_pending_round_key") or "").strip()
         raw_last_check = (await self._run_db(self.store.get_meta, "museum_last_sites_check_ts") or "").strip()
@@ -2139,23 +2220,31 @@ class ACGNStockBot(discord.Client):
             if isinstance(r, dict) and r.get("round")
         }
 
-        # 首次基線：本地尚無任何博物館賽季快取時靜默建立基線，不發送更新公告
-        if not known_keys:
+        # 首次基線：本地尚無任何博物館賽季快取且無待驗證新賽季時，靜默建立基線，不發送更新公告
+        if not known_keys and not pending_round_key:
             self.museum_rounds = rounds
             await self._run_db(self._save_json_meta, "cache_museum_rounds", rounds)
+            if hasattr(self.api, "_set_museum_cached"):
+                await self.api._set_museum_cached("museum:rounds", rounds, ttl=21600.0)
             if new_etag:
                 await self._run_db(self.store.set_meta, "museum_sites_etag", new_etag)
             await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
-            if pending_round_key:
-                await self._run_db(self.store.set_meta, "museum_pending_round_key", "")
             log.info("首次同步歷史博物館 sites.ts 基線（共 %d 期，最新：%s）", len(rounds), rounds[0]["round"])
             return False
 
-        new_rounds = [r for r in rounds if str(r.get("round") or "") not in known_keys]
-        if not new_rounds:
-            # sites.ts 有非新增賽季的調整（例如註解、標題修正或升級後首次對齊 ETag），靜默同步不發公告
+        # 若有 pending_round_key，即使該賽季已出現在快取中也必須重新驗證其公司與玩家資料
+        target_rounds = [
+            r
+            for r in rounds
+            if (pending_round_key and str(r.get("round") or "") == pending_round_key)
+            or str(r.get("round") or "") not in known_keys
+        ]
+        if not target_rounds:
+            # sites.ts 有非新增賽季的調整（例如註解、標題修正或待驗證賽季已被移除／disabled），靜默同步不發公告
             self.museum_rounds = rounds
             await self._run_db(self._save_json_meta, "cache_museum_rounds", rounds)
+            if hasattr(self.api, "_set_museum_cached"):
+                await self.api._set_museum_cached("museum:rounds", rounds, ttl=21600.0)
             if new_etag:
                 await self._run_db(self.store.set_meta, "museum_sites_etag", new_etag)
             await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
@@ -2163,7 +2252,7 @@ class ACGNStockBot(discord.Client):
                 await self._run_db(self.store.set_meta, "museum_pending_round_key", "")
             return False
 
-        latest = new_rounds[0]
+        latest = target_rounds[0]
         try:
             companies, user_map = await asyncio.gather(
                 self.api.get_museum_round_companies(latest["round"], use_cache=False),
@@ -2188,8 +2277,16 @@ class ACGNStockBot(discord.Client):
             await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
             return False
 
+        # 新賽季資料已驗證通過：先持久化公告 outbox，再提交賽季快取與 ETag，確保公告失敗時能可靠重試
+        await self._run_db(
+            self.store.set_meta,
+            "museum_pending_announce_json",
+            json.dumps(latest, ensure_ascii=False),
+        )
         self.museum_rounds = rounds
         await self._run_db(self._save_json_meta, "cache_museum_rounds", rounds)
+        if hasattr(self.api, "_set_museum_cached"):
+            await self.api._set_museum_cached("museum:rounds", rounds, ttl=21600.0)
         if new_etag:
             await self._run_db(self.store.set_meta, "museum_sites_etag", new_etag)
         await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
@@ -2200,33 +2297,11 @@ class ACGNStockBot(discord.Client):
         if MUSEUM_PREFETCH_ENABLED:
             self.start_museum_prefetch(initial_delay=5.0)
 
-        embeds = build_museum_top3_embeds(
-            latest,
-            companies,
-            sort_key="totalValue",
-            title_prefix="[自動更新] ",
-            user_map=user_map,
-        )
-        view = MuseumTop3View(latest, companies, active_tab="totalValue", user_map=user_map)
-
-        sys_cfg = await self._run_db(self.get_system_notify_config)
-        if not sys_cfg:
-            log.info("未開啟系統監控通知頻道，略過發送歷史博物館自動更新公告")
-            return True
-        ch_id = sys_cfg["channel_id"]
-        uid = sys_cfg.get("user_id") or 0
-        mention_suffix = f" {format_mentions([uid])}" if uid else ""
-        channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
-        if isinstance(channel, discord.abc.Messageable):
-            await channel.send(
-                content=(
-                    f"📢 [博物館自動更新] 偵測到歷史博物館已新增 **{latest['title']}**"
-                    f"（`{latest['round']}`），已更新賽季清單與最新一期歷史前 3 名{mention_suffix}"
-                ),
-                embeds=embeds,
-                view=view,
-                allowed_mentions=discord.AllowedMentions(users=True),
-            )
+        await self._run_db(self.store.set_meta, "museum_last_announce_try_ts", str(int(now)))
+        try:
+            await self._flush_pending_museum_announcement(companies=companies, user_map=user_map)
+        except Exception as ann_exc:
+            log.warning("發送歷史博物館自動更新公告失敗，已保留 outbox 將於 10 分鐘後重試: %s", ann_exc)
         return True
 
     def _compute_next_round_wake(self, end_sec: int | None, now_ts: float | None = None) -> tuple[float, str]:
@@ -2235,8 +2310,11 @@ class ACGNStockBot(discord.Client):
         candidates: list[tuple[float, str]] = []
 
         pending_round_key = (self.store.get_meta("museum_pending_round_key") or "").strip()
+        pending_announce = (self.store.get_meta("museum_pending_announce_json") or "").strip()
         if pending_round_key:
             candidates.append((now + 600.0, "歷史博物館新賽季部署重試"))
+        elif pending_announce:
+            candidates.append((now + 600.0, "歷史博物館公告補發重試"))
         else:
             check_interval = float(MUSEUM_SITES_CHECK_HOURS * 3600)
             raw_last = (self.store.get_meta("museum_last_sites_check_ts") or "").strip()

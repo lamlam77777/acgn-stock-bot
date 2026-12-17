@@ -12823,6 +12823,8 @@ export const siteList = {
         self.assertEqual(res1["etag"], '"etag-v1"')
         self.assertEqual([r["round"] for r in res1["rounds"]], ["round36", "round35"])
         self.assertEqual(seen_headers[0], {})
+        # P2-1：尚未通過站點資料驗證前，不可直接寫入正式 museum:rounds 快取
+        client._set_museum_cached.assert_not_awaited()
 
         res2 = await client.check_museum_sites_update(etag='"etag-v1"')
         self.assertEqual(res2["status"], "not_modified")
@@ -12940,6 +12942,150 @@ export const siteList = {
         self.assertIn("<@701>", sent_payloads[0]["content"])
         # 重試時應以空 ETag 重新讀取 sites.ts
         self.assertEqual(check_mock.await_args_list[3].kwargs.get("etag"), "")
+        self.assertEqual(self.store.get_meta("museum_pending_announce_json"), "")
+
+    async def test_museum_sites_pending_round_survives_restart_and_cache_preload(self):
+        """P2-1 回歸：新賽季尚未部署時若 Bot 重啟且快取已含該賽季，仍須依 pending 繼續驗證並完成公告。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        self.store.set_meta("system_status_notify", '{"channel_id": 9102, "user_id": 702}')
+        r36 = {"round": "round36", "num": 36, "year": 2026, "title": "第 36 賽季"}
+        r37 = {"round": "round37", "num": 37, "year": 2026, "title": "第 37 賽季"}
+
+        # 模擬第一輪：原本已知 round36，偵測到 round37 但公司資料尚未部署
+        bot1 = bot_mod.ACGNStockBot()
+        bot1.store = self.store
+        bot1.museum_rounds = [r36]
+        bot1.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
+        bot1.api = SimpleNamespace(
+            check_museum_sites_update=AsyncMock(return_value={"status": "ok", "etag": '"etag-37"', "rounds": [r37, r36]}),
+            get_museum_round_companies=AsyncMock(side_effect=RuntimeError("HTTP 404")),
+            get_museum_round_users=AsyncMock(return_value={}),
+            _set_museum_cached=AsyncMock(),
+        )
+        changed1 = await bot1._check_and_run_museum_refresh(force=True)
+        self.assertFalse(changed1)
+        self.assertEqual(self.store.get_meta("museum_pending_round_key"), "round37")
+        bot1.api._set_museum_cached.assert_not_awaited()
+
+        # 模擬 Bot 重啟，且即使快取已意外預載了 round37（最壞情境），仍不可誤判為無新增賽季而清除 pending
+        sent_payloads: list[str] = []
+
+        class _FakeChannel(bot_mod.discord.abc.Messageable):
+            async def _get_channel(self):
+                return self
+
+            async def send(self, content=None, **kwargs):
+                sent_payloads.append(content or "")
+                return SimpleNamespace(id=5566)
+
+        bot2 = bot_mod.ACGNStockBot()
+        bot2.store = self.store
+        bot2.museum_rounds = [r37, r36]
+        bot2._save_json_meta("cache_museum_rounds", [r37, r36])
+        bot2.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
+        bot2.get_channel = lambda cid: _FakeChannel() if cid == 9102 else None  # type: ignore[method-assign]
+        bot2.api = SimpleNamespace(
+            check_museum_sites_update=AsyncMock(return_value={"status": "ok", "etag": '"etag-37"', "rounds": [r37, r36]}),
+            get_museum_round_companies=AsyncMock(
+                side_effect=[
+                    RuntimeError("still deploying"),
+                    [{"_id": "c1", "companyName": "新賽季冠軍", "totalValue": 500000, "lastPrice": 500}],
+                ]
+            ),
+            get_museum_round_users=AsyncMock(return_value={}),
+            _set_museum_cached=AsyncMock(),
+        )
+
+        # 重啟後第 1 次重試：站點仍未就緒 -> 必須維持 pending，不可清除
+        changed2 = await bot2._check_and_run_museum_refresh(force=True)
+        self.assertFalse(changed2)
+        self.assertEqual(self.store.get_meta("museum_pending_round_key"), "round37")
+        self.assertEqual(sent_payloads, [])
+
+        # 重啟後第 2 次重試：站點已就緒 -> 完成快取同步、清除 pending 並發送公告
+        with (
+            patch.object(bot_mod, "build_museum_top3_embeds", return_value=[]),
+            patch.object(bot_mod, "MuseumTop3View", return_value=None),
+        ):
+            changed3 = await bot2._check_and_run_museum_refresh(force=True)
+        self.assertTrue(changed3)
+        self.assertEqual(self.store.get_meta("museum_pending_round_key"), "")
+        self.assertEqual(self.store.get_meta("museum_pending_announce_json"), "")
+        bot2.api._set_museum_cached.assert_awaited_once()
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertIn("round37", sent_payloads[0])
+
+    async def test_museum_sites_announcement_outbox_retries_after_discord_failure(self):
+        """P2-2 回歸：新賽季資料就緒但 Discord 公告發送失敗時，應持久化 outbox 並於後續 304 檢查仍成功補發。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        self.store.set_meta("system_status_notify", '{"channel_id": 9103, "user_id": 703}')
+        r36 = {"round": "round36", "num": 36, "year": 2026, "title": "第 36 賽季"}
+        r37 = {"round": "round37", "num": 37, "year": 2026, "title": "第 37 賽季"}
+
+        fail_send = {"active": True}
+        sent_payloads: list[str] = []
+
+        class _FlakyChannel(bot_mod.discord.abc.Messageable):
+            async def _get_channel(self):
+                return self
+
+            async def send(self, content=None, **kwargs):
+                if fail_send["active"]:
+                    raise RuntimeError("discord 503 temporary outage")
+                sent_payloads.append(content or "")
+                return SimpleNamespace(id=5577)
+
+        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst.store = self.store
+        bot_inst.museum_rounds = [r36]
+        bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
+        bot_inst.get_channel = lambda cid: _FlakyChannel() if cid == 9103 else None  # type: ignore[method-assign]
+
+        check_mock = AsyncMock(
+            side_effect=[
+                {"status": "ok", "etag": '"etag-37"', "rounds": [r37, r36]},
+                {"status": "not_modified", "etag": '"etag-37"', "rounds": None},
+            ]
+        )
+        bot_inst.api = SimpleNamespace(
+            check_museum_sites_update=check_mock,
+            get_museum_round_companies=AsyncMock(
+                return_value=[{"_id": "c1", "companyName": "測試公司", "totalValue": 123456, "lastPrice": 100}]
+            ),
+            get_museum_round_users=AsyncMock(return_value={}),
+            _set_museum_cached=AsyncMock(),
+        )
+
+        # 1) 首次更新：資料就緒並推進 ETag，但 channel.send() 失敗 -> outbox 須保留且排程 600 秒補發
+        with (
+            patch.object(bot_mod, "build_museum_top3_embeds", return_value=[]),
+            patch.object(bot_mod, "MuseumTop3View", return_value=None),
+        ):
+            changed1 = await bot_inst._check_and_run_museum_refresh(force=True)
+        self.assertTrue(changed1)
+        self.assertEqual(self.store.get_meta("museum_sites_etag"), '"etag-37"')
+        self.assertIn("round37", self.store.get_meta("museum_pending_announce_json") or "")
+        self.assertEqual(sent_payloads, [])
+        wake_ts, wake_label = bot_inst._compute_next_round_wake(1800000000, now_ts=1700000000.0)
+        self.assertEqual(wake_ts, 1700000600.0)
+        self.assertIn("公告補發", wake_label)
+
+        # 2) Discord 恢復後重試：即使 sites.ts 已是 304，仍應先從 outbox 補發成功並清除 outbox
+        fail_send["active"] = False
+        with (
+            patch.object(bot_mod, "build_museum_top3_embeds", return_value=[]),
+            patch.object(bot_mod, "MuseumTop3View", return_value=None),
+        ):
+            changed2 = await bot_inst._check_and_run_museum_refresh(force=True)
+        self.assertTrue(changed2)
+        self.assertEqual(self.store.get_meta("museum_pending_announce_json"), "")
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertIn("round37", sent_payloads[0])
+        self.assertIn("<@703>", sent_payloads[0])
 
 
 class TestZombieSubscriptionCleanup(unittest.IsolatedAsyncioTestCase):
