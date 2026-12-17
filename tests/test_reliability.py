@@ -13145,6 +13145,36 @@ class TestBacklogP2ReviewFixes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get_channel_ids_by_guild(902), [7799])
         self.assertEqual(sync_calls, 1)
 
+    async def test_p3_on_ready_backfills_historical_archived_threads_via_fetch_channel(self) -> None:
+        from unittest.mock import PropertyMock, patch
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._channel_guild_cache = {}
+        bot_inst._write_health_status = lambda **kwargs: None
+
+        # Historical archived thread 7801 already has a subscription, but no channel_guilds mapping yet
+        self.store.upsert_price_alert(7801, 101, "c1", "公司A", 100, 100)
+        fetched_ids: list[int] = []
+
+        async def fake_fetch_channel(cid: int):
+            fetched_ids.append(int(cid))
+            if int(cid) == 7801:
+                return types.SimpleNamespace(id=7801, guild=types.SimpleNamespace(id=905))
+            return None
+
+        bot_inst.get_channel = lambda cid: None
+        bot_inst.fetch_channel = fake_fetch_channel
+        with patch.object(
+            type(bot_inst), "user", new_callable=PropertyMock, return_value="TestBot", create=True
+        ), patch.object(
+            type(bot_inst), "guilds", new_callable=PropertyMock, return_value=[], create=True
+        ):
+            await bot_inst.on_ready()
+
+        self.assertEqual(fetched_ids, [7801])
+        self.assertEqual(self.store.get_channel_ids_by_guild(905), [7801])
+
     async def test_p2_1_foundation_invest_confirm_enforces_quota_and_warns_full_autofollow(self) -> None:
         from unittest.mock import AsyncMock, patch
 
@@ -13466,9 +13496,11 @@ class TestBacklogP2ReviewFixes(unittest.IsolatedAsyncioTestCase):
         async def _fake_resolve(uids, **kwargs):
             return {"u_buyer": "5210e90f48@gmail.com", "u_seller": "98f73230cd@gmail.com"}
 
-        class _FakeChannel:
+        class _FakeChannel(bot_mod.discord.abc.Messageable):
             def __init__(self, cid: int):
                 self.id = cid
+            async def _get_channel(self):
+                return self
             async def send(self, content=None, *, embed=None, **kwargs):
                 if embed is not None:
                     sent_by_channel.setdefault(self.id, []).append(embed)

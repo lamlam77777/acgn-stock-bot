@@ -4797,6 +4797,12 @@ class SubscriptionStore:
             ).fetchall()
         return [int(r["channel_id"]) for r in rows if int(r["channel_id"]) > 0]
 
+    def list_mapped_channel_ids(self) -> set[int]:
+        """取得目前已在 channel_guilds 建立伺服器對應的所有頻道／討論串 ID。"""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT channel_id FROM channel_guilds").fetchall()
+        return {int(r["channel_id"]) for r in rows if int(r["channel_id"]) > 0}
+
     @staticmethod
     def _parse_seen_ids(raw: Any) -> list[str]:
         if not raw:

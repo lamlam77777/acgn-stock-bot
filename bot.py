@@ -1259,6 +1259,34 @@ class ACGNStockBot(discord.Client):
                     self._channel_guild_cache[cid] = gid
             except Exception as exc:
                 log.warning("啟動時回填頻道與伺服器對應表失敗: %s", exc)
+        # 補查既有訂閱中尚未建立 guild_id 映射的歷史頻道／已封存討論串（例如升級前已封存而不在快取者）
+        try:
+            subscribed_cids = await self._run_db(self.store.list_all_subscribed_channel_ids)
+            mapped_cids = await self._run_db(self.store.list_mapped_channel_ids)
+            unmapped_cids = sorted(
+                cid for cid in subscribed_cids
+                if cid > 0 and cid not in mapped_cids and cid not in self._channel_guild_cache
+            )
+            fetched_pairs: list[tuple[int, int]] = []
+            for cid in unmapped_cids:
+                ch = self.get_channel(cid)
+                if ch is None:
+                    try:
+                        ch = await self.fetch_channel(cid)
+                    except Exception:
+                        ch = None
+                if ch is None:
+                    continue
+                g_obj = getattr(ch, "guild", None)
+                gid = int(getattr(g_obj, "id", 0) or getattr(ch, "guild_id", 0) or 0)
+                if gid > 0:
+                    fetched_pairs.append((cid, gid))
+            if fetched_pairs:
+                await self._run_db(self.store.upsert_channel_guilds_batch, fetched_pairs)
+                for cid, gid in fetched_pairs:
+                    self._channel_guild_cache[cid] = gid
+        except Exception as exc:
+            log.warning("啟動時補查歷史封存討論串對應失敗: %s", exc)
 
     async def on_disconnect(self) -> None:
         self._write_health_status(discord_ready=False)

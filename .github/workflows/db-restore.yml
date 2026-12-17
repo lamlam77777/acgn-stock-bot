@@ -105,7 +105,7 @@ jobs:
             cd ~
 
             DB_PATH="acgn_bot.db"
-            BACKUP_DIR="db_backups"
+            BACKUP_DIR=""
             GCS_BUCKET="${GCS_BUCKET_INPUT:-}"
             if [ -f ".env" ]; then
               ENV_DB_PATH="$(grep -E '^DB_PATH=' .env | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
@@ -114,6 +114,14 @@ jobs:
               [ -n "$ENV_DB_PATH" ] && DB_PATH="$ENV_DB_PATH"
               [ -n "$ENV_BACKUP_DIR" ] && BACKUP_DIR="$ENV_BACKUP_DIR"
               [ -z "$GCS_BUCKET" ] && [ -n "$ENV_GCS_BUCKET" ] && GCS_BUCKET="$ENV_GCS_BUCKET"
+            fi
+            if [ -z "$BACKUP_DIR" ]; then
+              DB_PARENT_DIR="$(dirname "$DB_PATH")"
+              if [ "$DB_PARENT_DIR" = "." ] || [ -z "$DB_PARENT_DIR" ]; then
+                BACKUP_DIR="db_backups"
+              else
+                BACKUP_DIR="${DB_PARENT_DIR}/db_backups"
+              fi
             fi
             GCS_BUCKET="${GCS_BUCKET%/}"
             mkdir -p "$BACKUP_DIR"
@@ -177,16 +185,31 @@ jobs:
             ./venv/bin/python -c 'import sqlite3, sys; conn = sqlite3.connect(sys.argv[1]); rows = conn.execute("PRAGMA integrity_check").fetchall(); conn.close(); ok = len(rows) == 1 and str(rows[0][0]).lower() == "ok"; print("integrity_check:", rows[:3]); sys.exit(0 if ok else 1)' "$STAGE_DB"
 
             # 驗證通過後才停機並隔離舊檔（含 -wal/-shm），同時設定失敗自動回滾
+            # 嚴格追蹤停機／隔離／放置狀態，確保未完成隔離前絕不刪除原始資料庫
+            STOPPED_SERVICE=0
+            MOVED_ANY_OLD=0
+            OLD_DB_ISOLATED=0
+            NEW_DB_PLACED=0
+
             rollback() {
-              echo "Restore failed! Rolling back to pre-restore DB from ${PRE_RESTORE_DIR} ..."
-              sudo systemctl stop acgn-bot || true
-              rm -f "$DB_PATH" "${DB_PATH}-wal" "${DB_PATH}-shm" || true
-              for suffix in "" "-wal" "-shm"; do
-                if [ -f "${PRE_RESTORE_DIR}/$(basename "${DB_PATH}${suffix}")" ]; then
-                  mv "${PRE_RESTORE_DIR}/$(basename "${DB_PATH}${suffix}")" "${DB_PATH}${suffix}" || true
-                fi
-              done
-              sudo systemctl start acgn-bot || true
+              echo "Restore failed! Rollback state: stopped=${STOPPED_SERVICE}, moved_any=${MOVED_ANY_OLD}, isolated=${OLD_DB_ISOLATED}, placed=${NEW_DB_PLACED}"
+              if [ "$NEW_DB_PLACED" -eq 1 ] && [ "$OLD_DB_ISOLATED" -eq 1 ]; then
+                sudo systemctl stop acgn-bot || true
+                rm -f "$DB_PATH" "${DB_PATH}-wal" "${DB_PATH}-shm" || true
+              fi
+              if [ "$OLD_DB_ISOLATED" -eq 1 ] || [ "$MOVED_ANY_OLD" -eq 1 ]; then
+                echo "Restoring original DB files from ${PRE_RESTORE_DIR} ..."
+                for suffix in "" "-wal" "-shm"; do
+                  if [ -f "${PRE_RESTORE_DIR}/$(basename "${DB_PATH}${suffix}")" ] && [ ! -e "${DB_PATH}${suffix}" ]; then
+                    mv "${PRE_RESTORE_DIR}/$(basename "${DB_PATH}${suffix}")" "${DB_PATH}${suffix}" || true
+                  fi
+                done
+              else
+                echo "Original DB was not yet isolated; preserving original DB untouched."
+              fi
+              if [ "$STOPPED_SERVICE" -eq 1 ]; then
+                sudo systemctl start acgn-bot || true
+              fi
               rm -f "$STAGE_DB" || true
               exit 1
             }
@@ -194,15 +217,19 @@ jobs:
 
             echo "Stopping acgn-bot service..."
             sudo systemctl stop acgn-bot
+            STOPPED_SERVICE=1
 
             mkdir -p "$PRE_RESTORE_DIR"
             for suffix in "" "-wal" "-shm"; do
               if [ -f "${DB_PATH}${suffix}" ]; then
                 mv "${DB_PATH}${suffix}" "${PRE_RESTORE_DIR}/"
+                MOVED_ANY_OLD=1
               fi
             done
+            OLD_DB_ISOLATED=1
 
             mv "$STAGE_DB" "$DB_PATH"
+            NEW_DB_PLACED=1
             echo "Restored ${BACKUP_FILE} to ${DB_PATH}. Starting acgn-bot..."
             sudo systemctl start acgn-bot
 
