@@ -15764,5 +15764,146 @@ class TestSubscriptionsCategoryOrder(unittest.TestCase):
             ["price", "target", "order", "trade", "vip", "sched", "finv", "found", "mkt"],
         )
 
+class TestMainAuditP3Fixes(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.store = SubscriptionStore(os.path.join(self._tmpdir.name, "p3_audit.db"))
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    async def test_market_window_reminder_reschedule_preserves_new_task_in_registry(self) -> None:
+        """P3-1 回歸：舊提醒任務被取消並在 finally 清理時，不得把同 key 的新任務從 _market_window_tasks 移除。"""
+        import asyncio
+        import time
+
+        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst.store = self.store
+        bot_inst.is_closed = lambda: False  # type: ignore[method-assign]
+
+        future_begin = int(time.time()) + 3600
+        key = ("price_update", 5)
+
+        # 1) 安裝舊任務
+        bot_inst._install_market_window_reminder_tasks("price_update", future_begin, future_begin + 600, {5})
+        old_task = bot_inst._market_window_tasks.get(key)
+        self.assertIsNotNone(old_task)
+        await asyncio.sleep(0)  # 讓舊任務進入 sleep
+
+        # 2) 重新安裝同 key 的新任務（會取消舊任務並立刻註冊新任務）
+        bot_inst._install_market_window_reminder_tasks("price_update", future_begin + 60, future_begin + 660, {5})
+        new_task = bot_inst._market_window_tasks.get(key)
+        self.assertIsNotNone(new_task)
+        self.assertIsNot(new_task, old_task)
+
+        # 3) 等待舊任務完成取消與 finally 清理
+        with self.assertRaises(asyncio.CancelledError):
+            await old_task
+
+        # 新任務必須仍留在字典中且仍在執行
+        self.assertIs(bot_inst._market_window_tasks.get(key), new_task)
+        self.assertFalse(new_task.done())
+
+        # 4) 再次重新排程（傳入 None 清除）應能正常取消新任務
+        bot_inst._install_market_window_reminder_tasks("price_update", None, None, set())
+        with self.assertRaises(asyncio.CancelledError):
+            await new_task
+        self.assertNotIn(key, bot_inst._market_window_tasks)
+
+    async def test_force_unbind_compare_and_delete_rejects_stale_confirm_panel(self) -> None:
+        """P3-2 回歸：確認面板等待期間若目標使用者改綁其他 ACGN 帳號，必須拒絕刪除新綁定並保留資料。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        # 建立初始綁定 A
+        st, _ = self.store.bind_account(777001, "acgn_old", "舊帳號A")
+        self.assertEqual(st, "ok")
+        old_binding = self.store.get_bound_account(777001)
+        self.assertIsNotNone(old_binding)
+
+        # 1) 儲存層驗證：updated_at 不符時拒絕刪除
+        res_ts, cur_ts = self.store.unbind_account_if_matches(777001, "acgn_old", old_binding.updated_at - 10.0)
+        self.assertEqual(res_ts, "changed")
+        self.assertEqual(cur_ts.acgn_user_id, "acgn_old")
+
+        # 建立以舊綁定 A 為快照的確認面板
+        target_user = SimpleNamespace(id=777001, display_name="TestMember")
+        view = bot_mod.ForceUnbindConfirmView(
+            target_user,
+            old_binding.acgn_user_id,
+            old_binding.acgn_user_name,
+            old_binding.updated_at,
+        )
+
+        # 2) 等待期間：目標解除舊綁定並改綁新帳號 B
+        self.assertTrue(self.store.unbind_account(777001))
+        st2, _ = self.store.bind_account(777001, "acgn_new", "新帳號B")
+        self.assertEqual(st2, "ok")
+
+        # 3) 管理員按下舊面板「確認強制解綁」-> 必須拒絕刪除，保留 acgn_new
+        edited_kwargs: dict[str, object] = {}
+
+        async def _fake_edit(**kwargs):
+            edited_kwargs.update(kwargs)
+
+        inter = SimpleNamespace(
+            user=SimpleNamespace(id=999),
+            response=SimpleNamespace(edit_message=_fake_edit, send_message=AsyncMock()),
+        )
+        fake_bot = bot_mod.ACGNStockBot()
+        fake_bot.store = self.store
+        fake_bot.is_bot_owner = AsyncMock(return_value=True)  # type: ignore[method-assign]
+        fake_bot.refresh_bound_display_names_sync = lambda: None  # type: ignore[method-assign]
+
+        with patch.object(bot_mod, "bot", fake_bot):
+            cb = getattr(view.confirm_btn, 'callback', None)
+            if cb is not None:
+                await cb(inter)
+            else:
+                await view.confirm_btn(inter, None)
+
+        still_bound = self.store.get_bound_account(777001)
+        self.assertIsNotNone(still_bound)
+        self.assertEqual(still_bound.acgn_user_id, "acgn_new")
+        self.assertIn("已變更", edited_kwargs["embed"].title)
+        self.assertIn("acgn_new", edited_kwargs["embed"].description)
+
+        # 4) 儲存層驗證：完全符合最新快照時可正常刪除
+        res_ok, _ = self.store.unbind_account_if_matches(777001, still_bound.acgn_user_id, still_bound.updated_at)
+        self.assertEqual(res_ok, "deleted")
+        self.assertIsNone(self.store.get_bound_account(777001))
+        res_none, _ = self.store.unbind_account_if_matches(777001, still_bound.acgn_user_id, still_bound.updated_at)
+        self.assertEqual(res_none, "not_found")
+
+    def test_config_env_int_and_float_fallback_on_malformed_values(self) -> None:
+        """健壯性回歸：acgnbot/config.py 的 _env_int / _env_float 遇非法或越界環境變數時應安全回退。"""
+        from unittest.mock import patch
+        from acgnbot import config as cfg
+
+        with patch.dict(os.environ, {"TEST_INT_BAD": "not_a_num", "TEST_INT_LOW": "1", "TEST_INT_HIGH": "999"}):
+            self.assertEqual(cfg._env_int("TEST_INT_BAD", 30, min_value=15), 30)
+            self.assertEqual(cfg._env_int("TEST_INT_LOW", 30, min_value=15), 15)
+            self.assertEqual(cfg._env_int("TEST_INT_HIGH", 30, min_value=15, max_value=100), 100)
+            self.assertEqual(cfg._env_int("TEST_INT_MISSING", 15, min_value=5), 15)
+
+        with patch.dict(
+            os.environ,
+            {
+                "TEST_FLT_BAD": "abc",
+                "TEST_FLT_LOW": "0.1",
+                "TEST_FLT_HIGH": "9999.0",
+                "TEST_FLT_NAN": "nan",
+                "TEST_FLT_INF": "inf",
+                "TEST_FLT_NINF": "-inf",
+            },
+        ):
+            self.assertEqual(cfg._env_float("TEST_FLT_BAD", 2.0, min_value=0.5), 2.0)
+            self.assertEqual(cfg._env_float("TEST_FLT_LOW", 2.0, min_value=0.5), 0.5)
+            self.assertEqual(cfg._env_float("TEST_FLT_HIGH", 2.0, min_value=0.5, max_value=300.0), 300.0)
+            self.assertEqual(cfg._env_float("TEST_FLT_NAN", 2.0, min_value=0.5, max_value=300.0), 2.0)
+            self.assertEqual(cfg._env_float("TEST_FLT_INF", 2.0, min_value=0.5, max_value=300.0), 2.0)
+            self.assertEqual(cfg._env_float("TEST_FLT_NINF", 2.0, min_value=0.5, max_value=300.0), 2.0)
+
+
 if __name__ == "__main__":
     unittest.main()

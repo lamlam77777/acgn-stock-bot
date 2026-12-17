@@ -1652,6 +1652,47 @@ class SubscriptionStore:
                 return True
             return False
 
+    def unbind_account_if_matches(
+        self,
+        discord_user_id: int,
+        expected_acgn_user_id: str,
+        expected_updated_at: float,
+    ) -> tuple[str, BoundAccount | None]:
+        """於單一 SQLite 寫入交易內執行 Compare-and-Delete，避免過期確認面板誤刪新綁定。"""
+        uid = int(discord_user_id)
+        exp_acgn = str(expected_acgn_user_id or "").strip()
+        exp_ts = float(expected_updated_at)
+        with self._connect_immediate() as conn:
+            row = conn.execute(
+                """
+                SELECT discord_user_id, acgn_user_id, acgn_user_name,
+                       COALESCE(display_name, '') AS display_name, updated_at
+                FROM user_bindings
+                WHERE discord_user_id = ?
+                """,
+                (uid,),
+            ).fetchone()
+            if not row:
+                return ("not_found", None)
+            current = BoundAccount(**dict(row))
+            if current.acgn_user_id != exp_acgn or abs(float(current.updated_at) - exp_ts) > 1e-6:
+                return ("changed", current)
+            cur = conn.execute(
+                """
+                DELETE FROM user_bindings
+                WHERE discord_user_id = ? AND acgn_user_id = ? AND updated_at = ?
+                """,
+                (uid, current.acgn_user_id, current.updated_at),
+            )
+            if cur.rowcount > 0:
+                self._prune_vip_deliveries_on_unbind_conn(conn, uid)
+                if current.acgn_user_id:
+                    self._cleanup_vip_user_snapshot_if_unmonitored_conn(
+                        conn, str(current.acgn_user_id)
+                    )
+                return ("deleted", None)
+            return ("not_found", None)
+
     def get_bound_account(self, discord_user_id: int) -> BoundAccount | None:
         with self._connect() as conn:
             row = conn.execute(
