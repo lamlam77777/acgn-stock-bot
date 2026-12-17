@@ -6007,7 +6007,9 @@ class ACGNStockBot(discord.Client):
                 except Exception as exc:
                     log.warning("系統市場事件進入區間提醒失敗 (%s, -%dm): %s", event_type, lm, exc)
                 finally:
-                    self._market_window_tasks.pop((event_type, lm), None)
+                    key = (event_type, lm)
+                    if self._market_window_tasks.get(key) is asyncio.current_task():
+                        self._market_window_tasks.pop(key, None)
 
             self._market_window_tasks[(event_type, lead_min)] = asyncio.create_task(_runner())
 
@@ -9582,11 +9584,18 @@ async def ctx_manage_blacklist(
 class ForceUnbindConfirmView(discord.ui.View):
     """透過右鍵／長按「應用程式 → 強制解除 ACGN 綁定」彈出的二次確認面板。"""
 
-    def __init__(self, target: discord.abc.User, acgn_user_id: str, acgn_user_name: str) -> None:
+    def __init__(
+        self,
+        target: discord.abc.User,
+        acgn_user_id: str,
+        acgn_user_name: str,
+        expected_updated_at: float,
+    ) -> None:
         super().__init__(timeout=120)
         self.target = target
         self.acgn_user_id = acgn_user_id
         self.acgn_user_name = acgn_user_name
+        self.expected_updated_at = float(expected_updated_at)
 
     def _disable_all(self) -> None:
         for child in self.children:
@@ -9625,11 +9634,16 @@ class ForceUnbindConfirmView(discord.ui.View):
             )
             return
         target_id = int(self.target.id)
-        removed = await bot._run_db(bot.store.unbind_account, target_id)
-        if removed:
+        status, current_binding = await bot._run_db(
+            bot.store.unbind_account_if_matches,
+            target_id,
+            self.acgn_user_id,
+            self.expected_updated_at,
+        )
+        if status == "deleted":
             await bot._run_db(bot.refresh_bound_display_names_sync)
         self._disable_all()
-        if removed:
+        if status == "deleted":
             embed = discord.Embed(
                 title="🔓 已強制解除帳號綁定",
                 description=(
@@ -9637,6 +9651,17 @@ class ForceUnbindConfirmView(discord.ui.View):
                     f"• ACGN：**{self.acgn_user_name}** (`{self.acgn_user_id}`)"
                 ),
                 color=discord.Color.green(),
+            )
+        elif status == "changed" and current_binding is not None:
+            embed = discord.Embed(
+                title="⚠️ 綁定資料已變更，未執行解除",
+                description=(
+                    f"<@{target_id}>（{self.target.display_name} / `{target_id}`）的綁定在此面板等待期間已更新，已自動取消本次操作以避免誤刪新綁定。\n\n"
+                    f"• 面板原顯示：**{self.acgn_user_name}** (`{self.acgn_user_id}`)\n"
+                    f"• 目前最新綁定：**{current_binding.acgn_user_name}** (`{current_binding.acgn_user_id}`)\n\n"
+                    "若仍需解除最新綁定，請重新執行「強制解除 ACGN 綁定」。"
+                ),
+                color=discord.Color.orange(),
             )
         else:
             embed = discord.Embed(
@@ -9683,7 +9708,7 @@ async def ctx_force_unbind(
     _set_timed_footer(embed)
     await interaction.response.send_message(
         embed=embed,
-        view=ForceUnbindConfirmView(member, existing.acgn_user_id, existing.acgn_user_name),
+        view=ForceUnbindConfirmView(member, existing.acgn_user_id, existing.acgn_user_name, existing.updated_at),
         ephemeral=True,
     )
 

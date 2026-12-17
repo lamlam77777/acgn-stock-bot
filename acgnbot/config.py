@@ -3,15 +3,56 @@ from __future__ import annotations
 import os
 from datetime import timedelta, timezone
 
-SCHEDULE_CHECK_SECONDS = max(15, int(os.getenv("SCHEDULE_CHECK_SECONDS", "30")))
-CATALOG_REFRESH_MINUTES = max(5, int(os.getenv("CATALOG_REFRESH_MINUTES", "15")))
-RANK_SYNC_HOURS = max(1, int(os.getenv("RANK_SYNC_HOURS", "6")))
-VIP_WATCH_MINUTES = max(3, int(os.getenv("VIP_WATCH_MINUTES", "15")))
-try:
-    DDP_DISCONNECT_GRACE_SEC = max(0, min(300, int(os.getenv("DDP_DISCONNECT_GRACE_SEC", "30"))))
-except ValueError:
-    DDP_DISCONNECT_GRACE_SEC = 30
-VIP_POLL_CONCURRENCY = max(1, int(os.getenv("VIP_POLL_CONCURRENCY", "2")))
+def _env_int(
+    name: str,
+    default: int,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        val = default
+    else:
+        try:
+            val = int(raw.strip())
+        except ValueError:
+            val = default
+    if min_value is not None:
+        val = max(min_value, val)
+    if max_value is not None:
+        val = min(max_value, val)
+    return val
+
+
+def _env_float(
+    name: str,
+    default: float,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        val = default
+    else:
+        try:
+            val = float(raw.strip())
+        except ValueError:
+            val = default
+    if min_value is not None:
+        val = max(min_value, val)
+    if max_value is not None:
+        val = min(max_value, val)
+    return val
+
+
+SCHEDULE_CHECK_SECONDS = _env_int("SCHEDULE_CHECK_SECONDS", 30, min_value=15)
+CATALOG_REFRESH_MINUTES = _env_int("CATALOG_REFRESH_MINUTES", 15, min_value=5)
+RANK_SYNC_HOURS = _env_int("RANK_SYNC_HOURS", 6, min_value=1)
+VIP_WATCH_MINUTES = _env_int("VIP_WATCH_MINUTES", 15, min_value=3)
+DDP_DISCONNECT_GRACE_SEC = _env_int("DDP_DISCONNECT_GRACE_SEC", 30, min_value=0, max_value=300)
+VIP_POLL_CONCURRENCY = _env_int("VIP_POLL_CONCURRENCY", 2, min_value=1)
 VIP_LV5_MAX_SLOTS = 7
 VIP_PAGINATION_MAX_PAGES = 50
 MUSEUM_PREFETCH_ENABLED = os.getenv("MUSEUM_PREFETCH_ENABLED", "true").strip().lower() not in (
@@ -20,19 +61,10 @@ MUSEUM_PREFETCH_ENABLED = os.getenv("MUSEUM_PREFETCH_ENABLED", "true").strip().l
     "no",
     "off",
 )
-try:
-    MUSEUM_PREFETCH_DELAY_SEC = max(0.5, float(os.getenv("MUSEUM_PREFETCH_DELAY_SEC", "2.0")))
-except ValueError:
-    MUSEUM_PREFETCH_DELAY_SEC = 2.0
-try:
-    MUSEUM_SITES_CHECK_HOURS = max(1, min(72, int(os.getenv("MUSEUM_SITES_CHECK_HOURS", "6"))))
-except ValueError:
-    MUSEUM_SITES_CHECK_HOURS = 6
+MUSEUM_PREFETCH_DELAY_SEC = _env_float("MUSEUM_PREFETCH_DELAY_SEC", 2.0, min_value=0.5)
+MUSEUM_SITES_CHECK_HOURS = _env_int("MUSEUM_SITES_CHECK_HOURS", 6, min_value=1, max_value=72)
 FOUNDATION_EXPIRE_SECONDS = 43200  # 官方 config.js foundExpireTime = 43,200,000 ms（12 小時）
-try:
-    FOUNDATION_NEED_USERS = max(1, int(os.getenv("FOUNDATION_NEED_USERS", "5")))  # 官方新創成立最低投資人數門檻
-except ValueError:
-    FOUNDATION_NEED_USERS = 5
+FOUNDATION_NEED_USERS = _env_int("FOUNDATION_NEED_USERS", 5, min_value=1)  # 官方新創成立最低投資人數門檻
 FOUNDATION_AUTO_FOLLOW_ORDER = ("price", "order", "trade", "vip")
 FOUNDATION_AUTO_FOLLOW_LABEL = {
     "price": "📈 股價更新通知",
@@ -124,14 +156,8 @@ CATCHUP_MAX_AGE_SEC = 6 * 3600
 CATCHUP_MAX_ITEMS_PER_COMPANY = 8
 
 DB_BACKUP_DIR = os.getenv("DB_BACKUP_DIR", "").strip()
-try:
-    DB_BACKUP_RETENTION_DAYS = max(1, min(90, int(os.getenv("DB_BACKUP_RETENTION_DAYS", "7"))))
-except ValueError:
-    DB_BACKUP_RETENTION_DAYS = 7
-try:
-    DB_BACKUP_INTERVAL_HOURS = max(1, min(168, int(os.getenv("DB_BACKUP_INTERVAL_HOURS", "24"))))
-except ValueError:
-    DB_BACKUP_INTERVAL_HOURS = 24
+DB_BACKUP_RETENTION_DAYS = _env_int("DB_BACKUP_RETENTION_DAYS", 7, min_value=1, max_value=90)
+DB_BACKUP_INTERVAL_HOURS = _env_int("DB_BACKUP_INTERVAL_HOURS", 24, min_value=1, max_value=168)
 DB_AUTO_RESTORE_ON_STARTUP = os.getenv("DB_AUTO_RESTORE_ON_STARTUP", "true").strip().lower() not in (
     "0",
     "false",
@@ -146,10 +172,7 @@ DB_REQUIRE_EXISTING_ON_STARTUP = os.getenv("DB_REQUIRE_EXISTING_ON_STARTUP", "fa
 )
 GCS_BACKUP_BUCKET = os.getenv("GCS_BACKUP_BUCKET", "").strip().rstrip("/")
 
-try:
-    USER_SUB_QUOTA_PER_TYPE = max(0, min(500, int(os.getenv("USER_SUB_QUOTA_PER_TYPE", "30"))))
-except ValueError:
-    USER_SUB_QUOTA_PER_TYPE = 30
+USER_SUB_QUOTA_PER_TYPE = _env_int("USER_SUB_QUOTA_PER_TYPE", 30, min_value=0, max_value=500)
 
 SUB_QUOTA_TYPE_LABELS: dict[str, str] = {
     "scheduled": "定時推播訂閱",
