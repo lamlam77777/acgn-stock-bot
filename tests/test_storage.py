@@ -1317,5 +1317,87 @@ class TestSubscriptionStore(unittest.TestCase):
             self.assertFalse(db_path2.exists())
 
 
+    def test_bound_display_name_set_clear_and_lookup(self):
+        # Unbound user returns None
+        self.assertIsNone(self.store.set_bound_display_name(9991, "Alice"))
+        self.assertEqual(self.store.get_all_bound_display_names(), {})
+
+        status, conflicts = self.store.force_bind_account(
+            discord_user_id=9991,
+            acgn_user_id="acgn_u1",
+            acgn_user_name="5210e90f48@gmail.com",
+            overwrite=True,
+        )
+        self.assertEqual(status, "ok")
+        self.assertEqual(conflicts, [])
+
+        # Set display name with extra spaces/newlines and >40 chars
+        updated = self.store.set_bound_display_name(
+            9991,
+            "  Hang   Gor\n" + "X" * 50,
+        )
+        self.assertIsNotNone(updated)
+        self.assertEqual(len(updated.display_name), 40)
+        self.assertTrue(updated.display_name.startswith("Hang   Gor "))
+
+        # Set concise display name
+        updated2 = self.store.set_bound_display_name(9991, "  Hang Gor  ")
+        self.assertIsNotNone(updated2)
+        self.assertEqual(updated2.display_name, "Hang Gor")
+        self.assertEqual(self.store.get_all_bound_display_names(), {"acgn_u1": "Hang Gor"})
+        fetched = self.store.get_bound_account(9991)
+        self.assertIsNotNone(fetched)
+        self.assertEqual(fetched.display_name, "Hang Gor")
+        by_acgn = self.store.get_bound_account_by_acgn_id("acgn_u1")
+        self.assertIsNotNone(by_acgn)
+        self.assertEqual(by_acgn.display_name, "Hang Gor")
+
+        # Clear display name
+        cleared = self.store.set_bound_display_name(9991, "   ")
+        self.assertIsNotNone(cleared)
+        self.assertEqual(cleared.display_name, "")
+        self.assertEqual(self.store.get_all_bound_display_names(), {})
+
+    def test_bound_display_name_schema_migration(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "legacy.db"
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute(
+                    """
+                    CREATE TABLE user_bindings (
+                        discord_user_id INTEGER PRIMARY KEY,
+                        acgn_user_id TEXT NOT NULL UNIQUE,
+                        acgn_user_name TEXT NOT NULL DEFAULT '',
+                        updated_at REAL NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO user_bindings (discord_user_id, acgn_user_id, acgn_user_name, updated_at) VALUES (?, ?, ?, ?)",
+                    (12345, "legacy_u1", "old@gmail.com", 1700000000.0),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            migrated = SubscriptionStore(db_path, auto_restore_on_startup=False)
+            acct = migrated.get_bound_account(12345)
+            self.assertIsNotNone(acct)
+            self.assertEqual(acct.acgn_user_id, "legacy_u1")
+            self.assertEqual(acct.display_name, "")
+            updated = migrated.set_bound_display_name(12345, "老玩家")
+            self.assertIsNotNone(updated)
+            self.assertEqual(updated.display_name, "老玩家")
+
+    def test_get_user_roster_aliases_isolation(self):
+        self.store.set_user_roster_pref(1001, "u_a", alias="大佬A")
+        self.store.set_user_roster_pref(1001, "u_b", alias="   ")
+        self.store.set_user_roster_pref(2002, "u_a", alias="別人的備註")
+        self.assertEqual(self.store.get_user_roster_aliases(1001), {"u_a": "大佬A"})
+        self.assertEqual(self.store.get_user_roster_aliases(2002), {"u_a": "別人的備註"})
+        self.assertEqual(self.store.get_user_roster_aliases(9999), {})
+
+
 if __name__ == "__main__":
     unittest.main()

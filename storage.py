@@ -158,6 +158,7 @@ class BoundAccount:
     acgn_user_id: str
     acgn_user_name: str
     updated_at: float
+    display_name: str = ""
 
 
 @dataclass
@@ -694,6 +695,7 @@ class SubscriptionStore:
                     discord_user_id INTEGER PRIMARY KEY,
                     acgn_user_id TEXT NOT NULL,
                     acgn_user_name TEXT NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '',
                     updated_at REAL NOT NULL DEFAULT 0
                 )
                 """
@@ -1002,6 +1004,11 @@ class SubscriptionStore:
                 )
                 conn.execute("DROP TABLE saved_users")
                 conn.execute("ALTER TABLE saved_users_new RENAME TO saved_users")
+
+            # 遷移 user_bindings 新增 display_name 欄位（已綁定玩家自訂公開顯示名稱）
+            binding_cols = self._table_columns(conn, "user_bindings")
+            if "display_name" not in binding_cols:
+                conn.execute("ALTER TABLE user_bindings ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
 
             # 確保 user_bindings.acgn_user_id 無重複紀錄後再升級為 UNIQUE INDEX
             conn.execute(
@@ -1594,7 +1601,8 @@ class SubscriptionStore:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT discord_user_id, acgn_user_id, acgn_user_name, updated_at
+                SELECT discord_user_id, acgn_user_id, acgn_user_name,
+                       COALESCE(display_name, '') AS display_name, updated_at
                 FROM user_bindings
                 WHERE discord_user_id = ?
                 """,
@@ -1612,7 +1620,8 @@ class SubscriptionStore:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT discord_user_id, acgn_user_id, acgn_user_name, updated_at
+                SELECT discord_user_id, acgn_user_id, acgn_user_name,
+                       COALESCE(display_name, '') AS display_name, updated_at
                 FROM user_bindings
                 WHERE acgn_user_id = ?
                 LIMIT 1
@@ -1622,6 +1631,49 @@ class SubscriptionStore:
         if not row:
             return None
         return BoundAccount(**dict(row))
+
+    def set_bound_display_name(
+        self,
+        discord_user_id: int,
+        display_name: str,
+    ) -> BoundAccount | None:
+        """更新已綁定玩家的公開顯示名稱（留空代表清除並恢復官方名稱）。未綁定時回傳 None。"""
+        uid = int(discord_user_id)
+        clean = re.sub(r"[\r\n\t\x00-\x1f]+", " ", str(display_name or "")).strip()[:40]
+        now = time.time()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE user_bindings
+                SET display_name = ?, updated_at = ?
+                WHERE discord_user_id = ?
+                """,
+                (clean, now, uid),
+            )
+            if cur.rowcount <= 0:
+                return None
+            row = conn.execute(
+                """
+                SELECT discord_user_id, acgn_user_id, acgn_user_name,
+                       COALESCE(display_name, '') AS display_name, updated_at
+                FROM user_bindings
+                WHERE discord_user_id = ?
+                """,
+                (uid,),
+            ).fetchone()
+        return BoundAccount(**dict(row)) if row else None
+
+    def get_all_bound_display_names(self) -> dict[str, str]:
+        """取得所有已綁定玩家自訂的公開顯示名稱對照表 {acgn_user_id: display_name}。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT acgn_user_id, TRIM(COALESCE(display_name, '')) AS display_name
+                FROM user_bindings
+                WHERE TRIM(COALESCE(display_name, '')) != ''
+                """
+            ).fetchall()
+        return {str(r["acgn_user_id"]): str(r["display_name"]) for r in rows if r["acgn_user_id"]}
 
     def force_bind_account(
         self,
@@ -1920,6 +1972,22 @@ class SubscriptionStore:
                 (int(discord_user_id), user_id),
             )
             return cur.rowcount > 0
+
+    def get_user_roster_aliases(self, discord_user_id: int) -> dict[str, str]:
+        """取得指定 Discord 使用者設定的個人名冊別稱對照表 {acgn_user_id: alias}。"""
+        uid = int(discord_user_id)
+        if uid <= 0:
+            return {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT user_id, TRIM(COALESCE(alias, '')) AS alias
+                FROM user_roster_prefs
+                WHERE discord_user_id = ? AND TRIM(COALESCE(alias, '')) != ''
+                """,
+                (uid,),
+            ).fetchall()
+        return {str(r["user_id"]): str(r["alias"]) for r in rows if r["user_id"]}
 
     def search_users(
         self,

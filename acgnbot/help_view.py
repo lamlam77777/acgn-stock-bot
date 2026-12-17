@@ -118,7 +118,8 @@ def build_help_embed(category: str = "overview") -> discord.Embed:
             value=(
                 "• `/bind` — 透過驗證碼綁定您的 ACGN 帳號（跨賽季保留）。\n"
                 "• `/unbind` — 解除目前的 ACGN 帳號綁定。\n"
-                "• `/roster` — 管理您個人的常用玩家釘選與自訂別稱（跨賽季保留）。"
+                "• `/set_display_name` — 已綁定玩家自訂公開顯示名稱（可一鍵套用 Discord 暱稱，取代雜湊信箱）。\n"
+                "• `/user_add` / `/user_remove` — 管理個人名冊釘選與自訂別稱（同步顯示於個人查詢與單人訂閱通知，跨賽季保留）。"
             ),
             inline=False,
         )

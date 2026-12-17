@@ -82,6 +82,7 @@ async def resolve_company_officers(
             raw_name,
             fsc_member_ids=bot.fsc_member_ids,
             user_roles_map=bot.user_roles_map,
+            custom_display_names=getattr(bot, "bound_display_names", None),
         )
         return f"[{disp}]({BASE_URL}/accountInfo/{uid})"
 
@@ -136,6 +137,7 @@ async def build_company_profile_embed(
             raw_name,
             fsc_member_ids=bot.fsc_member_ids,
             user_roles_map=bot.user_roles_map,
+            custom_display_names=getattr(bot, "bound_display_names", None),
         )
         return f"[{disp}]({BASE_URL}/accountInfo/{uid})"
 
@@ -494,7 +496,13 @@ async def build_orders_embed(
         for o in orders[:10]:
             remain = max(0, int(o.get("amount", 0)) - int(o.get("done", 0)))
             uid = o.get("userId", "")
-            uname = format_user_display(uid, user_map.get(uid), fsc_member_ids=bot.fsc_member_ids, user_roles_map=bot.user_roles_map)
+            uname = format_user_display(
+                uid,
+                user_map.get(uid),
+                fsc_member_ids=bot.fsc_member_ids,
+                user_roles_map=bot.user_roles_map,
+                custom_display_names=getattr(bot, "bound_display_names", None),
+            )
             lines.append(f"`${fmt_num(o.get('unitPrice'))}` × `{fmt_num(remain)}` 股（{uname}）")
         return "\n".join(lines)
 
@@ -561,6 +569,7 @@ async def build_directors_embed_and_options(
             user_map.get(uid),
             fsc_member_ids=bot.fsc_member_ids,
             user_roles_map=bot.user_roles_map,
+            custom_display_names=getattr(bot, "bound_display_names", None),
         )
         officer_tags = []
         if uid and uid == chair_uid:
@@ -1341,6 +1350,8 @@ async def build_holdings_embed(
     store: SubscriptionStore,
     user_id: str,
     limit: int = 10,
+    *,
+    viewer_discord_id: int | None = None,
 ) -> tuple[discord.Embed | None, str]:
     account_doc, user_http, stocks, taxes, chairman_titles, manager_titles = await asyncio.gather(
         api.get_account_info(user_id),
@@ -1358,11 +1369,16 @@ async def build_holdings_embed(
         return None, f"查無玩家 `{user_id}` 的資料，請先執行 `/sync_rank_users` 或確認 User ID。"
 
     roles = profile.get("roles") or []
+    personal_aliases: dict[str, str] | None = None
+    if viewer_discord_id and hasattr(store, "get_user_roster_aliases"):
+        personal_aliases = await asyncio.to_thread(store.get_user_roster_aliases, int(viewer_discord_id))
     display_name = format_user_display(
         user_id,
         player_name,
         roles=roles,
         fsc_member_ids=bot.fsc_member_ids,
+        custom_display_names=getattr(bot, "bound_display_names", None),
+        personal_aliases=personal_aliases,
     )
     if player_name and not is_special_account_id(user_id):
         await asyncio.to_thread(store.upsert_user, user_id=user_id, name=player_name, roles=roles)

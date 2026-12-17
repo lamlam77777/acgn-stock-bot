@@ -71,6 +71,7 @@ def build_season_report_embed(
                 user_names.get(uid),
                 fsc_member_ids=bot.fsc_member_ids,
                 user_roles_map=bot.user_roles_map,
+                custom_display_names=getattr(bot, "bound_display_names", None),
             )
             money = int(r.get("money") or 0)
             stocks_val = int(r.get("stocksValue") or 0)

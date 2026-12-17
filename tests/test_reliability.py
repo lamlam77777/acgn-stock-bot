@@ -13275,5 +13275,229 @@ class TestBacklogP2ReviewFixes(unittest.IsolatedAsyncioTestCase):
             bot_mod._subscriptions_view_mod.bot = orig_sv_bot
 
 
+    async def test_format_user_display_custom_display_name_and_personal_alias(self):
+        from acgnbot.formatting import format_user_display
+
+        custom = {"u1": "Hang Gor"}
+        aliases = {"u1": "我的小帳", "u2": "神秘賣家"}
+
+        # Public custom display name overrides masked email
+        self.assertEqual(
+            format_user_display("u1", "5210e90f48@gmail.com", custom_display_names=custom),
+            "Hang Gor",
+        )
+        # Personal alias prepends around public custom display name
+        self.assertEqual(
+            format_user_display(
+                "u1",
+                "5210e90f48@gmail.com",
+                custom_display_names=custom,
+                personal_aliases=aliases,
+            ),
+            "我的小帳（Hang Gor）",
+        )
+        # Personal alias prepends around masked email when no custom display name
+        self.assertEqual(
+            format_user_display(
+                "u2",
+                "98f73230cd@gmail.com",
+                custom_display_names=custom,
+                personal_aliases=aliases,
+            ),
+            "神秘賣家（98f73230cd@gmail.com）",
+        )
+        # Identical personal alias does not duplicate
+        self.assertEqual(
+            format_user_display(
+                "u1",
+                "5210e90f48@gmail.com",
+                custom_display_names=custom,
+                personal_aliases={"u1": "Hang Gor"},
+            ),
+            "Hang Gor",
+        )
+        # Special system accounts remain untouched
+        self.assertEqual(
+            format_user_display(
+                "!system",
+                "system",
+                custom_display_names={"!system": "X"},
+                personal_aliases={"!system": "Y"},
+            ),
+            "⚙️ [系統]",
+        )
+
+    async def test_cmd_set_display_name_flows(self):
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.bound_display_names = {}
+        bot_inst.blacklisted_user_ids = set()
+        orig_bot = bot_mod.bot
+        bot_mod.bot = bot_inst
+        try:
+            sent: list[tuple[str, bool]] = []
+
+            async def _fake_send(content="", *, ephemeral=False, **kwargs):
+                sent.append((str(content), bool(ephemeral)))
+
+            inter_unbound = types.SimpleNamespace(
+                user=types.SimpleNamespace(id=7701, display_name="Hang Gor", name="hanggor"),
+                response=types.SimpleNamespace(send_message=_fake_send),
+            )
+            await getattr(bot_mod.cmd_set_display_name, 'callback', bot_mod.cmd_set_display_name)(inter_unbound, name="Test", use_discord_name=False)
+            self.assertEqual(len(sent), 1)
+            self.assertTrue(sent[0][1])
+            self.assertIn("尚未綁定", sent[0][0])
+
+            # Bind account and set using Discord display name
+            self.store.force_bind_account(7701, "acgn_7701", "5210e90f48@gmail.com", overwrite=True)
+            sent.clear()
+            await getattr(bot_mod.cmd_set_display_name, 'callback', bot_mod.cmd_set_display_name)(inter_unbound, name="", use_discord_name=True)
+            self.assertEqual(bot_inst.bound_display_names.get("acgn_7701"), "Hang Gor")
+            self.assertIn("Hang Gor", sent[0][0])
+
+            # Override with explicit custom name
+            sent.clear()
+            await getattr(bot_mod.cmd_set_display_name, 'callback', bot_mod.cmd_set_display_name)(inter_unbound, name="黑貓社長", use_discord_name=False)
+            self.assertEqual(bot_inst.bound_display_names.get("acgn_7701"), "黑貓社長")
+            self.assertIn("黑貓社長", sent[0][0])
+
+            # Clear back to official name
+            sent.clear()
+            await getattr(bot_mod.cmd_set_display_name, 'callback', bot_mod.cmd_set_display_name)(inter_unbound, name="", use_discord_name=False)
+            self.assertNotIn("acgn_7701", bot_inst.bound_display_names)
+            self.assertIn("已清除", sent[0][0])
+        finally:
+            bot_mod.bot = orig_bot
+
+    async def test_realtime_trade_and_order_notifications_display_name_and_alias_privacy(self):
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.bound_display_names = {}
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst.fsc_member_ids = set()
+        bot_inst.user_roles_map = {}
+        bot_inst.company_cache = {"comp_priv": {"companyName": "莉莉安天使"}}
+        bot_inst._known_trade_ids = {}
+        bot_inst._known_order_ids = {}
+        bot_inst._trade_seen_keys = set()
+        bot_inst._order_seen_keys = set()
+        bot_inst._recent_order_fingerprints = {}
+        bot_inst._recent_notify_locks = {}
+        bot_inst._notified_keys = {}
+        bot_inst._notified_order_keys = {}
+        bot_inst._notified_trade_keys = {}
+        bot_inst._notified_locks = {}
+        bot_inst._channel_locks = {}
+        bot_inst.ddp = None
+        bot_inst.realtime = types.SimpleNamespace(docs={"orders": {}})
+        bot_inst._in_flight_events = set()
+        bot_inst._delivery_lock_stripes = [asyncio.Lock() for _ in range(16)]
+        bot_inst._user_delivery_locks = {}
+        bot_inst._user_delivery_lock_guard = bot_mod.threading.Lock()
+
+        # Bind u_buyer with public custom display name
+        self.store.force_bind_account(7801, "u_buyer", "5210e90f48@gmail.com", overwrite=True)
+        self.store.set_bound_display_name(7801, "Hang Gor")
+        bot_inst.refresh_bound_display_names_sync()
+
+        # User 7801 sets private personal aliases in their own roster
+        self.store.set_user_roster_pref(7801, "u_buyer", alias="我的分身")
+        self.store.set_user_roster_pref(7801, "u_seller", alias="神秘大戶")
+
+        # Channel 9910: single-recipient (only user 7801)
+        self.store.upsert_trade_alert(9910, 7801, "comp_priv", "莉莉安天使", 1)
+        self.store.upsert_order_alert(9910, 7801, "comp_priv", "莉莉安天使", "both", [])
+        # Channel 9920: shared multi-recipient (users 7801 and 7802)
+        self.store.upsert_trade_alert(9920, 7801, "comp_priv", "莉莉安天使", 1)
+        self.store.upsert_trade_alert(9920, 7802, "comp_priv", "莉莉安天使", 1)
+        self.store.upsert_order_alert(9920, 7801, "comp_priv", "莉莉安天使", "both", [])
+        self.store.upsert_order_alert(9920, 7802, "comp_priv", "莉莉安天使", "both", [])
+
+        sent_by_channel: dict[int, list[discord.Embed]] = {9910: [], 9920: []}
+
+        async def _fake_resolve(uids, **kwargs):
+            return {"u_buyer": "5210e90f48@gmail.com", "u_seller": "98f73230cd@gmail.com"}
+
+        class _FakeChannel:
+            def __init__(self, cid: int):
+                self.id = cid
+            async def send(self, content=None, *, embed=None, **kwargs):
+                if embed is not None:
+                    sent_by_channel.setdefault(self.id, []).append(embed)
+                return types.SimpleNamespace(id=self.id)
+
+        fake_channels = {9910: _FakeChannel(9910), 9920: _FakeChannel(9920)}
+        bot_inst.get_channel = lambda cid: fake_channels.get(int(cid))
+        bot_inst._resolve_user_names = _fake_resolve
+        async def _fake_user_info(uid, **kwargs):
+            mapping = {"u_buyer": "5210e90f48@gmail.com", "u_seller": "98f73230cd@gmail.com"}
+            return {"_id": uid, "name": mapping.get(uid, uid), "roles": []}
+
+        bot_inst.api = types.SimpleNamespace(
+            get_user_names=_fake_resolve,
+            get_user_info_http=_fake_user_info,
+        )
+
+        # 1) Trade notification
+        ok_tr = await bot_inst._on_realtime_trade_added(
+            {
+                "_id": "tr_priv_1",
+                "companyId": "comp_priv",
+                "userId": ["u_buyer", "u_seller"],
+                "data": {"price": 198, "amount": 1},
+                "createdAt": {"$date": 1765878359000},
+            }
+        )
+        self.assertTrue(ok_tr)
+
+        # 2) Order notification
+        ok_ord = await bot_inst._on_realtime_order_added(
+            {
+                "_id": "ord_priv_1",
+                "_source": "orders",
+                "companyId": "comp_priv",
+                "orderType": "賣出",
+                "userId": "u_seller",
+                "unitPrice": 198,
+                "amount": 75,
+                "done": 0,
+                "createdAt": {"$date": 1765878360000},
+            }
+        )
+        self.assertTrue(ok_ord)
+
+        # Single-recipient channel 9910 receives BOTH public display name and private personal aliases
+        self.assertEqual(len(sent_by_channel[9910]), 2)
+        def _field_map(emb):
+            out = {}
+            for f in emb.fields:
+                k = f["name"] if isinstance(f, dict) else f.name
+                v = f["value"] if isinstance(f, dict) else f.value
+                out[k] = v
+            return out
+
+        def _first_val(emb):
+            f = emb.fields[0]
+            return f["value"] if isinstance(f, dict) else f.value
+
+        trade_priv_fields = _field_map(sent_by_channel[9910][0])
+        self.assertEqual(trade_priv_fields["買方"], "我的分身（Hang Gor）")
+        self.assertEqual(trade_priv_fields["賣方"], "神秘大戶（98f73230cd@gmail.com）")
+        order_priv_val = _first_val(sent_by_channel[9910][1])
+        self.assertIn("神秘大戶（98f73230cd@gmail.com）", order_priv_val)
+
+        # Shared multi-recipient channel 9920 receives public display name ONLY, never private personal aliases
+        self.assertEqual(len(sent_by_channel[9920]), 2)
+        trade_pub_fields = _field_map(sent_by_channel[9920][0])
+        self.assertEqual(trade_pub_fields["買方"], "Hang Gor")
+        self.assertEqual(trade_pub_fields["賣方"], "98f73230cd@gmail.com")
+        self.assertNotIn("我的分身", trade_pub_fields["買方"])
+        self.assertNotIn("神秘大戶", trade_pub_fields["賣方"])
+        order_pub_val = _first_val(sent_by_channel[9920][1])
+        self.assertIn("98f73230cd@gmail.com", order_pub_val)
+        self.assertNotIn("神秘大戶", order_pub_val)
+
+
 if __name__ == "__main__":
     unittest.main()

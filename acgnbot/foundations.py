@@ -328,6 +328,7 @@ def _format_foundation_user_link(uid_raw: str | None, name_map: dict[str, str]) 
         name_map.get(uid),
         fsc_member_ids=bot.fsc_member_ids if bot is not None else None,
         user_roles_map=bot.user_roles_map if bot is not None else None,
+        custom_display_names=getattr(bot, "bound_display_names", None) if bot is not None else None,
     )
     safe_disp = _escape_foundation_md(disp)
     return f"[{safe_disp}]({BASE_URL}/accountInfo/{uid})"

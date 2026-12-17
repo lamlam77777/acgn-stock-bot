@@ -357,6 +357,7 @@ class ACGNStockBot(discord.Client):
                 _r["title"] = normalize_museum_round_title(str(_r["title"]), _r.get("num"))
         self.fsc_member_ids: set[str] = set()
         self.user_roles_map: dict[str, list[str]] = self.store.get_all_user_roles()
+        self.bound_display_names: dict[str, str] = self.store.get_all_bound_display_names()
         self.started_at: float = time.time()
         self._owner_ids: set[int] | None = None
         self._owner_ids_fetched_at: float = 0.0
@@ -575,6 +576,12 @@ class ACGNStockBot(discord.Client):
         if fetched_at > 0.0 and (time.monotonic() - fetched_at) >= max_stale:
             return False
         return uid in self._owner_ids
+
+    def refresh_bound_display_names_sync(self) -> dict[str, str]:
+        """從 SQLite 重載所有已綁定玩家的公開自訂顯示名稱至記憶體快取。"""
+        mapping = self.store.get_all_bound_display_names()
+        self.bound_display_names = mapping
+        return mapping
 
     async def get_effective_sub_quota(
         self,
@@ -3607,7 +3614,14 @@ class ACGNStockBot(discord.Client):
                             await self._run_db(self.store.upsert_user, user_id=uid, name=raw_uname)
                     except Exception:
                         raw_uname = None
-            uname = format_user_display(uid, raw_uname, fsc_member_ids=self.fsc_member_ids, user_roles_map=self.user_roles_map)
+            custom_names = getattr(self, "bound_display_names", None)
+            uname = format_user_display(
+                uid,
+                raw_uname,
+                fsc_member_ids=self.fsc_member_ids,
+                user_roles_map=self.user_roles_map,
+                custom_display_names=custom_names,
+            )
             cname = subs[0].company_name
 
             by_channel: dict[int, list] = defaultdict(list)
@@ -3678,12 +3692,39 @@ class ACGNStockBot(discord.Client):
                 if ch_id in already_done_chs:
                     succeeded_chs.append(ch_id)
                     continue
+                ch_recip_uids = sorted({int(s.user_id) for s in ch_subs if int(s.user_id) > 0})
+                ch_embed = embed
+                if len(ch_recip_uids) == 1 and uid and not is_special_account_id(uid):
+                    try:
+                        p_aliases = await self._run_db(self.store.get_user_roster_aliases, ch_recip_uids[0])
+                    except Exception:
+                        p_aliases = {}
+                    if p_aliases and uid in p_aliases:
+                        ch_uname = format_user_display(
+                            uid,
+                            raw_uname,
+                            fsc_member_ids=self.fsc_member_ids,
+                            user_roles_map=self.user_roles_map,
+                            custom_display_names=custom_names,
+                            personal_aliases=p_aliases,
+                        )
+                        ch_embed = discord.Embed(
+                            title=f"{title_prefix} {cname}",
+                            url=f"{BASE_URL}/company/detail/{cid}",
+                            color=discord.Color.green() if t_key == "buy" else discord.Color.red(),
+                        )
+                        ch_embed.add_field(
+                            name=label,
+                            value=_format_order_value(init_orig, init_rem, ch_uname),
+                            inline=False,
+                        )
+                        _set_timed_footer(ch_embed, f"Company ID: {cid}")
                 mentions = format_mentions([s.user_id for s in ch_subs])
                 msg_obj, send_status = await self._deliver_to_channel(
                     event_key,
                     ch_id,
-                    content=_build_push_content(embed, mentions),
-                    embed=embed,
+                    content=_build_push_content(ch_embed, mentions),
+                    embed=ch_embed,
                     allowed_mentions=discord.AllowedMentions(users=True),
                     recipient_user_ids=[s.user_id for s in ch_subs],
                 )
@@ -5008,11 +5049,13 @@ class ACGNStockBot(discord.Client):
                     if uname:
                         await self._run_db(self.store.upsert_user, user_id=u, name=uname)
 
+            custom_names = getattr(self, "bound_display_names", None)
             buyer_name = format_user_display(
                 buyer_uid,
                 name_map.get(buyer_uid),
                 fsc_member_ids=self.fsc_member_ids,
                 user_roles_map=self.user_roles_map,
+                custom_display_names=custom_names,
             )
             if not seller_uid:
                 seller_name = "🏢 公司釋股"
@@ -5022,6 +5065,7 @@ class ACGNStockBot(discord.Client):
                     name_map.get(seller_uid),
                     fsc_member_ids=self.fsc_member_ids,
                     user_roles_map=self.user_roles_map,
+                    custom_display_names=custom_names,
                 )
             cname = subs[0].company_name
             created_sec = _ejson_unix_sec(trade_log.get("createdAt"))
@@ -5050,12 +5094,52 @@ class ACGNStockBot(discord.Client):
             for ch_id, ch_subs in by_channel.items():
                 if ch_id in already_done_chs:
                     continue
+                ch_recip_uids = sorted({int(s.user_id) for s in ch_subs if int(s.user_id) > 0})
+                ch_embed = embed
+                if len(ch_recip_uids) == 1:
+                    try:
+                        p_aliases = await self._run_db(self.store.get_user_roster_aliases, ch_recip_uids[0])
+                    except Exception:
+                        p_aliases = {}
+                    if p_aliases and ((buyer_uid and buyer_uid in p_aliases) or (seller_uid and seller_uid in p_aliases)):
+                        ch_buyer = format_user_display(
+                            buyer_uid,
+                            name_map.get(buyer_uid),
+                            fsc_member_ids=self.fsc_member_ids,
+                            user_roles_map=self.user_roles_map,
+                            custom_display_names=custom_names,
+                            personal_aliases=p_aliases,
+                        )
+                        ch_seller = (
+                            "🏢 公司釋股"
+                            if not seller_uid
+                            else format_user_display(
+                                seller_uid,
+                                name_map.get(seller_uid),
+                                fsc_member_ids=self.fsc_member_ids,
+                                user_roles_map=self.user_roles_map,
+                                custom_display_names=custom_names,
+                                personal_aliases=p_aliases,
+                            )
+                        )
+                        ch_embed = discord.Embed(
+                            title=f"{trade_prefix} {cname}",
+                            url=f"{BASE_URL}/company/detail/{cid}",
+                            color=discord.Color.gold(),
+                        )
+                        ch_embed.add_field(name="成交單價", value=f"`${fmt_num(price)}`", inline=True)
+                        ch_embed.add_field(name="成交股數", value=f"`{fmt_num(amount)}` 股", inline=True)
+                        ch_embed.add_field(name="成交總額", value=f"**`${fmt_num(total_money)}`**", inline=True)
+                        ch_embed.add_field(name="買方", value=ch_buyer, inline=True)
+                        ch_embed.add_field(name="賣方", value=ch_seller, inline=True)
+                        ch_embed.add_field(name="成交時間", value=time_txt, inline=True)
+                        _set_timed_footer(ch_embed, f"Company ID: {cid}")
                 mentions = format_mentions([s.user_id for s in ch_subs])
                 _, send_status = await self._deliver_to_channel(
                     event_key,
                     ch_id,
-                    content=_build_push_content(embed, mentions),
-                    embed=embed,
+                    content=_build_push_content(ch_embed, mentions),
+                    embed=ch_embed,
                     allowed_mentions=discord.AllowedMentions(users=True),
                     recipient_user_ids=[s.user_id for s in ch_subs],
                 )
@@ -5470,7 +5554,12 @@ async def user_autocomplete(
             rank_part = f"#{u.rank_pos} " if u.rank_pos is not None else ""
             alias_part = f" [{u.alias}]" if u.alias else ""
             disp_name = format_user_display(
-                uid, u.name, roles=u.roles, fsc_member_ids=bot.fsc_member_ids, user_roles_map=bot.user_roles_map
+                uid,
+                u.name,
+                roles=u.roles,
+                fsc_member_ids=bot.fsc_member_ids,
+                user_roles_map=bot.user_roles_map,
+                custom_display_names=getattr(bot, "bound_display_names", None),
             )
             label = truncate_label(f"{pin}{rank_part}{disp_name}{alias_part} ({uid[:6]})")
             choices.append(app_commands.Choice(name=label, value=uid[:100]))
@@ -5761,9 +5850,55 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
 async def cmd_unbind(interaction: discord.Interaction) -> None:
     removed = await bot._run_db(bot.store.unbind_account, interaction.user.id)
     if removed:
+        await bot._run_db(bot.refresh_bound_display_names_sync)
         await interaction.response.send_message("已解除你的 ACGN 帳號綁定。", ephemeral=True)
     else:
         await interaction.response.send_message("你目前尚未綁定任何 ACGN 帳號。", ephemeral=True)
+
+
+@bot.tree.command(
+    name="set_display_name",
+    description="為已綁定的 ACGN 帳號設定公開顯示名稱（可一鍵套用 Discord 暱稱，取代雜湊信箱）",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(
+    name="選填：自訂公開顯示名稱（最多 40 字；留空且不勾選套用 Discord 暱稱則清除並恢復官方名稱）",
+    use_discord_name="選填：若為 True 且未填 name，直接套用你目前的 Discord 顯示名稱",
+)
+async def cmd_set_display_name(
+    interaction: discord.Interaction,
+    name: str = "",
+    use_discord_name: bool = False,
+) -> None:
+    bound = await bot._run_db(bot.store.get_bound_account, interaction.user.id)
+    if not bound:
+        await interaction.response.send_message(
+            "⛔ 你尚未綁定 ACGN 帳號，請先使用 `/bind` 完成綁定後再設定公開顯示名稱。",
+            ephemeral=True,
+        )
+        return
+
+    raw_target = name.strip()
+    if not raw_target and use_discord_name:
+        raw_target = str(getattr(interaction.user, "display_name", "") or getattr(interaction.user, "name", "")).strip()
+
+    updated = await bot._run_db(bot.store.set_bound_display_name, interaction.user.id, raw_target)
+    await bot._run_db(bot.refresh_bound_display_names_sync)
+    if not updated:
+        await interaction.response.send_message("⛔ 找不到你的綁定紀錄，請重新執行 `/bind`。", ephemeral=True)
+        return
+    if updated.display_name:
+        await interaction.response.send_message(
+            f"✅ 已將你綁定的 ACGN 帳號（`{updated.acgn_user_id}`）公開顯示名稱設為 **{updated.display_name}**。\n"
+            "往後在即時成交／新單通知、公司股東與玩家查詢中皆會以此名稱顯示。",
+            ephemeral=True,
+        )
+    else:
+        await interaction.response.send_message(
+            f"✅ 已清除你的自訂公開顯示名稱（`{updated.acgn_user_id}`），將恢復顯示官方帳號名稱。",
+            ephemeral=True,
+        )
 
 
 @bot.tree.command(name="me", description="快速查看自己已綁定 ACGN 帳號的財富、餘額、消費券與持股（預設僅自己可見）")
@@ -5790,7 +5925,13 @@ async def cmd_me(
     ephemeral = not public
     await interaction.response.defer(ephemeral=ephemeral)
     try:
-        embed, err = await build_holdings_embed(bot.api, bot.store, bound.acgn_user_id, limit=limit)
+        embed, err = await build_holdings_embed(
+            bot.api,
+            bot.store,
+            bound.acgn_user_id,
+            limit=limit,
+            viewer_discord_id=interaction.user.id if (ephemeral or interaction.guild_id is None) else None,
+        )
     except Exception:
         err_id = f"ERR-{secrets.token_hex(3).upper()}"
         log.exception("[%s] /me 查詢個人資料失敗", err_id)
@@ -6015,7 +6156,13 @@ async def cmd_player(
     ephemeral = (not public) if is_self else False
     await interaction.response.defer(ephemeral=ephemeral)
     try:
-        embed, err = await build_holdings_embed(bot.api, bot.store, target_uid, limit=limit)
+        embed, err = await build_holdings_embed(
+            bot.api,
+            bot.store,
+            target_uid,
+            limit=limit,
+            viewer_discord_id=interaction.user.id if (ephemeral or interaction.guild_id is None) else None,
+        )
     except Exception:
         err_id = f"ERR-{secrets.token_hex(3).upper()}"
         log.exception("[%s] /player 查詢玩家資料失敗", err_id)
@@ -8003,6 +8150,8 @@ async def cmd_force_bind(
         )
         return
 
+    await bot._run_db(bot.refresh_bound_display_names_sync)
+
     async with bot.get_bind_user_lock(target_discord_id):
         bot._pending_binds.pop(target_discord_id, None)
     await bot._run_db(bot.store.upsert_user, user_id=uid, name=acgn_name)
@@ -8072,6 +8221,8 @@ async def cmd_force_unbind(
             ephemeral=True,
         )
         return
+
+    await bot._run_db(bot.refresh_bound_display_names_sync)
 
     lines = [
         f"• Discord：<@{b.discord_user_id}> (`{b.discord_user_id}`) ↔ ACGN：**{b.acgn_user_name}** (`{b.acgn_user_id}`)"
@@ -8787,6 +8938,8 @@ class ForceUnbindConfirmView(discord.ui.View):
             return
         target_id = int(self.target.id)
         removed = await bot._run_db(bot.store.unbind_account, target_id)
+        if removed:
+            await bot._run_db(bot.refresh_bound_display_names_sync)
         self._disable_all()
         if removed:
             embed = discord.Embed(
@@ -9054,7 +9207,13 @@ async def ctx_lookup_player_profile(
         return
     await interaction.response.defer(ephemeral=True)
     try:
-        embed, err = await build_holdings_embed(bot.api, bot.store, bound.acgn_user_id, limit=10)
+        embed, err = await build_holdings_embed(
+            bot.api,
+            bot.store,
+            bound.acgn_user_id,
+            limit=10,
+            viewer_discord_id=interaction.user.id,
+        )
     except Exception:
         err_id = f"ERR-{secrets.token_hex(3).upper()}"
         log.exception("[%s] 右鍵查詢玩家檔案失敗 (discord_uid=%s)", err_id, user.id)
