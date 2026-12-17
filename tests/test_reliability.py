@@ -13827,6 +13827,32 @@ class TestBacklogP2ReviewFixes(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(evil_md, joined)
             self.assertIn(escaped_md, joined)
 
+        # 4. 尖括號 Email／電話自動連結在 Embed Markdown 中也必須被跳脫中和
+        for raw_autolink, esc_autolink in (
+            ("<support@evil.example>", r"\<support@evil.example\>"),
+            ("<+852 9123 4567>", r"\<+852 9123 4567\>"),
+        ):
+            fake_bot.bound_display_names = {"u_evil": raw_autolink}
+            orig_cv_bot = company_views.bot
+            try:
+                company_views.bot = fake_bot
+                o_emb = await company_views.build_orders_embed(fake_api, self.store, comp)
+                o_flds = getattr(o_emb, "fields", None) or getattr(o_emb, "_fields", []) or []
+                o_txt = "\n".join(
+                    (fld["value"] if isinstance(fld, dict) else (getattr(fld, "value", "") or ""))
+                    for fld in o_flds
+                )
+                self.assertNotIn(raw_autolink, o_txt)
+                self.assertIn(esc_autolink, o_txt)
+
+                d_emb, d_opts, _ = await company_views.build_directors_embed_and_options(fake_api, self.store, comp, page=0)
+                d_desc = getattr(d_emb, "description", "") or ""
+                self.assertNotIn(raw_autolink, d_desc)
+                self.assertIn(esc_autolink, d_desc)
+                self.assertIn(raw_autolink, d_opts[0].label)
+            finally:
+                company_views.bot = orig_cv_bot
+
     async def test_p2_1_foundation_invest_confirm_enforces_quota_and_warns_full_autofollow(self) -> None:
         from unittest.mock import AsyncMock, patch
 
@@ -14090,6 +14116,26 @@ class TestBacklogP2ReviewFixes(unittest.IsolatedAsyncioTestCase):
             await getattr(bot_mod.cmd_set_display_name, 'callback', bot_mod.cmd_set_display_name)(inter_unbound, name="黑貓社長", use_discord_name=False)
             self.assertEqual(bot_inst.bound_display_names.get("acgn_7701"), "黑貓社長")
             self.assertIn("黑貓社長", sent[0][0])
+
+            # Reject bare URL in explicit name and preserve existing valid name
+            sent.clear()
+            await getattr(bot_mod.cmd_set_display_name, 'callback', bot_mod.cmd_set_display_name)(inter_unbound, name="https://evil.example", use_discord_name=False)
+            self.assertEqual(len(sent), 1)
+            self.assertTrue(sent[0][1])
+            self.assertIn("不可包含網址", sent[0][0])
+            self.assertEqual(bot_inst.bound_display_names.get("acgn_7701"), "黑貓社長")
+
+            # Reject URL inherited via use_discord_name=True
+            inter_url_nick = types.SimpleNamespace(
+                user=types.SimpleNamespace(id=7701, display_name="優惠 www.evil.example", name="hanggor"),
+                response=types.SimpleNamespace(send_message=_fake_send),
+            )
+            sent.clear()
+            await getattr(bot_mod.cmd_set_display_name, 'callback', bot_mod.cmd_set_display_name)(inter_url_nick, name="", use_discord_name=True)
+            self.assertEqual(len(sent), 1)
+            self.assertTrue(sent[0][1])
+            self.assertIn("不可包含網址", sent[0][0])
+            self.assertEqual(bot_inst.bound_display_names.get("acgn_7701"), "黑貓社長")
 
             # Clear back to official name
             sent.clear()
