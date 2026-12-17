@@ -2296,18 +2296,46 @@ class ACGNStockBot(discord.Client):
                 if isinstance(r, dict) and r.get("round")
             }
 
-        # 首次基線：本地尚無任何已驗證／快取賽季且無待驗證新賽季時，靜默建立基準，不發送更新公告
+        # 首次基線：本地尚無任何已驗證／快取賽季且無待驗證新賽季時，靜默建立基準（仍驗證最新一期是否已部署）
         if not known_keys and not pending_round_key:
-            baseline_keys = [str(r.get("round") or "") for r in rounds if isinstance(r, dict) and r.get("round")]
-            await self._run_db(self._save_verified_museum_round_keys, baseline_keys)
-            self.museum_rounds = rounds
-            await self._run_db(self._save_json_meta, "cache_museum_rounds", rounds)
-            if hasattr(self.api, "_set_museum_cached"):
-                await self.api._set_museum_cached("museum:rounds", rounds, ttl=21600.0)
-            if new_etag:
-                await self._run_db(self.store.set_meta, "museum_sites_etag", new_etag)
+            latest_round = rounds[0]
+            latest_key = str(latest_round.get("round") or "")
+            latest_ready = False
+            if latest_key:
+                try:
+                    latest_companies = await self.api.get_museum_round_companies(latest_key, use_cache=False)
+                    latest_ready = bool(latest_companies)
+                except Exception as init_exc:
+                    log.info(
+                        "首次建立博物館基線時最新賽季 %s 站點資料尚未就緒（%s），先排除該期並於 10 分鐘後重試。",
+                        latest_key,
+                        init_exc,
+                    )
+
+            if latest_ready:
+                baseline_keys = [str(r.get("round") or "") for r in rounds if isinstance(r, dict) and r.get("round")]
+                await self._run_db(self._save_verified_museum_round_keys, baseline_keys)
+                self.museum_rounds = rounds
+                await self._run_db(self._save_json_meta, "cache_museum_rounds", rounds)
+                if hasattr(self.api, "_set_museum_cached"):
+                    await self.api._set_museum_cached("museum:rounds", rounds, ttl=21600.0)
+                if new_etag:
+                    await self._run_db(self.store.set_meta, "museum_sites_etag", new_etag)
+                await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
+                log.info("首次同步歷史博物館 sites.ts 基線（共 %d 期，最新：%s）", len(rounds), latest_key)
+                return False
+
+            older_rounds = rounds[1:]
+            older_keys = [str(r.get("round") or "") for r in older_rounds if isinstance(r, dict) and r.get("round")]
+            if older_keys:
+                await self._run_db(self._save_verified_museum_round_keys, older_keys)
+                self.museum_rounds = older_rounds
+                await self._run_db(self._save_json_meta, "cache_museum_rounds", older_rounds)
+                if hasattr(self.api, "_set_museum_cached"):
+                    await self.api._set_museum_cached("museum:rounds", older_rounds, ttl=21600.0)
+            if latest_key:
+                await self._run_db(self.store.set_meta, "museum_pending_round_key", latest_key)
             await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
-            log.info("首次同步歷史博物館 sites.ts 基線（共 %d 期，最新：%s）", len(rounds), rounds[0]["round"])
             return False
 
         # 若有 pending_round_key，即使該賽季已出現在快取中也必須重新驗證；同時收集所有尚未確認的新賽季並依期別由舊到新逐期處理
