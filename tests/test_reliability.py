@@ -13014,7 +13014,15 @@ export const siteList = {
         self.assertTrue(changed3)
         self.assertEqual(self.store.get_meta("museum_pending_round_key"), "")
         self.assertEqual(self.store.get_meta("museum_pending_announce_json"), "")
-        bot2.api._set_museum_cached.assert_awaited_once()
+        self.assertEqual(bot2.api._set_museum_cached.await_count, 2)
+        self.assertEqual(
+            [r["round"] for r in bot2.api._set_museum_cached.await_args_list[0].args[1]],
+            ["round36"],
+        )
+        self.assertEqual(
+            [r["round"] for r in bot2.api._set_museum_cached.await_args_list[1].args[1]],
+            ["round37", "round36"],
+        )
         self.assertEqual(len(sent_payloads), 1)
         self.assertIn("round37", sent_payloads[0])
 
@@ -14041,6 +14049,105 @@ export const siteList = {
         self.assertEqual(sent_payloads, [])
         self.assertEqual(bot3._load_verified_museum_round_keys(), {"round36", "round37", "round38"})
         self.assertEqual(self.store.get_meta("museum_silent_baseline_rounds_json"), "")
+
+    async def test_museum_expired_ddp_caches_do_not_expose_unverified_rounds_to_ui(self):
+        """快取過期回歸：空基準 [] 且 DDP 記憶體／磁碟快取皆過期時，autocomplete 與博物館指令絕不可重新載入未驗證賽季。"""
+        import os
+        import tempfile
+        import time
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        import acgnbot.museum as museum_mod
+
+        r36 = {"round": "round36", "num": 36, "year": 2026, "title": "第 36 賽季"}
+        r37 = {"round": "round37", "num": 37, "year": 2026, "title": "第 37 賽季"}
+        r38 = {"round": "round38", "num": 38, "year": 2026, "title": "第 38 賽季"}
+        raw_rounds = [r38, r37, r36]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            real_api = bot_mod.ACGNStockClient(museum_cache_dir=Path(tmpdir))
+
+            async def _fetch_unfiltered(use_cache: bool = True):
+                await real_api._set_museum_cached("museum:rounds", raw_rounds, ttl=21600.0)
+                return list(raw_rounds)
+
+            real_api.get_museum_rounds = AsyncMock(side_effect=_fetch_unfiltered)  # type: ignore[method-assign]
+            real_api.check_museum_sites_update = AsyncMock(  # type: ignore[method-assign]
+                return_value={"status": "ok", "etag": '"etag-38"', "rounds": raw_rounds}
+            )
+            real_api.get_museum_round_companies = AsyncMock(side_effect=RuntimeError("HTTP 503"))  # type: ignore[method-assign]
+            real_api.get_museum_round_users = AsyncMock(return_value={})  # type: ignore[method-assign]
+
+            bot_inst = bot_mod.ACGNStockBot()
+            bot_inst.store = self.store
+            bot_inst.museum_rounds = []
+            bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
+            bot_inst.api = real_api
+
+            # 1) 尚未初始化基準（verified_baseline is None），即使預載曾放入未驗證清單也不可暴露給 UI
+            bot_inst.museum_rounds = list(raw_rounds)
+            bot_inst._museum_rounds_from_preload = True
+            self.assertEqual(await bot_inst.get_verified_museum_rounds(), [])
+
+            # 2) 首次基準同步全部 503 -> 建立空基準 [] 與 pending
+            changed = await bot_inst._check_and_run_museum_refresh(force=True)
+            self.assertFalse(changed)
+            self.assertEqual(bot_inst._load_verified_museum_round_keys(), set())
+            self.assertEqual(bot_inst.museum_rounds, [])
+
+            # 3) 模擬 DDP 記憶體快取（>6h）與磁碟快取（>24h）雙雙過期
+            real_api._cache.clear()
+            disk_path = real_api._museum_disk_path("museum:rounds")
+            if disk_path and disk_path.exists():
+                expired_ts = time.time() - 90000.0
+                os.utime(disk_path, (expired_ts, expired_ts))
+
+            followup_msgs: list[str] = []
+
+            class _FakeResponse:
+                async def defer(self, **kwargs):
+                    return None
+
+            class _FakeFollowup:
+                async def send(self, content=None, **kwargs):
+                    followup_msgs.append(str(content or ""))
+
+            fake_interaction = SimpleNamespace(
+                user=SimpleNamespace(id=777),
+                command=SimpleNamespace(name="museum_top3"),
+                namespace=SimpleNamespace(round=None),
+                response=_FakeResponse(),
+                followup=_FakeFollowup(),
+            )
+
+            # 4) 執行 autocomplete 與 /museum_top3 -> 不得呼叫 get_museum_rounds()，且回傳空清單／安全提示
+            with (
+                patch.object(bot_mod, "bot", bot_inst),
+                patch.object(museum_mod, "bot", bot_inst),
+            ):
+                round_choices = await museum_mod.museum_round_autocomplete(fake_interaction, "")
+                player_choices = await museum_mod.museum_player_autocomplete(fake_interaction, "")
+                cmd_fn = getattr(bot_mod.cmd_museum_top3, "callback", bot_mod.cmd_museum_top3)
+                await cmd_fn(fake_interaction, None)
+
+            self.assertEqual(round_choices, [])
+            self.assertEqual(player_choices, [])
+            self.assertEqual(followup_msgs, ["無法取得歷史博物館賽季清單。"])
+            self.assertEqual(bot_inst.museum_rounds, [])
+            real_api.get_museum_rounds.assert_not_awaited()
+
+            # 5) 若後續已驗證 round36 但 SQLite 展示快取與 DDP 記憶體／磁碟快取皆遺失或過期，重抓後必須過濾並覆寫 DDP 快取
+            self.store.set_meta("museum_verified_rounds_json", bot_mod.json.dumps(["round36"]))
+            self.store.set_meta("cache_museum_rounds", "[]")
+            bot_inst.museum_rounds = []
+            real_api._cache.clear()
+            safe_rounds = await bot_inst.get_verified_museum_rounds()
+            self.assertEqual([r["round"] for r in safe_rounds], ["round36"])
+            self.assertEqual([r["round"] for r in (real_api._get_cached("museum:rounds") or [])], ["round36"])
+            real_api._cache.clear()
+            disk_after = await real_api._get_museum_cached("museum:rounds", ttl=21600.0, disk_max_age=86400.0)
+            self.assertEqual([r["round"] for r in (disk_after or [])], ["round36"])
 
     async def test_museum_sites_initial_baseline_verifies_each_round_individually(self):
         """P2-2 首次基準回歸：空資料庫首次同步時若 round38/round36 已部署而 round37 未就緒，不得將 round37 標記為已驗證。"""

@@ -1209,8 +1209,10 @@ class HoldingsActionView(discord.ui.View):
     ) -> None:
         await interaction.response.defer(thinking=True, ephemeral=self.ephemeral)
         try:
-            rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
-            bot.museum_rounds = rounds
+            if hasattr(bot, "get_verified_museum_rounds"):
+                rounds = await bot.get_verified_museum_rounds()
+            else:
+                rounds = list(getattr(bot, "museum_rounds", None) or [])
             if not rounds:
                 await interaction.followup.send("無法取得歷史博物館賽季清單。", ephemeral=True)
                 return

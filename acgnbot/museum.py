@@ -83,13 +83,15 @@ async def museum_round_autocomplete(
     if bot.is_blacklisted(interaction.user.id):
         return []
     try:
-        rounds = bot.museum_rounds
+        try:
+            if hasattr(bot, "get_verified_museum_rounds"):
+                rounds = await bot.get_verified_museum_rounds(timeout=1.5)
+            else:
+                rounds = list(getattr(bot, "museum_rounds", None) or [])
+        except Exception:
+            return []
         if not rounds:
-            try:
-                rounds = await asyncio.wait_for(bot.api.get_museum_rounds(use_cache=True), timeout=1.5)
-                bot.museum_rounds = rounds
-            except Exception:
-                return []
+            return []
 
         q = current.strip().lower()
         choices: list[app_commands.Choice[str]] = []
@@ -750,8 +752,10 @@ class MuseumStockView(discord.ui.View):
         cname = str(target.get("companyName") or target.get("_id") or "")
         await interaction.response.defer(thinking=True)
         try:
-            rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
-            bot.museum_rounds = rounds
+            if hasattr(bot, "get_verified_museum_rounds"):
+                rounds = await bot.get_verified_museum_rounds()
+            else:
+                rounds = list(getattr(bot, "museum_rounds", None) or [])
             if not rounds:
                 await interaction.followup.send("無法取得歷史博物館賽季清單。", ephemeral=True)
                 return
@@ -1447,8 +1451,10 @@ class MuseumPlayerView(discord.ui.View):
     async def _on_cross_season_wealth_trend(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(thinking=True, ephemeral=self.ephemeral)
         try:
-            rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
-            bot.museum_rounds = rounds
+            if hasattr(bot, "get_verified_museum_rounds"):
+                rounds = await bot.get_verified_museum_rounds()
+            else:
+                rounds = list(getattr(bot, "museum_rounds", None) or [])
             if not rounds:
                 await interaction.followup.send("無法取得歷史博物館賽季清單。", ephemeral=True)
                 return
@@ -1635,8 +1641,10 @@ async def museum_player_autocomplete(
     if bot.is_blacklisted(interaction.user.id):
         return []
     try:
-        rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
-        bot.museum_rounds = rounds
+        if hasattr(bot, "get_verified_museum_rounds"):
+            rounds = await bot.get_verified_museum_rounds(timeout=1.5)
+        else:
+            rounds = list(getattr(bot, "museum_rounds", None) or [])
         if not rounds:
             return []
         ns_round = getattr(interaction.namespace, "round", None)

@@ -953,6 +953,53 @@ class ACGNStockBot(discord.Client):
         except Exception as exc:
             log.warning("預載歷史博物館賽季清單失敗: %s", exc)
 
+    async def get_verified_museum_rounds(self, *, timeout: float | None = None) -> list[dict]:
+        """統一取得已驗證的博物館賽季清單；空基準 [] 或未初始化時絕不回退暴露原始 sites.ts。"""
+        if self.museum_rounds and not self._museum_rounds_from_preload:
+            return self.museum_rounds
+
+        verified_baseline = await self._run_db(self._load_verified_museum_round_keys)
+        if verified_baseline is None:
+            # 尚未完成首次基準驗證，等待驗證完成前不直接提供未驗證清單
+            return []
+        if not verified_baseline:
+            # 已初始化為空基準 []（所有賽季資料均尚未就緒），不得回退呼叫 get_museum_rounds()
+            async with self._get_museum_cache_lock():
+                self.museum_rounds = []
+                self._museum_rounds_from_preload = False
+            return []
+
+        persisted = await self._run_db(self._load_json_meta, "cache_museum_rounds")
+        filtered = [
+            r
+            for r in persisted
+            if isinstance(r, dict) and str(r.get("round") or "").strip() in verified_baseline
+        ]
+        if not filtered:
+            coro = self.api.get_museum_rounds(use_cache=True)
+            fetched = await (asyncio.wait_for(coro, timeout=timeout) if timeout is not None else coro)
+            filtered = [
+                r
+                for r in fetched
+                if isinstance(r, dict) and str(r.get("round") or "").strip() in verified_baseline
+            ]
+
+        async with self._get_museum_cache_lock():
+            latest_verified = await self._run_db(self._load_verified_museum_round_keys)
+            if latest_verified is None:
+                return []
+            filtered = [
+                r
+                for r in filtered
+                if isinstance(r, dict) and str(r.get("round") or "").strip() in latest_verified
+            ]
+            self.museum_rounds = filtered
+            self._museum_rounds_from_preload = False
+            await self._run_db(self._save_json_meta, "cache_museum_rounds", filtered)
+            if hasattr(self.api, "_set_museum_cached"):
+                await self.api._set_museum_cached("museum:rounds", filtered, ttl=21600.0)
+        return filtered
+
     def is_museum_prefetch_running(self) -> bool:
         return bool(self._museum_prefetch_task and not self._museum_prefetch_task.done())
 
@@ -975,11 +1022,10 @@ class ACGNStockBot(discord.Client):
         try:
             if initial_delay > 0:
                 await asyncio.sleep(initial_delay)
-            rounds = self.museum_rounds or await self.api.get_museum_rounds(use_cache=True)
+            rounds = await self.get_verified_museum_rounds()
             if not rounds:
                 self._museum_prefetch_state = "查無賽季清單"
                 return
-            self.museum_rounds = rounds
             total = len(rounds)
             done_rounds = 0
             fetched_files = 0
@@ -2584,7 +2630,18 @@ class ACGNStockBot(discord.Client):
                     sorted({str(k).strip() for k in known_keys if str(k).strip()}),
                     ensure_ascii=False,
                 )
-            await self._run_db(self.store.set_meta_many, pending_meta_updates)
+            filtered_known_keys = known_keys - set(still_pending)
+            filtered_display_rounds = [
+                r for r in rounds if str(r.get("round") or "").strip() in filtered_known_keys
+            ]
+            async with self._get_museum_cache_lock():
+                await self._run_db(self.store.set_meta_many, pending_meta_updates)
+                needs_cache_sync = self._museum_rounds_from_preload or self.museum_rounds != filtered_display_rounds
+                self._museum_rounds_from_preload = False
+                if needs_cache_sync:
+                    self.museum_rounds = filtered_display_rounds
+                    if hasattr(self.api, "_set_museum_cached"):
+                        await self.api._set_museum_cached("museum:rounds", filtered_display_rounds, ttl=21600.0)
             return False
 
         # 僅將「已驗證通過的賽季 + 既有已確認賽季」寫入正式快取，絕不將尚未就緒的賽季標記為已知
@@ -8936,8 +8993,7 @@ async def cmd_museum_top3(
 ) -> None:
     await interaction.response.defer()
     try:
-        rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
-        bot.museum_rounds = rounds
+        rounds = await bot.get_verified_museum_rounds()
         if not rounds:
             await interaction.followup.send("無法取得歷史博物館賽季清單。")
             return
@@ -8996,8 +9052,7 @@ async def cmd_museum_stock(
 ) -> None:
     await interaction.response.defer()
     try:
-        rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
-        bot.museum_rounds = rounds
+        rounds = await bot.get_verified_museum_rounds()
         if not rounds:
             await interaction.followup.send("無法取得歷史博物館賽季清單。")
             return
@@ -9129,8 +9184,7 @@ async def cmd_museum_player(
 
     await interaction.response.defer()
     try:
-        rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
-        bot.museum_rounds = rounds
+        rounds = await bot.get_verified_museum_rounds()
         if not rounds:
             await interaction.followup.send("無法取得歷史博物館賽季清單。")
             return
