@@ -1405,6 +1405,53 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertEqual(cleared.display_name, "")
         self.assertEqual(self.store.get_all_bound_display_names(), {})
 
+    def test_bound_display_name_rejects_urls_and_filters_legacy_rows(self):
+        status, _ = self.store.force_bind_account(
+            discord_user_id=9992,
+            acgn_user_id="acgn_u_url",
+            acgn_user_name="safe@gmail.com",
+            overwrite=True,
+        )
+        self.assertEqual(status, "ok")
+        self.store.set_bound_display_name(9992, "Dr. Strange v2.0")
+        self.assertEqual(self.store.get_all_bound_display_names().get("acgn_u_url"), "Dr. Strange v2.0")
+
+        for bad in (
+            "https://evil.example",
+            "HTTP://phish.test/login",
+            "點我看 www.evil.example/promo",
+            "加入 discord.gg/abc123",
+            "discord.com/invite/xyz",
+            "ht\u200btps://evil.example",
+            "[官方客服](https://evil.example)",
+        ):
+            with self.assertRaises(ValueError, msg=f"should reject: {bad!r}"):
+                self.store.set_bound_display_name(9992, bad)
+
+        # Existing valid display name remains unchanged after rejections
+        self.assertEqual(self.store.get_all_bound_display_names().get("acgn_u_url"), "Dr. Strange v2.0")
+
+        # Defense-in-depth: legacy DB row with a URL is filtered out from public lookup map
+        with self.store._connect() as conn:
+            conn.execute(
+                "UPDATE user_bindings SET display_name = ? WHERE discord_user_id = ?",
+                ("https://legacy-evil.example", 9992),
+            )
+        self.assertNotIn("acgn_u_url", self.store.get_all_bound_display_names())
+
+    def test_hot_backup_gzip_header_uses_clean_db_filename(self):
+        info = self.store.create_hot_backup(prefix="manual")
+        gz_path = Path(info["path"])
+        raw = gz_path.read_bytes()
+        # RFC 1952: ID1=0x1f, ID2=0x8b, CM=8, FLG bit 3 (0x08) = FNAME present at byte 10 (NUL-terminated)
+        self.assertEqual(raw[:2], b"\x1f\x8b")
+        self.assertTrue(raw[3] & 0x08)
+        nul_idx = raw.index(b"\x00", 10)
+        fname = raw[10:nul_idx].decode("latin-1")
+        self.assertEqual(fname, gz_path.name[:-3])
+        self.assertTrue(fname.endswith(".db"))
+        self.assertNotIn(".tmp", fname)
+
     def test_bound_display_name_schema_migration(self):
         with tempfile.TemporaryDirectory() as td:
             db_path = Path(td) / "legacy.db"

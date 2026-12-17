@@ -202,6 +202,21 @@ class SubQuotaExceededError(Exception):
         super().__init__(f"Subscription quota exceeded for {self.sub_type}: {self.current}/{self.limit}")
 
 
+_ZERO_WIDTH_OR_BIDI_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]+")
+_DISALLOWED_DISPLAY_NAME_URL_RE = re.compile(
+    r"(?i)"
+    r"(?:\b[a-z][a-z0-9+.-]{1,15}://"
+    r"|(?:^|[\s(\[「（【<])www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+"
+    r"|(?:^|[\s(\[「（【<])discord\.(?:gg|com/invite)/)"
+)
+
+
+def contains_disallowed_display_name_url(text: str) -> bool:
+    """檢查公開顯示名稱是否包含網址或 Discord 邀請連結（防釣魚／可點擊連結注入）。"""
+    normalized = _ZERO_WIDTH_OR_BIDI_RE.sub("", str(text or ""))
+    return bool(_DISALLOWED_DISPLAY_NAME_URL_RE.search(normalized))
+
+
 class SubscriptionStore:
     def __init__(
         self,
@@ -524,7 +539,16 @@ class SubscriptionStore:
             if not (check_rows and len(check_rows) == 1 and str(check_rows[0][0]).strip().lower() == "ok"):
                 raise RuntimeError(f"Hot backup integrity_check failed: {check_rows[:3]}")
 
-            with open(tmp_db, "rb") as in_fp, gzip.open(tmp_gz, "wb", compresslevel=6) as gz_fp:
+            with (
+                open(tmp_db, "rb") as in_fp,
+                open(tmp_gz, "wb") as raw_gz_fp,
+                gzip.GzipFile(
+                    filename=f"{base_name}.db",
+                    mode="wb",
+                    compresslevel=6,
+                    fileobj=raw_gz_fp,
+                ) as gz_fp,
+            ):
                 shutil.copyfileobj(in_fp, gz_fp, length=65536)
             digest = self._sha256_file(tmp_gz)
             tmp_sha.write_text(f"{digest}  {final_gz.name}\n", encoding="utf-8")
@@ -1651,9 +1675,15 @@ class SubscriptionStore:
         discord_user_id: int,
         display_name: str,
     ) -> BoundAccount | None:
-        """更新已綁定玩家的公開顯示名稱（留空代表清除並恢復官方名稱）。未綁定時回傳 None。"""
+        """更新已綁定玩家的公開顯示名稱（留空代表清除並恢復官方名稱；禁止包含網址）。未綁定時回傳 None。"""
         uid = int(discord_user_id)
-        clean = re.sub(r"[\r\n\t\x00-\x1f]+", " ", str(display_name or "")).strip()[:40]
+        raw_clean = _ZERO_WIDTH_OR_BIDI_RE.sub(
+            "",
+            re.sub(r"[\r\n\t\x00-\x1f]+", " ", str(display_name or "")),
+        ).strip()
+        if raw_clean and contains_disallowed_display_name_url(raw_clean):
+            raise ValueError("公開顯示名稱不可包含網址或邀請連結。")
+        clean = raw_clean[:40]
         now = time.time()
         with self._connect() as conn:
             cur = conn.execute(
@@ -1687,7 +1717,11 @@ class SubscriptionStore:
                 WHERE TRIM(COALESCE(display_name, '')) != ''
                 """
             ).fetchall()
-        return {str(r["acgn_user_id"]): str(r["display_name"]) for r in rows if r["acgn_user_id"]}
+        return {
+            str(r["acgn_user_id"]): str(r["display_name"])
+            for r in rows
+            if r["acgn_user_id"] and not contains_disallowed_display_name_url(str(r["display_name"]))
+        }
 
     def force_bind_account(
         self,

@@ -5963,7 +5963,7 @@ async def cmd_unbind(interaction: discord.Interaction) -> None:
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
-    name="選填：自訂公開顯示名稱（最多 40 字；留空且不勾選套用 Discord 暱稱則清除並恢復官方名稱）",
+    name="選填：自訂公開顯示名稱（最多 40 字、不可含網址；留空且不勾選套用 Discord 暱稱則清除並恢復官方名稱）",
     use_discord_name="選填：若為 True 且未填 name，直接套用你目前的 Discord 顯示名稱",
 )
 async def cmd_set_display_name(
@@ -5983,7 +5983,14 @@ async def cmd_set_display_name(
     if not raw_target and use_discord_name:
         raw_target = str(getattr(interaction.user, "display_name", "") or getattr(interaction.user, "name", "")).strip()
 
-    updated = await bot._run_db(bot.store.set_bound_display_name, interaction.user.id, raw_target)
+    try:
+        updated = await bot._run_db(bot.store.set_bound_display_name, interaction.user.id, raw_target)
+    except ValueError as exc:
+        await interaction.response.send_message(
+            f"⛔ {exc}請移除 `http(s)://`、`www.` 或邀請連結後再試。",
+            ephemeral=True,
+        )
+        return
     await bot._run_db(bot.refresh_bound_display_names_sync)
     if not updated:
         await interaction.response.send_message("⛔ 找不到你的綁定紀錄，請重新執行 `/bind`。", ephemeral=True)

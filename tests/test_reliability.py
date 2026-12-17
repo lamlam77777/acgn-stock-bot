@@ -13770,6 +13770,26 @@ class TestBacklogP2ReviewFixes(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bot_inst.bound_display_names.get("acgn_7701"), "黑貓社長")
             self.assertIn("黑貓社長", sent[0][0])
 
+            # Reject bare URL in explicit name and preserve existing valid name
+            sent.clear()
+            await getattr(bot_mod.cmd_set_display_name, 'callback', bot_mod.cmd_set_display_name)(inter_unbound, name="https://evil.example", use_discord_name=False)
+            self.assertEqual(len(sent), 1)
+            self.assertTrue(sent[0][1])
+            self.assertIn("不可包含網址", sent[0][0])
+            self.assertEqual(bot_inst.bound_display_names.get("acgn_7701"), "黑貓社長")
+
+            # Reject URL inherited via use_discord_name=True
+            inter_url_nick = types.SimpleNamespace(
+                user=types.SimpleNamespace(id=7701, display_name="優惠 www.evil.example", name="hanggor"),
+                response=types.SimpleNamespace(send_message=_fake_send),
+            )
+            sent.clear()
+            await getattr(bot_mod.cmd_set_display_name, 'callback', bot_mod.cmd_set_display_name)(inter_url_nick, name="", use_discord_name=True)
+            self.assertEqual(len(sent), 1)
+            self.assertTrue(sent[0][1])
+            self.assertIn("不可包含網址", sent[0][0])
+            self.assertEqual(bot_inst.bound_display_names.get("acgn_7701"), "黑貓社長")
+
             # Clear back to official name
             sent.clear()
             await getattr(bot_mod.cmd_set_display_name, 'callback', bot_mod.cmd_set_display_name)(inter_unbound, name="", use_discord_name=False)
