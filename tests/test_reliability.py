@@ -13506,6 +13506,32 @@ class TestBacklogP2ReviewFixes(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(evil_md, joined)
             self.assertIn(escaped_md, joined)
 
+        # 4. 尖括號 Email／電話自動連結在 Embed Markdown 中也必須被跳脫中和
+        for raw_autolink, esc_autolink in (
+            ("<support@evil.example>", r"\<support@evil.example\>"),
+            ("<+852 9123 4567>", r"\<+852 9123 4567\>"),
+        ):
+            fake_bot.bound_display_names = {"u_evil": raw_autolink}
+            orig_cv_bot = company_views.bot
+            try:
+                company_views.bot = fake_bot
+                o_emb = await company_views.build_orders_embed(fake_api, self.store, comp)
+                o_flds = getattr(o_emb, "fields", None) or getattr(o_emb, "_fields", []) or []
+                o_txt = "\n".join(
+                    (fld["value"] if isinstance(fld, dict) else (getattr(fld, "value", "") or ""))
+                    for fld in o_flds
+                )
+                self.assertNotIn(raw_autolink, o_txt)
+                self.assertIn(esc_autolink, o_txt)
+
+                d_emb, d_opts, _ = await company_views.build_directors_embed_and_options(fake_api, self.store, comp, page=0)
+                d_desc = getattr(d_emb, "description", "") or ""
+                self.assertNotIn(raw_autolink, d_desc)
+                self.assertIn(esc_autolink, d_desc)
+                self.assertIn(raw_autolink, d_opts[0].label)
+            finally:
+                company_views.bot = orig_cv_bot
+
     async def test_p2_1_foundation_invest_confirm_enforces_quota_and_warns_full_autofollow(self) -> None:
         from unittest.mock import AsyncMock, patch
 

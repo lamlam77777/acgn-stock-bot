@@ -1424,6 +1424,11 @@ class TestSubscriptionStore(unittest.TestCase):
             "discord.com/invite/xyz",
             "ht\u200btps://evil.example",
             "[官方客服](https://evil.example)",
+            "<support@evil.example>",
+            "<\u200bsupport@evil.example>",
+            "<+852 9123 4567>",
+            "mailto:support@evil.example",
+            "tel:+85291234567",
         ):
             with self.assertRaises(ValueError, msg=f"should reject: {bad!r}"):
                 self.store.set_bound_display_name(9992, bad)
@@ -1431,13 +1436,26 @@ class TestSubscriptionStore(unittest.TestCase):
         # Existing valid display name remains unchanged after rejections
         self.assertEqual(self.store.get_all_bound_display_names().get("acgn_u_url"), "Dr. Strange v2.0")
 
-        # Defense-in-depth: legacy DB row with a URL is filtered out from public lookup map
-        with self.store._connect() as conn:
-            conn.execute(
-                "UPDATE user_bindings SET display_name = ? WHERE discord_user_id = ?",
-                ("https://legacy-evil.example", 9992),
-            )
-        self.assertNotIn("acgn_u_url", self.store.get_all_bound_display_names())
+        # Preserve legitimate ZWJ/ZWNJ Unicode sequences (e.g. composite emoji) while stripping BiDi overrides
+        zwj_emoji = "工程師 \U0001f469\u200d\U0001f4bb"
+        updated_zwj = self.store.set_bound_display_name(9992, f"\u202e{zwj_emoji}")
+        self.assertIsNotNone(updated_zwj)
+        self.assertEqual(updated_zwj.display_name, zwj_emoji)
+        self.assertIn("\u200d", updated_zwj.display_name)
+        self.assertNotIn("\u202e", updated_zwj.display_name)
+
+        # Defense-in-depth: legacy DB rows with URLs or angle-bracket email/phone autolinks are filtered out
+        for legacy_bad in (
+            "https://legacy-evil.example",
+            "<support@evil.example>",
+            "<+852 9123 4567>",
+        ):
+            with self.store._connect() as conn:
+                conn.execute(
+                    "UPDATE user_bindings SET display_name = ? WHERE discord_user_id = ?",
+                    (legacy_bad, 9992),
+                )
+            self.assertNotIn("acgn_u_url", self.store.get_all_bound_display_names())
 
     def test_hot_backup_gzip_header_uses_clean_db_filename(self):
         info = self.store.create_hot_backup(prefix="manual")

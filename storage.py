@@ -202,18 +202,22 @@ class SubQuotaExceededError(Exception):
         super().__init__(f"Subscription quota exceeded for {self.sub_type}: {self.current}/{self.limit}")
 
 
-_ZERO_WIDTH_OR_BIDI_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]+")
+_BIDI_CONTROL_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]+")
+_ZERO_WIDTH_FOR_URL_CHECK_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]+")
 _DISALLOWED_DISPLAY_NAME_URL_RE = re.compile(
     r"(?i)"
     r"(?:\b[a-z][a-z0-9+.-]{1,15}://"
+    r"|\b(?:mailto|tel):[^\s>]+"
     r"|(?:^|[\s(\[「（【<])www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+"
-    r"|(?:^|[\s(\[「（【<])discord\.(?:gg|com/invite)/)"
+    r"|(?:^|[\s(\[「（【<])discord\.(?:gg|com/invite)/"
+    r"|<[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+>"
+    r"|<\+?\d[\d\s().-]{5,}>)"
 )
 
 
 def contains_disallowed_display_name_url(text: str) -> bool:
-    """檢查公開顯示名稱是否包含網址或 Discord 邀請連結（防釣魚／可點擊連結注入）。"""
-    normalized = _ZERO_WIDTH_OR_BIDI_RE.sub("", str(text or ""))
+    """檢查公開顯示名稱是否包含網址、邀請連結或尖括號 Email／電話自動連結。"""
+    normalized = _ZERO_WIDTH_FOR_URL_CHECK_RE.sub("", str(text or ""))
     return bool(_DISALLOWED_DISPLAY_NAME_URL_RE.search(normalized))
 
 
@@ -1677,7 +1681,7 @@ class SubscriptionStore:
     ) -> BoundAccount | None:
         """更新已綁定玩家的公開顯示名稱（留空代表清除並恢復官方名稱；禁止包含網址）。未綁定時回傳 None。"""
         uid = int(discord_user_id)
-        raw_clean = _ZERO_WIDTH_OR_BIDI_RE.sub(
+        raw_clean = _BIDI_CONTROL_RE.sub(
             "",
             re.sub(r"[\r\n\t\x00-\x1f]+", " ", str(display_name or "")),
         ).strip()

@@ -130,7 +130,7 @@ def format_user_display(
 
 
 def escape_markdown_link_label(text: str) -> str:
-    """跳脫 Markdown 連結標籤中的反斜線與括號字元，避免使用者顯示名稱注入外部連結。"""
+    """跳脫 Markdown 連結標籤與尖括號自動連結字元，避免使用者顯示名稱注入外部或郵件／電話連結。"""
     return (
         str(text)
         .replace("\\", "\\\\")
@@ -138,6 +138,8 @@ def escape_markdown_link_label(text: str) -> str:
         .replace("]", "\\]")
         .replace("(", "\\(")
         .replace(")", "\\)")
+        .replace("<", "\\<")
+        .replace(">", "\\>")
     )
 
 
