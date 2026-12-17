@@ -13295,6 +13295,74 @@ class TestBacklogP2ReviewFixes(unittest.IsolatedAsyncioTestCase):
                 ["/var/lib/acgn/my db/acgn_bot.db", "/mnt/backup/acgn", "gs://my-bucket/"],
             )
 
+    async def test_p2_public_display_name_cannot_inject_markdown_links(self) -> None:
+        import acgnbot.company_views as company_views
+        import acgnbot.season_report as season_report
+        from acgnbot.formatting import escape_markdown_link_label, format_user_display
+
+        evil_name = r"Player](https://evil.example) [\(x)"
+        # 1. format_user_display() 維持回傳原始字串，不對一般純文字重複跳脫
+        raw_disp = format_user_display("u_evil", "orig@gmail.com", custom_display_names={"u_evil": evil_name})
+        self.assertEqual(raw_disp, evil_name)
+
+        # 2. escape_markdown_link_label() 完整跳脫反斜線與 []()
+        escaped = escape_markdown_link_label(evil_name)
+        self.assertNotIn("](https://evil.example)", escaped)
+        self.assertIn(r"\]\(https://evil.example\)", escaped)
+        self.assertIn(r"\\", escaped)
+
+        # 3. company_views.resolve_company_officers() 與 build_company_profile_embed() 無法注入外部連結
+        fake_bot = types.SimpleNamespace(
+            fsc_member_ids=set(),
+            user_roles_map={},
+            bound_display_names={"u_evil": evil_name},
+        )
+        fake_api = types.SimpleNamespace()
+        orig_cv_bot = company_views.bot
+        orig_sr_bot = season_report.bot
+        try:
+            company_views.bot = fake_bot
+            season_report.bot = fake_bot
+
+            company = {
+                "_id": "c_md",
+                "companyName": "安全測試公司",
+                "grade": "A",
+                "chairman": "u_evil",
+                "manager": "u_evil",
+                "founder": "u_evil",
+                "description": "",
+            }
+            chair_md, mgr_md = await company_views.resolve_company_officers(fake_api, self.store, company)
+            for link_md in (chair_md, mgr_md):
+                self.assertNotIn("](https://evil.example)", link_md)
+                self.assertTrue(link_md.endswith(f"]({bot_mod.BASE_URL}/accountInfo/u_evil)"))
+
+            prof_embed = await company_views.build_company_profile_embed(fake_api, self.store, company)
+            prof_fields = getattr(prof_embed, "fields", None) or getattr(prof_embed, "_fields", []) or []
+            prof_text = "\n".join(
+                (fld["value"] if isinstance(fld, dict) else (getattr(fld, "value", "") or ""))
+                for fld in prof_fields
+            )
+            self.assertNotIn("](https://evil.example)", prof_text)
+            self.assertIn(f"]({bot_mod.BASE_URL}/accountInfo/u_evil)", prof_text)
+
+            # 4. season_report.build_season_report_embed(tab="wealth") 無法注入外部連結
+            sr_embed = season_report.build_season_report_embed(
+                season_doc={"_id": "s1", "beginDate": {"$date": 1700000000000}, "endDate": {"$date": 1700600000000}},
+                report={"wealth": [{"userId": "u_evil", "money": 5000, "stocksValue": 7000}]},
+                company_names={},
+                user_names={"u_evil": "orig@gmail.com"},
+                tab="wealth",
+                page=0,
+            )
+            desc = getattr(sr_embed, "description", "") or ""
+            self.assertNotIn("](https://evil.example)", desc)
+            self.assertIn(f"]({bot_mod.BASE_URL}/accountInfo/u_evil)", desc)
+        finally:
+            company_views.bot = orig_cv_bot
+            season_report.bot = orig_sr_bot
+
     async def test_p2_1_foundation_invest_confirm_enforces_quota_and_warns_full_autofollow(self) -> None:
         from unittest.mock import AsyncMock, patch
 

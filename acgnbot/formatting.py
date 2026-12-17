@@ -129,6 +129,18 @@ def format_user_display(
     return base
 
 
+def escape_markdown_link_label(text: str) -> str:
+    """跳脫 Markdown 連結標籤中的反斜線與括號字元，避免使用者顯示名稱注入外部連結。"""
+    return (
+        str(text)
+        .replace("\\", "\\\\")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace("(", "\\(")
+        .replace(")", "\\)")
+    )
+
+
 def fmt_num(val: int | float | None, decimals: int = 0) -> str:
     if val is None:
         return "N/A"

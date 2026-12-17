@@ -23,6 +23,7 @@ from acgnbot.formatting import (
     _moegirl_search_link,
     _set_timed_footer,
     fmt_num,
+    escape_markdown_link_label,
     format_user_display,
     is_special_account_id,
     truncate_label,
@@ -84,7 +85,7 @@ async def resolve_company_officers(
             user_roles_map=bot.user_roles_map,
             custom_display_names=getattr(bot, "bound_display_names", None),
         )
-        return f"[{disp}]({BASE_URL}/accountInfo/{uid})"
+        return f"[{escape_markdown_link_label(disp)}]({BASE_URL}/accountInfo/{uid})"
 
     chairman_disp, manager_disp = await asyncio.gather(
         _fmt_officer(company.get("chairman")),
@@ -139,7 +140,7 @@ async def build_company_profile_embed(
             user_roles_map=bot.user_roles_map,
             custom_display_names=getattr(bot, "bound_display_names", None),
         )
-        return f"[{disp}]({BASE_URL}/accountInfo/{uid})"
+        return f"[{escape_markdown_link_label(disp)}]({BASE_URL}/accountInfo/{uid})"
 
     (chair_disp, mgr_disp), founder_disp = await asyncio.gather(
         resolve_company_officers(api, store, company),

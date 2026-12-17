@@ -12,6 +12,7 @@ from acgnbot.formatting import (
     _ejson_unix_sec,
     _set_timed_footer,
     fmt_num,
+    escape_markdown_link_label,
     format_user_display,
     is_special_account_id,
 )
@@ -77,7 +78,7 @@ def build_season_report_embed(
             stocks_val = int(r.get("stocksValue") or 0)
             total = money + stocks_val
             lines.append(
-                f"{idx}. [{uname}]({BASE_URL}/accountInfo/{uid}) — 總財富 **`${fmt_num(total)}`**"
+                f"{idx}. [{escape_markdown_link_label(uname)}]({BASE_URL}/accountInfo/{uid}) — 總財富 **`${fmt_num(total)}`**"
                 f"（現金 `${fmt_num(money)}`｜持股 `${fmt_num(stocks_val)}`）"
             )
     elif tab == "profit":
