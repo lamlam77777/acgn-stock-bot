@@ -15677,6 +15677,93 @@ class TestBacklogP2ReviewFixes(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("神秘大戶", order_pub_val)
 
 
+
+class TestSubscriptionsCategoryOrder(unittest.TestCase):
+    """確認 /subscriptions 卡片、取消訂閱選單與跨頻道檢視的 9 大分類顯示順序完全一致。"""
+
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.store = SubscriptionStore(os.path.join(self._tmpdir.name, "order.db"))
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def test_all_four_views_follow_unified_category_order(self) -> None:
+        import acgnbot.subscriptions_view as sv_mod
+
+        ch_id = 88001
+        uid = 77001
+
+        self.store.upsert_price_alert(ch_id, uid, "c1", "測試公司A", 100, 100)
+        self.store.add_target_price_alert(ch_id, uid, "c1", "測試公司A", "lastPrice", "above", 120)
+        self.store.upsert_order_alert(ch_id, uid, "c1", "測試公司A", "both")
+        self.store.upsert_trade_alert(ch_id, uid, "c1", "測試公司A", 0)
+        self.store.upsert_scheduled_sub(ch_id, uid, "c1", "測試公司A", 60)
+        self.store.upsert_market_event_alert(ch_id, uid, "price_update", notify_mode="both", lead_minutes=5)
+        self.store.upsert_foundation_alert(ch_id, uid)
+        self.store.upsert_foundation_invest_alert(ch_id, uid, "f1", "測試新創A")
+        self.store.upsert_vip_alert(ch_id, uid, "company", "c1", "測試公司A")
+
+        # 1. 本頻道 /subscriptions 卡片欄位順序
+        embed = sv_mod.build_subscriptions_embed(self.store, ch_id)
+        field_names = [f["name"] if isinstance(f, dict) else f.name for f in embed.fields]
+        self.assertEqual(
+            field_names,
+            [
+                "📈 股價更新通知（1）",
+                "🎯 指定價位通知（1）",
+                "📋 新買賣單追蹤（1）",
+                "🤝 即時成交追蹤（1）",
+                "👑 VIP 監察通知（1）",
+                "⏰ 定時推播通知（1）",
+                "💰 新創投資追蹤（1）",
+                "🌱 新創計畫通知（1）",
+                "⚡ 系統市場事件（1）",
+            ],
+        )
+
+        # 2. 本頻道取消訂閱下拉選單順序
+        opts = sv_mod.build_unsubscribe_options(self.store, ch_id, uid, category="all")
+        opt_prefixes = [o.value.split(":", 1)[0] for o in opts]
+        self.assertEqual(
+            opt_prefixes,
+            ["price", "target", "order", "trade", "vip", "sched", "finvest", "foundation", "mkt"],
+        )
+
+        # 3. 跨頻道總覽卡片內各分類行順序
+        cross_emb = sv_mod.build_user_cross_channel_embed(
+            self.store, uid, channel_labels={ch_id: "TestGuild / #general"}
+        )
+        self.assertEqual(len(cross_emb.fields), 1)
+        first_f = cross_emb.fields[0]
+        cross_val = first_f["value"] if isinstance(first_f, dict) else (first_f.value or "")
+        cross_lines = cross_val.splitlines()
+        cross_prefixes = [ln.split("：", 1)[0] for ln in cross_lines]
+        self.assertEqual(
+            cross_prefixes,
+            [
+                "📈 股價",
+                "🎯 到價",
+                "📋 掛單",
+                "🤝 成交",
+                "👑 VIP",
+                "⏰ 定時",
+                "💰 新創投資",
+                "🚀 新創計畫即時通知",
+                "🏛️ 市場事件",
+            ],
+        )
+
+        # 4. 跨頻道退訂下拉選單順序
+        cross_opts = sv_mod.build_cross_channel_unsubscribe_options(
+            self.store, uid, channel_labels={ch_id: "TestGuild / #general"}
+        )
+        cross_opt_prefixes = [o.value.split(":", 1)[0] for o in cross_opts]
+        self.assertEqual(
+            cross_opt_prefixes,
+            ["price", "target", "order", "trade", "vip", "sched", "finv", "found", "mkt"],
+        )
+
 class TestMainAuditP3Fixes(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
