@@ -13175,6 +13175,52 @@ class TestBacklogP2ReviewFixes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fetched_ids, [7801])
         self.assertEqual(self.store.get_channel_ids_by_guild(905), [7801])
 
+    async def test_p2_on_ready_backfill_cleans_404_preserves_403_and_transient(self) -> None:
+        from unittest.mock import PropertyMock, patch
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst._channel_guild_cache = {}
+        bot_inst._write_health_status = lambda **kwargs: None
+        sync_calls = 0
+
+        async def fake_sync():
+            nonlocal sync_calls
+            sync_calls += 1
+
+        bot_inst.sync_realtime_watchers = fake_sync
+
+        # 7901 -> 404 Unknown Channel (should clean), 7902 -> 403 Forbidden (keep), 7903 -> transient (keep)
+        self.store.upsert_price_alert(7901, 101, "c1", "公司A", 100, 100)
+        self.store.upsert_price_alert(7902, 101, "c2", "公司B", 100, 100)
+        self.store.upsert_price_alert(7903, 101, "c3", "公司C", 100, 100)
+
+        class _FakeResp:
+            def __init__(self, status: int):
+                self.status = status
+                self.reason = "error"
+
+        async def fake_fetch_channel(cid: int):
+            if int(cid) == 7901:
+                raise bot_mod.discord.NotFound(_FakeResp(404), {"code": 10003, "message": "Unknown Channel"})
+            if int(cid) == 7902:
+                raise bot_mod.discord.Forbidden(_FakeResp(403), {"code": 50001, "message": "Missing Access"})
+            raise RuntimeError("temporary network timeout")
+
+        bot_inst.get_channel = lambda cid: None
+        bot_inst.fetch_channel = fake_fetch_channel
+        with patch.object(
+            type(bot_inst), "user", new_callable=PropertyMock, return_value="TestBot", create=True
+        ), patch.object(
+            type(bot_inst), "guilds", new_callable=PropertyMock, return_value=[], create=True
+        ):
+            await bot_inst.on_ready()
+
+        self.assertEqual(self.store.list_channel_price_alerts(7901), [])
+        self.assertEqual(len(self.store.list_channel_price_alerts(7902)), 1)
+        self.assertEqual(len(self.store.list_channel_price_alerts(7903)), 1)
+        self.assertEqual(sync_calls, 1)
+
     async def test_p2_1_foundation_invest_confirm_enforces_quota_and_warns_full_autofollow(self) -> None:
         from unittest.mock import AsyncMock, patch
 

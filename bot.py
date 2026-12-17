@@ -1268,12 +1268,29 @@ class ACGNStockBot(discord.Client):
                 if cid > 0 and cid not in mapped_cids and cid not in self._channel_guild_cache
             )
             fetched_pairs: list[tuple[int, int]] = []
+            dead_cids: list[int] = []
             for cid in unmapped_cids:
                 ch = self.get_channel(cid)
                 if ch is None:
                     try:
                         ch = await self.fetch_channel(cid)
-                    except Exception:
+                    except discord.NotFound as exc:
+                        err_code = getattr(exc, "code", None)
+                        if err_code in (None, 10003, 10004):
+                            dead_cids.append(cid)
+                        else:
+                            log.warning(
+                                "啟動時補查頻道 %s 遇到 404 (code=%s)，暫保留訂閱: %s",
+                                cid,
+                                err_code,
+                                exc,
+                            )
+                        ch = None
+                    except discord.Forbidden as exc:
+                        log.info("啟動時補查頻道 %s 無存取權限 (403)，保留訂閱: %s", cid, exc)
+                        ch = None
+                    except Exception as exc:
+                        log.warning("啟動時補查頻道 %s 遇到暫時性錯誤，保留訂閱待下次重試: %s", cid, exc)
                         ch = None
                 if ch is None:
                     continue
@@ -1285,6 +1302,8 @@ class ACGNStockBot(discord.Client):
                 await self._run_db(self.store.upsert_channel_guilds_batch, fetched_pairs)
                 for cid, gid in fetched_pairs:
                     self._channel_guild_cache[cid] = gid
+            if dead_cids:
+                await self._cleanup_dead_channels(dead_cids, reason="on_ready_backfill_404")
         except Exception as exc:
             log.warning("啟動時補查歷史封存討論串對應失敗: %s", exc)
 
