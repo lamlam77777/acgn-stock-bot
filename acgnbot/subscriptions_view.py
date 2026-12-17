@@ -1083,10 +1083,17 @@ def build_user_cross_channel_embed(
             else "您目前在任何伺服器或頻道都沒有有效訂閱。"
         ),
     )
+    # Discord 單一 Embed 總字數上限為 6,000（標題 + 描述 + 所有欄位名稱與內容 + Footer），
+    # 預留 Footer 與「其他頻道」提示空間，確保多頻道大量訂閱時絕不超過 API 上限。
+    EMBED_TOTAL_BUDGET = 5400
+    OVERFLOW_NOTICE_RESERVE = 140
+    embed_used = len(embed.title or "") + len(embed.description or "") + 80
+
     shown_channels = 0
-    for ch_id in sorted(by_channel.keys()):
+    sorted_cids = sorted(by_channel.keys())
+    for ch_id in sorted_cids:
         if shown_channels >= 12:
-            remain = len(by_channel) - shown_channels
+            remain = len(sorted_cids) - shown_channels
             embed.add_field(
                 name="其他頻道",
                 value=f"…另有 `{remain}` 個頻道未全部展開，請使用下方選單分頁檢視與退訂。",
@@ -1096,19 +1103,41 @@ def build_user_cross_channel_embed(
         lines = by_channel[ch_id]
         raw_lbl = channel_labels[ch_id] if (channel_labels and ch_id in channel_labels) else _resolve_channel_label(ch_id)
         ch_label = truncate_label(raw_lbl, 80)
+        field_name = f"📌 {ch_label}（{len(lines)} 筆）"
+        avail_for_value = min(
+            920,
+            EMBED_TOTAL_BUDGET - OVERFLOW_NOTICE_RESERVE - embed_used - len(field_name),
+        )
+        if avail_for_value < 80:
+            remain = len(sorted_cids) - shown_channels
+            embed.add_field(
+                name="其他頻道",
+                value=f"…另有 `{remain}` 個頻道因篇幅限制未展開，請使用下方選單分頁檢視與退訂。",
+                inline=False,
+            )
+            break
         body_lines: list[str] = []
         used_len = 0
+        # 預留 32 字給「…其餘 N 筆」截斷尾註
+        line_cap = max(40, avail_for_value - 32)
         for ln in lines:
-            if used_len + len(ln) + 1 > 920:
+            if body_lines and used_len + len(ln) + 1 > line_cap:
                 body_lines.append(f"…其餘 {len(lines) - len(body_lines)} 筆")
+                break
+            if not body_lines and len(ln) > line_cap:
+                body_lines.append(truncate_label(ln, line_cap))
+                if len(lines) > 1:
+                    body_lines.append(f"…其餘 {len(lines) - 1} 筆")
                 break
             body_lines.append(ln)
             used_len += len(ln) + 1
+        field_value = "\n".join(body_lines)
         embed.add_field(
-            name=f"📌 {ch_label}（{len(lines)} 筆）",
-            value="\n".join(body_lines),
+            name=field_name,
+            value=field_value,
             inline=False,
         )
+        embed_used += len(field_name) + len(field_value)
         shown_channels += 1
     _set_timed_footer(embed, "ACGN Stock Bot 跨頻道訂閱管理")
     return embed

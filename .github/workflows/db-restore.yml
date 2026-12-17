@@ -108,9 +108,12 @@ jobs:
             BACKUP_DIR=""
             GCS_BUCKET="${GCS_BUCKET_INPUT:-}"
             if [ -f ".env" ]; then
-              ENV_DB_PATH="$(grep -E '^DB_PATH=' .env | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
-              ENV_BACKUP_DIR="$(grep -E '^DB_BACKUP_DIR=' .env | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
-              ENV_GCS_BUCKET="$(grep -E '^GCS_BACKUP_BUCKET=' .env | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
+              # 使用與 Bot 相同的 python-dotenv 解析 .env（正確處理引號、空白與 export 語法）
+              {
+                IFS= read -r -d '' ENV_DB_PATH
+                IFS= read -r -d '' ENV_BACKUP_DIR
+                IFS= read -r -d '' ENV_GCS_BUCKET
+              } < <(./venv/bin/python -c 'import sys; from dotenv import dotenv_values; vals = dotenv_values(".env"); sys.stdout.write("\0".join((vals.get(k) or "") for k in ("DB_PATH", "DB_BACKUP_DIR", "GCS_BACKUP_BUCKET")) + "\0")')
               [ -n "$ENV_DB_PATH" ] && DB_PATH="$ENV_DB_PATH"
               [ -n "$ENV_BACKUP_DIR" ] && BACKUP_DIR="$ENV_BACKUP_DIR"
               [ -z "$GCS_BUCKET" ] && [ -n "$ENV_GCS_BUCKET" ] && GCS_BUCKET="$ENV_GCS_BUCKET"

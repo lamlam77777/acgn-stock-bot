@@ -1155,6 +1155,36 @@ class TestSubscriptionStore(unittest.TestCase):
             self.assertEqual(len(alerts), 1)
             self.assertEqual(alerts[0].company_id, "c_keep")
 
+    def test_p2_auto_restore_handles_cross_filesystem_exdev(self) -> None:
+        import errno
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as db_td, tempfile.TemporaryDirectory() as bak_td:
+            db_path = Path(db_td) / "prod.db"
+            bak_dir = Path(bak_td) / "external_backups"
+            store = SubscriptionStore(db_path=str(db_path), backup_dir=str(bak_dir))
+            store.upsert_price_alert(8101, 101, "c_exdev", "跨磁碟測試公司", 250, 250)
+            store.create_hot_backup(prefix="daily")
+
+            # 損毀原資料庫以觸發啟動自動還原
+            db_path.write_bytes(b"corrupted-not-sqlite")
+            orig_replace = os.replace
+
+            def fake_replace(src, dst):
+                if Path(src).parent.resolve() != Path(dst).parent.resolve():
+                    raise OSError(errno.EXDEV, "Invalid cross-device link", str(src), str(dst))
+                return orig_replace(src, dst)
+
+            with patch("storage.os.replace", side_effect=fake_replace):
+                restored = SubscriptionStore(db_path=str(db_path), backup_dir=str(bak_dir))
+
+            self.assertIsNotNone(restored.last_restore_info)
+            alerts = restored.list_channel_price_alerts(8101)
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0].company_id, "c_exdev")
+            qdir = Path(restored.last_restore_info["quarantine_dir"])
+            self.assertTrue((qdir / "prod.db").is_file())
+
     def test_startup_auto_restore_skips_transient_error_and_aborts_if_all_backups_invalid(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             db_path = Path(td) / "locked_test.db"

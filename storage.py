@@ -449,15 +449,19 @@ class SubscriptionStore:
         for item in backups:
             cand = Path(item["path"])
             tmp_out = self.backup_dir / f".restore_verify_{ts_tag}_{os.getpid()}.tmp"
+            staged_target = db_file.parent / f".restore_stage_{ts_tag}_{os.getpid()}.tmp"
             try:
                 ok, err_detail = self._verify_and_extract_backup(cand, tmp_out)
                 if not ok:
                     last_err = f"{cand.name}: {err_detail}"
                     _storage_log.warning("備份檔驗證失敗，改試次新備份 (%s): %s", cand.name, err_detail)
                     continue
-                qdir = self._quarantine_db_files(db_file, subdir_name=f"{ts_tag}_{os.getpid()}")
+                # 先複製至與目標 DB 同一目錄的暫存檔，避免跨檔案系統 os.replace 觸發 EXDEV，
+                # 並確保在隔離舊檔前已確認目標目錄可寫入。
                 db_file.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(str(tmp_out), str(db_file))
+                shutil.copyfile(str(tmp_out), str(staged_target))
+                qdir = self._quarantine_db_files(db_file, subdir_name=f"{ts_tag}_{os.getpid()}")
+                os.replace(str(staged_target), str(db_file))
                 self.last_restore_info = {
                     "backup_name": cand.name,
                     "reason": reason,
@@ -472,11 +476,12 @@ class SubscriptionStore:
                 )
                 return
             finally:
-                if tmp_out.exists():
-                    try:
-                        tmp_out.unlink()
-                    except OSError:
-                        pass
+                for p_tmp in (tmp_out, staged_target):
+                    if p_tmp.exists():
+                        try:
+                            p_tmp.unlink()
+                        except OSError:
+                            pass
 
         raise RuntimeError(
             f"SQLite 資料庫異常（{reason}），嘗試 {len(backups)} 份備份皆驗證失敗（最後錯誤：{last_err}），已中止啟動。"

@@ -13221,6 +13221,80 @@ class TestBacklogP2ReviewFixes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.store.list_channel_price_alerts(7903)), 1)
         self.assertEqual(sync_calls, 1)
 
+    async def test_p2_cross_channel_embed_respects_discord_6000_char_limit(self) -> None:
+        from acgnbot.subscriptions_view import build_user_cross_channel_embed
+
+        # 建立 15 個頻道、每頻道 30 筆長名稱訂閱，總量遠超單一 Embed 6,000 字上限
+        for ch_idx in range(15):
+            cid = 91000 + ch_idx
+            for sub_idx in range(30):
+                self.store.upsert_price_alert(
+                    cid,
+                    555,
+                    f"comp_{ch_idx}_{sub_idx}",
+                    f"超長測試股份有限公司名稱第{ch_idx:02d}頻道第{sub_idx:02d}號角色",
+                    100 + sub_idx,
+                    100 + sub_idx,
+                )
+
+        ch_labels = {91000 + i: f"測試伺服器名稱／第{i:02d}個股市通知頻道" for i in range(15)}
+        embed = build_user_cross_channel_embed(self.store, 555, channel_labels=ch_labels)
+
+        fields = getattr(embed, "fields", None) or getattr(embed, "_fields", []) or []
+        footer_obj = getattr(embed, "footer", None)
+        footer_text = getattr(footer_obj, "text", None) or ""
+        total_chars = len(getattr(embed, "title", "") or "") + len(getattr(embed, "description", "") or "") + len(footer_text)
+        for fld in fields:
+            fname = fld["name"] if isinstance(fld, dict) else (getattr(fld, "name", "") or "")
+            fval = fld["value"] if isinstance(fld, dict) else (getattr(fld, "value", "") or "")
+            self.assertLessEqual(len(fname), 256)
+            self.assertLessEqual(len(fval), 1024)
+            total_chars += len(fname) + len(fval)
+
+        self.assertLessEqual(total_chars, 6000)
+        field_names = [
+            (fld["name"] if isinstance(fld, dict) else (getattr(fld, "name", "") or ""))
+            for fld in fields
+        ]
+        self.assertIn("其他頻道", field_names)
+
+    async def test_p2_db_restore_workflow_uses_python_dotenv_for_quoted_env(self) -> None:
+        import subprocess, sys
+
+        wf_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "db-restore.yml"
+        wf_text = wf_path.read_text(encoding="utf-8")
+        self.assertIn("dotenv_values", wf_text)
+        self.assertNotIn("grep -E '^DB_PATH='", wf_text)
+        self.assertNotIn("grep -E '^DB_BACKUP_DIR='", wf_text)
+
+        try:
+            import dotenv  # noqa: F401
+        except ImportError:
+            self.skipTest("python-dotenv not installed in minimal test environment")
+
+        with tempfile.TemporaryDirectory() as td:
+            env_file = Path(td) / ".env"
+            env_file.write_text(
+                'DB_PATH="/var/lib/acgn/my db/acgn_bot.db"\n'
+                "DB_BACKUP_DIR='/mnt/backup/acgn'\n"
+                'export GCS_BACKUP_BUCKET="gs://my-bucket/"\n',
+                encoding="utf-8",
+            )
+            out = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-c",
+                    'import sys; from dotenv import dotenv_values; vals = dotenv_values(".env"); '
+                    'sys.stdout.write(chr(0).join((vals.get(k) or "") for k in ("DB_PATH", "DB_BACKUP_DIR", "GCS_BACKUP_BUCKET")) + chr(0))',
+                ],
+                cwd=td,
+            )
+            parts = out.decode("utf-8").split("\0")[:3]
+            self.assertEqual(
+                parts,
+                ["/var/lib/acgn/my db/acgn_bot.db", "/mnt/backup/acgn", "gs://my-bucket/"],
+            )
+
     async def test_p2_1_foundation_invest_confirm_enforces_quota_and_warns_full_autofollow(self) -> None:
         from unittest.mock import AsyncMock, patch
 
