@@ -149,6 +149,7 @@ from acgnbot.formatting import (  # noqa: E402
     _set_timed_footer,
     _var_unix_sec,
     build_bot_help_embed,
+    escape_markdown_link_label,
     fmt_num,
     chunk_mention_user_ids,
     format_mentions,
@@ -3576,10 +3577,11 @@ class ACGNStockBot(discord.Client):
                     matched_idx = idx
 
         def _format_order_value(orig_qty: int, rem_qty: int, display_name: str) -> str:
+            safe_name = escape_markdown_link_label(display_name)
             if orig_qty > rem_qty:
                 prefix = "原釋出" if uid == "!system" else "原掛單"
-                return f"`${fmt_num(price)}` × {prefix} `{fmt_num(orig_qty)}` 股（剩 `{fmt_num(rem_qty)}` 股｜{display_name}）"
-            return f"`${fmt_num(price)}` × `{fmt_num(rem_qty)}` 股（{display_name}）"
+                return f"`${fmt_num(price)}` × {prefix} `{fmt_num(orig_qty)}` 股（剩 `{fmt_num(rem_qty)}` 股｜{safe_name}）"
+            return f"`${fmt_num(price)}` × `{fmt_num(rem_qty)}` 股（{safe_name}）"
 
         if matched_idx is not None:
             matched_entry = self._recent_order_fingerprints[matched_idx]
@@ -5178,8 +5180,8 @@ class ACGNStockBot(discord.Client):
             embed.add_field(name="成交單價", value=f"`${fmt_num(price)}`", inline=True)
             embed.add_field(name="成交股數", value=f"`{fmt_num(amount)}` 股", inline=True)
             embed.add_field(name="成交總額", value=f"**`${fmt_num(total_money)}`**", inline=True)
-            embed.add_field(name="買方", value=buyer_name, inline=True)
-            embed.add_field(name="賣方", value=seller_name, inline=True)
+            embed.add_field(name="買方", value=escape_markdown_link_label(buyer_name), inline=True)
+            embed.add_field(name="賣方", value=escape_markdown_link_label(seller_name), inline=True)
             embed.add_field(name="成交時間", value=time_txt, inline=True)
             _set_timed_footer(embed, f"Company ID: {cid}")
 
@@ -5228,8 +5230,8 @@ class ACGNStockBot(discord.Client):
                         ch_embed.add_field(name="成交單價", value=f"`${fmt_num(price)}`", inline=True)
                         ch_embed.add_field(name="成交股數", value=f"`{fmt_num(amount)}` 股", inline=True)
                         ch_embed.add_field(name="成交總額", value=f"**`${fmt_num(total_money)}`**", inline=True)
-                        ch_embed.add_field(name="買方", value=ch_buyer, inline=True)
-                        ch_embed.add_field(name="賣方", value=ch_seller, inline=True)
+                        ch_embed.add_field(name="買方", value=escape_markdown_link_label(ch_buyer), inline=True)
+                        ch_embed.add_field(name="賣方", value=escape_markdown_link_label(ch_seller), inline=True)
                         ch_embed.add_field(name="成交時間", value=time_txt, inline=True)
                         _set_timed_footer(ch_embed, f"Company ID: {cid}")
                 mentions = format_mentions([s.user_id for s in ch_subs])
@@ -5988,7 +5990,7 @@ async def cmd_set_display_name(
         return
     if updated.display_name:
         await interaction.response.send_message(
-            f"✅ 已將你綁定的 ACGN 帳號（`{updated.acgn_user_id}`）公開顯示名稱設為 **{updated.display_name}**。\n"
+            f"✅ 已將你綁定的 ACGN 帳號（`{updated.acgn_user_id}`）公開顯示名稱設為 **{escape_markdown_link_label(updated.display_name)}**。\n"
             "往後在即時成交／新單通知、公司股東與玩家查詢中皆會以此名稱顯示。",
             ephemeral=True,
         )

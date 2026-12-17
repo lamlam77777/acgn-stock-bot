@@ -504,7 +504,7 @@ async def build_orders_embed(
                 user_roles_map=bot.user_roles_map,
                 custom_display_names=getattr(bot, "bound_display_names", None),
             )
-            lines.append(f"`${fmt_num(o.get('unitPrice'))}` × `{fmt_num(remain)}` 股（{uname}）")
+            lines.append(f"`${fmt_num(o.get('unitPrice'))}` × `{fmt_num(remain)}` 股（{escape_markdown_link_label(uname)}）")
         return "\n".join(lines)
 
     embed = discord.Embed(
@@ -578,7 +578,7 @@ async def build_directors_embed_and_options(
         if uid and uid == mgr_uid:
             officer_tags.append("📋經理")
         tag_txt = f"（{'／'.join(officer_tags)}）" if officer_tags else ""
-        lines.append(f"{idx}. **{uname}**{tag_txt} — `{fmt_num(stocks)}` 股（`{ratio:.2f}%`）")
+        lines.append(f"{idx}. **{escape_markdown_link_label(uname)}**{tag_txt} — `{fmt_num(stocks)}` 股（`{ratio:.2f}%`）")
         if uid and not is_special_account_id(uid):
             select_options.append(
                 discord.SelectOption(

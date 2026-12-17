@@ -13363,6 +13363,149 @@ class TestBacklogP2ReviewFixes(unittest.IsolatedAsyncioTestCase):
             company_views.bot = orig_cv_bot
             season_report.bot = orig_sr_bot
 
+    async def test_p2_public_display_name_escaped_in_orders_directors_and_realtime_embeds(self) -> None:
+        import acgnbot.company_views as company_views
+
+        evil_md = "[官方客服](https://evil.example)"
+        escaped_md = r"\[官方客服\]\(https://evil.example\)"
+
+        async def _fake_get_orders(cid: str, order_type: str, offset: int = 0):
+            if order_type == "buy":
+                return [{"userId": "u_evil", "unitPrice": 120, "amount": 50, "done": 10}]
+            return [{"userId": "u_evil", "unitPrice": 130, "amount": 20, "done": 0}]
+
+        async def _fake_get_directors(cid: str, offset: int = 0):
+            return [{"userId": "u_evil", "stocks": 250}]
+
+        async def _fake_user_info(uid: str, **kwargs):
+            return {"_id": uid, "name": "orig@gmail.com", "roles": []}
+
+        fake_api = types.SimpleNamespace(
+            get_company_orders=_fake_get_orders,
+            get_company_directors=_fake_get_directors,
+            get_user_info_http=_fake_user_info,
+        )
+        fake_bot = types.SimpleNamespace(
+            fsc_member_ids=set(),
+            user_roles_map={},
+            bound_display_names={"u_evil": evil_md},
+            api=types.SimpleNamespace(_picture_small_map={}),
+        )
+        comp = {
+            "_id": "c_md_embed",
+            "companyName": "掛單與股東安全測試公司",
+            "listPrice": 100,
+            "lastPrice": 120,
+            "totalRelease": 1000,
+            "chairman": "",
+            "manager": "",
+        }
+
+        orig_cv_bot = company_views.bot
+        try:
+            company_views.bot = fake_bot
+
+            # 1. company_views.build_orders_embed() 掛單欄位不得形成可點擊外部連結
+            orders_embed = await company_views.build_orders_embed(fake_api, self.store, comp)
+            order_fields = getattr(orders_embed, "fields", None) or getattr(orders_embed, "_fields", []) or []
+            order_text = "\n".join(
+                (fld["value"] if isinstance(fld, dict) else (getattr(fld, "value", "") or ""))
+                for fld in order_fields
+            )
+            self.assertNotIn(evil_md, order_text)
+            self.assertIn(escaped_md, order_text)
+
+            # 2. company_views.build_directors_embed_and_options() 描述需跳脫，但 SelectOption 純文字標籤不重複跳脫
+            dir_embed, dir_opts, _ = await company_views.build_directors_embed_and_options(fake_api, self.store, comp, page=0)
+            dir_desc = getattr(dir_embed, "description", "") or ""
+            self.assertNotIn(evil_md, dir_desc)
+            self.assertIn(escaped_md, dir_desc)
+            self.assertEqual(len(dir_opts), 1)
+            self.assertIn(evil_md, dir_opts[0].label)
+            self.assertNotIn(r"\[", dir_opts[0].label)
+        finally:
+            company_views.bot = orig_cv_bot
+
+        # 3. bot.py 即時掛單與即時成交通知 Embed 欄位皆須跳脫公開顯示名稱
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.store = self.store
+        bot_inst.bound_display_names = {"u_evil": evil_md}
+        bot_inst.blacklisted_user_ids = set()
+        bot_inst.fsc_member_ids = set()
+        bot_inst.user_roles_map = {}
+        bot_inst.company_cache = {"c_md_embed": {"companyName": "掛單與股東安全測試公司"}}
+        bot_inst._known_trade_ids = {}
+        bot_inst._known_order_ids = {}
+        bot_inst._trade_seen_keys = set()
+        bot_inst._order_seen_keys = set()
+        bot_inst._recent_order_fingerprints = {}
+        bot_inst._recent_notify_locks = {}
+        bot_inst._notified_keys = {}
+        bot_inst._notified_order_keys = {}
+        bot_inst._notified_trade_keys = {}
+        bot_inst._notified_locks = {}
+        bot_inst._channel_locks = {}
+        bot_inst.ddp = None
+        bot_inst.realtime = types.SimpleNamespace(docs={"orders": {}})
+        bot_inst._in_flight_events = set()
+        bot_inst._delivery_lock_stripes = [asyncio.Lock() for _ in range(16)]
+        bot_inst._user_delivery_locks = {}
+        bot_inst._user_delivery_lock_guard = bot_mod.threading.Lock()
+        bot_inst.api = fake_api
+
+        self.store.upsert_trade_alert(9955, 7901, "c_md_embed", "掛單與股東安全測試公司", 1)
+        self.store.upsert_order_alert(9955, 7901, "c_md_embed", "掛單與股東安全測試公司", "both", [])
+
+        sent_embeds: list[discord.Embed] = []
+
+        class _FakeChannel(bot_mod.discord.abc.Messageable):
+            def __init__(self, cid: int):
+                self.id = cid
+            async def _get_channel(self):
+                return self
+            async def send(self, content=None, *, embed=None, **kwargs):
+                if embed is not None:
+                    sent_embeds.append(embed)
+                return types.SimpleNamespace(id=self.id)
+
+        ch_obj = _FakeChannel(9955)
+        bot_inst.get_channel = lambda cid: ch_obj if int(cid) == 9955 else None
+
+        ok_tr = await bot_inst._on_realtime_trade_added(
+            {
+                "_id": "tr_md_1",
+                "companyId": "c_md_embed",
+                "userId": ["u_evil", "u_evil"],
+                "data": {"price": 120, "amount": 5},
+                "createdAt": {"$date": 1765878400000},
+            }
+        )
+        ok_ord = await bot_inst._on_realtime_order_added(
+            {
+                "_id": "ord_md_1",
+                "_source": "orders",
+                "companyId": "c_md_embed",
+                "orderType": "購入",
+                "userId": "u_evil",
+                "unitPrice": 120,
+                "amount": 10,
+                "done": 0,
+                "createdAt": {"$date": 1765878401000},
+            }
+        )
+        self.assertTrue(ok_tr)
+        self.assertTrue(ok_ord)
+        self.assertEqual(len(sent_embeds), 2)
+
+        for emb in sent_embeds:
+            flds = getattr(emb, "fields", None) or getattr(emb, "_fields", []) or []
+            joined = "\n".join(
+                (fld["value"] if isinstance(fld, dict) else (getattr(fld, "value", "") or ""))
+                for fld in flds
+            )
+            self.assertNotIn(evil_md, joined)
+            self.assertIn(escaped_md, joined)
+
     async def test_p2_1_foundation_invest_confirm_enforces_quota_and_warns_full_autofollow(self) -> None:
         from unittest.mock import AsyncMock, patch
 
