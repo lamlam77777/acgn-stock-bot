@@ -13732,9 +13732,10 @@ export const siteList = {
         self.assertIn("round39", sent_payloads[0])
 
     async def test_museum_preload_finishing_after_etag_check_does_not_reintroduce_unverified_round(self):
-        """P2-2 反向競態回歸：ETag 檢查先排除未部署 round37 並提交快取後，較晚完成的預載不得將 round37 寫回展示快取。"""
+        """反向競態回歸：ETag 檢查先排除未部署 round37 後，較晚完成的預載不得讓 round37 殘留於 Bot、SQLite 或 DDP 記憶體／磁碟快取。"""
         import asyncio
-        from types import SimpleNamespace
+        import tempfile
+        from pathlib import Path
         from unittest.mock import AsyncMock
 
         r36 = {"round": "round36", "num": 36, "year": 2026, "title": "第 36 賽季"}
@@ -13744,45 +13745,61 @@ export const siteList = {
         preload_fetch_started = asyncio.Event()
         resume_preload_fetch = asyncio.Event()
 
-        async def fake_get_rounds(use_cache: bool = True):
-            preload_fetch_started.set()
-            await resume_preload_fetch.wait()
-            return [r38, r37, r36]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            real_api = bot_mod.ACGNStockClient(museum_cache_dir=Path(tmpdir))
 
-        async def fake_companies(round_key: str, use_cache: bool = True):
-            if round_key == "round37":
-                raise RuntimeError("HTTP 404")
-            return [{"_id": f"c_{round_key}", "companyName": f"{round_key}冠軍", "totalValue": 400000, "lastPrice": 400}]
+            async def fake_get_rounds(use_cache: bool = True):
+                preload_fetch_started.set()
+                await resume_preload_fetch.wait()
+                # 模擬真實 get_museum_rounds() 在回傳前先將完整 sites.ts 清單寫入 DDP 記憶體與磁碟快取
+                await real_api._set_museum_cached("museum:rounds", [r38, r37, r36], ttl=21600.0)
+                return [r38, r37, r36]
 
-        bot_inst = bot_mod.ACGNStockBot()
-        bot_inst.store = self.store
-        bot_inst.museum_rounds = []
-        bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
-        bot_inst.api = SimpleNamespace(
-            get_museum_rounds=AsyncMock(side_effect=fake_get_rounds),
-            check_museum_sites_update=AsyncMock(return_value={"status": "ok", "etag": '"etag-38"', "rounds": [r38, r37, r36]}),
-            get_museum_round_companies=AsyncMock(side_effect=fake_companies),
-            get_museum_round_users=AsyncMock(return_value={}),
-            _set_museum_cached=AsyncMock(),
-        )
+            async def fake_companies(round_key: str, use_cache: bool = True):
+                if round_key == "round37":
+                    raise RuntimeError("HTTP 404")
+                return [{"_id": f"c_{round_key}", "companyName": f"{round_key}冠軍", "totalValue": 400000, "lastPrice": 400}]
 
-        # 1) 啟動預載並暫停於 get_museum_rounds() 等待回應
-        preload_task = asyncio.create_task(bot_inst._preload_museum_rounds())
-        await preload_fetch_started.wait()
+            real_api.get_museum_rounds = AsyncMock(side_effect=fake_get_rounds)  # type: ignore[method-assign]
+            real_api.check_museum_sites_update = AsyncMock(  # type: ignore[method-assign]
+                return_value={"status": "ok", "etag": '"etag-38"', "rounds": [r38, r37, r36]}
+            )
+            real_api.get_museum_round_companies = AsyncMock(side_effect=fake_companies)  # type: ignore[method-assign]
+            real_api.get_museum_round_users = AsyncMock(return_value={})  # type: ignore[method-assign]
 
-        # 2) ETag 檢查搶先完成：驗證 round38/round36 並排除未部署的 round37
-        changed = await bot_inst._check_and_run_museum_refresh(force=True)
-        self.assertFalse(changed)
-        self.assertEqual(bot_inst._load_verified_museum_round_keys(), {"round36", "round38"})
-        self.assertEqual([r["round"] for r in bot_inst.museum_rounds], ["round38", "round36"])
-        self.assertEqual(self.store.get_meta("museum_pending_round_key"), "round37")
+            bot_inst = bot_mod.ACGNStockBot()
+            bot_inst.store = self.store
+            bot_inst.museum_rounds = []
+            bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
+            bot_inst.api = real_api
 
-        # 3) 較晚完成的預載恢復寫入：必須依已驗證基準過濾，不可將未就緒的 round37 寫回記憶體或 SQLite 展示快取
-        resume_preload_fetch.set()
-        await preload_task
-        self.assertEqual([r["round"] for r in bot_inst.museum_rounds], ["round38", "round36"])
-        persisted_display = bot_inst._load_json_meta("cache_museum_rounds")
-        self.assertEqual([r["round"] for r in persisted_display], ["round38", "round36"])
+            # 1) 啟動預載並暫停於 get_museum_rounds() 等待回應
+            preload_task = asyncio.create_task(bot_inst._preload_museum_rounds())
+            await preload_fetch_started.wait()
+
+            # 2) ETag 檢查搶先完成：驗證 round38/round36 並排除未部署的 round37
+            changed = await bot_inst._check_and_run_museum_refresh(force=True)
+            self.assertFalse(changed)
+            self.assertEqual(bot_inst._load_verified_museum_round_keys(), {"round36", "round38"})
+            self.assertEqual([r["round"] for r in bot_inst.museum_rounds], ["round38", "round36"])
+            self.assertEqual(self.store.get_meta("museum_pending_round_key"), "round37")
+
+            # 3) 較晚完成的預載恢復寫入：必須依已驗證基準過濾並同步覆寫 DDP 內部記憶體與磁碟快取
+            resume_preload_fetch.set()
+            await preload_task
+            self.assertEqual([r["round"] for r in bot_inst.museum_rounds], ["round38", "round36"])
+            persisted_display = bot_inst._load_json_meta("cache_museum_rounds")
+            self.assertEqual([r["round"] for r in persisted_display], ["round38", "round36"])
+
+            mem_cached = real_api._get_cached("museum:rounds")
+            self.assertIsNotNone(mem_cached)
+            self.assertEqual([r["round"] for r in mem_cached], ["round38", "round36"])
+
+            # 清空記憶體快取後從磁碟快取重讀，亦僅保留已驗證賽季
+            real_api._cache.clear()
+            disk_cached = await real_api._get_museum_cached("museum:rounds", ttl=21600.0, disk_max_age=86400.0)
+            self.assertIsNotNone(disk_cached)
+            self.assertEqual([r["round"] for r in disk_cached], ["round38", "round36"])
 
     async def test_museum_outbox_and_verified_baseline_commit_atomic_and_crash_safe(self):
         """崩潰一致性回歸：outbox 與已驗證基準須單一交易原子提交，且即使重啟遇殘留 outbox 亦不可重複公告。"""

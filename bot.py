@@ -919,6 +919,8 @@ class ACGNStockBot(discord.Client):
                 migrate_meta_updates["museum_pending_round_key"] = unready_keys[0]
             async with self._get_museum_cache_lock():
                 await self._run_db(self.store.set_meta_many, migrate_meta_updates)
+                if hasattr(self.api, "_set_museum_cached"):
+                    await self.api._set_museum_cached("museum:rounds", verified_cached_rounds, ttl=21600.0)
 
     def _get_museum_cache_lock(self) -> asyncio.Lock:
         if self._museum_cache_lock is None:
@@ -945,6 +947,8 @@ class ACGNStockBot(discord.Client):
                     self._museum_rounds_from_preload = True
                 await self._run_db(self._save_json_meta, "cache_museum_rounds", publish_rounds)
                 self.museum_rounds = publish_rounds
+                if hasattr(self.api, "_set_museum_cached"):
+                    await self.api._set_museum_cached("museum:rounds", publish_rounds, ttl=21600.0)
             log.info("已載入歷史博物館賽季清單，共 %d 期。", len(self.museum_rounds))
         except Exception as exc:
             log.warning("預載歷史博物館賽季清單失敗: %s", exc)
@@ -2491,7 +2495,7 @@ class ACGNStockBot(discord.Client):
                 await self._run_db(self.store.set_meta_many, init_meta_updates)
                 self._museum_rounds_from_preload = False
                 self.museum_rounds = verified_init_rounds
-                if verified_init_clean and hasattr(self.api, "_set_museum_cached"):
+                if hasattr(self.api, "_set_museum_cached"):
                     await self.api._set_museum_cached("museum:rounds", verified_init_rounds, ttl=21600.0)
 
             if not unready_init_keys:
