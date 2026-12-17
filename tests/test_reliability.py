@@ -13155,6 +13155,77 @@ export const siteList = {
         self.assertEqual(len(sent_payloads), 2)
         self.assertIn("round37", sent_payloads[1])
 
+    async def test_museum_preload_does_not_overwrite_verified_baseline_before_etag_check(self):
+        """P2-4 回歸：重啟時 _preload_museum_rounds() 若先取得含新賽季清單，不得覆寫已驗證基準，後續 ETag 檢查仍須驗證並公告。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        self.store.set_meta("system_status_notify", '{"channel_id": 9105, "user_id": 705}')
+        r36 = {"round": "round36", "num": 36, "year": 2026, "title": "第 36 賽季"}
+        r37 = {"round": "round37", "num": 37, "year": 2026, "title": "第 37 賽季"}
+
+        # 模擬升級前／停機前 SQLite 僅有舊版展示快取 round36（甚至尚未寫入 museum_verified_rounds_json）
+        self.store.set_meta("cache_museum_rounds", bot_mod.json.dumps([r36], ensure_ascii=False))
+        self.store.set_meta("museum_sites_etag", '"etag-36"')
+
+        sent_payloads: list[str] = []
+
+        class _FakeChannel(bot_mod.discord.abc.Messageable):
+            async def _get_channel(self):
+                return self
+
+            async def send(self, content=None, **kwargs):
+                sent_payloads.append(content or "")
+                return SimpleNamespace(id=5590)
+
+        r37_ready = {"active": False}
+
+        async def fake_companies(round_key: str, use_cache: bool = True):
+            if round_key == "round37" and not r37_ready["active"]:
+                raise RuntimeError("round37 not deployed yet")
+            return [{"_id": "c37", "companyName": "新賽季冠軍", "totalValue": 777777, "lastPrice": 700}]
+
+        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst.store = self.store
+        bot_inst.museum_rounds = []
+        bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
+        bot_inst.get_channel = lambda cid: _FakeChannel() if cid == 9105 else None  # type: ignore[method-assign]
+        bot_inst.api = SimpleNamespace(
+            get_museum_rounds=AsyncMock(return_value=[r37, r36]),
+            check_museum_sites_update=AsyncMock(return_value={"status": "ok", "etag": '"etag-37"', "rounds": [r37, r36]}),
+            get_museum_round_companies=AsyncMock(side_effect=fake_companies),
+            get_museum_round_users=AsyncMock(return_value={}),
+            _set_museum_cached=AsyncMock(),
+        )
+
+        # 1) 啟動預載搶先在 Discord Ready / ETag 檢查之前執行並取得含 round37 的最新清單
+        await bot_inst._preload_museum_rounds()
+        self.assertEqual([r["round"] for r in bot_inst.museum_rounds], ["round37", "round36"])
+        # 已驗證基準必須凍結為舊基準 round36，絕不可被預載覆寫為含 round37
+        self.assertEqual(bot_inst._load_verified_museum_round_keys(), {"round36"})
+
+        # 2) Discord Ready 後首次 ETag 檢查：round37 尚未部署 -> 不可靜默略過，須建立 pending 且維持舊基準與舊 ETag
+        changed1 = await bot_inst._check_and_run_museum_refresh(force=True)
+        self.assertFalse(changed1)
+        self.assertEqual(self.store.get_meta("museum_pending_round_key"), "round37")
+        self.assertEqual(self.store.get_meta("museum_sites_etag"), '"etag-36"')
+        self.assertEqual(bot_inst._load_verified_museum_round_keys(), {"round36"})
+        self.assertEqual(sent_payloads, [])
+
+        # 3) round37 部署完成後重試：更新已驗證基準、推進 ETag、清除 pending 並發送系統公告
+        r37_ready["active"] = True
+        with (
+            patch.object(bot_mod, "build_museum_top3_embeds", return_value=[]),
+            patch.object(bot_mod, "MuseumTop3View", return_value=None),
+        ):
+            changed2 = await bot_inst._check_and_run_museum_refresh(force=True)
+        self.assertTrue(changed2)
+        self.assertEqual(bot_inst._load_verified_museum_round_keys(), {"round36", "round37"})
+        self.assertEqual(self.store.get_meta("museum_pending_round_key"), "")
+        self.assertEqual(self.store.get_meta("museum_sites_etag"), '"etag-37"')
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertIn("round37", sent_payloads[0])
+
 
 class TestZombieSubscriptionCleanup(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
