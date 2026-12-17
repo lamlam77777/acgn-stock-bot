@@ -15905,5 +15905,53 @@ class TestMainAuditP3Fixes(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cfg._env_float("TEST_FLT_NINF", 2.0, min_value=0.5, max_value=300.0), 2.0)
 
 
+
+class TestMentionHelpEmbed(unittest.TestCase):
+    """回歸測試：@Bot 提及使用說明卡片中的所有斜線指令皆真實註冊於 bot.py，且涵蓋最新功能入口。"""
+
+    def test_mention_help_embed_commands_registered_and_up_to_date(self) -> None:
+        import ast
+        import re
+        from pathlib import Path
+        from acgnbot.formatting import build_bot_help_embed
+
+        bot_src = Path("bot.py").read_text(encoding="utf-8")
+        tree = ast.parse(bot_src)
+        registered: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)):
+                for dec in node.decorator_list:
+                    if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr == "command":
+                        for kw in dec.keywords:
+                            if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                                registered.add(kw.value.value)
+
+        emb = build_bot_help_embed()
+        chunks = [emb.title or "", emb.description or ""]
+        for f in emb.fields:
+            chunks.append(f["name"] if isinstance(f, dict) else (f.name or ""))
+            chunks.append(f["value"] if isinstance(f, dict) else (f.value or ""))
+        footer_text = emb.footer.get("text", "") if isinstance(emb.footer, dict) else (getattr(emb.footer, "text", "") or "")
+        chunks.append(footer_text)
+        full_text = "\n".join(chunks)
+
+        cmd_re = re.compile(r"`/([a-z][a-z0-9_]*)")
+        mentioned = set(cmd_re.findall(full_text))
+        self.assertTrue(mentioned)
+        missing = sorted(c for c in mentioned if c not in registered)
+        self.assertEqual(missing, [], f"@Bot 使用說明卡片包含未註冊指令: {missing}")
+
+        for expected in (
+            "/help",
+            "/chart",
+            "/set_display_name",
+            "查看此訊息股價圖表",
+            "快速訂閱此訊息標的",
+            "查詢 ACGN 玩家檔案",
+            "管理此成員本頻道訂閱",
+            "跨頻道",
+        ):
+            self.assertIn(expected, full_text)
+
 if __name__ == "__main__":
     unittest.main()

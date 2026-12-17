@@ -1746,30 +1746,105 @@ def _render_donut_chart(
         finally:
             plt.close(fig)
 
+async def _fetch_pending_sell_shares(
+    api: Any,
+    company_id: str,
+    *,
+    max_pages: int = 20,
+) -> tuple[int, bool]:
+    """分頁抓取公司未成交賣單並合計掛賣中股數，回傳 (pending_sell_shares, truncated)。
+
+    買單鎖定現金、不計入股權分母；僅統計賣單（orderType 若存在須為「賣出」）的 (amount - done)。
+    """
+    if not hasattr(api, "get_company_orders"):
+        return 0, False
+
+    total_sell = 0
+    seen_ids: set[str] = set()
+    prev_page: list[dict[str, Any]] | None = None
+    truncated = False
+    page_size = 10
+
+    for page_idx in range(max_pages):
+        try:
+            page = await api.get_company_orders(company_id, "sell", offset=page_idx * page_size)
+        except Exception:
+            if page_idx > 0:
+                truncated = True
+            break
+        if not page:
+            break
+
+        has_any_id = any(isinstance(o, dict) and o.get("_id") for o in page)
+        if page_idx > 0 and not has_any_id and page == prev_page:
+            break
+        prev_page = list(page)
+
+        added_new = 0
+        for o in page:
+            if not isinstance(o, dict):
+                continue
+            oid = o.get("_id")
+            if oid is not None:
+                oid_str = str(oid)
+                if oid_str in seen_ids:
+                    continue
+                seen_ids.add(oid_str)
+            added_new += 1
+            otype = o.get("orderType")
+            if otype is not None and str(otype) != "賣出":
+                continue
+            rem = max(0, int(o.get("amount") or 0) - int(o.get("done") or 0))
+            total_sell += rem
+
+        if has_any_id and added_new == 0:
+            break
+        if len(page) < page_size:
+            break
+        if page_idx == max_pages - 1:
+            truncated = True
+
+    return total_sell, truncated
+
+
 def render_ownership_donut_chart(
     company_name: str,
     holders: list[tuple[str, int]],
     *,
     total_release: int,
+    pending_sell_shares: int = 0,
 ) -> bytes:
-    """將公司前幾大股東與其餘散戶持股渲染為股權集中度甜甜圈圖 PNG。"""
+    """將公司前幾大股東、掛賣中股數與其餘散戶持股渲染為股權集中度甜甜圈圖 PNG。"""
     clean = [(str(n), int(q)) for n, q in (holders or []) if int(q) > 0]
-    if not clean:
+    pending_sell = max(0, int(pending_sell_shares or 0))
+    if not clean and pending_sell <= 0:
         raise ValueError(f"**{company_name}** 查無股東持股資料。")
     clean.sort(key=lambda x: x[1], reverse=True)
     top = clean[:8]
     top_sum = sum(q for _, q in top)
-    total_shares = max(int(total_release or 0), top_sum)
-    others = max(0, total_shares - top_sum)
+    total_shares = max(int(total_release or 0), top_sum + pending_sell)
+    others = max(0, total_shares - top_sum - pending_sell)
 
     slices: list[tuple[str, float, str | None]] = [(n, float(q), None) for n, q in top]
+    if pending_sell > 0:
+        slices.append(("掛賣中", float(pending_sell), "#EB459E"))
     if others > 0:
         slices.append(("其他股東", float(others), "#6D727E"))
 
     top3_pct = (sum(q for _, q in top[:3]) / total_shares * 100.0) if total_shares > 0 else 0.0
-    top1_name, top1_q = top[0]
-    top1_pct = (top1_q / total_shares * 100.0) if total_shares > 0 else 0.0
-    subtitle = f"最大股東：{top1_name}（{top1_pct:.1f}%）  |  前 3 大合計：{top3_pct:.1f}%  |  總釋股：{total_shares:,} 股"
+    sell_pct = (pending_sell / total_shares * 100.0) if total_shares > 0 else 0.0
+    if top:
+        top1_name, top1_q = top[0]
+        top1_pct = (top1_q / total_shares * 100.0) if total_shares > 0 else 0.0
+        if pending_sell > 0:
+            subtitle = (
+                f"最大股東：{top1_name}（{top1_pct:.1f}%）  |  前 3 大：{top3_pct:.1f}%  |  "
+                f"掛賣中：{sell_pct:.1f}%  |  總釋股：{total_shares:,} 股"
+            )
+        else:
+            subtitle = f"最大股東：{top1_name}（{top1_pct:.1f}%）  |  前 3 大合計：{top3_pct:.1f}%  |  總釋股：{total_shares:,} 股"
+    else:
+        subtitle = f"掛賣中：{pending_sell:,} 股（{sell_pct:.1f}%）  |  總釋股：{total_shares:,} 股"
     return _render_donut_chart(
         f"{company_name}｜股權集中度分佈",
         subtitle,
@@ -1786,11 +1861,15 @@ async def build_ownership_donut_message(
     *,
     user_names: dict[str, str] | None = None,
 ) -> tuple[discord.Embed, discord.File]:
-    """抓取公司大股東清單並繪製股權集中度甜甜圈圖，回傳 (Embed, File)。"""
+    """抓取公司大股東清單與市場未成交賣單並繪製股權集中度甜甜圈圖，回傳 (Embed, File)。"""
     cid = str(company.get("_id") or "")
     cname = str(company.get("companyName") or cid)
-    directors = await api.get_company_directors(cid, offset=0)
-    if not directors:
+    directors, (pending_sell_shares, sell_truncated) = await asyncio.gather(
+        api.get_company_directors(cid, offset=0),
+        _fetch_pending_sell_shares(api, cid),
+    )
+    directors = list(directors or [])
+    if not directors and pending_sell_shares <= 0:
         raise ValueError(f"**{cname}** 查無股東持股名單。")
 
     name_map = dict(user_names or {})
@@ -1814,11 +1893,13 @@ async def build_ownership_donut_message(
             holders.append((label, qty))
 
     total_release = int(company.get("totalRelease") or 0)
+    effective_total = max(total_release, sum(q for _, q in holders) + pending_sell_shares)
     png_bytes = await asyncio.to_thread(
         render_ownership_donut_chart,
         cname,
         holders,
         total_release=total_release,
+        pending_sell_shares=pending_sell_shares,
     )
     filename = f"ownership_{cid}.png"
     file = discord.File(io.BytesIO(png_bytes), filename=filename)
@@ -1829,7 +1910,13 @@ async def build_ownership_donut_message(
         timestamp=datetime.now(timezone.utc),
     )
     embed.set_image(url=f"attachment://{filename}")
-    embed.set_footer(text=f"總釋股 {total_release:,} 股 ｜ 顯示前 {len(holders)} 大股東與其餘持股比例")
+    if pending_sell_shares > 0:
+        suffix = "（以上）" if sell_truncated else ""
+        embed.set_footer(
+            text=f"總釋股 {effective_total:,} 股 ｜ 掛賣中 {pending_sell_shares:,} 股{suffix} ｜ 顯示前 {len(holders)} 大股東與其餘持股比例"
+        )
+    else:
+        embed.set_footer(text=f"總釋股 {effective_total:,} 股 ｜ 顯示前 {len(holders)} 大股東與其餘持股比例")
     return embed, file
 
 

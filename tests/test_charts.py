@@ -1849,5 +1849,74 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
         finally:
             bind_view_mod.install(bot=orig_bot)
 
+
+class OwnershipPendingSellTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ownership_donut_carves_out_pending_sell_shares_across_pages(self):
+        from unittest.mock import patch
+        import acgnbot.charts as charts_mod
+
+        # Page 0: 10 sell orders (10 * 10 = 100 remaining), Page 1: 1 dup + 1 valid sell (35) + 1 non-sell ignored
+        page0 = [{"_id": f"s{i}", "orderType": "賣出", "amount": 15, "done": 5} for i in range(10)]
+        page1 = [
+            {"_id": "s9", "orderType": "賣出", "amount": 15, "done": 5},  # duplicate _id
+            {"_id": "s10", "orderType": "賣出", "amount": 50, "done": 15},  # 35 remaining
+            {"_id": "b1", "orderType": "購入", "amount": 999, "done": 0},  # non-sell ignored
+        ]
+
+        async def fake_orders(cid, side, offset=0):
+            self.assertEqual(side, "sell")
+            if offset == 0:
+                return page0
+            if offset == 10:
+                return page1
+            return []
+
+        api = SimpleNamespace(
+            get_company_directors=AsyncMock(
+                return_value=[{"userId": "u1", "stocks": 400}, {"userId": "u2", "stocks": 200}]
+            ),
+            get_company_orders=AsyncMock(side_effect=fake_orders),
+            get_user_info_http=AsyncMock(side_effect=lambda u: {"name": f"股東_{u}"}),
+        )
+        comp = {"_id": "c_sell", "companyName": "賣單測試公司", "totalRelease": 1000}
+
+        captured: dict[str, object] = {}
+        orig_donut = charts_mod._render_donut_chart
+
+        def spy_donut(title, subtitle, slices, center_label, center_value, *, value_fmt="money"):
+            captured["subtitle"] = subtitle
+            captured["slices"] = list(slices)
+            return orig_donut(title, subtitle, slices, center_label, center_value, value_fmt=value_fmt)
+
+        with patch.object(charts_mod, "_render_donut_chart", side_effect=spy_donut):
+            emb, f = await build_ownership_donut_message(api, comp)
+            f.close()
+
+        slice_map = {name: int(val) for name, val, _ in captured["slices"]}
+        self.assertEqual(slice_map["股東_u1"], 400)
+        self.assertEqual(slice_map["股東_u2"], 200)
+        self.assertEqual(slice_map["掛賣中"], 135)
+        self.assertEqual(slice_map["其他股東"], 265)
+        self.assertIn("掛賣中：13.5%", str(captured["subtitle"]))
+        footer_txt = emb.footer.get("text", "") if isinstance(emb.footer, dict) else (getattr(emb.footer, "text", "") or "")
+        self.assertIn("掛賣中 135 股", footer_txt)
+
+    async def test_ownership_donut_graceful_fallback_on_orders_error_and_all_sell_edge(self):
+        # 1) Orders fetch fails -> still renders normally without pending sell slice
+        api_err = SimpleNamespace(
+            get_company_directors=AsyncMock(return_value=[{"userId": "u1", "stocks": 300}]),
+            get_company_orders=AsyncMock(side_effect=RuntimeError("ddp timeout")),
+            get_user_info_http=AsyncMock(return_value={"name": "股東甲"}),
+        )
+        comp = {"_id": "c_err", "companyName": "容錯公司", "totalRelease": 500}
+        emb, f = await build_ownership_donut_message(api_err, comp)
+        f.close()
+        footer_txt = emb.footer.get("text", "") if isinstance(emb.footer, dict) else (getattr(emb.footer, "text", "") or "")
+        self.assertNotIn("掛賣中", footer_txt)
+
+        # 2) All shares on sell order (no directors) -> renders without IndexError
+        png = render_ownership_donut_chart("全掛賣公司", [], total_release=200, pending_sell_shares=200)
+        self.assertTrue(png.startswith(b"\x89PNG"))
+
 if __name__ == "__main__":
     unittest.main()
