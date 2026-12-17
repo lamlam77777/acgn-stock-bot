@@ -2468,29 +2468,9 @@ class ACGNStockClient:
             self._set_cached(cache_key, data, ttl=3600.0)
             return data
 
-    async def get_museum_rounds(self, use_cache: bool = True) -> list[dict[str, Any]]:
-        """
-        從 ACGN 股市歷史博物館設定檔 (sites.ts) 取得所有有效歷史賽季清單（由新到舊）。
-        """
-        cache_key = "museum:rounds"
-        if use_cache:
-            cached = await self._get_museum_cached(cache_key, ttl=21600.0, disk_max_age=86400.0)
-            if cached is not None:
-                for r in cached:
-                    if isinstance(r, dict) and r.get("title"):
-                        r["title"] = normalize_museum_round_title(str(r["title"]), r.get("num"))
-                return cached
-
-        session = await self._get_http()
-        text, _ = await self._fetch_museum_text_safe(
-            session,
-            MUSEUM_SITES_TS_URL,
-            allowed_hosts=("raw.githubusercontent.com",),
-        )
-        if text is None:
-            raise RuntimeError("無法安全讀取博物館賽季清單")
-
-        # 解析 siteList 中的每個 roundN 區塊
+    @staticmethod
+    def _parse_museum_sites_ts(text: str) -> list[dict[str, Any]]:
+        """解析博物館 sites.ts 中的有效歷史賽季清單（過濾 disabled: true，由新到舊排序）。"""
         pattern = re.compile(
             r"(round\d+)\s*:\s*\{([\s\S]*?)\n\s*\},",
             re.MULTILINE,
@@ -2516,6 +2496,91 @@ class ACGNStockClient:
             )
 
         rounds.sort(key=lambda r: r["num"], reverse=True)
+        return rounds
+
+    async def check_museum_sites_update(self, *, etag: str = "") -> dict[str, Any]:
+        """以 If-None-Match (ETag) 輕量檢查博物館 sites.ts 是否有更新，回傳狀態、ETag 與賽季清單。"""
+        allowed_hosts = ("raw.githubusercontent.com",)
+        current = validate_museum_url(MUSEUM_SITES_TS_URL, allowed_hosts=allowed_hosts)
+        if not current:
+            raise RuntimeError("博物館 sites.ts 網址未通過安全驗證")
+
+        headers: dict[str, str] = {}
+        clean_etag = str(etag or "").strip()
+        if clean_etag:
+            headers["If-None-Match"] = clean_etag
+
+        session = await self._get_http()
+        limit_bytes = 10 * 1024 * 1024
+        for _ in range(6):
+            async with session.get(current, headers=headers, allow_redirects=False) as resp:
+                resp_etag = str(resp.headers.get("ETag") or "").strip() if hasattr(resp, "headers") else ""
+                if resp.status == 304:
+                    return {
+                        "status": "not_modified",
+                        "etag": resp_etag or clean_etag,
+                        "rounds": None,
+                    }
+                if resp.status == 200:
+                    cl_header = resp.headers.get("Content-Length") if hasattr(resp, "headers") else None
+                    if cl_header and str(cl_header).strip().isdigit() and int(str(cl_header).strip()) > limit_bytes:
+                        raise RuntimeError("博物館 sites.ts 回應大小超過上限")
+                    content_stream = getattr(resp, "content", None)
+                    if content_stream is not None and hasattr(content_stream, "read"):
+                        chunks = bytearray()
+                        while True:
+                            remaining = (limit_bytes + 1) - len(chunks)
+                            chunk = await content_stream.read(min(65536, remaining))
+                            if not chunk:
+                                break
+                            chunks.extend(chunk)
+                            if len(chunks) > limit_bytes:
+                                raise RuntimeError("博物館 sites.ts 實際內容超過上限")
+                        text = bytes(chunks).decode("utf-8", errors="replace")
+                    else:
+                        text = await resp.text()
+                        if len(text.encode("utf-8", errors="ignore")) > limit_bytes:
+                            raise RuntimeError("博物館 sites.ts 文字內容超過上限")
+
+                    rounds = self._parse_museum_sites_ts(text)
+                    return {
+                        "status": "ok",
+                        "etag": resp_etag,
+                        "rounds": rounds,
+                    }
+                if resp.status in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("Location", "") if hasattr(resp, "headers") else ""
+                    nxt = validate_museum_url(loc, base_url=current, allowed_hosts=allowed_hosts)
+                    if not nxt:
+                        raise RuntimeError("拒絕不安全的博物館 sites.ts 重導向")
+                    current = nxt
+                    continue
+                raise RuntimeError(f"博物館 sites.ts 檢查失敗 (HTTP {resp.status})")
+        raise RuntimeError("博物館 sites.ts 重導向次數過多")
+
+    async def get_museum_rounds(self, use_cache: bool = True) -> list[dict[str, Any]]:
+        """
+        從 ACGN 股市歷史博物館設定檔 (sites.ts) 取得所有有效歷史賽季清單（由新到舊）。
+        """
+        cache_key = "museum:rounds"
+        if use_cache:
+            cached = await self._get_museum_cached(cache_key, ttl=21600.0, disk_max_age=86400.0)
+            if cached is not None:
+                for r in cached:
+                    if isinstance(r, dict) and r.get("title"):
+                        r["title"] = normalize_museum_round_title(str(r["title"]), r.get("num"))
+                return cached
+
+        session = await self._get_http()
+        text, _ = await self._fetch_museum_text_safe(
+            session,
+            MUSEUM_SITES_TS_URL,
+            allowed_hosts=("raw.githubusercontent.com",),
+        )
+        if text is None:
+            raise RuntimeError("無法安全讀取博物館賽季清單")
+
+        rounds = self._parse_museum_sites_ts(text)
         await self._set_museum_cached(cache_key, rounds, ttl=21600.0)
         return rounds
 

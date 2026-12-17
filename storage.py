@@ -1093,6 +1093,19 @@ class SubscriptionStore:
                 (key, str(value)),
             )
 
+    def set_meta_many(self, items: dict[str, str]) -> None:
+        """在單一 SQLite 交易內原子寫入多筆 bot_meta 鍵值。"""
+        if not items:
+            return
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO bot_meta (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                [(str(k), str(v)) for k, v in items.items()],
+            )
+
     _META_PENDING_NEW_ROUND_UNSUB = "pending_new_round_unsub_notice"
 
     def cleanup_for_new_round(

@@ -11,6 +11,7 @@ import discord
 from acgnbot.config import (
     CATCHUP_MAX_AGE_SEC,
     CATCHUP_MAX_ITEMS_PER_COMPANY,
+    MUSEUM_SITES_CHECK_HOURS,
     TZ_HKT,
 )
 from acgnbot.formatting import _fmt_uptime, _get_memory_mb, _set_timed_footer
@@ -216,13 +217,27 @@ async def build_status_embed() -> discord.Embed:
     embed.add_field(name="📦 快取統計", value=cache_text, inline=False)
 
     # 維運與監控
-    museum_due = await bot._run_db(bot.store.get_meta, "museum_refresh_due_ts")
+    museum_pending_round = (await bot._run_db(bot.store.get_meta, "museum_pending_round_key") or "").strip()
+    museum_pending_announce = (await bot._run_db(bot.store.get_meta, "museum_pending_announce_json") or "").strip()
+    museum_last_check = (await bot._run_db(bot.store.get_meta, "museum_last_sites_check_ts") or "").strip()
     sys_cfg = await bot._run_db(bot.get_system_notify_config)
-    museum_due_line = (
-        f"• **博物館自動更新**：<t:{int(float(museum_due))}:d> <t:{int(float(museum_due))}:T>（<t:{int(float(museum_due))}:R>）"
-        if museum_due
-        else "• **博物館自動更新**：待新賽季開始後自動排定"
-    )
+    if museum_pending_round:
+        museum_due_line = (
+            f"• **博物館自動更新**：偵測到 `{museum_pending_round}`，等待站點資料就緒重試中"
+        )
+    elif museum_pending_announce:
+        museum_due_line = "• **博物館自動更新**：新賽季資料已更新，等待補發系統公告中"
+    elif museum_last_check:
+        try:
+            last_ts = int(float(museum_last_check))
+            museum_due_line = (
+                f"• **博物館自動更新**：每 `{MUSEUM_SITES_CHECK_HOURS}` 小時監看 `sites.ts`"
+                f"（上次檢查 <t:{last_ts}:R>）"
+            )
+        except ValueError:
+            museum_due_line = f"• **博物館自動更新**：每 `{MUSEUM_SITES_CHECK_HOURS}` 小時監看 `sites.ts`"
+    else:
+        museum_due_line = f"• **博物館自動更新**：每 `{MUSEUM_SITES_CHECK_HOURS}` 小時監看 `sites.ts`（待首次檢查）"
     grace_sec = int(cfg.get("ddp_disconnect_grace_sec", 30))
     grace_txt = f"斷線寬限 `{grace_sec}` 秒" if grace_sec > 0 else "斷線立即通知"
     sys_notify_line = (

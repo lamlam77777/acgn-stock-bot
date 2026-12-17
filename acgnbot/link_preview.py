@@ -157,8 +157,10 @@ async def build_acgn_link_previews(
                         notes.append(f"找不到進行中的新創計畫 `{item_id}`（可能已結束或下架）。")
             elif kind == "museum_company":
                 rkey, cid = item_id.split(":", 1)
-                rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
-                bot.museum_rounds = rounds
+                if hasattr(bot, "get_verified_museum_rounds"):
+                    rounds = await bot.get_verified_museum_rounds()
+                else:
+                    rounds = list(getattr(bot, "museum_rounds", None) or [])
                 round_info = _resolve_museum_round(rounds, rkey)
                 if not round_info:
                     notes.append(f"找不到博物館歷史賽季 `{rkey}`。")
@@ -183,8 +185,10 @@ async def build_acgn_link_previews(
 
             elif kind == "museum_player":
                 rkey, uid = item_id.split(":", 1)
-                rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
-                bot.museum_rounds = rounds
+                if hasattr(bot, "get_verified_museum_rounds"):
+                    rounds = await bot.get_verified_museum_rounds()
+                else:
+                    rounds = list(getattr(bot, "museum_rounds", None) or [])
                 round_info = _resolve_museum_round(rounds, rkey)
                 if not round_info:
                     notes.append(f"找不到博物館歷史賽季 `{rkey}`。")
@@ -228,8 +232,10 @@ async def build_acgn_link_previews(
 
             elif kind == "museum_round":
                 rkey = item_id
-                rounds = bot.museum_rounds or await bot.api.get_museum_rounds(use_cache=True)
-                bot.museum_rounds = rounds
+                if hasattr(bot, "get_verified_museum_rounds"):
+                    rounds = await bot.get_verified_museum_rounds()
+                else:
+                    rounds = list(getattr(bot, "museum_rounds", None) or [])
                 round_info = _resolve_museum_round(rounds, rkey)
                 if not round_info:
                     notes.append(f"找不到博物館歷史賽季 `{rkey}`。")

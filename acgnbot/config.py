@@ -24,6 +24,10 @@ try:
     MUSEUM_PREFETCH_DELAY_SEC = max(0.5, float(os.getenv("MUSEUM_PREFETCH_DELAY_SEC", "2.0")))
 except ValueError:
     MUSEUM_PREFETCH_DELAY_SEC = 2.0
+try:
+    MUSEUM_SITES_CHECK_HOURS = max(1, min(72, int(os.getenv("MUSEUM_SITES_CHECK_HOURS", "6"))))
+except ValueError:
+    MUSEUM_SITES_CHECK_HOURS = 6
 FOUNDATION_EXPIRE_SECONDS = 43200  # 官方 config.js foundExpireTime = 43,200,000 ms（12 小時）
 try:
     FOUNDATION_NEED_USERS = max(1, int(os.getenv("FOUNDATION_NEED_USERS", "5")))  # 官方新創成立最低投資人數門檻
