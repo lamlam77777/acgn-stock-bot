@@ -26,12 +26,12 @@ HELP_CATEGORY_META: dict[str, dict[str, str]] = {
     "market": {
         "emoji": "📈",
         "label": "行情查詢與圖表",
-        "desc": "公司股價、K 線圖、盤口掛單、成交紀錄與新創計畫",
+        "desc": "公司五頁儀表板、K 線走勢圖、新創計畫與市場事件倒數",
     },
     "account": {
         "emoji": "👤",
         "label": "帳號綁定、持股與 VIP",
-        "desc": "綁定 ACGN 帳號、玩家檔案、持股總覽與 VIP 監察",
+        "desc": "綁定 ACGN 帳號、個人持股、分紅試算與 VIP 消費規劃",
     },
     "alerts": {
         "emoji": "🔔",
@@ -41,7 +41,7 @@ HELP_CATEGORY_META: dict[str, dict[str, str]] = {
     "museum": {
         "emoji": "🏛️",
         "label": "賽季報表與歷史博物館",
-        "desc": "當季結算報表、歷屆商業賽季博物館與系統狀態",
+        "desc": "當季商業季報、歷屆博物館排行與跨賽季公司／玩家搜尋",
     },
     "menus": {
         "emoji": "🖱️",
@@ -67,8 +67,8 @@ def build_help_embed(category: str = "overview") -> discord.Embed:
         embed.add_field(
             name="🚀 新手快速上手三步驟",
             value=(
-                "1. **`/bind`** — 綁定您的 ACGN 帳號（解鎖個人持股、VIP 監察與快速預填）。\n"
-                "2. **`/stock` / `/chart`** — 查詢即時股價、分時／K 線圖與盤口深度。\n"
+                "1. **`/bind`** — 綁定您的 ACGN 帳號（解鎖個人持股、分紅試算與 VIP 規劃）。\n"
+                "2. **`/stock` / `/chart`** — 查詢公司五頁儀表板、即時買賣單、股東排行與 K 線走勢圖。\n"
                 "3. **`/sub_price` / `/sub_target` / `/sub_vip`** — 開啟即時推播，並用 **`/subscriptions`** 隨時跨頻道管理。"
             ),
             inline=False,
@@ -88,22 +88,19 @@ def build_help_embed(category: str = "overview") -> discord.Embed:
             description="即時向 ACGN 股票伺服器取得盤面資訊與高解析度原生圖表。",
         )
         embed.add_field(
-            name="個股與盤面",
+            name="個股與圖表",
             value=(
-                "• `/stock <公司>` — 查詢即時股價、參考價、總釋股、市值、董事會與買賣五檔。\n"
-                "• `/chart <公司>` — 繪製即時分時／日線 K 線走勢圖（支援 1 日／7 日／30 日／全賽季切換）。\n"
-                "• `/orders <公司>` — 查看公司即時買單／賣單掛單明細。\n"
-                "• `/trades <公司>` — 查看公司最新實際成交紀錄。\n"
-                "• `/market` — 查看全市場熱門公司、漲跌幅與交易概況。"
+                "• `/stock <公司>` — 整合查詢股價、本益比、總釋股、即時買賣單、股東排行、角色簡介、經理人競選與股權集中度圖。\n"
+                "• `/chart <公司>` — 繪製公司股價走勢圖或 K 線圖（支援互動切換時間區間）。"
             ),
             inline=False,
         )
         embed.add_field(
-            name="新創、金管會與連結解析",
+            name="新創、市場事件與連結預覽",
             value=(
-                "• `/foundation` — 瀏覽進行中的新創計畫、募資進度、剩餘時間與一鍵投資追蹤。\n"
-                "• `/fsc` — 查詢本屆金管會成員名單。\n"
-                "• `/link <網址>` — 手動解析 ACGN 股票網公司／新創／玩家連結並輸出資訊卡片。"
+                "• `/foundations [新創]` — 瀏覽進行中的新創計畫清單、募資進度、剩餘時間、完整簡介與投資人明細。\n"
+                "• `/market_events` — 查看目前股價更新、高價釋股與低量釋股區間倒數及高低價門檻。\n"
+                "• **連結即時預覽** — 直接 `@Bot + 網址` 或對訊息右鍵「**解析 ACGN 連結**」，即時展開公司／新創／玩家／博物館卡片。"
             ),
             inline=False,
         )
@@ -111,24 +108,26 @@ def build_help_embed(category: str = "overview") -> discord.Embed:
         embed = discord.Embed(
             title="👤 帳號綁定、持股與 VIP 指令",
             color=discord.Color.gold(),
-            description="綁定帳號後，所有個人查詢指令皆可省略參數直接查詢自己。",
+            description="綁定帳號後，個人查詢指令預設私密回覆，且可直接查詢自己。",
         )
         embed.add_field(
             name="帳號與個人名冊",
             value=(
-                "• `/bind` — 透過驗證碼綁定您的 ACGN 帳號（跨賽季保留）。\n"
-                "• `/unbind` — 解除目前的 ACGN 帳號綁定。\n"
+                "• `/bind` — 透過個人簡介驗證碼綁定您的 ACGN 帳號（1 對 1 唯一綁定，跨賽季保留）。\n"
+                "• `/unbind` — 解除目前 Discord 與 ACGN 帳號的綁定。\n"
                 "• `/set_display_name` — 已綁定玩家自訂公開顯示名稱（可一鍵套用 Discord 暱稱，取代雜湊信箱）。\n"
-                "• `/user_add` / `/user_remove` — 管理個人名冊釘選與自訂別稱（同步顯示於個人查詢與單人訂閱通知，跨賽季保留）。"
+                "• `/user_add` / `/user_remove` — 管理個人名冊釘選與自訂別稱（同步顯示於個人查詢與單人訂閱通知，跨賽季保留）。\n"
+                "• `/sync_rank_users` — 從最新一季財富排行榜批次匯入玩家至下拉選單（全域 10 分鐘冷卻）。"
             ),
             inline=False,
         )
         embed.add_field(
-            name="玩家、持股與 VIP 查詢",
+            name="個人資產、分紅與 VIP 查詢",
             value=(
-                "• `/player [玩家]` — 查詢玩家基本資料、現金、總資產、聖晶石與身分徽章。\n"
-                "• `/holdings [玩家]` — 查詢玩家完整持股清單、估算市值與分頁排序。\n"
-                "• `/vip [玩家/公司]` — 查詢玩家各公司 VIP 等級、分數門檻與公司 Lv.5 名單。"
+                "• `/me` — 快速查看自己已綁定 ACGN 帳號的財富、餘額、消費券與持股（預設僅自己可見）。\n"
+                "• `/dividends` — 一次統計所有持股公司的本季預估總分紅（含各公司個人 VIP 加權）。\n"
+                "• `/vip_plan` — 查看本季產品已購狀態、10% 剩餘額度、VIP 保級／逐階超額缺額與下季消費預估。\n"
+                "• `/player [玩家]` — 查詢玩家上季度財富、帳號餘額、剩餘消費券與持股清單（支援模糊搜尋）。"
             ),
             inline=False,
         )
@@ -163,7 +162,7 @@ def build_help_embed(category: str = "overview") -> discord.Embed:
             name="管理與退訂",
             value=(
                 "• `/subscriptions [scope]` — 查看本頻道所有訂閱，或切換 **`我的全部跨頻道訂閱（私密）`** 一次檢視並跨伺服器退訂。\n"
-                "• `/unsub_*` — 依分類取消指定訂閱；頻道管理員亦可協助清理非管理成員之訂閱。"
+                "• `/unsubscribe` / `/unsub_*` — 開啟本頻道多選退訂選單或依分類取消訂閱；頻道管理員亦可清理非管理成員之訂閱。"
             ),
             inline=False,
         )
@@ -171,14 +170,15 @@ def build_help_embed(category: str = "overview") -> discord.Embed:
         embed = discord.Embed(
             title="🏛️ 賽季報表與歷史博物館",
             color=discord.Color.teal(),
-            description="查詢當前商業賽季結算資訊與歷屆官方博物館典藏紀錄。",
+            description="查詢最新商業季度排行與歷屆官方博物館典藏紀錄（支援跨賽季模糊搜尋與自動同步）。",
         )
         embed.add_field(
-            name="報表與典藏指令",
+            name="季報與典藏指令",
             value=(
-                "• `/season_report` — 查看當季商業賽季統計報表與排行。\n"
-                "• `/museum` — 瀏覽歷屆歷史博物館賽季公司、玩家與結算紀錄（支援本地高速壓縮快取）。\n"
-                "• `/status` — 查看 Bot 運行狀態、DDP 連線健康度與當季實時倒數（擁有者可控制系統監控與快取）。"
+                "• `/season_report` — 查看最新一期商業季度報告（營利、股價、市值、資本額與大富翁五榜切換）。\n"
+                "• `/museum_top3` — 查看歷史博物館各賽季前 3 名（總市值／股價／營利／資本額／玩家財富）。\n"
+                "• `/museum_stock` — 跨賽季模糊搜尋歷史博物館公司資料（支援名稱／別名／標籤／錯字或貼網址）。\n"
+                "• `/museum_player` — 跨賽季模糊搜尋歷史博物館玩家資料（財富排行、董事長／經理紀錄）。"
             ),
             inline=False,
         )
@@ -191,7 +191,7 @@ def build_help_embed(category: str = "overview") -> discord.Embed:
         embed.add_field(
             name="💬 訊息右鍵選單（Apps）",
             value=(
-                "• **解析 ACGN 連結** — 自動擷取訊息內的 ACGN 股票網連結並展開詳細卡片。\n"
+                "• **解析 ACGN 連結** — 自動擷取訊息內的 ACGN 股票網或博物館連結並展開詳細卡片。\n"
                 "• **查看此訊息股價圖表** — 從訊息文字、連結或嵌入卡片偵測公司並直接私密開啟走勢圖。\n"
                 "• **快速訂閱此訊息標的** — 偵測訊息中的公司或新創，直接跳出按鈕一鍵訂閱（股價／掛單／成交／新創投資）。"
             ),

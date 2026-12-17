@@ -14692,6 +14692,44 @@ class TestInteractiveHelpGuide(unittest.IsolatedAsyncioTestCase):
         await view._on_select(inter_owner)
         self.assertIn("行情查詢", edited["embed"].title)
 
+    async def test_all_help_slash_commands_exist_in_bot_tree(self) -> None:
+        """回歸測試：/help 各分類中提及的每一個斜線指令，都必須真實註冊於 bot.py 的指令樹中。"""
+        import ast
+        import re
+        from pathlib import Path
+        from acgnbot.help_view import HELP_CATEGORY_ORDER, build_help_embed
+
+        bot_src = Path("bot.py").read_text(encoding="utf-8")
+        tree = ast.parse(bot_src)
+        registered: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)):
+                for dec in node.decorator_list:
+                    if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr == "command":
+                        for kw in dec.keywords:
+                            if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                                registered.add(kw.value.value)
+
+        self.assertTrue(registered)
+        cmd_re = re.compile(r"`/([a-z][a-z0-9_*]*)")
+        missing: list[tuple[str, str]] = []
+        for cat in HELP_CATEGORY_ORDER:
+            emb = build_help_embed(cat)
+            chunks = [emb.title or "", emb.description or ""]
+            for f in emb.fields:
+                chunks.append(f["name"] if isinstance(f, dict) else (f.name or ""))
+                chunks.append(f["value"] if isinstance(f, dict) else (f.value or ""))
+            for text in chunks:
+                for token in cmd_re.findall(text):
+                    if token.endswith("*"):
+                        prefix = token[:-1]
+                        if not any(c.startswith(prefix) for c in registered):
+                            missing.append((cat, f"/{token}"))
+                    elif token not in registered:
+                        missing.append((cat, f"/{token}"))
+
+        self.assertEqual(missing, [], f"/help 包含未註冊的指令: {missing}")
+
 
 
 class TestContextMenuExtensions(unittest.IsolatedAsyncioTestCase):
