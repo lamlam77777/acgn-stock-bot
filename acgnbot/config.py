@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 from datetime import timedelta, timezone
 
@@ -40,6 +41,8 @@ def _env_float(
             val = float(raw.strip())
         except ValueError:
             val = default
+        if not math.isfinite(val):
+            val = default
     if min_value is not None:
         val = max(min_value, val)
     if max_value is not None:
@@ -61,7 +64,7 @@ MUSEUM_PREFETCH_ENABLED = os.getenv("MUSEUM_PREFETCH_ENABLED", "true").strip().l
     "no",
     "off",
 )
-MUSEUM_PREFETCH_DELAY_SEC = _env_float("MUSEUM_PREFETCH_DELAY_SEC", 2.0, min_value=0.5)
+MUSEUM_PREFETCH_DELAY_SEC = _env_float("MUSEUM_PREFETCH_DELAY_SEC", 2.0, min_value=0.5, max_value=300.0)
 MUSEUM_SITES_CHECK_HOURS = _env_int("MUSEUM_SITES_CHECK_HOURS", 6, min_value=1, max_value=72)
 FOUNDATION_EXPIRE_SECONDS = 43200  # 官方 config.js foundExpireTime = 43,200,000 ms（12 小時）
 FOUNDATION_NEED_USERS = _env_int("FOUNDATION_NEED_USERS", 5, min_value=1)  # 官方新創成立最低投資人數門檻

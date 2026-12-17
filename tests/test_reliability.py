@@ -15677,11 +15677,6 @@ class TestBacklogP2ReviewFixes(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("神秘大戶", order_pub_val)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-
 class TestMainAuditP3Fixes(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
@@ -15804,6 +15799,24 @@ class TestMainAuditP3Fixes(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cfg._env_int("TEST_INT_HIGH", 30, min_value=15, max_value=100), 100)
             self.assertEqual(cfg._env_int("TEST_INT_MISSING", 15, min_value=5), 15)
 
-        with patch.dict(os.environ, {"TEST_FLT_BAD": "abc", "TEST_FLT_LOW": "0.1"}):
+        with patch.dict(
+            os.environ,
+            {
+                "TEST_FLT_BAD": "abc",
+                "TEST_FLT_LOW": "0.1",
+                "TEST_FLT_HIGH": "9999.0",
+                "TEST_FLT_NAN": "nan",
+                "TEST_FLT_INF": "inf",
+                "TEST_FLT_NINF": "-inf",
+            },
+        ):
             self.assertEqual(cfg._env_float("TEST_FLT_BAD", 2.0, min_value=0.5), 2.0)
             self.assertEqual(cfg._env_float("TEST_FLT_LOW", 2.0, min_value=0.5), 0.5)
+            self.assertEqual(cfg._env_float("TEST_FLT_HIGH", 2.0, min_value=0.5, max_value=300.0), 300.0)
+            self.assertEqual(cfg._env_float("TEST_FLT_NAN", 2.0, min_value=0.5, max_value=300.0), 2.0)
+            self.assertEqual(cfg._env_float("TEST_FLT_INF", 2.0, min_value=0.5, max_value=300.0), 2.0)
+            self.assertEqual(cfg._env_float("TEST_FLT_NINF", 2.0, min_value=0.5, max_value=300.0), 2.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
