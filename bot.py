@@ -888,19 +888,19 @@ class ACGNStockBot(discord.Client):
                     continue
             verified_keys.append(rkey)
 
-        if verified_keys:
-            await self._run_db(self._save_verified_museum_round_keys, verified_keys)
+        await self._run_db(self._save_verified_museum_round_keys, verified_keys)
         if unready_keys and not existing_pending:
             await self._run_db(self.store.set_meta, "museum_pending_round_key", unready_keys[0])
 
     async def _preload_museum_rounds(self) -> None:
         try:
             # 預載僅更新展示快取，不可覆寫 ETag 檢查專用的已驗證賽季基準；
-            # 若從舊版升級且尚未寫入基準，先驗證舊展示快取最新一期是否已部署再凍結基準。
+            # 若從舊版升級且尚未寫入基準，先逐期驗證舊展示快取再凍結基準。
             await self._migrate_legacy_museum_baseline()
 
-            self.museum_rounds = await self.api.get_museum_rounds(use_cache=True)
-            await self._run_db(self._save_json_meta, "cache_museum_rounds", self.museum_rounds)
+            fetched_rounds = await self.api.get_museum_rounds(use_cache=True)
+            await self._run_db(self._save_json_meta, "cache_museum_rounds", fetched_rounds)
+            self.museum_rounds = fetched_rounds
             log.info("已載入歷史博物館賽季清單，共 %d 期。", len(self.museum_rounds))
         except Exception as exc:
             log.warning("預載歷史博物館賽季清單失敗: %s", exc)
@@ -2173,8 +2173,7 @@ class ACGNStockBot(discord.Client):
             return None
         if not isinstance(parsed, list):
             return None
-        keys = {str(x).strip() for x in parsed if isinstance(x, str) and str(x).strip()}
-        return keys or None
+        return {str(x).strip() for x in parsed if isinstance(x, str) and str(x).strip()}
 
     def _save_verified_museum_round_keys(self, keys: list[str] | set[str]) -> None:
         """持久化已通過資料驗證的博物館賽季基準鍵清單（去重並穩定排序）。"""
@@ -2360,7 +2359,7 @@ class ACGNStockBot(discord.Client):
                 known_keys.discard(pending_round_key)
 
         # 首次基線：本地尚無任何已驗證／快取賽季且無待驗證新賽季時，逐期驗證後靜默建立基準（未就緒期別不納入基準）
-        if not known_keys and not pending_round_key:
+        if verified_baseline is None and not known_keys and not pending_round_key:
             verified_init_rounds: list[dict] = []
             verified_init_keys: list[str] = []
             unready_init_keys: list[str] = []
@@ -2390,8 +2389,8 @@ class ACGNStockBot(discord.Client):
                 verified_init_rounds.append(cand)
                 verified_init_keys.append(rkey)
 
+            await self._run_db(self._save_verified_museum_round_keys, verified_init_keys)
             if verified_init_keys:
-                await self._run_db(self._save_verified_museum_round_keys, verified_init_keys)
                 self.museum_rounds = verified_init_rounds
                 await self._run_db(self._save_json_meta, "cache_museum_rounds", verified_init_rounds)
                 if hasattr(self.api, "_set_museum_cached"):

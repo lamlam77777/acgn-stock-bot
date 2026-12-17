@@ -13504,6 +13504,81 @@ export const siteList = {
         self.assertEqual(len(sent_payloads), 1)
         self.assertIn("round37", sent_payloads[0])
 
+    async def test_museum_legacy_all_rounds_fail_migration_preserves_empty_baseline_and_rechecks_all(self):
+        """升級回歸：舊版多期快取在遷移時若全部賽季皆無法取得公司資料，應持久化空基準 [] 且服務恢復後須重驗全部期別。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        self.store.set_meta("system_status_notify", '{"channel_id": 9111, "user_id": 711}')
+        r36 = {"round": "round36", "num": 36, "year": 2026, "title": "第 36 賽季"}
+        r37 = {"round": "round37", "num": 37, "year": 2026, "title": "第 37 賽季"}
+        r38 = {"round": "round38", "num": 38, "year": 2026, "title": "第 38 賽季"}
+
+        self.store.set_meta("cache_museum_rounds", bot_mod.json.dumps([r38, r37, r36], ensure_ascii=False))
+        self.store.set_meta("museum_refresh_due_ts", str(int(bot_mod.time.time()) + 86400 * 15))
+
+        sent_payloads: list[str] = []
+
+        class _FakeChannel(bot_mod.discord.abc.Messageable):
+            async def _get_channel(self):
+                return self
+
+            async def send(self, content=None, **kwargs):
+                sent_payloads.append(content or "")
+                return SimpleNamespace(id=5605 + len(sent_payloads))
+
+        service_up = {"active": False}
+
+        async def fake_companies(round_key: str, use_cache: bool = True):
+            if not service_up["active"]:
+                raise RuntimeError("HTTP 503 upstream outage")
+            return [{"_id": f"c_{round_key}", "companyName": f"{round_key}冠軍", "totalValue": 500000, "lastPrice": 500}]
+
+        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst.store = self.store
+        bot_inst.museum_rounds = []
+        bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
+        bot_inst.get_channel = lambda cid: _FakeChannel() if cid == 9111 else None  # type: ignore[method-assign]
+        bot_inst.api = SimpleNamespace(
+            get_museum_rounds=AsyncMock(return_value=[r38, r37, r36]),
+            check_museum_sites_update=AsyncMock(return_value={"status": "ok", "etag": '"etag-38"', "rounds": [r38, r37, r36]}),
+            get_museum_round_companies=AsyncMock(side_effect=fake_companies),
+            get_museum_round_users=AsyncMock(return_value={}),
+            _set_museum_cached=AsyncMock(),
+        )
+
+        # 1) 升級預載時服務全數故障 -> 必須持久化空基準 []（不可視為 None），且設第一期為 pending
+        await bot_inst._preload_museum_rounds()
+        self.assertEqual(self.store.get_meta("museum_verified_rounds_json"), "[]")
+        self.assertEqual(bot_inst._load_verified_museum_round_keys(), set())
+        self.assertEqual(self.store.get_meta("museum_pending_round_key"), "round38")
+
+        # 2) 首次檢查時服務仍故障 -> 不得回退把展示快取 round37/round36 當作已驗證基準
+        changed1 = await bot_inst._check_and_run_museum_refresh(force=True)
+        self.assertFalse(changed1)
+        self.assertEqual(bot_inst._load_verified_museum_round_keys(), set())
+        self.assertEqual(self.store.get_meta("museum_pending_round_key"), "round38")
+        self.assertEqual(self.store.get_meta("museum_sites_etag") or "", "")
+        self.assertEqual(sent_payloads, [])
+
+        # 3) 服務恢復後重試 -> 必須重新驗證全部三期並完成基準提交、推進 ETag、清除 pending 與補發公告
+        service_up["active"] = True
+        with (
+            patch.object(bot_mod, "build_museum_top3_embeds", return_value=[]),
+            patch.object(bot_mod, "MuseumTop3View", return_value=None),
+        ):
+            changed2 = await bot_inst._check_and_run_museum_refresh(force=True)
+        self.assertTrue(changed2)
+        self.assertEqual(bot_inst._load_verified_museum_round_keys(), {"round36", "round37", "round38"})
+        self.assertEqual([r["round"] for r in bot_inst.museum_rounds], ["round38", "round37", "round36"])
+        self.assertEqual(self.store.get_meta("museum_pending_round_key"), "")
+        self.assertEqual(self.store.get_meta("museum_sites_etag"), '"etag-38"')
+        self.assertEqual(len(sent_payloads), 3)
+        joined = "\n".join(sent_payloads)
+        self.assertIn("round36", joined)
+        self.assertIn("round37", joined)
+        self.assertIn("round38", joined)
+
     async def test_museum_sites_initial_baseline_verifies_each_round_individually(self):
         """P2-2 首次基準回歸：空資料庫首次同步時若 round38/round36 已部署而 round37 未就緒，不得將 round37 標記為已驗證。"""
         from types import SimpleNamespace
