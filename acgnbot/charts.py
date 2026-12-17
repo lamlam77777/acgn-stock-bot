@@ -1751,35 +1751,43 @@ async def _fetch_pending_sell_shares(
     company_id: str,
     *,
     max_pages: int = 20,
-) -> tuple[int, bool]:
-    """分頁抓取公司未成交賣單並合計掛賣中股數，回傳 (pending_sell_shares, truncated)。
+) -> tuple[int, str]:
+    """分頁抓取公司未成交賣單並合計掛賣中股數，回傳 (pending_sell_shares, status)。
 
+    status 取值：
+    - ``"complete"``：完整抓完所有賣單分頁（含無掛賣單回傳 0）。
+    - ``"partial"``：已抓到第 1 頁，但後續分頁失敗或達 ``max_pages`` 上限而截斷。
+    - ``"unavailable"``：未提供訂單查詢介面，或第 1 頁查詢即失敗。
+
+    註：依 ACGN-stock 官方伺服器實作（``createOrder.js`` / ``retrieveOrder.js``），
+    下賣單時會即時從 ``dbDirectors.stocks`` 扣除賣單股數，撤單時才補回；
+    因此 ``companyDirector`` 回傳的是未鎖定持股，與此處掛賣中股數互不重疊。
     買單鎖定現金、不計入股權分母；僅統計賣單（orderType 若存在須為「賣出」）的 (amount - done)。
     """
     if not hasattr(api, "get_company_orders"):
-        return 0, False
+        return 0, "unavailable"
 
     total_sell = 0
     seen_ids: set[str] = set()
+    seen_prev_idless: set[tuple[Any, ...]] = set()
     prev_page: list[dict[str, Any]] | None = None
-    truncated = False
+    status = "complete"
     page_size = 10
 
     for page_idx in range(max_pages):
         try:
             page = await api.get_company_orders(company_id, "sell", offset=page_idx * page_size)
         except Exception:
-            if page_idx > 0:
-                truncated = True
+            status = "unavailable" if page_idx == 0 else "partial"
             break
         if not page:
             break
 
-        has_any_id = any(isinstance(o, dict) and o.get("_id") for o in page)
-        if page_idx > 0 and not has_any_id and page == prev_page:
+        if page_idx > 0 and page == prev_page:
             break
         prev_page = list(page)
 
+        page_idless: set[tuple[Any, ...]] = set()
         added_new = 0
         for o in page:
             if not isinstance(o, dict):
@@ -1790,6 +1798,18 @@ async def _fetch_pending_sell_shares(
                 if oid_str in seen_ids:
                     continue
                 seen_ids.add(oid_str)
+            else:
+                sig = (
+                    str(o.get("userId") or ""),
+                    str(o.get("orderType") or ""),
+                    int(o.get("unitPrice") or 0),
+                    int(o.get("amount") or 0),
+                    int(o.get("done") or 0),
+                    str(o.get("createdAt") or ""),
+                )
+                if sig in seen_prev_idless:
+                    continue
+                page_idless.add(sig)
             added_new += 1
             otype = o.get("orderType")
             if otype is not None and str(otype) != "賣出":
@@ -1797,14 +1817,15 @@ async def _fetch_pending_sell_shares(
             rem = max(0, int(o.get("amount") or 0) - int(o.get("done") or 0))
             total_sell += rem
 
-        if has_any_id and added_new == 0:
+        seen_prev_idless.update(page_idless)
+        if added_new == 0:
             break
         if len(page) < page_size:
             break
         if page_idx == max_pages - 1:
-            truncated = True
+            status = "partial"
 
-    return total_sell, truncated
+    return total_sell, status
 
 
 def render_ownership_donut_chart(
@@ -1864,7 +1885,7 @@ async def build_ownership_donut_message(
     """抓取公司大股東清單與市場未成交賣單並繪製股權集中度甜甜圈圖，回傳 (Embed, File)。"""
     cid = str(company.get("_id") or "")
     cname = str(company.get("companyName") or cid)
-    directors, (pending_sell_shares, sell_truncated) = await asyncio.gather(
+    directors, (pending_sell_shares, sell_status) = await asyncio.gather(
         api.get_company_directors(cid, offset=0),
         _fetch_pending_sell_shares(api, cid),
     )
@@ -1910,8 +1931,12 @@ async def build_ownership_donut_message(
         timestamp=datetime.now(timezone.utc),
     )
     embed.set_image(url=f"attachment://{filename}")
-    if pending_sell_shares > 0:
-        suffix = "（以上）" if sell_truncated else ""
+    if sell_status == "unavailable":
+        embed.set_footer(
+            text=f"總釋股 {effective_total:,} 股 ｜ 掛賣資料暫不可用 ｜ 顯示前 {len(holders)} 大股東與其餘持股比例"
+        )
+    elif pending_sell_shares > 0 or sell_status == "partial":
+        suffix = "（以上）" if sell_status == "partial" else ""
         embed.set_footer(
             text=f"總釋股 {effective_total:,} 股 ｜ 掛賣中 {pending_sell_shares:,} 股{suffix} ｜ 顯示前 {len(holders)} 大股東與其餘持股比例"
         )
