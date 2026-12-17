@@ -101,6 +101,7 @@ from acgnbot.config import (  # noqa: E402
     MARKET_NOTIFY_MODE_LABEL,
     MUSEUM_PREFETCH_DELAY_SEC,
     MUSEUM_PREFETCH_ENABLED,
+    MUSEUM_SITES_CHECK_HOURS,
     ORDER_WATCH_LABEL,
     PRICE_FIELD_LABEL,
     RANK_SYNC_HOURS,
@@ -2090,35 +2091,112 @@ class ACGNStockBot(discord.Client):
         # 啟動後稍候 20 秒再開始排行榜與職位徽章批次掃描，優先讓常駐 DDP 訂閱完成就緒
         await asyncio.sleep(20.0)
 
-    # ---------- 背景任務 0C：依官方賽季起訖時間自動排程換季清理與 30 天後博物館更新 ----------
-    async def _check_and_run_museum_refresh(self) -> None:
-        raw_due = await self._run_db(self.store.get_meta, "museum_refresh_due_ts")
-        if not raw_due:
-            return
-        try:
-            due_ts = float(raw_due)
-        except ValueError:
+    # ---------- 背景任務 0C：依官方賽季起訖時間自動排程換季清理與博物館 sites.ts 更新偵測 ----------
+    async def _check_and_run_museum_refresh(self, *, force: bool = False) -> bool:
+        """透過 ETag 輕量檢查博物館 sites.ts；發現新賽季且站點資料就緒後自動更新快取並發送公告。"""
+        now = time.time()
+        legacy_due = await self._run_db(self.store.get_meta, "museum_refresh_due_ts")
+        if legacy_due:
             await self._run_db(self.store.set_meta, "museum_refresh_due_ts", "")
-            return
 
-        if time.time() < due_ts:
-            return
+        pending_round_key = (await self._run_db(self.store.get_meta, "museum_pending_round_key") or "").strip()
+        raw_last_check = (await self._run_db(self.store.get_meta, "museum_last_sites_check_ts") or "").strip()
+        last_check_ts: float | None = None
+        if raw_last_check:
+            try:
+                last_check_ts = float(raw_last_check)
+            except ValueError:
+                last_check_ts = None
 
-        # 到期：強制重新抓取博物館賽季清單與最新一期前 3 名（全部成功完成後才清除排程旗標）
-        rounds = await self.api.get_museum_rounds(use_cache=False)
+        if not force and last_check_ts is not None:
+            min_wait = 540.0 if pending_round_key else max(60.0, MUSEUM_SITES_CHECK_HOURS * 3600.0 - 60.0)
+            if (now - last_check_ts) < min_wait:
+                return False
+
+        saved_etag = (await self._run_db(self.store.get_meta, "museum_sites_etag") or "").strip()
+        check_res = await self.api.check_museum_sites_update(etag="" if pending_round_key else saved_etag)
+        status = str(check_res.get("status") or "")
+        new_etag = str(check_res.get("etag") or "").strip()
+
+        if status == "not_modified":
+            await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
+            if new_etag and new_etag != saved_etag:
+                await self._run_db(self.store.set_meta, "museum_sites_etag", new_etag)
+            return False
+
+        rounds = check_res.get("rounds") or []
+        if not rounds:
+            log.warning("博物館 sites.ts 檢查回傳空賽季清單，保留目前快取待下次重試。")
+            await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
+            return False
+
+        known_rounds = list(self.museum_rounds or [])
+        if not known_rounds:
+            known_rounds = await self._run_db(self._load_json_meta, "cache_museum_rounds")
+        known_keys = {
+            str(r.get("round") or "")
+            for r in known_rounds
+            if isinstance(r, dict) and r.get("round")
+        }
+
+        # 首次基線：本地尚無任何博物館賽季快取時靜默建立基線，不發送更新公告
+        if not known_keys:
+            self.museum_rounds = rounds
+            await self._run_db(self._save_json_meta, "cache_museum_rounds", rounds)
+            if new_etag:
+                await self._run_db(self.store.set_meta, "museum_sites_etag", new_etag)
+            await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
+            if pending_round_key:
+                await self._run_db(self.store.set_meta, "museum_pending_round_key", "")
+            log.info("首次同步歷史博物館 sites.ts 基線（共 %d 期，最新：%s）", len(rounds), rounds[0]["round"])
+            return False
+
+        new_rounds = [r for r in rounds if str(r.get("round") or "") not in known_keys]
+        if not new_rounds:
+            # sites.ts 有非新增賽季的調整（例如註解、標題修正或升級後首次對齊 ETag），靜默同步不發公告
+            self.museum_rounds = rounds
+            await self._run_db(self._save_json_meta, "cache_museum_rounds", rounds)
+            if new_etag:
+                await self._run_db(self.store.set_meta, "museum_sites_etag", new_etag)
+            await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
+            if pending_round_key:
+                await self._run_db(self.store.set_meta, "museum_pending_round_key", "")
+            return False
+
+        latest = new_rounds[0]
+        try:
+            companies, user_map = await asyncio.gather(
+                self.api.get_museum_round_companies(latest["round"], use_cache=False),
+                self.api.get_museum_round_users(latest["round"], use_cache=False),
+            )
+        except Exception as fetch_exc:
+            log.info(
+                "偵測到博物館 sites.ts 新增賽季 %s，但站點資料尚未就緒（%s），將於 10 分鐘後重試。",
+                latest["round"],
+                fetch_exc,
+            )
+            await self._run_db(self.store.set_meta, "museum_pending_round_key", latest["round"])
+            await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
+            return False
+
+        if not companies:
+            log.info(
+                "偵測到博物館 sites.ts 新增賽季 %s，但公司清單仍為空，將於 10 分鐘後重試。",
+                latest["round"],
+            )
+            await self._run_db(self.store.set_meta, "museum_pending_round_key", latest["round"])
+            await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
+            return False
+
         self.museum_rounds = rounds
         await self._run_db(self._save_json_meta, "cache_museum_rounds", rounds)
+        if new_etag:
+            await self._run_db(self.store.set_meta, "museum_sites_etag", new_etag)
+        await self._run_db(self.store.set_meta, "museum_last_sites_check_ts", str(int(now)))
+        if pending_round_key:
+            await self._run_db(self.store.set_meta, "museum_pending_round_key", "")
 
-        if not rounds:
-            log.warning("博物館排程自動更新暫無有效賽季清單，保留排程待下次重試。")
-            return
-
-        latest = rounds[0]
-        companies, user_map = await asyncio.gather(
-            self.api.get_museum_round_companies(latest["round"], use_cache=False),
-            self.api.get_museum_round_users(latest["round"], use_cache=False),
-        )
-        log.info("已自動更新歷史博物館清單（共 %d 期），最新一期：%s", len(rounds), latest["round"])
+        log.info("已透過 sites.ts 自動更新歷史博物館清單（共 %d 期），新增賽季：%s", len(rounds), latest["round"])
         if MUSEUM_PREFETCH_ENABLED:
             self.start_museum_prefetch(initial_delay=5.0)
 
@@ -2126,7 +2204,7 @@ class ACGNStockBot(discord.Client):
             latest,
             companies,
             sort_key="totalValue",
-            title_prefix="[每月自動更新] ",
+            title_prefix="[自動更新] ",
             user_map=user_map,
         )
         view = MuseumTop3View(latest, companies, active_tab="totalValue", user_map=user_map)
@@ -2134,36 +2212,42 @@ class ACGNStockBot(discord.Client):
         sys_cfg = await self._run_db(self.get_system_notify_config)
         if not sys_cfg:
             log.info("未開啟系統監控通知頻道，略過發送歷史博物館自動更新公告")
-            await self._run_db(self.store.set_meta, "museum_refresh_due_ts", "")
-            return
+            return True
         ch_id = sys_cfg["channel_id"]
         uid = sys_cfg.get("user_id") or 0
         mention_suffix = f" {format_mentions([uid])}" if uid else ""
         channel = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
         if isinstance(channel, discord.abc.Messageable):
             await channel.send(
-                content=f"📢 [博物館自動更新] 新賽季已滿一個月，已更新歷史博物館賽季清單與最新一期歷史前 3 名{mention_suffix}",
+                content=(
+                    f"📢 [博物館自動更新] 偵測到歷史博物館已新增 **{latest['title']}**"
+                    f"（`{latest['round']}`），已更新賽季清單與最新一期歷史前 3 名{mention_suffix}"
+                ),
                 embeds=embeds,
                 view=view,
                 allowed_mentions=discord.AllowedMentions(users=True),
             )
-        await self._run_db(self.store.set_meta, "museum_refresh_due_ts", "")
+        return True
 
     def _compute_next_round_wake(self, end_sec: int | None, now_ts: float | None = None) -> tuple[float, str]:
-        """依據伺服器記錄的賽季結束時間與博物館 30 天更新時間，計算下一次精準喚醒時間點。"""
+        """依據伺服器記錄的賽季結束時間與博物館 sites.ts 檢查週期，計算下一次精準喚醒時間點。"""
         now = time.time() if now_ts is None else now_ts
         candidates: list[tuple[float, str]] = []
 
-        raw_due = self.store.get_meta("museum_refresh_due_ts")
-        if raw_due:
-            try:
-                due_ts = float(raw_due)
-                if due_ts > now:
-                    candidates.append((due_ts + 10.0, "歷史博物館 30 天自動更新"))
-                else:
-                    candidates.append((now + 15.0, "歷史博物館自動更新重試"))
-            except ValueError:
-                pass
+        pending_round_key = (self.store.get_meta("museum_pending_round_key") or "").strip()
+        if pending_round_key:
+            candidates.append((now + 600.0, "歷史博物館新賽季部署重試"))
+        else:
+            check_interval = float(MUSEUM_SITES_CHECK_HOURS * 3600)
+            raw_last = (self.store.get_meta("museum_last_sites_check_ts") or "").strip()
+            next_sites_check = now + check_interval
+            if raw_last:
+                try:
+                    last_ts = float(raw_last)
+                    next_sites_check = max(now + 600.0, last_ts + check_interval)
+                except ValueError:
+                    pass
+            candidates.append((next_sites_check, "歷史博物館 sites.ts 更新檢查"))
 
         if self.store.list_pending_new_round_unsub_notices():
             candidates.append((now + 300.0, "換季訂閱解除通知補發"))
@@ -2181,8 +2265,8 @@ class ACGNStockBot(discord.Client):
         return min(candidates, key=lambda item: item[0])
 
     async def _sync_round_state_once(self) -> tuple[int | None, int | None]:
-        """向官方伺服器查詢一次當前賽季，同步起訖時間、執行博物館更新與換季自動清理。"""
-        # 1) 檢查是否已到「新賽季開始一個月後」的博物館自動更新時間，以及補發未完成的換季訂閱解除通知
+        """向官方伺服器查詢一次當前賽季，同步起訖時間、檢查博物館 sites.ts 更新與換季自動清理。"""
+        # 1) 檢查博物館 sites.ts 是否有新賽季上線，以及補發未完成的換季訂閱解除通知
         try:
             await self._check_and_run_museum_refresh()
         except Exception as m_exc:
@@ -2207,15 +2291,10 @@ class ACGNStockBot(discord.Client):
         if end_sec:
             await self._run_db(self.store.set_meta, "round_end_ts", str(end_sec))
 
-        # 首次啟動僅記錄當前賽季 ID，若本賽季尚未滿 30 天則順便排定博物館自動更新
+        # 首次啟動僅記錄當前賽季 ID
         if not saved_round_id:
             await self._run_db(self.store.set_meta, "current_round_id", new_round_id)
-            if begin_sec and (begin_sec + 30 * 86400) > time.time():
-                due_ts = begin_sec + 30 * 86400
-                await self._run_db(self.store.set_meta, "museum_refresh_due_ts", str(int(due_ts)))
-                log.info("首次記錄賽季 ID：%s（結束 %s），排定博物館自動更新於 %d", new_round_id, end_sec, due_ts)
-            else:
-                log.info("首次記錄當前賽季 ID：%s（結束 %s）", new_round_id, end_sec)
+            log.info("首次記錄當前賽季 ID：%s（結束 %s）", new_round_id, end_sec)
             return begin_sec, end_sec
 
         if new_round_id == saved_round_id:
@@ -2234,7 +2313,7 @@ class ACGNStockBot(discord.Client):
         except Exception as bk_exc:
             log.warning("換賽季前建立熱備份失敗（不阻斷換季清理）: %s", bk_exc)
 
-                # 偵測到新賽季：清理非保留資料（同交易持久化通知 outbox）、更新賽季紀錄，並排定 30 天後自動更新博物館
+        # 偵測到新賽季：清理非保留資料（同交易持久化通知 outbox）並更新賽季紀錄
         stats = await self._run_db(
             self.store.cleanup_for_new_round,
             saved_round_id,
@@ -2242,8 +2321,6 @@ class ACGNStockBot(discord.Client):
             period_txt,
         )
         await self._run_db(self.store.set_meta, "current_round_id", new_round_id)
-        due_ts = int((begin_sec or time.time()) + 30 * 86400)
-        await self._run_db(self.store.set_meta, "museum_refresh_due_ts", str(due_ts))
         self.company_catalog = []
         self._settled_foundation_ids.clear()
         if await self._run_db(self._save_json_meta, "cache_company_catalog", []):
@@ -2256,10 +2333,9 @@ class ACGNStockBot(discord.Client):
         stats_summary = {k: v for k, v in stats.items() if k != "affected_channels"}
         stats_summary["affected_channel_count"] = len(affected_channels)
         log.info(
-            "偵測到新賽季 (%s -> %s)，已完成自動清理並排定博物館於 %d 自動更新：%s",
+            "偵測到新賽季 (%s -> %s)，已完成自動清理：%s",
             saved_round_id,
             new_round_id,
-            due_ts,
             stats_summary,
         )
 
@@ -2268,7 +2344,7 @@ class ACGNStockBot(discord.Client):
             description=(
                 f"偵測到賽季切換：`{saved_round_id}` → **`{new_round_id}`**\n"
                 f"賽季時間：{period_txt}\n"
-                f"博物館自動更新排程：<t:{due_ts}:d> <t:{due_ts}:T>（<t:{due_ts}:R>）"
+                f"博物館自動更新：每 `{MUSEUM_SITES_CHECK_HOURS}` 小時監看 `sites.ts`，新賽季上線後自動更新"
             ),
             color=discord.Color.green(),
         )

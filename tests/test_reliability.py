@@ -12766,6 +12766,181 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.assertIn("股價變動通知：`2` 筆", mixed_fields)
         self.assertEqual(self.store.list_pending_new_round_unsub_notices(), [])
 
+    async def test_check_museum_sites_update_etag_and_parse(self):
+        """ACGNStockClient.check_museum_sites_update 應支援 ETag 304、解析 sites.ts 並過濾 disabled 賽季。"""
+        from unittest.mock import AsyncMock
+
+        sample_sites_ts = """
+export const siteList = {
+  round35: {
+    title: '第 35 賽季',
+    year: 2026,
+  },
+  round36: {
+    title: '第 36 賽季',
+    year: 2026,
+  },
+  round37: {
+    title: '第 37 賽季',
+    year: 2026,
+    disabled: true,
+  },
+};
+"""
+
+        class _FakeResp:
+            def __init__(self, status: int, headers: dict[str, str], body: str = ""):
+                self.status = status
+                self.headers = headers
+                self._body = body
+
+            async def text(self) -> str:
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        seen_headers: list[dict[str, str]] = []
+        responses = [
+            _FakeResp(200, {"ETag": '"etag-v1"'}, sample_sites_ts),
+            _FakeResp(304, {"ETag": '"etag-v1"'}),
+        ]
+
+        class _FakeSession:
+            def get(self, url, *, headers=None, allow_redirects=False):
+                seen_headers.append(dict(headers or {}))
+                return responses.pop(0)
+
+        client = bot_mod.ACGNStockClient()
+        client._get_http = AsyncMock(return_value=_FakeSession())  # type: ignore[method-assign]
+        client._set_museum_cached = AsyncMock()  # type: ignore[method-assign]
+
+        res1 = await client.check_museum_sites_update()
+        self.assertEqual(res1["status"], "ok")
+        self.assertEqual(res1["etag"], '"etag-v1"')
+        self.assertEqual([r["round"] for r in res1["rounds"]], ["round36", "round35"])
+        self.assertEqual(seen_headers[0], {})
+
+        res2 = await client.check_museum_sites_update(etag='"etag-v1"')
+        self.assertEqual(res2["status"], "not_modified")
+        self.assertEqual(res2["etag"], '"etag-v1"')
+        self.assertIsNone(res2["rounds"])
+        self.assertEqual(seen_headers[1], {"If-None-Match": '"etag-v1"'})
+
+    async def test_museum_sites_auto_refresh_baseline_pending_and_announce(self):
+        """博物館自動更新應以 sites.ts 偵測新賽季：首次靜默建基線、部署延遲重試 600 秒、就緒後更新並公告。"""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        # 預先寫入舊版 30 天計時器，確認會自動清除
+        self.store.set_meta("museum_refresh_due_ts", "1700009999")
+        self.store.set_meta("system_status_notify", '{"channel_id": 9101, "user_id": 701}')
+
+        r36 = {"round": "round36", "num": 36, "year": 2026, "title": "第 36 賽季"}
+        r37 = {"round": "round37", "num": 37, "year": 2026, "title": "第 37 賽季"}
+
+        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst.store = self.store
+        bot_inst.museum_rounds = []
+        bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
+
+        sent_payloads: list[dict] = []
+
+        class _FakeChannel(bot_mod.discord.abc.Messageable):
+            async def _get_channel(self):
+                return self
+
+            async def send(self, content=None, **kwargs):
+                sent_payloads.append({"content": content or "", "embeds": kwargs.get("embeds") or []})
+                return SimpleNamespace(id=5555)
+
+        fake_ch = _FakeChannel()
+        bot_inst.get_channel = lambda cid: fake_ch if cid == 9101 else None  # type: ignore[method-assign]
+
+        check_mock = AsyncMock(
+            side_effect=[
+                # 1) 首次啟動：建立基線（round36），不發公告
+                {"status": "ok", "etag": '"etag-36"', "rounds": [r36]},
+                # 2) 304 Not Modified：略過更新
+                {"status": "not_modified", "etag": '"etag-36"', "rounds": None},
+                # 3) sites.ts 新增 round37，但站點尚未部署（companies 拋錯）
+                {"status": "ok", "etag": '"etag-37"', "rounds": [r37, r36]},
+                # 4) 10 分鐘後重試：站點資料已就緒
+                {"status": "ok", "etag": '"etag-37"', "rounds": [r37, r36]},
+            ]
+        )
+        companies_mock = AsyncMock(
+            side_effect=[
+                RuntimeError("HTTP 404"),
+                [
+                    {
+                        "_id": "c1",
+                        "companyName": "測試冠軍公司",
+                        "totalValue": 999999,
+                        "lastPrice": 1200,
+                        "chairman": "u1",
+                        "manager": "u2",
+                    }
+                ],
+            ]
+        )
+        users_mock = AsyncMock(
+            side_effect=[
+                {},
+                {"u1": "董事長甲", "u2": "經理乙"},
+            ]
+        )
+
+        bot_inst.api = SimpleNamespace(
+            check_museum_sites_update=check_mock,
+            get_museum_round_companies=companies_mock,
+            get_museum_round_users=users_mock,
+        )
+
+        # 1) 首次建基線：應靜默記錄 ETag 與賽季清單、清除舊 museum_refresh_due_ts、不發公告
+        changed1 = await bot_inst._check_and_run_museum_refresh(force=True)
+        self.assertFalse(changed1)
+        self.assertEqual([r["round"] for r in bot_inst.museum_rounds], ["round36"])
+        self.assertEqual(self.store.get_meta("museum_sites_etag"), '"etag-36"')
+        self.assertEqual(self.store.get_meta("museum_refresh_due_ts"), "")
+        self.assertEqual(sent_payloads, [])
+
+        # 2) HTTP 304：不應抓取公司資料、不應發公告
+        changed2 = await bot_inst._check_and_run_museum_refresh(force=True)
+        self.assertFalse(changed2)
+        self.assertEqual(companies_mock.await_count, 0)
+        self.assertEqual(sent_payloads, [])
+
+        # 3) 發現 round37 但站點尚未部署：設 pending、不推進 ETag、排程 600 秒重試
+        changed3 = await bot_inst._check_and_run_museum_refresh(force=True)
+        self.assertFalse(changed3)
+        self.assertEqual(self.store.get_meta("museum_pending_round_key"), "round37")
+        self.assertEqual(self.store.get_meta("museum_sites_etag"), '"etag-36"')
+        self.assertEqual([r["round"] for r in bot_inst.museum_rounds], ["round36"])
+        wake_ts, wake_label = bot_inst._compute_next_round_wake(1800000000, now_ts=1700000000.0)
+        self.assertEqual(wake_ts, 1700000600.0)
+        self.assertIn("重試", wake_label)
+
+        # 4) 站點部署完成後重試：更新快取、推進 ETag、清除 pending、發送系統頻道公告
+        with (
+            patch.object(bot_mod, "build_museum_top3_embeds", return_value=[]) as embeds_mock,
+            patch.object(bot_mod, "MuseumTop3View", return_value=None),
+        ):
+            changed4 = await bot_inst._check_and_run_museum_refresh(force=True)
+        embeds_mock.assert_called_once()
+        self.assertTrue(changed4)
+        self.assertEqual([r["round"] for r in bot_inst.museum_rounds], ["round37", "round36"])
+        self.assertEqual(self.store.get_meta("museum_sites_etag"), '"etag-37"')
+        self.assertEqual(self.store.get_meta("museum_pending_round_key"), "")
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertIn("round37", sent_payloads[0]["content"])
+        self.assertIn("<@701>", sent_payloads[0]["content"])
+        # 重試時應以空 ETag 重新讀取 sites.ts
+        self.assertEqual(check_mock.await_args_list[3].kwargs.get("etag"), "")
+
 
 class TestZombieSubscriptionCleanup(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
