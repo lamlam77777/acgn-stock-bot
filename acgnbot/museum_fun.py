@@ -1112,11 +1112,13 @@ async def draw_museum_gacha(
         ),
         inline=False,
     )
+    moegirl_txt = _moegirl_search_link(cname)
+    link_line = f"• [開啟博物館詳情頁]({comp_url})" + (f"｜{moegirl_txt}" if moegirl_txt else "")
     embed.add_field(
         name="🏛️ 經營團隊與典藏連結",
         value=(
             f"• 董事長：{chairman_txt}｜經理：{manager_txt}\n"
-            f"• [開啟博物館詳情頁]({comp_url})｜[萌娘百科搜尋]({_moegirl_search_link(cname)})"
+            f"{link_line}"
         ),
         inline=False,
     )
