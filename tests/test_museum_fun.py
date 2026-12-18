@@ -2497,6 +2497,237 @@ class TestLegacyMuseumCacheCleanup(unittest.TestCase):
             self.assertEqual(stats["disk_user_rounds"], 1)
             self.assertEqual(stats["disk_wealth_rounds"], 1)
             self.assertEqual(stats["disk_player_stocks_count"], 1)
+class TestMuseumHotfix404AndAutocomplete(unittest.IsolatedAsyncioTestCase):
+    async def test_player_detail_strict_treats_http_404_as_not_found_and_500_as_error(self) -> None:
+        from ddp_client import ACGNStockClient
+
+        calls: list[str] = []
+
+        class _FakeResp:
+            def __init__(self, status: int, body: str = "") -> None:
+                self.status = status
+                self.headers: dict[str, str] = {}
+                self._body = body
+                self.content = None
+
+            async def text(self) -> str:
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        class _FakeSession:
+            def get(self, url: str, allow_redirects: bool = False):
+                calls.append(url)
+                if "/round36/accountInfo/u_absent/" in url:
+                    return _FakeResp(404, "<em>404</em>")
+                if "/round35/accountInfo/u_absent/" in url:
+                    return _FakeResp(500, "Server Error")
+                return _FakeResp(404, "<em>404</em>")
+
+        client = ACGNStockClient(cache_ttl=60.0)
+        try:
+            async def fake_get_http():
+                return _FakeSession()
+
+            client._get_http = fake_get_http  # type: ignore[method-assign]
+
+            # 1) HTTP 404: 該屆未參賽，嚴格模式不應拋錯，且應命中記憶體快取避免重複請求
+            res_404 = await client.get_museum_player_detail_strict("round36", "u_absent", use_cache=True)
+            self.assertTrue(res_404.get("not_found"))
+            self.assertEqual(res_404["stocks"], [])
+            self.assertEqual(res_404["wealth"], {})
+            self.assertEqual(len(calls), 1)
+
+            res_404_cached = await client.get_museum_player_detail_strict("round36", "u_absent", use_cache=True)
+            self.assertTrue(res_404_cached.get("not_found"))
+            self.assertEqual(len(calls), 1)
+
+            # 2) HTTP 500: 真實伺服器失敗，嚴格模式必須持續拋出 RuntimeError
+            with self.assertRaises(RuntimeError):
+                await client.get_museum_player_detail_strict("round35", "u_absent", use_cache=False)
+
+            # 3) collect_museum_player_career 遇到全站名冊有此人但該屆 accountInfo 404，不應誤報失敗
+            async def fake_wealth(rkey: str, use_cache: bool = True):
+                return {"seasonId": "s1", "url": "", "rows": [{"userId": "u_top1", "name": "Top1", "totalWealth": 100}]}
+
+            async def fake_users(rkey: str, use_cache: bool = True):
+                return {"u_absent": "AbsentPlayer"}
+
+            async def fake_companies(rkey: str, use_cache: bool = True):
+                return []
+
+            client.get_museum_round_wealth_rank_strict = fake_wealth  # type: ignore[method-assign]
+            client.get_museum_round_users_strict = fake_users  # type: ignore[method-assign]
+            client.get_museum_round_companies = fake_companies  # type: ignore[method-assign]
+
+            career = await collect_museum_player_career(
+                client,
+                [{"round": "round36", "num": 36, "title": "第 36 期"}],
+                "u_absent",
+                player_name="AbsentPlayer",
+            )
+            self.assertEqual(career["status"], "complete")
+            self.assertEqual(career["succeeded_rounds"], 1)
+            self.assertEqual(career["failed_rounds"], [])
+            self.assertEqual(career["seasons_count"], 0)
+        finally:
+            await client.close()
+
+    async def test_museum_player_autocomplete_prefers_ram_dedupes_and_limits_disk_reads(self) -> None:
+        import acgnbot.museum as museum_mod
+
+        disk_reads: list[str] = []
+        rounds = [
+            {"round": "round36", "num": 36, "title": "第 36 期"},
+            {"round": "round35", "num": 35, "title": "第 35 期"},
+            {"round": "round10", "num": 10, "title": "第 10 期"},
+        ]
+
+        class _FakeAPI:
+            def _get_cached(self, key: str):
+                if key == "museum:users:v2:round10":
+                    return {"u_bill": "Billy", "u_other": "Alice"}
+                return None
+
+            def _read_museum_disk_sync(self, key: str):
+                disk_reads.append(key)
+                return {"u_bill": "Billy", "u_bil2": "Bilbo"}
+
+        class _FakeBot:
+            api = _FakeAPI()
+
+            def is_blacklisted(self, uid: int) -> bool:
+                return False
+
+            async def get_verified_museum_rounds(self, *, timeout: float | None = None):
+                return rounds
+
+        inter = SimpleNamespace(
+            user=SimpleNamespace(id=1),
+            namespace=SimpleNamespace(round=None),
+        )
+        orig_bot = museum_mod.bot
+        try:
+            museum_mod.bot = _FakeBot()
+            choices = await museum_mod.museum_player_autocomplete(inter, "bil")
+            self.assertEqual(len(choices), 2)
+            # 磁碟回退最多只讀 1 期（最新未快取期 round36），不會遍歷全部期別
+            self.assertEqual(disk_reads, ["museum:users:v2:round36"])
+            # 同一 uid 應去重不重複出現
+            vals = [c.value for c in choices]
+            self.assertEqual(len(set(vals)), 2)
+        finally:
+            museum_mod.bot = orig_bot
+
+    async def test_museum_company_autocomplete_prefers_ram_and_handles_errors_safely(self) -> None:
+        import acgnbot.museum as museum_mod
+
+        disk_reads: list[str] = []
+        rounds = [
+            {"round": "round36", "num": 36, "title": "第 36 期"},
+            {"round": "round10", "num": 10, "title": "第 10 期"},
+        ]
+        ram_companies = [
+            {"_id": f"c_{i}", "companyName": f"黑貓_{i}", "lastPrice": 100 + i, "totalValue": 1000 * i}
+            for i in range(30)
+        ]
+
+        class _FakeAPI:
+            def _get_cached(self, key: str):
+                if key == "museum:companies:round10":
+                    return ram_companies
+                return None
+
+            def _read_museum_disk_sync(self, key: str):
+                disk_reads.append(key)
+                return []
+
+        class _FakeBot:
+            api = _FakeAPI()
+
+            def is_blacklisted(self, uid: int) -> bool:
+                return False
+
+            async def get_verified_museum_rounds(self, *, timeout: float | None = None):
+                return rounds
+
+        inter = SimpleNamespace(
+            user=SimpleNamespace(id=1),
+            namespace=SimpleNamespace(round=None),
+        )
+        orig_bot = museum_mod.bot
+        try:
+            museum_mod.bot = _FakeBot()
+            choices = await museum_mod.museum_company_autocomplete(inter, "黑貓")
+            self.assertEqual(len(choices), 25)
+            # RAM 已滿 25 筆，不應觸發任何磁碟 I/O
+            self.assertEqual(disk_reads, [])
+
+            # 若底層發生例外，應安全回傳空清單而不拋錯
+            class _BrokenAPI:
+                def _get_cached(self, key: str):
+                    raise RuntimeError("boom")
+
+            museum_mod.bot.api = _BrokenAPI()
+            self.assertEqual(await museum_mod.museum_company_autocomplete(inter, "黑"), [])
+        finally:
+            museum_mod.bot = orig_bot
+
+    async def test_autocomplete_skips_network_fallback_when_e2e_budget_exhausted(self) -> None:
+        from unittest.mock import patch
+        import acgnbot.museum as museum_mod
+
+        rounds = [{"round": "round36", "num": 36, "title": "第 36 期"}]
+        api_called = False
+
+        class _MissAPI:
+            def _get_cached(self, key: str):
+                return None
+
+            def _read_museum_disk_sync(self, key: str):
+                return None
+
+            async def get_museum_round_companies(self, rkey: str, use_cache: bool = True):
+                nonlocal api_called
+                api_called = True
+                return []
+
+            async def get_museum_round_users(self, rkey: str, use_cache: bool = True):
+                nonlocal api_called
+                api_called = True
+                return {}
+
+        class _SlowRoundsBot:
+            api = _MissAPI()
+
+            def is_blacklisted(self, uid: int) -> bool:
+                return False
+
+            async def get_verified_museum_rounds(self, *, timeout: float | None = None):
+                clock[0] += 2.1
+                return rounds
+
+        inter = SimpleNamespace(
+            user=SimpleNamespace(id=1),
+            namespace=SimpleNamespace(round=None),
+        )
+        orig_bot = museum_mod.bot
+        try:
+            museum_mod.bot = _SlowRoundsBot()
+            # 模擬 get_verified_museum_rounds 已耗掉 2.1s（總預算 2.2s 僅剩 0.1s），應直接回傳 [] 不發起網路後備請求
+            clock = [100.0]
+            with patch.object(museum_mod.time, "monotonic", side_effect=lambda: clock[0]):
+                self.assertEqual(await museum_mod.museum_company_autocomplete(inter, "黑"), [])
+            clock = [200.0]
+            with patch.object(museum_mod.time, "monotonic", side_effect=lambda: clock[0]):
+                self.assertEqual(await museum_mod.museum_player_autocomplete(inter, "bil"), [])
+            self.assertFalse(api_called)
+        finally:
+            museum_mod.bot = orig_bot
 
 if __name__ == "__main__":
     unittest.main()
