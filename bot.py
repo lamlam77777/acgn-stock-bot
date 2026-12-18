@@ -3254,6 +3254,10 @@ class ACGNStockBot(discord.Client):
                         log.info("定期清理完成：已清除 %d 筆超過 7 天之舊通知送達／掛單配對紀錄", pruned)
                 except Exception as prune_exc:
                     log.warning("定期清理舊通知與掛單配對紀錄失敗: %s", prune_exc)
+                try:
+                    await self.storyteller.prune_persisted_state()
+                except Exception as ai_prune_exc:
+                    log.warning("定期清理過期 AI 說書人冷卻紀錄失敗: %s", ai_prune_exc)
             await self._run_db(self.store.recover_expired_sending_deliveries)
             await self._run_db(self.store.expire_stale_pending_deliveries, max_age_sec=CATCHUP_MAX_AGE_SEC)
             due_rows = await self._run_db(

@@ -1218,16 +1218,11 @@ class MuseumStoryView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        if not _storyteller_allows_user(st, interaction.user.id):
-            await interaction.response.send_message(
-                "AI 說書人目前僅限 Bot 擁有者使用或暫時停用中。",
-                ephemeral=True,
-            )
-            return
 
+        reply_ephemeral = self.ephemeral_reply or bool(getattr(st, "owner_only", False))
         self._generating = True
         try:
-            await interaction.response.defer(ephemeral=self.ephemeral_reply)
+            await interaction.response.defer(ephemeral=reply_ephemeral)
             result = await st.generate_story(
                 kind=self.kind,
                 subject=self.subject,
@@ -1235,8 +1230,8 @@ class MuseumStoryView(discord.ui.View):
                 user_id=interaction.user.id,
             )
             story_embed = build_story_embed(result)
-            await interaction.followup.send(embed=story_embed, ephemeral=self.ephemeral_reply)
-            if not self.ephemeral_reply:
+            await interaction.followup.send(embed=story_embed, ephemeral=reply_ephemeral)
+            if not reply_ephemeral:
                 self._completed = True
                 self.story_btn.disabled = True
                 self.story_btn.label = "🎙️ 已生成 AI 講評"
@@ -1422,9 +1417,10 @@ class MuseumGachaView(discord.ui.View):
             return
         meta = dict(self.last_meta) if self.last_meta else {"company_name": self.last_company_name}
         subject = str(meta.get("company_name") or self.last_company_name or "未知角色")
+        reply_ephemeral = bool(getattr(st, "owner_only", False))
         self._story_generating_seq = seq
         try:
-            await interaction.response.defer()
+            await interaction.response.defer(ephemeral=reply_ephemeral)
             result = await st.generate_story(
                 kind="gacha",
                 subject=subject,
@@ -1432,7 +1428,7 @@ class MuseumGachaView(discord.ui.View):
                 user_id=interaction.user.id,
             )
             story_embed = build_story_embed(result)
-            await interaction.followup.send(embed=story_embed)
+            await interaction.followup.send(embed=story_embed, ephemeral=reply_ephemeral)
             if self.story_btn is not None and self._draw_seq == seq:
                 self.story_btn.disabled = True
                 self.story_btn.label = "🎙️ 已生成 AI 講評"

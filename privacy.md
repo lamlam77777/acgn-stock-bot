@@ -25,7 +25,7 @@
 
 1. 本機器人透過 Discord API 接收您主動觸發的斜線指令（Slash Commands）、右鍵選單與按鈕互動，並發送回覆訊息。
 2. 本機器人向 [acgn-stock.com](https://acgn-stock.com/) 與 [museum.acgn-stock.com](https://museum.acgn-stock.com/) 讀取公開的遊戲市場與玩家統計資料。
-3. **可選 AI 博物館說書人（Google Gemini API）**：預設為關閉，且即使設定 `GEMINI_API_KEY` 亦預設僅限 Bot 擁有者使用（`AI_STORY_OWNER_ONLY=1`，不對公開使用者開放）。觸發「🎙️ AI 說書人講評」按鈕時，本機器人僅會將**公開角色歷史統計**或**去識別化之玩家生涯數據摘要**（不傳送玩家顯示名稱、Discord User ID、ACGN User ID、私訊內容或帳號綁定紀錄）傳送至 Google Gemini Developer API（`generativelanguage.googleapis.com`）。為防止重啟繞過限流，本機 SQLite（`bot_meta`）會短期保存滾動 24 小時全域呼叫時間戳與仍在冷卻期內之 **Discord User ID 與冷卻時間戳**（純供本機防濫用冷卻使用，絕不傳送至 Gemini，期滿自動覆寫清除）。依 [Google Gemini API Additional Terms](https://ai.google.dev/gemini-api/terms)：
+3. **可選 AI 博物館說書人（Google Gemini API）**：預設為關閉，且即使設定 `GEMINI_API_KEY` 亦預設僅限 Bot 擁有者使用（`AI_STORY_OWNER_ONLY=1`，回覆一律以私密 ephemeral 訊息僅顯示給擁有者本人，不對公開使用者開放亦不公開張貼至頻道）。觸發「🎙️ AI 說書人講評」按鈕時，本機器人僅會將**公開角色歷史統計**或**粗略分級之去識別化玩家類型摘要**（僅含參賽活躍層級、身價量級、名次層級與投資風格類型，**不傳送**玩家名稱、精確財富數字、特定賽季時間線、公司名稱／持股明細、Discord User ID、ACGN User ID 或私訊內容）傳送至 Google Gemini Developer API（`generativelanguage.googleapis.com`）。為防止重啟繞過限流，本機 SQLite（`bot_meta`）會短期保存滾動 24 小時全域呼叫時間戳與仍在冷卻期內之 **Discord User ID 與冷卻時間戳**（純供本機防濫用冷卻使用，絕不傳送至 Gemini，並於 Bot 啟動時及每 6 小時背景維護排程中主動清除過期紀錄）。依 [Google Gemini API Additional Terms](https://ai.google.dev/gemini-api/terms)：
    - 若管理員使用**免費方案（Unpaid Services，未啟用 Cloud Billing 之 Google AI Studio 金鑰）**，Google 可能使用所傳送之提示內容與生成輸出以改善其產品與機器學習技術，並可能由人工審閱者檢視（請勿傳送任何個人或敏感資料）。
    - 若管理員改用已啟用帳單之**付費方案（Paid Services）**，則適用付費服務之資料處理條款。
    - 依 Google Gemini API 條款，此選配 AI 功能僅供 **年滿 18 歲** 之合規使用者使用；在未確認符合 Google 年齡、地區（含 EEA／英國／瑞士 Paid Services 規定）及用途條款前，不對公開伺服器開放。

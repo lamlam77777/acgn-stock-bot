@@ -190,51 +190,96 @@ def build_history_story_payload(chronicle: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _bucket_seasons(seasons_count: int) -> str:
+    if seasons_count <= 2:
+        return "初出茅廬（1–2 屆）"
+    if seasons_count <= 5:
+        return "歷練常客（3–5 屆）"
+    if seasons_count <= 10:
+        return "資深老將（6–10 屆）"
+    return "跨世代元老（10 屆以上）"
+
+
+def _bucket_wealth(peak_wealth: int | float) -> str:
+    if peak_wealth <= 0:
+        return "未上財富榜"
+    if peak_wealth < 1_000_000:
+        return "小資股民級（百萬以下）"
+    if peak_wealth < 10_000_000:
+        return "百萬級大戶"
+    if peak_wealth < 100_000_000:
+        return "千萬級富豪"
+    if peak_wealth < 1_000_000_000:
+        return "億級巨富"
+    return "十億級傳奇巨鯨"
+
+
+def _bucket_rank(best_rank: Any) -> str:
+    try:
+        r = int(best_rank)
+    except (TypeError, ValueError):
+        return "未入榜"
+    if r <= 1:
+        return "榜首王者（曾登頂第 1）"
+    if r <= 3:
+        return "前三強傳奇"
+    if r <= 10:
+        return "前十強大戶"
+    if r <= 50:
+        return "前五十強菁英"
+    if r <= 100:
+        return "百強常客"
+    return "一般參賽者"
+
+
 def build_career_story_payload(career: dict[str, Any]) -> dict[str, Any]:
-    """將 collect_museum_player_career() 結果整理為去識別化、不含玩家名稱與敏感 ID 的純事實 AI 輸入資料。"""
-    history = career.get("history") if isinstance(career.get("history"), list) else []
-    sampled = _sample_records(history, max_items=12)
-    timeline = [
-        {
-            "round": str(h.get("label") or h.get("round") or ""),
-            "total_wealth": _safe_num(h.get("total_wealth")),
-            "rank": int(h["rank"]) if h.get("rank") is not None else None,
-        }
-        for h in sampled
-        if isinstance(h, dict)
-    ]
-    ch_top = [
-        {"company": truncate_label(str(name), 40), "seasons": int(cnt)}
-        for name, cnt in (career.get("chairman_top") or [])[:3]
-    ]
-    favs = [
-        {"company": truncate_label(str(cname), 40), "seasons": int(cnt), "max_shares": int(max_sh)}
-        for cname, cnt, max_sh in (career.get("favorite_stocks") or [])[:5]
-    ]
-    failed = career.get("failed_rounds") or []
+    """將 collect_museum_player_career() 結果整理為高度粗略分級之去識別化類型摘要。
+
+    不傳送玩家顯示名稱、ID、精確財富數字、特定賽季時間線、董事長公司名稱或常駐持股明細，
+    避免透過公開排行榜交叉比對重新識別特定玩家。
+    """
+    seasons_count = int(career.get("seasons_count") or 0)
+    peak_wealth = _safe_num(career.get("peak_wealth"))
+    ch_seasons = int(career.get("chairman_seasons") or 0)
+    mgr_seasons = int(career.get("manager_seasons") or 0)
+    founder_count = int(career.get("founder_count") or 0)
+    favs = career.get("favorite_stocks") or []
+
+    roles: list[str] = []
+    if ch_seasons > 0:
+        roles.append("曾任董事長")
+    if mgr_seasons > 0:
+        roles.append("曾任經理人")
+    if founder_count > 0:
+        roles.append("曾創立公司")
+    leadership_style = "、".join(roles) if roles else "專注二級市場的純投資人"
+
+    max_fav_seasons = 0
+    for item in favs:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            try:
+                max_fav_seasons = max(max_fav_seasons, int(item[1]))
+            except (TypeError, ValueError):
+                pass
+    if max_fav_seasons >= 3:
+        focus_style = "長期死忠持倉型（多次跨屆支持心愛角色）"
+    elif max_fav_seasons >= 1:
+        focus_style = "波段靈活操作型"
+    else:
+        focus_style = "低調觀察型"
+
     return {
         "kind": "career",
         "player_label": "某位傳奇投資人",
-        "seasons_count": int(career.get("seasons_count") or 0),
-        "ranked_count": int(career.get("ranked_count") or 0),
-        "best_rank": career.get("best_rank"),
-        "best_rank_round": str(career.get("best_rank_label") or ""),
-        "top1_count": int(career.get("top1_count") or 0),
-        "top3_count": int(career.get("top3_count") or 0),
-        "top10_count": int(career.get("top10_count") or 0),
-        "peak_wealth": _safe_num(career.get("peak_wealth")),
-        "peak_wealth_round": str(career.get("peak_wealth_label") or ""),
-        "total_accumulated_wealth": _safe_num(career.get("total_accumulated_wealth")),
-        "chairman_seasons": int(career.get("chairman_seasons") or 0),
-        "chairman_companies": int(career.get("chairman_count") or 0),
-        "chairman_top": ch_top,
-        "manager_seasons": int(career.get("manager_seasons") or 0),
-        "manager_companies": int(career.get("manager_count") or 0),
-        "founder_count": int(career.get("founder_count") or 0),
-        "favorite_stocks": favs,
+        "activity_tier": _bucket_seasons(seasons_count),
+        "wealth_tier": _bucket_wealth(peak_wealth),
+        "rank_tier": _bucket_rank(career.get("best_rank")),
+        "has_top1": int(career.get("top1_count") or 0) > 0,
+        "has_top3": int(career.get("top3_count") or 0) > 0,
+        "has_top10": int(career.get("top10_count") or 0) > 0,
+        "leadership_style": leadership_style,
+        "focus_style": focus_style,
         "status": str(career.get("status") or "complete"),
-        "failed_rounds_count": len(failed) if isinstance(failed, list) else 0,
-        "timeline": timeline,
     }
 
 
@@ -419,11 +464,12 @@ class MuseumAIStoryteller:
         return self._persist_lock
 
     def _restore_persisted_state(self) -> None:
-        """啟動時自 SQLite bot_meta 載入過去 24 小時配額紀錄與仍在效期內的使用者冷卻時間（失敗採 fail-closed）。"""
+        """啟動時自 SQLite bot_meta 載入過去 24 小時配額紀錄與仍在效期內的使用者冷卻時間（失敗採 fail-closed，並立即清除過期紀錄）。"""
         if self._store is None:
             return
         now_mono = self._now()
         now_wall = self._wall_now()
+        had_expired = False
         try:
             raw_day = self._store.get_meta(_META_KEY_DAY_TS)
             if raw_day:
@@ -434,12 +480,18 @@ class MuseumAIStoryteller:
                 for item in parsed_day:
                     uts = float(item)
                     if not math.isfinite(uts) or uts > now_wall + 300.0:
+                        had_expired = True
                         continue
                     age = max(0.0, now_wall - uts)
                     if age < 86400.0:
                         restored_day.append(now_mono - age)
+                    else:
+                        had_expired = True
                 restored_day.sort()
-                for ts in restored_day[-max(self.daily_limit * 2, 1000) :]:
+                max_keep = max(self.daily_limit * 2, 1000)
+                if len(restored_day) > max_keep:
+                    had_expired = True
+                for ts in restored_day[-max_keep:]:
                     self._day_ts.append(ts)
 
             raw_cd = self._store.get_meta(_META_KEY_USER_CD)
@@ -451,10 +503,21 @@ class MuseumAIStoryteller:
                     uid = int(k)
                     uts = float(v)
                     if not math.isfinite(uts) or uts > now_wall + 300.0:
+                        had_expired = True
                         continue
                     age = max(0.0, now_wall - uts)
                     if age < self.user_cooldown_sec:
                         self._user_last_ts[uid] = now_mono - age
+                    else:
+                        had_expired = True
+
+            if had_expired:
+                day_unix = [round(now_wall - max(0.0, now_mono - ts), 3) for ts in self._day_ts]
+                user_unix = {
+                    str(uid): round(now_wall - max(0.0, now_mono - ts), 3)
+                    for uid, ts in self._user_last_ts.items()
+                }
+                self._write_persisted_state_sync(day_unix, user_unix)
         except Exception as exc:
             self._persistence_broken = True
             self._persistence_error = f"{type(exc).__name__}: {exc}"
@@ -503,16 +566,29 @@ class MuseumAIStoryteller:
             self._semaphore = asyncio.Semaphore(self.max_concurrent)
         return self._semaphore
 
-    def _prune_windows(self, now: float) -> None:
+    def _prune_windows(self, now: float) -> int:
+        pruned = 0
         while self._minute_ts and now - self._minute_ts[0] >= 60.0:
             self._minute_ts.popleft()
         while self._day_ts and now - self._day_ts[0] >= 86400.0:
             self._day_ts.popleft()
-        if len(self._user_last_ts) > _MAX_USER_COOLDOWN_ENTRIES:
-            cutoff = now - self.user_cooldown_sec
-            expired = [uid for uid, ts in self._user_last_ts.items() if ts <= cutoff]
-            for uid in expired:
-                self._user_last_ts.pop(uid, None)
+            pruned += 1
+        cutoff = now - self.user_cooldown_sec
+        expired = [uid for uid, ts in self._user_last_ts.items() if ts <= cutoff]
+        for uid in expired:
+            self._user_last_ts.pop(uid, None)
+            pruned += 1
+        return pruned
+
+    async def prune_persisted_state(self) -> int:
+        """定期主動清理記憶體與 SQLite 中已過期的 24 小時額度與 Discord User ID 冷卻紀錄。"""
+        if self._store is None or self._persistence_broken:
+            return 0
+        now = self._now()
+        pruned = self._prune_windows(now)
+        if pruned > 0:
+            await self._persist_state(fail_closed=False)
+        return pruned
 
     def _cache_key(self, kind: str, payload: dict[str, Any]) -> str:
         raw = json.dumps(

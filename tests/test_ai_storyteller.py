@@ -136,12 +136,14 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         }
         payload = build_career_story_payload(career)
         serialized = json.dumps(payload, ensure_ascii=False)
-        self.assertNotIn("SECRET_ACGN_UID_999", serialized)
-        self.assertNotIn("股神小明", serialized)
-        self.assertNotIn("player_name", payload)
+        for forbidden in ("SECRET_ACGN_UID_999", "股神小明", "50000000", "90000000", "初音未來", "R12", "R11"):
+            self.assertNotIn(forbidden, serialized)
+        for forbidden_key in ("player_name", "peak_wealth", "timeline", "chairman_top", "favorite_stocks"):
+            self.assertNotIn(forbidden_key, payload)
         self.assertEqual(payload["player_label"], "某位傳奇投資人")
+        self.assertIn("千萬級", payload["wealth_tier"])
+        self.assertIn("榜首", payload["rank_tier"])
         self.assertEqual(payload["status"], "partial")
-        self.assertEqual(payload["failed_rounds_count"], 1)
 
     async def test_disabled_storyteller_raises_without_http(self) -> None:
         called = False
@@ -675,6 +677,74 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         res = await st.generate_story(kind="history", subject="A", payload={"company_name": "A"}, user_id=999)
         self.assertEqual(res.text, "owner ok")
         self.assertEqual(called, 1)
+
+    async def test_expired_user_cooldowns_actively_purged_on_startup_and_prune(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from storage import SubscriptionStore
+
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(Path(td) / "bot.db")
+            base_wall = 1_760_000_000.0
+            # 1) 預先塞入已過期的 Discord User ID 與 24h 時間戳，驗證啟動時立即自 SQLite 主動清除
+            store.set_meta_many(
+                {
+                    "ai_story_day_ts_json": json.dumps([base_wall - 90000.0]),
+                    "ai_story_user_cd_json": json.dumps({"55555": base_wall - 120.0}),
+                }
+            )
+            mono = [100.0]
+            wall = [base_wall]
+
+            async def ok_post(*args: Any) -> tuple[int, dict[str, str], bytes]:
+                return 200, {}, _ok_gemini_bytes("ok")
+
+            st = MuseumAIStoryteller(
+                api_key="test-key",
+                store=store,
+                user_cooldown_sec=30,
+                clock=lambda: mono[0],
+                wall_clock=lambda: wall[0],
+                http_post=ok_post,
+            )
+            self.assertEqual(json.loads(store.get_meta("ai_story_day_ts_json") or "[]"), [])
+            self.assertEqual(json.loads(store.get_meta("ai_story_user_cd_json") or "{}"), {})
+
+            # 2) 發起一次請求後推進時間超過冷卻期，呼叫 prune_persisted_state() 不需新請求即可清除 SQLite 紀錄
+            await st.generate_story(kind="history", subject="A", payload={"company_name": "A"}, user_id=77777)
+            self.assertIn("77777", json.loads(store.get_meta("ai_story_user_cd_json") or "{}"))
+            mono[0] += 60.0
+            wall[0] += 60.0
+            purged = await st.prune_persisted_state()
+            self.assertGreaterEqual(purged, 1)
+            self.assertEqual(json.loads(store.get_meta("ai_story_user_cd_json") or "{}"), {})
+
+    async def test_owner_only_views_force_ephemeral_reply(self) -> None:
+        async def ok_post(*args: Any) -> tuple[int, dict[str, str], bytes]:
+            return 200, {}, _ok_gemini_bytes("私密說書")
+
+        st = MuseumAIStoryteller(
+            api_key="test-key",
+            owner_only=True,
+            allowed_user_ids={999},
+            http_post=ok_post,
+        )
+        view = museum_fun_mod.MuseumStoryView(
+            kind="history",
+            subject="角色A",
+            payload={"company_name": "角色A"},
+            ephemeral_reply=False,
+            storyteller=st,
+        )
+        it = MagicMock()
+        it.user = types.SimpleNamespace(id=999)
+        it.response = MagicMock()
+        it.response.defer = AsyncMock()
+        it.followup = MagicMock()
+        it.followup.send = AsyncMock()
+        await view._on_story(it)
+        it.response.defer.assert_awaited_once_with(ephemeral=True)
+        self.assertTrue(it.followup.send.call_args.kwargs.get("ephemeral"))
 
 if __name__ == "__main__":
     unittest.main()
