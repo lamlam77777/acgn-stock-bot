@@ -12,7 +12,7 @@
 
 | 資料類別 | 實際儲存欄位 | 用途說明 | 保存期限與清除方式 |
 | :--- | :--- | :--- | :--- |
-| Discord 帳號綁定 | Discord User ID、ACGN 遊戲帳號 ID 與名稱、選填之自訂公開顯示名稱（`/set_display_name`）、更新時間 | 執行 `/me`、`/dividends`、`/vip_plan`、`/player`（留空）、`/museum_career`（留空）、使用者右鍵「查詢 ACGN 玩家檔案」及點擊 `/stock` 卡片「🔒 我的持股」私密按鈕時帶入您的遊戲持股、歷史戰績與分紅試算 | 跨賽季保留；您可隨時執行 `/unbind` 立即刪除（或透過 `/set_display_name` 清除自訂顯示名稱） |
+| Discord 帳號綁定 | Discord User ID、ACGN 遊戲帳號 ID 與名稱、選填之自訂公開顯示名稱（`/set_display_name`）、更新時間 | 執行 `/me`、`/dividends`、`/vip_plan`、`/player`（留空）、`/museum_career`（留空）、使用者右鍵「查詢 ACGN 玩家檔案」及點擊 `/stock` 卡片「🔒 我的持股」私密按鈕時帶入您的遊戲持股、歷史戰績與分紅試算 | 跨賽季保留；您可隨時執行 `/unbind` 立即自線上資料庫刪除（或透過 `/set_display_name` 清除自訂顯示名稱；歷史備份副本依第 3 節輪替期限自然淘汰） |
 | 訂閱與推播設定 | Discord Channel ID、Discord User ID、訂閱之公司 ID／名稱、價位條件、週期設定、新創投資追蹤與上市自動轉追蹤偏好（`foundation_invest_alerts`）、VIP 監察範圍（`vip_alerts`）、已通知紀錄 | 執行定時推播、股價變動、目標價、掛單、即時成交、系統市場事件（股價更新／高價釋股／低量釋股）、新創計畫／新創投資即時追蹤（含上市自動轉追蹤）與 VIP 升級／Lv.5 監察的 `@通知` | 除系統市場事件與全站新創計畫通知外，每賽季（Round）結束自動清空（單一新創投資追蹤另於該新創結算完成時自動清除）；您可隨時執行 `/unsubscribe`、`/subscriptions` 跨頻道退訂或個別取消指令立即刪除 |
 | VIP 監察比對快照 | 已訂閱監察對象之 ACGN 公開玩家 ID、各公司 VIP 等級／分數基線與持股公司清單（`vip_user_monitors`、`vip_user_snapshots`）、受監察公司之公開 Lv.5 名單與第 7 名專屬全數 Lv.4 分數快照（`vip_company_snapshots`） | 供背景輪詢（預設 15 分鐘，可於 `/set_intervals` 調整為 3～180 分鐘）比對個人實際升級、Lv.5 降級、Lv.5 名單進出及第 7 名專屬 Lv.4 逼近威脅，避免冷啟動或網路異常時誤報 | 隨輪詢自動覆寫更新（離開第 7 名或停監／解綁時自動清空對應快照），並於每賽季（Round）結束時全部清空 |
 | 玩家選單名冊 | ACGN 公開玩家 ID、顯示名稱、公開大富翁排名與資產、公開身分標籤（如金管會），以及每位 Discord 使用者獨立的個人釘選與自訂別稱（依 Discord User ID 保存） | 提供每位使用者獨立的指令下拉選單（Autocomplete）快速選擇玩家與顯示身分徽章 | 公開名冊未釘選／未綁定資料於新賽季自動清除；個人釘選與別稱可透過 `/user_remove` 隨時移除 |
@@ -24,12 +24,27 @@
 ## 2. 資料來源與第三方服務
 
 1. 本機器人透過 Discord API 接收您主動觸發的斜線指令（Slash Commands）、右鍵選單與按鈕互動，並發送回覆訊息。
-2. 本機器人僅向 [acgn-stock.com](https://acgn-stock.com/) 與 [museum.acgn-stock.com](https://museum.acgn-stock.com/) 讀取公開的遊戲市場與玩家統計資料。
-3. 本機器人**不會**將您儲存於資料庫的資料出售、出租或提供給任何第三方廣告商或資料仲介。
+2. 本機器人向 [acgn-stock.com](https://acgn-stock.com/) 與 [museum.acgn-stock.com](https://museum.acgn-stock.com/) 讀取公開的遊戲市場與玩家統計資料。
+3. **可選 AI 博物館說書人（支援 OpenAI 相容端點／Google Gemini API）**：預設為關閉，且即使設定 `AI_API_KEY` 或 `GEMINI_API_KEY` 亦預設僅限 Bot 擁有者使用（`AI_STORY_OWNER_ONLY=1`，回覆一律以私密 ephemeral 訊息僅顯示給擁有者本人，不對公開使用者開放亦不公開張貼至頻道）。觸發「🎙️ AI 說書人講評」按鈕時，本機器人僅會將**公開角色歷史統計**或**粗略分級之去識別化玩家類型摘要**（僅含參賽活躍層級、身價量級、名次層級與投資風格類型，**不傳送**玩家名稱、精確財富數字、特定賽季時間線、公司名稱／持股明細、Discord User ID、ACGN User ID 或私訊內容）傳送至管理員設定之 AI 服務端點（通用 OpenAI 相容端點 `AI_API_BASE_URL`，如 OpenAI／Groq／Cloudflare Workers AI，或 Google Gemini Developer API `generativelanguage.googleapis.com`）。為防止重啟繞過限流，本機 SQLite（`bot_meta`）會短期保存滾動 24 小時全域呼叫時間戳與仍在冷卻期內之 **Discord User ID 與冷卻時間戳**（純供本機防濫用冷卻使用，絕不傳送至 Gemini，並於 Bot 啟動時及每 6 小時背景維護排程中主動清除過期紀錄）。依 [Google Gemini API Additional Terms](https://ai.google.dev/gemini-api/terms)：
+   - 若管理員使用**免費方案（Unpaid Services，未啟用 Cloud Billing 之 Google AI Studio 金鑰）**，Google 可能使用所傳送之提示內容與生成輸出以改善其產品與機器學習技術，並可能由人工審閱者檢視（請勿傳送任何個人或敏感資料）。
+   - 若管理員改用已啟用帳單之**付費方案（Paid Services）**，則適用付費服務之資料處理條款。
+   - 依 Google Gemini API 條款，若管理員選用 Gemini API，該功能僅供 **年滿 18 歲** 之合規使用者使用；在未確認符合 Google 年齡、地區（含 EEA／英國／瑞士 Paid Services 規定）及用途條款前，不應對公開伺服器啟用 Gemini。
+   - 若管理員改用**通用 OpenAI 相容端點**（`AI_PROVIDER=openai` 與 `AI_API_BASE_URL`，例如 OpenAI、Groq、Cloudflare Workers AI、DeepSeek、Mistral 等），所傳送之去識別化提示內容與生成輸出的保存期限、是否用於模型訓練或人工審閱，以及適用地區限制，均依管理員所指定之第三方 AI 供應商服務條款與隱私權政策為準；管理員啟用前應自行確認目標供應商條款與資料處理規範。
+4. 本機器人**不會**將您儲存於資料庫的資料出售、出租或提供給任何第三方廣告商或資料仲介。
 
 ## 3. 資料安全
 
-本機器人部署於受存取控制的雲端伺服器（Google Cloud Platform），資料庫與快取檔案僅限伺服器本機讀取，不會上傳至公開程式碼儲存庫。為防範磁碟異常或資料損毀，系統每日自動執行 SQLite 線上熱備份（`.db.gz` 壓縮檔與 `.sha256` 校驗碼，保留 **7 天** 輪替與換季前快照），並可同步至受權限控管之私有 Google Cloud Storage（GCS）儲存貯體（僅限伺服器服務帳號與受授權之開發者存取）。惟任何網路傳輸或電子儲存方式皆無法保證百分之百安全，請勿透過本機器人指令輸入任何真實個人敏感資訊或密碼。
+本機器人部署於受存取控制的雲端伺服器（Google Cloud Platform），資料庫與快取檔案僅限伺服器本機讀取，不會上傳至公開程式碼儲存庫。
+
+**資料庫備份副本、保存期限與刪除例外**：為防範磁碟異常或資料損毀，系統會建立 SQLite 線上熱備份（`.db.gz` 與 `.sha256`，包含當下之帳號綁定、顯示名稱、訂閱與系統紀錄），並依下列規則輪替與同步：
+- **每日自動備份（`daily_`）**：預設保留 **7 天**（至少保留最新 1 份）。
+- **手動備份（`manual_`）與換季前快照（`pre_round_`）**：各保留最新 **10 份**且最長保存 **30 天**（不受較長的每日備份天數設定放寬），每次備份或每日排程均會跨前綴自動清理到期檔案。
+- **還原前隔離快照（`pre_restore_*`）**：執行手動資料庫還原工作流程（`db-restore.yml`）時為保留短期回滾能力而隔離之舊庫目錄，最多保留最新 **5 份**且最長保存 **7 天**，由每日備份清理排程自動移除。
+- **異地備份（GCS）**：若設定 `GCS_BACKUP_BUCKET`，系統會透過 `gcloud storage cp` 同步至受權限控管之私有 Google Cloud Storage 儲存貯體（僅限伺服器服務帳號與受授權之開發者存取），並於每次備份與每日至少一次排程中透過 `gcloud storage ls --all-versions`／`gcloud storage rm --all-versions` 依上述相同期限自動刪除過期遠端副本（包含 Object Versioning 之非目前版本；若儲存貯體另行啟用 GCS Soft Delete 保護期，實際不可還原清除時間將受該儲存貯體之 Soft Delete 政策約束；若因權限或網路暫時失敗，將於後續排程重試）。
+- **管理員手動下載附件**：Bot 擁有者執行 `/db_backup` 時預設**不**透過 Discord 傳送檔案（`attach_file=False`）；僅於擁有者明確指定 `attach_file=True` 且檔案不超過 8 MiB 時，該次備份壓縮檔才會透過 Discord 私密訊息（ephemeral）附件傳送供下載。
+- **備份副本刪除說明**：當您執行 `/unbind`、`/unsubscribe`、`/user_remove` 或申請人工刪除時，系統會立即自**線上 SQLite 資料庫**移除該筆資料；但既有之歷史備份壓縮檔與 GCS 備份副本不會逐檔改寫，該資料將於上述備份輪替期滿（每日備份 7 天、手動／換季備份最長 30 天）後隨舊備份自動淘汰。
+
+惟任何網路傳輸或電子儲存方式皆無法保證百分之百安全，請勿透過本機器人指令輸入任何真實個人敏感資訊或密碼。
 
 **系統日誌與保存說明**：本機器人僅於記憶體中保留最近 500 筆執行日誌供擁有者於 `/status` 除錯，應用程式本身不另寫入磁碟日誌檔；標準錯誤輸出（stderr）會由 GCP 主機之 `systemd`／`journald` 收集，內容僅包含連線狀態、錯誤診斷與必要的事件／頻道／操作識別碼（**不記錄**私訊或頻道聊天本文），僅限受授權之伺服器管理員讀取，並由主機 `journald` 輪替政策限制上限為 **200 MB**、最長保留 **14 天** 後自動清理。
 

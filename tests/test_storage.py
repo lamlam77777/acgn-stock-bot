@@ -1511,5 +1511,222 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertEqual(self.store.get_user_roster_aliases(9999), {})
 
 
+    def test_prune_old_manual_and_pre_round_backups_by_30_day_max_age(self):
+        import os, time
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / "db_backups"
+            bdir.mkdir()
+            now = time.time()
+            for prefix in ("manual", "pre_round"):
+                old_gz = bdir / f"{prefix}_20260101_000000_000.db.gz"
+                old_sha = bdir / f"{prefix}_20260101_000000_000.db.gz.sha256"
+                fresh_gz = bdir / f"{prefix}_20261218_000000_000.db.gz"
+                fresh_sha = bdir / f"{prefix}_20261218_000000_000.db.gz.sha256"
+                for fp in (old_gz, old_sha, fresh_gz, fresh_sha):
+                    fp.write_bytes(b"stub")
+                old_ts = now - 35 * 86400.0
+                os.utime(old_gz, (old_ts, old_ts))
+                os.utime(old_sha, (old_ts, old_ts))
+                pruned = SubscriptionStore._prune_old_backups(bdir, prefix=prefix, retention_days=7)
+                self.assertEqual(pruned, 1)
+                self.assertFalse(old_gz.exists())
+                self.assertFalse(old_sha.exists())
+                self.assertTrue(fresh_gz.exists())
+                self.assertTrue(fresh_sha.exists())
+
+
+    def test_prune_manual_and_pre_round_capped_at_30_days_regardless_of_retention_days(self):
+        import os, time
+        from pathlib import Path
+        now = time.time()
+        for ret_days in (1, 7, 30, 90):
+            with tempfile.TemporaryDirectory() as td:
+                bdir = Path(td) / "db_backups"
+                bdir.mkdir()
+                for prefix in ("manual", "pre_round"):
+                    old_gz = bdir / f"{prefix}_20260101_000000_000.db.gz"
+                    old_sha = bdir / f"{prefix}_20260101_000000_000.db.gz.sha256"
+                    fresh_gz = bdir / f"{prefix}_20261210_000000_000.db.gz"
+                    fresh_sha = bdir / f"{prefix}_20261210_000000_000.db.gz.sha256"
+                    for fp in (old_gz, old_sha, fresh_gz, fresh_sha):
+                        fp.write_bytes(b"stub")
+                    old_ts = now - 35 * 86400.0
+                    fresh_ts = now - 10 * 86400.0
+                    os.utime(old_gz, (old_ts, old_ts))
+                    os.utime(old_sha, (old_ts, old_ts))
+                    os.utime(fresh_gz, (fresh_ts, fresh_ts))
+                    os.utime(fresh_sha, (fresh_ts, fresh_ts))
+                pruned = SubscriptionStore.prune_all_backups(bdir, retention_days=ret_days)
+                self.assertEqual(len(pruned), 2, f"ret_days={ret_days} should prune both 35-day manual & pre_round")
+                for prefix in ("manual", "pre_round"):
+                    self.assertFalse((bdir / f"{prefix}_20260101_000000_000.db.gz").exists())
+                    self.assertFalse((bdir / f"{prefix}_20260101_000000_000.db.gz.sha256").exists())
+                    self.assertTrue((bdir / f"{prefix}_20261210_000000_000.db.gz").exists())
+
+    def test_daily_hot_backup_prunes_expired_manual_and_pre_round_across_prefixes(self):
+        import os, time
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "bot.db"
+            bdir = Path(td) / "backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            bdir.mkdir(exist_ok=True)
+            now = time.time()
+            old_manual = bdir / "manual_20260101_000000_000.db.gz"
+            old_pre = bdir / "pre_round_20260101_000000_000.db.gz"
+            for fp in (old_manual, old_pre):
+                fp.write_bytes(b"old")
+                os.utime(fp, (now - 40 * 86400.0, now - 40 * 86400.0))
+            info = store.create_hot_backup(prefix="daily", retention_days=90)
+            self.assertEqual(info["pruned"], 2)
+            self.assertFalse(old_manual.exists())
+            self.assertFalse(old_pre.exists())
+
+    def test_select_expired_remote_backups_pairs_and_strict_30_day_cap(self):
+        from datetime import datetime, timezone
+        now_ts = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc).timestamp()
+        uris = [
+            # daily: 1 fresh (keep), 1 old (expire when retention_days=7)
+            "gs://my-bucket/daily_20261217_000000_001.db.gz",
+            "gs://my-bucket/daily_20261217_000000_001.db.gz.sha256",
+            "gs://my-bucket/daily_20261201_000000_001.db.gz",
+            "gs://my-bucket/daily_20261201_000000_001.db.gz.sha256",
+            # manual: 1 fresh (10 days old, keep), 1 expired (40 days old, expire even if retention_days=90)
+            "gs://my-bucket/manual_20261208_000000_001.db.gz",
+            "gs://my-bucket/manual_20261208_000000_001.db.gz.sha256",
+            "gs://my-bucket/manual_20261105_000000_001.db.gz",
+            "gs://my-bucket/manual_20261105_000000_001.db.gz.sha256",
+            # pre_round: 1 expired (45 days old)
+            "gs://my-bucket/pre_round_20261101_000000_001.db.gz",
+            "gs://my-bucket/pre_round_20261101_000000_001.db.gz.sha256",
+            # unrelated file must be ignored
+            "gs://my-bucket/README.txt",
+        ]
+        expired_7 = set(SubscriptionStore.select_expired_remote_backups(uris, now=now_ts, retention_days=7))
+        self.assertEqual(
+            expired_7,
+            {
+                "gs://my-bucket/daily_20261201_000000_001.db.gz",
+                "gs://my-bucket/daily_20261201_000000_001.db.gz.sha256",
+                "gs://my-bucket/manual_20261105_000000_001.db.gz",
+                "gs://my-bucket/manual_20261105_000000_001.db.gz.sha256",
+                "gs://my-bucket/pre_round_20261101_000000_001.db.gz",
+                "gs://my-bucket/pre_round_20261101_000000_001.db.gz.sha256",
+            },
+        )
+        # Even with retention_days=90, manual_ & pre_round_ > 30 days still expire
+        expired_90 = set(SubscriptionStore.select_expired_remote_backups(uris, now=now_ts, retention_days=90))
+        self.assertEqual(
+            expired_90,
+            {
+                "gs://my-bucket/manual_20261105_000000_001.db.gz",
+                "gs://my-bucket/manual_20261105_000000_001.db.gz.sha256",
+                "gs://my-bucket/pre_round_20261101_000000_001.db.gz",
+                "gs://my-bucket/pre_round_20261101_000000_001.db.gz.sha256",
+            },
+        )
+
+    def test_select_expired_remote_backups_handles_versioned_uris(self):
+        from datetime import datetime, timezone
+        now_ts = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc).timestamp()
+        uris = [
+            "gs://my-bucket/manual_20261101_000000_001.db.gz#1700000000000001",
+            "gs://my-bucket/manual_20261101_000000_001.db.gz#1700000000000002",
+            "gs://my-bucket/manual_20261101_000000_001.db.gz.sha256#1700000000000003",
+            "gs://my-bucket/manual_20261215_000000_001.db.gz#1700000000000004",
+        ]
+        expired = SubscriptionStore.select_expired_remote_backups(uris, now=now_ts, retention_days=7)
+        self.assertEqual(
+            expired,
+            [
+                "gs://my-bucket/manual_20261101_000000_001.db.gz",
+                "gs://my-bucket/manual_20261101_000000_001.db.gz.sha256",
+            ],
+        )
+
+    def test_prune_all_backups_cleans_expired_and_excess_pre_restore_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / "backups"
+            bdir.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            # 建立 6 個近期 pre_restore_ 目錄 + 1 個超過 7 天的舊目錄
+            dirs = []
+            for i in range(6):
+                d = bdir / f"pre_restore_2026121{i}_000000"
+                d.mkdir()
+                (d / "acgn_bot.db").write_bytes(b"old-db")
+                mtime = now - (i + 1) * 3600
+                os.utime(d, (mtime, mtime))
+                dirs.append(d)
+            old_dir = bdir / "pre_restore_20261201_000000"
+            old_dir.mkdir()
+            (old_dir / "acgn_bot.db").write_bytes(b"expired-db")
+            old_mtime = now - 10 * 86400
+            os.utime(old_dir, (old_mtime, old_mtime))
+
+            pruned = SubscriptionStore.prune_all_backups(bdir, retention_days=7)
+            self.assertIn(old_dir.name, pruned)
+            self.assertIn(dirs[5].name, pruned)  # 第 6 新（超過 max_keep=5）應被清除
+            self.assertFalse(old_dir.exists())
+            self.assertFalse(dirs[5].exists())
+            for kept in dirs[:5]:
+                self.assertTrue(kept.exists())
+
+    def test_concurrent_prune_all_backups_is_thread_safe(self) -> None:
+        import concurrent.futures
+
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / "backups"
+            bdir.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            for i in range(12):
+                d = bdir / f"pre_restore_202612{i:02d}_000000"
+                d.mkdir()
+                (d / "acgn_bot.db").write_bytes(b"old")
+                mtime = now - (i + 1) * 86400
+                os.utime(d, (mtime, mtime))
+                f = bdir / f"manual_202612{i:02d}_000000.db.gz"
+                f.write_bytes(b"gz")
+                os.utime(f, (mtime, mtime))
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                futs = [ex.submit(SubscriptionStore.prune_all_backups, bdir, retention_days=7) for _ in range(4)]
+                results = [f.result() for f in futs]
+
+            remaining_dirs = list(bdir.glob("pre_restore_*"))
+            self.assertLessEqual(len(remaining_dirs), 5)
+            self.assertGreaterEqual(sum(len(r) for r in results), 7)
+
+    def test_concurrent_same_millisecond_hot_backups_do_not_collide(self) -> None:
+        import concurrent.futures
+        from unittest.mock import patch
+        import storage as storage_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "prod.db"
+            bdir = Path(td) / "backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir, auto_restore_on_startup=False)
+            store.upsert_price_alert(1001, 101, "c1", "公司1", 10, 10)
+
+            frozen_ts = 1766000000.123
+            with (
+                patch.object(storage_mod.time, "time", return_value=frozen_ts),
+                patch.object(storage_mod.time, "strftime", return_value="20261218_120000"),
+            ):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                    futs = [
+                        ex.submit(store.create_hot_backup, prefix="manual", retention_days=7)
+                        for _ in range(4)
+                    ]
+                    infos = [f.result() for f in futs]
+
+            filenames = [info["filename"] for info in infos]
+            self.assertEqual(len(set(filenames)), 4)
+            for info in infos:
+                self.assertTrue(Path(info["path"]).is_file())
+                self.assertTrue(Path(info["sha256_path"]).is_file())
+                self.assertIsNotNone(SubscriptionStore._REMOTE_BACKUP_NAME_RE.match(info["filename"]))
+
 if __name__ == "__main__":
     unittest.main()

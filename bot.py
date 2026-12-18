@@ -125,6 +125,7 @@ from acgnbot.config import (  # noqa: E402
     DB_BACKUP_INTERVAL_HOURS,
     DB_BACKUP_RETENTION_DAYS,
     DDP_DISCONNECT_GRACE_SEC,
+    AI_STORY_OWNER_ONLY,
     GCS_BACKUP_BUCKET,
     VIP_WATCH_MINUTES,
 )
@@ -206,13 +207,21 @@ from acgnbot.museum import (  # noqa: E402
     search_museum_players_across_rounds_with_status,
 )
 import acgnbot.museum_fun as _museum_fun_mod  # noqa: E402
+from acgnbot.ai_storyteller import (  # noqa: E402
+    MuseumAIStoryteller,
+    build_career_story_payload,
+    build_history_story_payload,
+)
 from acgnbot.museum_fun import (  # noqa: E402
     GACHA_MODE_ALL,
     GACHA_MODE_TOP3,
     MuseumCareerSelectView,
     MuseumGachaView,
+    MuseumStoryView,
     build_museum_career_message,
+    build_museum_career_with_data,
     build_museum_history_message,
+    build_museum_history_with_data,
     draw_museum_gacha,
     resolve_museum_career_candidates,
 )
@@ -336,6 +345,7 @@ class ACGNCommandTree(app_commands.CommandTree):
 
 
 class ACGNStockBot(discord.Client):
+    storyteller: Optional[MuseumAIStoryteller] = None
     _ddp_disconnect_grace_task: asyncio.Task | None = None
     _ddp_disconnect_grace_gen: int | None = None
     _ddp_disconnect_started_mono: float = 0.0
@@ -365,6 +375,11 @@ class ACGNStockBot(discord.Client):
             backup_dir=DB_BACKUP_DIR or None,
             auto_restore_on_startup=DB_AUTO_RESTORE_ON_STARTUP,
             require_existing_db=DB_REQUIRE_EXISTING_ON_STARTUP,
+        )
+        self.storyteller = MuseumAIStoryteller(
+            store=self.store,
+            owner_only=AI_STORY_OWNER_ONLY,
+            allowed_user_ids=self._get_env_owner_ids(),
         )
         self.blacklisted_user_ids: set[int] = self.store.list_blacklisted_user_ids()
         self._channel_guild_cache: dict[int, int] = {}
@@ -529,14 +544,17 @@ class ACGNStockBot(discord.Client):
                 log.debug("取得 Discord 使用者安裝估計人數失敗，沿用快取或顯示未知: %s", exc)
                 return cached
 
-    async def is_bot_owner(self, user_id: int, *, force_refresh: bool = False) -> bool:
-        """檢查使用者是否為 Bot 擁有者／Developer Team 管理員。
-        環境變數指定的擁有者獨立常駐有效；Discord Team 名單依 TTL 刷新並設最長寬限期（超時未刷新則 fail-closed）。
-        """
-        uid = int(user_id)
-        if uid in self._get_env_owner_ids():
-            return True
+    def _sync_storyteller_owner_ids(self) -> None:
+        """將環境變數擁有者與已驗證的 Discord App Owner／Team 管理員同步至 AI 說書人白名單。"""
+        if self.storyteller is None:
+            return
+        merged = self._get_env_owner_ids()
+        if self._owner_ids:
+            merged |= set(self._owner_ids)
+        self.storyteller.set_allowed_user_ids(merged)
 
+    async def _refresh_discord_owner_ids(self, *, force_refresh: bool = False) -> float:
+        """依 TTL、退避與最長寬限期刷新 Discord App Owner／Team 管理員快取，並同步至 AI 說書人白名單。"""
         ttl = float(getattr(self, "OWNER_CACHE_TTL_SEC", 600.0))
         max_stale = max(ttl, float(getattr(self, "OWNER_CACHE_MAX_STALE_SEC", 1800.0)))
         retry_backoff = max(0.0, float(getattr(self, "OWNER_CACHE_RETRY_BACKOFF_SEC", 60.0)))
@@ -556,7 +574,8 @@ class ACGNStockBot(discord.Client):
                     team_owners: set[int] = set()
                     app_info_ok = False
                     try:
-                        app_info = await self.application_info()
+                        refresh_timeout = max(0.1, float(getattr(self, "OWNER_REFRESH_TIMEOUT_SEC", 1.5)))
+                        app_info = await asyncio.wait_for(self.application_info(), timeout=refresh_timeout)
                         self._cache_user_install_count_from_app_info(app_info, now_mono)
                         team = getattr(app_info, "team", None)
                         if team:
@@ -586,13 +605,41 @@ class ACGNStockBot(discord.Client):
                         self._owner_ids = team_owners
                         self._owner_ids_fetched_at = now_mono
                         self._owner_ids_next_retry_at = 0.0
+                        self._sync_storyteller_owner_ids()
                     else:
                         # 無論首次失敗或過期刷新失敗一律設定退避時間，防止 Discord API 故障時反覆呼叫
                         self._owner_ids_next_retry_at = now_mono + min(retry_backoff, ttl)
                         if self._owner_ids is not None and (now_mono - fetched_at) >= max_stale:
                             # 超過最長寬限期仍無法向 Discord 驗證：fail-closed 失效過期 Team 管理員快取並保留退避
                             self._owner_ids = None
+                            self._sync_storyteller_owner_ids()
 
+        # 若因退避尚未重試但已超過 max_stale，亦主動 fail-closed 收窄白名單
+        fetched_at = float(getattr(self, "_owner_ids_fetched_at", 0.0))
+        if self._owner_ids is not None and fetched_at > 0.0 and (time.monotonic() - fetched_at) >= max_stale:
+            self._owner_ids = None
+            self._sync_storyteller_owner_ids()
+        return max_stale
+
+    async def _ensure_storyteller_owners_synced(self, user_id: int) -> None:
+        """於 owner_only 模式每次操作皆執行受 TTL 與 fail-closed 保護的 Team 名單同步（即使觸發者為環境變數擁有者亦然）。"""
+        _ = user_id
+        if (
+            self.storyteller is not None
+            and self.storyteller.is_enabled
+            and self.storyteller.owner_only
+        ):
+            await self._refresh_discord_owner_ids()
+
+    async def is_bot_owner(self, user_id: int, *, force_refresh: bool = False) -> bool:
+        """檢查使用者是否為 Bot 擁有者／Developer Team 管理員。
+        環境變數指定的擁有者與 Discord Team 名單採合併模式：環境變數常駐有效，Discord Team 名單依 TTL 刷新並設最長寬限期（超時未刷新則 fail-closed）。
+        """
+        uid = int(user_id)
+        if uid in self._get_env_owner_ids():
+            return True
+
+        max_stale = await self._refresh_discord_owner_ids(force_refresh=force_refresh)
         if self._owner_ids is None:
             return False
         fetched_at = float(getattr(self, "_owner_ids_fetched_at", 0.0))
@@ -1351,8 +1398,71 @@ class ACGNStockBot(discord.Client):
         except Exception as exc:
             return (False, str(exc)[:300])
 
+    async def _prune_gcs_backups(
+        self,
+        *,
+        retention_days: int = DB_BACKUP_RETENTION_DAYS,
+        non_daily_max_days: int = SubscriptionStore.NON_DAILY_BACKUP_MAX_DAYS,
+    ) -> tuple[int, str | None]:
+        """若設定 GCS_BACKUP_BUCKET，列出遠端備份並依相同保留期限以 gcloud storage rm 清理過期副本。"""
+        bucket = str(GCS_BACKUP_BUCKET or "").strip().rstrip("/")
+        if not bucket:
+            return (0, None)
+        dest = f"{bucket}/" if bucket.startswith("gs://") else f"gs://{bucket}/"
+        try:
+            ls_proc = await asyncio.create_subprocess_exec(
+                "gcloud",
+                "storage",
+                "ls",
+                "--all-versions",
+                dest,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_b, stderr_b = await asyncio.wait_for(ls_proc.communicate(), timeout=60.0)
+            if ls_proc.returncode != 0:
+                err_txt = (stderr_b or b"").decode("utf-8", errors="replace").strip()[:300]
+                return (0, err_txt or f"gcloud storage ls exit code {ls_proc.returncode}")
+            uris = [
+                line.strip()
+                for line in (stdout_b or b"").decode("utf-8", errors="replace").splitlines()
+                if line.strip().startswith("gs://")
+            ]
+            expired_uris = SubscriptionStore.select_expired_remote_backups(
+                uris,
+                retention_days=retention_days,
+                non_daily_max_days=non_daily_max_days,
+            )
+            if not expired_uris:
+                return (0, None)
+            deleted = 0
+            for idx in range(0, len(expired_uris), 50):
+                chunk = expired_uris[idx : idx + 50]
+                rm_proc = await asyncio.create_subprocess_exec(
+                    "gcloud",
+                    "storage",
+                    "rm",
+                    "--all-versions",
+                    "--",
+                    *chunk,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, rm_err_b = await asyncio.wait_for(rm_proc.communicate(), timeout=60.0)
+                if rm_proc.returncode != 0:
+                    err_txt = (rm_err_b or b"").decode("utf-8", errors="replace").strip()[:300]
+                    return (deleted, err_txt or f"gcloud storage rm exit code {rm_proc.returncode}")
+                deleted += len(chunk)
+            return (deleted, None)
+        except FileNotFoundError:
+            return (0, "gcloud CLI 未安裝")
+        except asyncio.TimeoutError:
+            return (0, "gcloud storage 過期清理超時 (60s)")
+        except Exception as exc:
+            return (0, str(exc)[:300])
+
     async def run_db_backup(self, *, prefix: str = "daily") -> dict[str, Any]:
-        """背景執行 SQLite 線上熱備份，並視設定同步至 GCS。"""
+        """背景執行 SQLite 線上熱備份，並視設定同步至 GCS 與清理過期遠端副本。"""
         info = await asyncio.to_thread(
             self.store.create_hot_backup,
             prefix=prefix,
@@ -1361,6 +1471,8 @@ class ACGNStockBot(discord.Client):
         gcs_enabled = bool(str(GCS_BACKUP_BUCKET or "").strip())
         gcs_synced = False
         gcs_error: str | None = None
+        gcs_pruned = 0
+        gcs_prune_error: str | None = None
         if gcs_enabled:
             gcs_synced, gcs_error = await self._sync_backup_to_gcs(
                 str(info["path"]),
@@ -1368,12 +1480,19 @@ class ACGNStockBot(discord.Client):
             )
             if not gcs_synced and gcs_error:
                 log.warning("SQLite 熱備份異地同步 GCS 失敗 (%s): %s", info["filename"], gcs_error)
+            gcs_pruned, gcs_prune_error = await self._prune_gcs_backups(
+                retention_days=DB_BACKUP_RETENTION_DAYS,
+            )
+            if gcs_prune_error:
+                log.warning("GCS 過期備份清理失敗: %s", gcs_prune_error)
         info["gcs_enabled"] = gcs_enabled
         info["gcs_synced"] = gcs_synced
         info["gcs_error"] = gcs_error
+        info["gcs_pruned"] = gcs_pruned
+        info["gcs_prune_error"] = gcs_prune_error
         return info
 
-    @tasks.loop(hours=DB_BACKUP_INTERVAL_HOURS)
+    @tasks.loop(hours=min(24, DB_BACKUP_INTERVAL_HOURS))
     async def daily_db_backup_loop(self) -> None:
         try:
             existing = await self._run_db(self.store.list_backups)
@@ -1384,14 +1503,32 @@ class ACGNStockBot(discord.Client):
                 and (now - float(b.get("mtime") or 0.0)) < max(3600.0, DB_BACKUP_INTERVAL_HOURS * 1800.0)
             ]
             if recent_daily:
+                pruned_local = await self._run_db(
+                    self.store.prune_expired_backups,
+                    retention_days=DB_BACKUP_RETENTION_DAYS,
+                )
+                gcs_pruned = 0
+                if str(GCS_BACKUP_BUCKET or "").strip():
+                    gcs_pruned, gcs_prune_err = await self._prune_gcs_backups(
+                        retention_days=DB_BACKUP_RETENTION_DAYS,
+                    )
+                    if gcs_prune_err:
+                        log.warning("排程跳過新備份後清理 GCS 過期備份失敗: %s", gcs_prune_err)
+                if pruned_local or gcs_pruned:
+                    log.info(
+                        "排程跳過重複每日備份，已完成過期備份清理 (local_pruned=%d, gcs_pruned=%d)",
+                        len(pruned_local),
+                        gcs_pruned,
+                    )
                 return
             info = await self.run_db_backup(prefix="daily")
             log.info(
-                "每日 SQLite 熱備份完成：%s (%.1f KB, pruned=%d, gcs=%s)",
+                "每日 SQLite 熱備份完成：%s (%.1f KB, pruned=%d, gcs=%s, gcs_pruned=%d)",
                 info["filename"],
                 float(info["size_bytes"]) / 1024.0,
                 int(info["pruned"]),
                 "ok" if info.get("gcs_synced") else ("disabled" if not info.get("gcs_enabled") else "failed"),
+                int(info.get("gcs_pruned") or 0),
             )
         except Exception as exc:
             log.warning("每日 SQLite 熱備份排程失敗: %s", exc)
@@ -2110,6 +2247,7 @@ class ACGNStockBot(discord.Client):
         self.scheduled_push_loop.cancel()
         self.ddp_sync_watchdog_loop.cancel()
         self.vip_watch_loop.cancel()
+        await self.storyteller.close()
         await self.api.close()
         await super().close()
 
@@ -3149,6 +3287,10 @@ class ACGNStockBot(discord.Client):
                         log.info("定期清理完成：已清除 %d 筆超過 7 天之舊通知送達／掛單配對紀錄", pruned)
                 except Exception as prune_exc:
                     log.warning("定期清理舊通知與掛單配對紀錄失敗: %s", prune_exc)
+                try:
+                    await self.storyteller.prune_persisted_state()
+                except Exception as ai_prune_exc:
+                    log.warning("定期清理過期 AI 說書人冷卻紀錄失敗: %s", ai_prune_exc)
             await self._run_db(self.store.recover_expired_sending_deliveries)
             await self._run_db(self.store.expire_stale_pending_deliveries, max_age_sec=CATCHUP_MAX_AGE_SEC)
             due_rows = await self._run_db(
@@ -8548,11 +8690,11 @@ def _read_file_bytes(file_path: str) -> bytes:
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
-    attach_file="是否將備份壓縮檔（.db.gz）作為私密附件回傳供下載（預設 True；超過 8 MB 時略過附件）",
+    attach_file="是否將備份壓縮檔（.db.gz）作為私密附件回傳供下載（預設 False；超過 8 MB 時略過附件）",
 )
 async def cmd_db_backup(
     interaction: discord.Interaction,
-    attach_file: bool = True,
+    attach_file: bool = False,
 ) -> None:
     if not await bot.is_bot_owner(interaction.user.id):
         await interaction.response.send_message(
@@ -9480,8 +9622,18 @@ async def cmd_museum_history(
                 if picked.get("companyName"):
                     canonical_name = str(picked["companyName"]).strip()
 
-        embed, file = await build_museum_history_message(bot.api, rounds, canonical_name)
-        await interaction.followup.send(embed=embed, file=file)
+        embed, file, story_data = await build_museum_history_with_data(bot.api, rounds, canonical_name)
+        await bot._ensure_storyteller_owners_synced(interaction.user.id)
+        if getattr(bot, "storyteller", None) and bot.storyteller.can_use(interaction.user.id):
+            story_view = MuseumStoryView(
+                kind="history",
+                subject=str(story_data.get("canonical_name") or canonical_name),
+                payload=build_history_story_payload(story_data),
+                storyteller=bot.storyteller,
+            )
+            await interaction.followup.send(embed=embed, file=file, view=story_view)
+        else:
+            await interaction.followup.send(embed=embed, file=file)
     except Exception as exc:
         await interaction.followup.send(_format_safe_error("查詢角色歷屆身價編年史", exc), ephemeral=True)
         return
@@ -9611,14 +9763,29 @@ async def cmd_museum_career(
         elif not target_name:
             target_name = raw_query
 
-        embed, file = await build_museum_career_message(
+        embed, file, career = await build_museum_career_with_data(
             bot.api,
             rounds,
             target_uid,
             player_name=target_name,
         )
-        if file is not None:
+        await bot._ensure_storyteller_owners_synced(interaction.user.id)
+        story_view = (
+            MuseumStoryView(
+                kind="career",
+                subject=str(career.get("display_name") or target_name),
+                payload=build_career_story_payload(career),
+                storyteller=bot.storyteller,
+            )
+            if (getattr(bot, "storyteller", None) and bot.storyteller.can_use(interaction.user.id))
+            else None
+        )
+        if file is not None and story_view is not None:
+            await interaction.followup.send(embed=embed, file=file, view=story_view)
+        elif file is not None:
             await interaction.followup.send(embed=embed, file=file)
+        elif story_view is not None:
+            await interaction.followup.send(embed=embed, view=story_view)
         else:
             await interaction.followup.send(embed=embed)
     except ValueError as exc:
@@ -9665,11 +9832,14 @@ async def cmd_museum_gacha(
             return
 
         embed, meta = await draw_museum_gacha(bot.api, rounds, mode=chosen_mode)
+        await bot._ensure_storyteller_owners_synced(interaction.user.id)
         view = MuseumGachaView(
             interaction.user.id,
             rounds,
             mode=chosen_mode,
             last_company_name=str(meta.get("company_name") or ""),
+            last_meta=meta,
+            storyteller=getattr(bot, "storyteller", None),
         )
         await interaction.followup.send(embed=embed, view=view)
     except Exception as exc:

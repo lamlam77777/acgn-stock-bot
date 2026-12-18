@@ -188,3 +188,24 @@ SUB_QUOTA_TYPE_LABELS: dict[str, str] = {
     "market_event": "系統市場事件通知",
     "vip": "VIP 監察通知",
 }
+
+# ── AI 博物館說書人（支援通用 OpenAI 相容端點與 Google Gemini API）─────────────
+AI_PROVIDER = os.getenv("AI_PROVIDER", "").strip().lower()
+AI_API_BASE_URL = os.getenv("AI_API_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
+AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
+AI_MODEL = os.getenv("AI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+AI_STORY_USER_COOLDOWN_SEC = _env_int("AI_STORY_USER_COOLDOWN_SEC", 30, min_value=5, max_value=3600)
+AI_STORY_GLOBAL_RPM = _env_int("AI_STORY_GLOBAL_RPM", 8, min_value=1, max_value=60)
+AI_STORY_DAILY_LIMIT = _env_int("AI_STORY_DAILY_LIMIT", 200, min_value=1, max_value=5000)
+AI_STORY_TIMEOUT_SEC = _env_float("AI_STORY_TIMEOUT_SEC", 20.0, min_value=5.0, max_value=60.0)
+AI_STORY_CACHE_TTL_SEC = _env_int("AI_STORY_CACHE_TTL_SEC", 3600, min_value=60, max_value=86400)
+AI_STORY_MAX_CONCURRENT = _env_int("AI_STORY_MAX_CONCURRENT", 2, min_value=1, max_value=5)
+# 預設僅限 Bot 擁有者使用 AI 說書人（避免公開 Bot 在未確認 Gemini API 18+/地區/商業條款前對外開放）
+AI_STORY_OWNER_ONLY = os.getenv("AI_STORY_OWNER_ONLY", "true").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)

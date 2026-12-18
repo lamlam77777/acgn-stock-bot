@@ -84,7 +84,7 @@
 | `/set_intervals` | 查看或即時調整背景排程週期與 DDP 斷線通知寬限期（免重啟，設定自動保存，限 Bot 擁有者） |
 | `/status` | 查看 Bot 連線狀態、記憶體、賽季實時倒數進度條、排程健康度與記憶體／本地博物館快取統計，並提供清除快取、立即背景預熱、**即時查看／下載最近日誌**與**一鍵開關系統監控通知頻道**（斷線／重啟／限流／換季清理／博物館更新）（限 Bot 擁有者） |
 | `/db_optimize` | 清理過期資料／失效頻道訂閱、補齊索引並執行 SQLite `VACUUM` 壓縮（支援 `dry_run` 預覽，限 Bot 擁有者） |
-| `/db_backup` | 立即建立 SQLite 線上熱備份（`.db.gz` + `.sha256`）、可同步至 GCS 並下載備份副本（限 Bot 擁有者） |
+| `/db_backup` | 立即建立 SQLite 線上熱備份（`.db.gz` + `.sha256`）並可同步至 GCS；預設不附檔，必要時可設 `attach_file=True` 透過私密附件下載副本（限 Bot 擁有者） |
 | `/blacklist` / 右鍵「管理 Bot 黑名單」 | 管理 Bot 全域黑名單（支援斜線指令新增／移出／查看，或對使用者右鍵／長按「應用程式 → 管理 Bot 黑名單」快速封鎖／解封；被封鎖者跨伺服器與私訊均無法使用任何功能，並預設清除其所有既有訂閱；限 Bot 擁有者／管理員） |
 | `/force_bind` | 強制綁定指定 Discord 帳號與 ACGN 帳號（略過個人簡介驗證，支援 `overwrite` 覆蓋衝突綁定，適用於無法編輯簡介等例外情境；限 Bot 擁有者／管理員） |
 | `/force_unbind` / 右鍵「強制解除 ACGN 綁定」 | 強制解除指定 Discord 帳號（ID／`@提及`）或 ACGN 帳號（User ID／個人頁網址）的綁定紀錄，支援擁有者專屬選單補全（限 Bot 擁有者／管理員） |
@@ -105,6 +105,7 @@
 │   ├── vip_alerts.py               # VIP 升級／Lv.5 降級、公司 Lv.5 名單異動與第 7 名專屬全數 Lv.4 威脅監察輪詢與 Embed
 │   ├── museum.py                   # 歷史博物館 Top 3、公司／玩家跨賽季查詢、自動補全與互動分頁 Views
 │   ├── museum_fun.py               # 歷史博物館角色歷屆編年史（/museum_history）、玩家生涯戰績牆（/museum_career）與傳奇盲盒抽卡（/museum_gacha）
+│   ├── ai_storyteller.py           # AI 博物館說書人（支援通用 OpenAI 相容端點與 Gemini API、LRU+TTL 快取、Single-Flight、SQLite 持久化限流與 SSRF 防護）
 │   ├── foundations.py              # 新創計畫清單／詳情／連結預覽／即時投資異動 Embed、FoundationBrowserView、FoundationInvestSetupView 與自動補全
 │   ├── season_report.py            # 商業季度五大排行榜 Embed 與 SeasonReportView 分頁面板
 │   ├── status_panel.py             # /status 運行狀態、賽季倒數與即時日誌檢視／下載面板（StatusLogView）
@@ -126,6 +127,7 @@
 │   ├── test_reliability.py         # 通知可靠性、DDP 背壓、價格鎖、跨來源配對、SSRF 防護與跨模組 AST 架構護欄測試
 │   ├── test_charts.py              # 原生股價走勢圖／K 線圖與各項分析圖表渲染、DDP RPC 查詢與互動切換面板單元測試
 │   ├── test_museum_fun.py          # 歷史博物館歷屆編年史、玩家生涯戰績牆、傳奇盲盒抽卡與 UID 嚴格隔離回歸測試
+│   ├── test_ai_storyteller.py      # AI 博物館說書人限流、快取、Single-Flight、防注入淨化與按鈕整合單元測試
 │   └── test_live_ddp_rpc.py        # opt-in 正式服 DDP RPC、季報與歷史博物館契約整合測試（日常 CI 略過）
 └── .github/
     ├── dependabot.yml              # Dependabot 每週相依套件與 Actions 自動更新檢查
@@ -202,6 +204,22 @@ DB_AUTO_RESTORE_ON_STARTUP=true
 
 # 選填：每位使用者各類訂閱跨頻道上限（預設 30，設為 0 表示不限制，Bot 擁有者自動豁免）
 USER_SUB_QUOTA_PER_TYPE=30
+
+# 選填：AI 博物館說書人（支援通用 OpenAI 相容端點或 Gemini API；留空則自動隱藏 AI 講評按鈕）
+# 預設僅限 Bot 擁有者使用（AI_STORY_OWNER_ONLY=true）；BOT_OWNER_ID 與 Discord App Owner／Team 管理員採合併授權（Team 名單受 TTL 刷新與逾時 fail-closed 保護）
+# AI_PROVIDER=openai
+# AI_API_BASE_URL=https://api.openai.com/v1
+# AI_API_KEY=
+# AI_MODEL=gpt-4o-mini
+# GEMINI_API_KEY=
+# GEMINI_MODEL=gemini-3.5-flash-lite
+# AI_STORY_OWNER_ONLY=true
+# AI_STORY_USER_COOLDOWN_SEC=30
+# AI_STORY_GLOBAL_RPM=8
+# AI_STORY_DAILY_LIMIT=200
+# AI_STORY_TIMEOUT_SEC=20
+# AI_STORY_CACHE_TTL_SEC=3600
+# AI_STORY_MAX_CONCURRENT=2
 ```
 
 ### 4. 啟動 Bot
@@ -252,7 +270,7 @@ RUN_LIVE_ACGN_API=1 python3 -m unittest tests/test_live_ddp_rpc.py -v
   - [x] 訊息右鍵：`查看此訊息股價圖表`、`快速訂閱此訊息標的`（或於 `解析 ACGN 連結` 面板延伸快捷按鈕）。
 - [x] **股權集中度圖表納入「掛賣中」股數**：於股權集中度甜甜圈圖查詢市場未成交賣單（`orders` 中 `orderType == "賣出"` 之 `amount - done` 合計），將「掛賣中」獨立切為一個區塊，與實際「其他股東」持股區分（買單鎖定現金、不計入股權分母）。
 - [x] **歷史博物館歷屆編年史、生涯戰績牆與傳奇盲盒**：新增 `/museum_history`（角色跨賽季股價／市值雙面板走勢圖與里程碑）、`/museum_career`（玩家跨賽季財富／排名走勢、董監履歷與常駐愛股）與 `/museum_gacha`（全角色池／歷屆三強傳奇盲盒抽卡）。
-- [ ] **AI 博物館說書人（Google AI Studio 免費方案）**：串接 `GEMINI_API_KEY` 並加入冷卻、並發鎖與免費額度保護，整合至 `/museum_history`、`/museum_career` 與 `/museum_gacha` 生成歷史數據講評。
+- [x] **AI 博物館說書人（支援通用 OpenAI 相容端點／Gemini API）**：支援自訂 HTTPS 公開端點（`AI_PROVIDER=openai`、`AI_API_BASE_URL`、`AI_API_KEY`、`AI_MODEL`，含 URL 與 DNS 層 SSRF 驗證）及向下相容 `GEMINI_API_KEY`，搭配 LRU+TTL 快取、Single-Flight 合併、並發 Semaphore、SQLite 持久化限流與 429/5xx 退避保護，預設 `AI_STORY_OWNER_ONLY=true` 並整合至 `/museum_history`、`/museum_career` 與 `/museum_gacha` 提供「🎙️ AI 說書人講評」按鈕。
 
 ## 相關開源專案
 
