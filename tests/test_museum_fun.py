@@ -2634,5 +2634,57 @@ class TestMuseumHotfix404AndAutocomplete(unittest.IsolatedAsyncioTestCase):
         finally:
             museum_mod.bot = orig_bot
 
+    async def test_autocomplete_skips_network_fallback_when_e2e_budget_exhausted(self) -> None:
+        from unittest.mock import patch
+        import acgnbot.museum as museum_mod
+
+        rounds = [{"round": "round36", "num": 36, "title": "第 36 期"}]
+        api_called = False
+
+        class _MissAPI:
+            def _get_cached(self, key: str):
+                return None
+
+            def _read_museum_disk_sync(self, key: str):
+                return None
+
+            async def get_museum_round_companies(self, rkey: str, use_cache: bool = True):
+                nonlocal api_called
+                api_called = True
+                return []
+
+            async def get_museum_round_users(self, rkey: str, use_cache: bool = True):
+                nonlocal api_called
+                api_called = True
+                return {}
+
+        class _SlowRoundsBot:
+            api = _MissAPI()
+
+            def is_blacklisted(self, uid: int) -> bool:
+                return False
+
+            async def get_verified_museum_rounds(self, *, timeout: float | None = None):
+                clock[0] += 2.1
+                return rounds
+
+        inter = SimpleNamespace(
+            user=SimpleNamespace(id=1),
+            namespace=SimpleNamespace(round=None),
+        )
+        orig_bot = museum_mod.bot
+        try:
+            museum_mod.bot = _SlowRoundsBot()
+            # 模擬 get_verified_museum_rounds 已耗掉 2.1s（總預算 2.2s 僅剩 0.1s），應直接回傳 [] 不發起網路後備請求
+            clock = [100.0]
+            with patch.object(museum_mod.time, "monotonic", side_effect=lambda: clock[0]):
+                self.assertEqual(await museum_mod.museum_company_autocomplete(inter, "黑"), [])
+            clock = [200.0]
+            with patch.object(museum_mod.time, "monotonic", side_effect=lambda: clock[0]):
+                self.assertEqual(await museum_mod.museum_player_autocomplete(inter, "bil"), [])
+            self.assertFalse(api_called)
+        finally:
+            museum_mod.bot = orig_bot
+
 if __name__ == "__main__":
     unittest.main()

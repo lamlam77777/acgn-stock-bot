@@ -899,7 +899,15 @@ async def museum_company_autocomplete(
     if bot.is_blacklisted(interaction.user.id):
         return []
     try:
-        rounds = await bot.get_verified_museum_rounds(timeout=1.0)
+        overall_deadline = time.monotonic() + 2.2
+
+        def _remaining(cap: float) -> float:
+            return max(0.0, min(cap, overall_deadline - time.monotonic()))
+
+        rounds_timeout = _remaining(0.8)
+        if rounds_timeout <= 0.05:
+            return []
+        rounds = await bot.get_verified_museum_rounds(timeout=rounds_timeout)
         if not rounds:
             return []
         ns_round = getattr(interaction.namespace, "round", None)
@@ -907,9 +915,12 @@ async def museum_company_autocomplete(
         specific = _resolve_museum_round(rounds, r_raw)
 
         if specific:
+            spec_timeout = _remaining(1.2)
+            if spec_timeout <= 0.05:
+                return []
             companies = await asyncio.wait_for(
                 bot.api.get_museum_round_companies(specific["round"], use_cache=True),
-                timeout=1.3,
+                timeout=spec_timeout,
             )
             matched = search_museum_companies_fuzzy(companies, current, limit=25)
             choices: list[app_commands.Choice[str]] = []
@@ -925,8 +936,13 @@ async def museum_company_autocomplete(
         # 跨賽季即時補全：先掃描零 I/O 的記憶體快取，不足時再於嚴格限時內補掃磁碟快取，避免超過 Discord 3 秒上限
         kw = current.strip().lower()
 
+        scan_timeout = _remaining(1.2)
+        if scan_timeout <= 0.05:
+            return []
+        scan_deadline = min(time.monotonic() + 0.85, overall_deadline - 0.15)
+
         def _scan_company_caches_sync() -> tuple[list[tuple[float, int, float, dict, dict]], bool]:
-            deadline = time.monotonic() + 0.85
+            deadline = scan_deadline
             hits: list[tuple[float, int, float, dict, dict]] = []
             any_loaded = False
             total_r = len(rounds)
@@ -990,15 +1006,18 @@ async def museum_company_autocomplete(
         try:
             scored, any_loaded = await asyncio.wait_for(
                 asyncio.to_thread(_scan_company_caches_sync),
-                timeout=1.3,
+                timeout=scan_timeout,
             )
         except Exception:
             return []
 
         if not any_loaded:
+            fallback_timeout = _remaining(1.0)
+            if fallback_timeout <= 0.15:
+                return []
             latest_cos = await asyncio.wait_for(
                 bot.api.get_museum_round_companies(rounds[0]["round"], use_cache=True),
-                timeout=1.2,
+                timeout=fallback_timeout,
             )
             for c in latest_cos:
                 if not kw:
@@ -1827,8 +1846,16 @@ async def museum_player_autocomplete(
     if bot.is_blacklisted(interaction.user.id):
         return []
     try:
+        overall_deadline = time.monotonic() + 2.2
+
+        def _remaining(cap: float) -> float:
+            return max(0.0, min(cap, overall_deadline - time.monotonic()))
+
         if hasattr(bot, "get_verified_museum_rounds"):
-            rounds = await bot.get_verified_museum_rounds(timeout=1.0)
+            rounds_timeout = _remaining(0.8)
+            if rounds_timeout <= 0.05:
+                return []
+            rounds = await bot.get_verified_museum_rounds(timeout=rounds_timeout)
         else:
             rounds = list(getattr(bot, "museum_rounds", None) or [])
         if not rounds:
@@ -1838,9 +1865,12 @@ async def museum_player_autocomplete(
         specific = _resolve_museum_round(rounds, r_raw)
 
         if specific:
+            spec_timeout = _remaining(1.2)
+            if spec_timeout <= 0.05:
+                return []
             user_map = await asyncio.wait_for(
                 bot.api.get_museum_round_users(specific["round"], use_cache=True),
-                timeout=1.3,
+                timeout=spec_timeout,
             )
             if not user_map:
                 return []
@@ -1866,8 +1896,13 @@ async def museum_player_autocomplete(
         # 跨賽季即時補全：先掃描零 I/O 的記憶體快取並依 uid 去重；因各期 user-data.js 皆含全站帳號，磁碟回退最多讀 1 期即可
         kw = current.strip().lower()
 
+        scan_timeout = _remaining(1.2)
+        if scan_timeout <= 0.05:
+            return []
+        scan_deadline = min(time.monotonic() + 0.85, overall_deadline - 0.15)
+
         def _scan_player_caches_sync() -> tuple[list[tuple[float, int, dict, str, str]], bool]:
-            deadline = time.monotonic() + 0.85
+            deadline = scan_deadline
             hits: list[tuple[float, int, dict, str, str]] = []
             seen_uids: set[str] = set()
             any_loaded = False
@@ -1925,15 +1960,18 @@ async def museum_player_autocomplete(
         try:
             scored, any_loaded = await asyncio.wait_for(
                 asyncio.to_thread(_scan_player_caches_sync),
-                timeout=1.3,
+                timeout=scan_timeout,
             )
         except Exception:
             return []
 
         if not any_loaded:
+            fallback_timeout = _remaining(1.0)
+            if fallback_timeout <= 0.15:
+                return []
             latest_u = await asyncio.wait_for(
                 bot.api.get_museum_round_users(rounds[0]["round"], use_cache=True),
-                timeout=1.2,
+                timeout=fallback_timeout,
             )
             if latest_u:
                 for uid, uname in latest_u.items():
