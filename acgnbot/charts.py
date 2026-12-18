@@ -1755,18 +1755,19 @@ async def _fetch_pending_sell_shares(
     *,
     max_pages: int = 3,
     cache_ttl: float = 30.0,
+    negative_cache_ttl: float = 8.0,
 ) -> tuple[int, str]:
     """分頁抓取公司未成交賣單並合計掛賣中股數，回傳 (pending_sell_shares, status)。
 
     status 取值：
-    - ``"complete"``：單頁即完整取得（``len(page0) < 10`` 或無掛賣單），屬單次訂閱原子快照。
-    - ``"partial"``：跨頁讀取（offset 無伺服器快照保證）、後續分頁失敗、重複頁或達 ``max_pages`` 上限。
+    - ``"complete"``：單頁即完整取得（``len(page0) < 10`` 或無掛賣單）且所有紀錄均具穩定 ``_id``，屬單次訂閱原子快照。
+    - ``"partial"``：跨頁讀取（offset 無伺服器快照保證）、存在缺少 ``_id`` 的紀錄、後續分頁失敗、重複頁或達 ``max_pages`` 上限。
     - ``"unavailable"``：未提供訂單查詢介面，或第 1 頁查詢即失敗。
 
     配額與快取策略：
     - 預設 ``max_pages=3``（最多 3 次 ``companyOrders`` 訂閱），避免單次圖表操作耗盡全域 18/60s DDP 配額。
     - 分頁查詢一律強制 ``use_cache=False``（若實作支援），避免混用不同時間點的單頁快取。
-    - 同公司並發查詢採 single-flight 合併，並於彙總層快取結果 ``cache_ttl`` 秒以吸收連點請求。
+    - 同公司並發查詢採 single-flight 合併，正常／部分結果快取 ``cache_ttl`` 秒，``"unavailable"`` 則採短暫負快取 ``negative_cache_ttl`` 秒（預設 8 秒）。
 
     註：依 ACGN-stock 官方伺服器實作（``createOrder.js`` / ``retrieveOrder.js``），
     下賣單時會即時從 ``dbDirectors.stocks`` 扣除賣單股數，撤單時才補回；
@@ -1834,6 +1835,8 @@ async def _fetch_pending_sell_shares(
                             continue
                         seen_ids.add(oid_str)
                     else:
+                        # 缺乏穩定 _id 時無法保證跨頁相同訂單不產生去重歧義，保守標示 partial。
+                        status = "partial"
                         sig = (
                             str(o.get("userId") or ""),
                             str(o.get("orderType") or ""),
@@ -1861,8 +1864,10 @@ async def _fetch_pending_sell_shares(
                 if page_idx == max_pages - 1:
                     status = "partial"
 
-            if cache_ttl > 0 and status != "unavailable" and hasattr(api, "_set_cached"):
-                api._set_cached(agg_cache_key, (total_sell, status), ttl=cache_ttl)
+            if cache_ttl > 0 and hasattr(api, "_set_cached"):
+                eff_ttl = negative_cache_ttl if status == "unavailable" else cache_ttl
+                if eff_ttl > 0:
+                    api._set_cached(agg_cache_key, (total_sell, status), ttl=eff_ttl)
 
             return total_sell, status
         finally:
@@ -1934,6 +1939,7 @@ async def _fetch_ownership_snapshot(
     *,
     max_pages: int = 3,
     cache_ttl: float = 30.0,
+    negative_cache_ttl: float = 8.0,
 ) -> tuple[list[dict[str, Any]], int, str]:
     """同步拉取大股東名單與未成交賣單並共用單一 TTL 快取，避免兩組資料命中不同時間點的舊快取。"""
     snapshot_key = f"ownershipSnapshot:{company_id}:{max_pages}"
@@ -1963,8 +1969,10 @@ async def _fetch_ownership_snapshot(
                 _fetch_pending_sell_shares(api, company_id, max_pages=max_pages, cache_ttl=0.0),
             )
             directors_list = list(raw_directors or [])
-            if cache_ttl > 0 and sell_status != "unavailable" and hasattr(api, "_set_cached"):
-                api._set_cached(snapshot_key, (directors_list, pending_sell, sell_status), ttl=cache_ttl)
+            if cache_ttl > 0 and hasattr(api, "_set_cached"):
+                eff_ttl = negative_cache_ttl if sell_status == "unavailable" else cache_ttl
+                if eff_ttl > 0:
+                    api._set_cached(snapshot_key, (directors_list, pending_sell, sell_status), ttl=eff_ttl)
             return directors_list, pending_sell, sell_status
         finally:
             if _OWNERSHIP_SNAPSHOT_INFLIGHT.get(inflight_key) is task:
@@ -2029,7 +2037,7 @@ async def build_ownership_donut_message(
     embed.set_image(url=f"attachment://{filename}")
     if sell_status == "unavailable":
         embed.set_footer(
-            text=f"總釋股 {effective_total:,} 股 ｜ 掛賣資料暫不可用 ｜ 顯示前 {len(holders)} 大股東與其餘持股比例（即時估算，快取 30 秒）"
+            text=f"總釋股 {effective_total:,} 股 ｜ 掛賣資料暫不可用 ｜ 顯示前 {len(holders)} 大股東與其餘持股比例（即時估算，故障快取 8 秒）"
         )
     elif pending_sell_shares > 0 or sell_status == "partial":
         suffix = "（部分資料）" if sell_status == "partial" else ""
