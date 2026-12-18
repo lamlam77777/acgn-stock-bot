@@ -9208,6 +9208,7 @@ async def cmd_museum_player(
     raw_query = (player or "").strip()
     url_rkey: str | None = None
     bound_fallback_name: str | None = None
+    is_bound_lookup = False
     if raw_query:
         parsed_links = extract_acgn_links(raw_query)
         for kind, val in parsed_links:
@@ -9227,6 +9228,7 @@ async def cmd_museum_player(
             return
         raw_query = bound.acgn_user_id
         bound_fallback_name = bound.acgn_user_name
+        is_bound_lookup = True
 
     await interaction.response.defer()
     try:
@@ -9252,16 +9254,21 @@ async def cmd_museum_player(
             wealth_rows = (wealth_data or {}).get("rows") or []
             if raw_query in user_map:
                 raw_matches = [(raw_query, user_map[raw_query])]
+            elif is_bound_lookup:
+                raw_matches = []
             else:
                 raw_matches = search_museum_players_fuzzy(user_map, raw_query, wealth_rows=wealth_rows, limit=25)
-                if not raw_matches and bound_fallback_name:
-                    raw_matches = search_museum_players_fuzzy(
-                        user_map, bound_fallback_name, wealth_rows=wealth_rows, limit=25
-                    )
             if not raw_matches:
-                await interaction.followup.send(
-                    f"在歷史博物館 **{round_info['title']}** 中找不到符合「`{raw_query}`」的玩家。"
-                )
+                if is_bound_lookup:
+                    disp = bound_fallback_name or raw_query
+                    await interaction.followup.send(
+                        f"在歷史博物館 **{round_info['title']}** 中找不到你綁定的帳號「**{disp}**」（`{raw_query}`）的紀錄。"
+                        "若想以名稱搜尋其他同名帳號，請手動輸入 `player` 參數查詢。"
+                    )
+                else:
+                    await interaction.followup.send(
+                        f"在歷史博物館 **{round_info['title']}** 中找不到符合「`{raw_query}`」的玩家。"
+                    )
                 return
 
             matches = [(round_info, uid, uname) for uid, uname in raw_matches]
@@ -9304,14 +9311,27 @@ async def cmd_museum_player(
             await interaction.followup.send(content=content, embed=embed, view=view)
             return
 
-        # 跨全部歷史賽季模糊搜尋模式
-        matches = await search_museum_players_across_rounds(rounds, raw_query, limit=None)
-        if not matches and bound_fallback_name:
-            matches = await search_museum_players_across_rounds(rounds, bound_fallback_name, limit=None)
-        if not matches:
-            await interaction.followup.send(
-                f"在歷史博物館全部 `{len(rounds)}` 個賽季中皆找不到符合「`{raw_query}`」的玩家。"
+        # 跨全部歷史賽季搜尋模式（已綁定帳號僅限精確 UID，不以名稱改查他人帳號）
+        if is_bound_lookup:
+            matches = await search_museum_players_across_rounds(
+                rounds,
+                raw_query,
+                limit=None,
+                exact_id_only=True,
             )
+        else:
+            matches = await search_museum_players_across_rounds(rounds, raw_query, limit=None)
+        if not matches:
+            if is_bound_lookup:
+                disp = bound_fallback_name or raw_query
+                await interaction.followup.send(
+                    f"在歷史博物館全部 `{len(rounds)}` 個賽季中皆找不到你綁定的帳號「**{disp}**」（`{raw_query}`）的紀錄。"
+                    "若想以名稱搜尋其他同名帳號，請手動輸入 `player` 參數查詢。"
+                )
+            else:
+                await interaction.followup.send(
+                    f"在歷史博物館全部 `{len(rounds)}` 個賽季中皆找不到符合「`{raw_query}`」的玩家。"
+                )
             return
 
         first_round, first_uid, _ = matches[0]
@@ -9431,6 +9451,7 @@ async def cmd_museum_career(
 ) -> None:
     raw_query = (player or "").strip()
     bound_fallback_name: str | None = None
+    is_bound_lookup = False
     if raw_query:
         for kind, val in extract_acgn_links(raw_query):
             if kind == "museum_player":
@@ -9449,6 +9470,7 @@ async def cmd_museum_career(
             return
         raw_query = bound.acgn_user_id
         bound_fallback_name = bound.acgn_user_name
+        is_bound_lookup = True
 
     await interaction.response.defer()
     try:
@@ -9463,16 +9485,14 @@ async def cmd_museum_career(
             rounds,
             raw_query,
             limit=10,
+            exact_id_only=is_bound_lookup,
             dedupe_by_uid=True,
         )
-        if not matches and bound_fallback_name:
-            matches = await search_museum_players_across_rounds(
-                rounds,
-                bound_fallback_name,
-                limit=10,
-                dedupe_by_uid=True,
-            )
-        resolved, candidates = resolve_museum_career_candidates(matches, raw_query)
+        resolved, candidates = resolve_museum_career_candidates(
+            matches,
+            raw_query,
+            require_exact_uid=is_bound_lookup,
+        )
         if resolved is None and len(candidates) > 1:
             preview_lines = [
                 f"• **{uname}**（`{uid}`）"
@@ -9508,6 +9528,16 @@ async def cmd_museum_career(
             await interaction.followup.send(embed=embed, file=file)
         else:
             await interaction.followup.send(embed=embed)
+    except ValueError as exc:
+        msg = str(exc)
+        if is_bound_lookup and "找不到" in msg:
+            disp = bound_fallback_name or raw_query
+            msg = (
+                f"在歷史博物館中找不到你綁定的帳號「**{disp}**」（`{raw_query}`）的跨賽季參賽紀錄。"
+                "若想以名稱搜尋其他同名帳號，請手動輸入 `player` 參數查詢。"
+            )
+        await interaction.followup.send(msg, ephemeral=True)
+        return
     except Exception as exc:
         await interaction.followup.send(_format_safe_error("查詢玩家歷屆生涯戰績牆", exc), ephemeral=True)
         return

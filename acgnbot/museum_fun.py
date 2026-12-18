@@ -77,17 +77,16 @@ def _round_label(rinfo: dict[str, Any]) -> str:
 
 
 def _is_valid_museum_company(item: Any) -> bool:
-    """驗證博物館公司項目是否具備排行與編年史所需的完整欄位（識別、股價、市值／釋股、營利與布林 isSeal）。"""
+    """驗證博物館公司項目是否具備排行與編年史所需的完整欄位（識別、布林 isSeal、股價、有效市值／釋股與營利）。"""
     if not isinstance(item, dict):
         return False
     if not str(item.get("_id") or "").strip():
         return False
     if not str(item.get("companyName") or "").strip():
         return False
-    raw_seal = item.get("isSeal")
-    if raw_seal is not None and not isinstance(raw_seal, bool):
+    if not isinstance(item.get("isSeal"), bool):
         return False
-    present_nums: set[str] = set()
+    parsed_nums: dict[str, float] = {}
     for fk in ("lastPrice", "listPrice", "totalRelease", "totalValue", "profit", "capital"):
         raw_v = item.get(fk)
         if raw_v is None:
@@ -100,10 +99,11 @@ def _is_valid_museum_company(item: Any) -> bool:
             return False
         if not math.isfinite(fv):
             return False
-        present_nums.add(fk)
-    has_price = "lastPrice" in present_nums or "listPrice" in present_nums
-    has_value_basis = "totalValue" in present_nums or "totalRelease" in present_nums
-    has_profit = "profit" in present_nums
+        parsed_nums[fk] = fv
+    has_price = "lastPrice" in parsed_nums or "listPrice" in parsed_nums
+    tv = parsed_nums.get("totalValue")
+    has_value_basis = (tv is not None and tv > 0) or ("totalRelease" in parsed_nums)
+    has_profit = "profit" in parsed_nums
     return has_price and has_value_basis and has_profit
 
 
@@ -1176,11 +1176,15 @@ class MuseumGachaView(discord.ui.View):
 def resolve_museum_career_candidates(
     matches: list[tuple[dict[str, Any], str, str]],
     raw_query: str,
+    *,
+    require_exact_uid: bool = False,
 ) -> tuple[tuple[str, str] | None, list[tuple[dict[str, Any], str, str]]]:
     """整理跨賽季玩家搜尋結果並判斷是否存在多筆同名／模糊歧義。
 
     回傳 (resolved_pair, unique_candidates)：
-    - 若能唯一確定玩家（單一候選、精確 User ID 命中、或唯一精確名稱命中），resolved_pair 為 (uid, name)。
+    - 若能唯一確定玩家（精確 User ID 命中；在非 require_exact_uid 模式下亦允許單一候選或唯一精確名稱命中），
+      resolved_pair 為 (uid, name)。
+    - 當 require_exact_uid=True（例如已綁定帳號查詢）時，絕不自動改採不同 UID，即使只有單一候選亦回傳 None。
     - 若有多位不同 User ID 的候選玩家，resolved_pair 為 None，並回傳去重後最多 10 筆候選清單供使用者確認。
     """
     unique: list[tuple[dict[str, Any], str, str]] = []
@@ -1200,6 +1204,9 @@ def resolve_museum_career_candidates(
     for rinfo, uid_s, uname in unique:
         if kw and uid_s == kw:
             return ((uid_s, uname), [(rinfo, uid_s, uname)])
+
+    if require_exact_uid:
+        return (None, unique[:10])
 
     if len(unique) == 1:
         return ((unique[0][1], unique[0][2]), unique)

@@ -1453,5 +1453,214 @@ class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(g_meta["status"], "partial")
         self.assertEqual(g_meta["malformed_entries"], 2)
 
+    def test_resolve_career_candidates_require_exact_uid_rejects_single_other_uid(self) -> None:
+        r1 = {"round": "round01", "num": 1, "title": "第 1 期"}
+        resolved, candidates = resolve_museum_career_candidates(
+            [(r1, "u_alice_B", "Alice")],
+            "u_alice_A",
+            require_exact_uid=True,
+        )
+        self.assertIsNone(resolved)
+        self.assertEqual(candidates, [(r1, "u_alice_B", "Alice")])
+
+        resolved_ok, candidates_ok = resolve_museum_career_candidates(
+            [(r1, "u_alice_A", "Alice")],
+            "u_alice_A",
+            require_exact_uid=True,
+        )
+        self.assertEqual(resolved_ok, ("u_alice_A", "Alice"))
+        self.assertEqual(candidates_ok, [(r1, "u_alice_A", "Alice")])
+
+    async def test_bound_museum_player_and_career_never_substitute_same_name_other_uid(self) -> None:
+        import bot as bot_mod
+        import acgnbot.museum as museum_mod
+
+        rounds = [{"round": "round01", "num": 1, "title": "第 1 期"}]
+
+        async def get_rounds():
+            return rounds
+
+        async def get_users(rkey: str, use_cache: bool = True):
+            return {"u_alice_B": "Alice"}
+
+        async def get_wealth(rkey: str, use_cache: bool = True):
+            return {"rows": [{"userId": "u_alice_B", "name": "Alice", "totalWealth": 9_000_000}]}
+
+        async def get_detail(rkey: str, uid: str, use_cache: bool = True):
+            if uid == "u_alice_B":
+                return {"wealth": {"money": 9_000_000, "isInVacation": False}, "stocks": []}
+            return None
+
+        async def get_companies(rkey: str, use_cache: bool = True):
+            return []
+
+        fake_api = SimpleNamespace(
+            get_museum_round_users=get_users,
+            get_museum_round_wealth_rank=get_wealth,
+            get_museum_player_detail=get_detail,
+            get_museum_round_companies=get_companies,
+        )
+        fake_bound = SimpleNamespace(acgn_user_id="u_alice_A", acgn_user_name="Alice")
+        fake_store = SimpleNamespace(get_bound_account=lambda uid: fake_bound)
+
+        async def _run_db(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        def _make_interaction():
+            sent: list[dict] = []
+
+            async def _defer(**kwargs):
+                return None
+
+            async def _send_followup(content=None, **kwargs):
+                sent.append({"content": content, **kwargs})
+
+            async def _send_resp(content=None, **kwargs):
+                sent.append({"content": content, **kwargs})
+
+            return (
+                SimpleNamespace(
+                    user=SimpleNamespace(id=123456),
+                    response=SimpleNamespace(defer=_defer, send_message=_send_resp),
+                    followup=SimpleNamespace(send=_send_followup),
+                ),
+                sent,
+            )
+
+        orig_api = bot_mod.bot.api
+        orig_store = bot_mod.bot.store
+        orig_run_db = bot_mod.bot._run_db
+        orig_get_rounds = bot_mod.bot.get_verified_museum_rounds
+        orig_museum_bot = museum_mod.bot
+        try:
+            bot_mod.bot.api = fake_api
+            bot_mod.bot.store = fake_store
+            bot_mod.bot._run_db = _run_db
+            bot_mod.bot.get_verified_museum_rounds = get_rounds
+            museum_mod.bot = bot_mod.bot
+
+            cmd_player_fn = getattr(bot_mod.cmd_museum_player, "callback", bot_mod.cmd_museum_player)
+            cmd_career_fn = getattr(bot_mod.cmd_museum_career, "callback", bot_mod.cmd_museum_career)
+
+            # 1. /museum_player 跨賽季查詢：不可自動改查同名 u_alice_B
+            inter_cross, sent_cross = _make_interaction()
+            await cmd_player_fn(inter_cross, player=None, round=None)
+            self.assertEqual(len(sent_cross), 1)
+            self.assertIsNone(sent_cross[0].get("embed"))
+            self.assertIn("u_alice_A", sent_cross[0]["content"])
+            self.assertNotIn("u_alice_B", sent_cross[0]["content"])
+
+            # 2. /museum_player 單賽季查詢：不可自動改查同名 u_alice_B
+            inter_single, sent_single = _make_interaction()
+            await cmd_player_fn(inter_single, player=None, round="1")
+            self.assertEqual(len(sent_single), 1)
+            self.assertIsNone(sent_single[0].get("embed"))
+            self.assertIn("u_alice_A", sent_single[0]["content"])
+            self.assertNotIn("u_alice_B", sent_single[0]["content"])
+
+            # 3. /museum_career 查詢：不可自動改查同名 u_alice_B
+            inter_career, sent_career = _make_interaction()
+            await cmd_career_fn(inter_career, player=None)
+            self.assertEqual(len(sent_career), 1)
+            self.assertIsNone(sent_career[0].get("embed"))
+            self.assertNotIn("u_alice_B", sent_career[0]["content"])
+            self.assertIn("找不到", sent_career[0]["content"])
+        finally:
+            bot_mod.bot.api = orig_api
+            bot_mod.bot.store = orig_store
+            bot_mod.bot._run_db = orig_run_db
+            bot_mod.bot.get_verified_museum_rounds = orig_get_rounds
+            museum_mod.bot = orig_museum_bot
+
+    async def test_company_schema_requires_explicit_bool_is_seal_and_positive_value_or_release(self) -> None:
+        from acgnbot.museum_fun import _is_valid_museum_company
+
+        self.assertFalse(
+            _is_valid_museum_company(
+                {"_id": "c1", "companyName": "缺isSeal", "lastPrice": 100, "totalValue": 10_000, "profit": 500}
+            )
+        )
+        self.assertFalse(
+            _is_valid_museum_company(
+                {
+                    "_id": "c2",
+                    "companyName": "NoneIsSeal",
+                    "lastPrice": 100,
+                    "totalValue": 10_000,
+                    "profit": 500,
+                    "isSeal": None,
+                }
+            )
+        )
+        self.assertFalse(
+            _is_valid_museum_company(
+                {
+                    "_id": "c3",
+                    "companyName": "零市值缺釋股",
+                    "lastPrice": 100,
+                    "totalValue": 0,
+                    "profit": 500,
+                    "isSeal": False,
+                }
+            )
+        )
+        self.assertTrue(
+            _is_valid_museum_company(
+                {
+                    "_id": "c4",
+                    "companyName": "零市值有釋股",
+                    "lastPrice": 100,
+                    "totalValue": 0,
+                    "totalRelease": 500,
+                    "profit": 500,
+                    "isSeal": False,
+                }
+            )
+        )
+        self.assertTrue(
+            _is_valid_museum_company(
+                {
+                    "_id": "c5",
+                    "companyName": "正市值無釋股",
+                    "lastPrice": 100,
+                    "totalValue": 50_000,
+                    "profit": 500,
+                    "isSeal": False,
+                }
+            )
+        )
+
+        rounds = [{"round": "round01", "num": 1, "title": "第 1 期"}]
+
+        async def edge_companies(rkey: str, use_cache: bool = True):
+            return [
+                {"_id": "c_no_seal", "companyName": "缺isSeal", "lastPrice": 100, "totalValue": 10_000, "profit": 500},
+                {
+                    "_id": "c_zero_tv",
+                    "companyName": "零市值缺釋股",
+                    "lastPrice": 100,
+                    "totalValue": 0,
+                    "profit": 500,
+                    "isSeal": False,
+                },
+                {
+                    "_id": "c_ok",
+                    "companyName": "完整角色",
+                    "lastPrice": 1000,
+                    "totalRelease": 500,
+                    "totalValue": 500_000,
+                    "profit": 50_000,
+                    "isSeal": False,
+                },
+            ]
+
+        api = SimpleNamespace(get_museum_round_companies=edge_companies)
+        chron = await collect_museum_company_chronicle_with_status(api, rounds, "完整角色")
+        self.assertEqual(chron["status"], "partial")
+        self.assertEqual(chron["failed_rounds"], ["R1"])
+        _, g_meta = await draw_museum_gacha(api, rounds, mode=GACHA_MODE_ALL, rng=random.Random(1))
+        self.assertEqual(g_meta["status"], "partial")
+        self.assertEqual(g_meta["malformed_entries"], 2)
+
 if __name__ == "__main__":
     unittest.main()
