@@ -1827,6 +1827,7 @@ async def _fetch_pending_sell_shares(
                 added_new = 0
                 for o in page:
                     if not isinstance(o, dict):
+                        status = "partial"
                         continue
                     oid = o.get("_id")
                     if oid is not None:

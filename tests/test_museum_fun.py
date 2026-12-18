@@ -25,6 +25,7 @@ from acgnbot.museum_fun import (  # noqa: E402
     build_museum_career_message,
     build_museum_history_message,
     collect_museum_company_chronicle,
+    collect_museum_company_chronicle_with_status,
     collect_museum_player_career,
     draw_museum_gacha,
 )
@@ -368,6 +369,180 @@ class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
             for f in embed.fields
         )
         self.assertIn("全 8 屆持股統計", fields_text)
+
+    async def test_company_chronicle_partial_and_total_failure(self) -> None:
+        rounds = _make_sample_rounds()
+
+        async def flaky_companies(rkey: str, use_cache: bool = True):
+            if rkey == "round02":
+                raise RuntimeError("museum timeout")
+            return [
+                {
+                    "_id": "c_miku_1",
+                    "companyName": "初音未來",
+                    "lastPrice": 2000,
+                    "totalRelease": 1000,
+                    "totalValue": 2_000_000,
+                    "profit": 500_000,
+                    "isSeal": False,
+                }
+            ]
+
+        api_partial = SimpleNamespace(get_museum_round_companies=flaky_companies)
+        res = await collect_museum_company_chronicle_with_status(api_partial, rounds, "初音未來")
+        self.assertEqual(res["status"], "partial")
+        self.assertEqual(res["total_rounds"], 2)
+        self.assertEqual(res["succeeded_rounds"], 1)
+        self.assertEqual(res["failed_rounds"], ["R2"])
+
+        embed, file = await build_museum_history_message(api_partial, rounds, "初音未來")
+        self.assertEqual(file.filename, "museum_history.png")
+        self.assertIn("部分賽季資料請求失敗", embed.description)
+        self.assertIn("R2", embed.description)
+
+        async def all_fail_companies(rkey: str, use_cache: bool = True):
+            raise RuntimeError("museum down")
+
+        api_fail = SimpleNamespace(get_museum_round_companies=all_fail_companies)
+        with self.assertRaisesRegex(ValueError, "資料請求失敗"):
+            await build_museum_history_message(api_fail, rounds, "初音未來")
+
+    async def test_player_career_partial_and_total_failure(self) -> None:
+        rounds = _make_sample_rounds()
+
+        async def flaky_wealth(rkey: str, use_cache: bool = True):
+            if rkey == "round02":
+                raise RuntimeError("wealth timeout")
+            return {
+                "rows": [
+                    {"userId": "u_alice", "name": "Alice", "totalWealth": 5_000_000, "stocksValue": 4_000_000, "money": 1_000_000}
+                ]
+            }
+
+        async def ok_companies(rkey: str, use_cache: bool = True):
+            return []
+
+        async def ok_detail(rkey: str, uid: str, use_cache: bool = True):
+            return {"wealth": {}, "stocks": []}
+
+        api_partial = SimpleNamespace(
+            get_museum_round_wealth_rank=flaky_wealth,
+            get_museum_round_companies=ok_companies,
+            get_museum_player_detail=ok_detail,
+        )
+        career = await collect_museum_player_career(api_partial, rounds, "u_alice", player_name="Alice")
+        self.assertEqual(career["status"], "partial")
+        self.assertEqual(career["failed_rounds"], ["R2"])
+        self.assertEqual(career["succeeded_rounds"], 1)
+
+        embed, _ = await build_museum_career_message(api_partial, rounds, "u_alice", player_name="Alice")
+        self.assertIn("部分賽季資料請求失敗", embed.description)
+
+        async def all_fail_wealth(rkey: str, use_cache: bool = True):
+            raise RuntimeError("wealth down")
+
+        async def all_fail_companies(rkey: str, use_cache: bool = True):
+            raise RuntimeError("companies down")
+
+        api_fail = SimpleNamespace(
+            get_museum_round_wealth_rank=all_fail_wealth,
+            get_museum_round_companies=all_fail_companies,
+        )
+        with self.assertRaisesRegex(ValueError, "資料請求失敗"):
+            await build_museum_career_message(api_fail, rounds, "u_alice", player_name="Alice")
+
+    async def test_effective_total_value_fallback_consistent_in_chronicle_and_gacha(self) -> None:
+        rounds = [{"round": "round01", "num": 1, "title": "第 1 期"}]
+        companies = [
+            # totalValue 缺漏（0），但 lastPrice * totalRelease = 5,000,000，應為市值 #1
+            {
+                "_id": "c_fallback",
+                "companyName": "無市值欄位王者",
+                "lastPrice": 5000,
+                "totalRelease": 1000,
+                "totalValue": 0,
+                "profit": 100,
+                "isSeal": False,
+            },
+            {
+                "_id": "c_other1",
+                "companyName": "一般公司一",
+                "lastPrice": 1000,
+                "totalRelease": 1000,
+                "totalValue": 1_000_000,
+                "profit": 900,
+                "isSeal": False,
+            },
+            {
+                "_id": "c_other2",
+                "companyName": "一般公司二",
+                "lastPrice": 800,
+                "totalRelease": 1000,
+                "totalValue": 800_000,
+                "profit": 800,
+                "isSeal": False,
+            },
+            {
+                "_id": "c_other3",
+                "companyName": "一般公司三",
+                "lastPrice": 700,
+                "totalRelease": 1000,
+                "totalValue": 700_000,
+                "profit": 700,
+                "isSeal": False,
+            },
+        ]
+
+        async def get_companies(rkey: str, use_cache: bool = True):
+            return companies
+
+        api = SimpleNamespace(get_museum_round_companies=get_companies)
+        chronicle = await collect_museum_company_chronicle_with_status(api, rounds, "無市值欄位王者")
+        self.assertEqual(chronicle["history"][0]["value_rank"], 1)
+        self.assertEqual(chronicle["history"][0]["total_value"], 5_000_000.0)
+
+        rng = random.Random(1)
+        seen_fallback = False
+        for _ in range(25):
+            _, meta = await draw_museum_gacha(api, rounds, mode=GACHA_MODE_TOP3, rng=rng)
+            if meta["company_name"] == "無市值欄位王者":
+                self.assertEqual(meta["value_rank"], 1)
+                seen_fallback = True
+                break
+        self.assertTrue(seen_fallback)
+
+    async def test_gacha_fallback_past_8_empty_or_failing_rounds(self) -> None:
+        rounds = [{"round": f"round{i:02d}", "num": i, "title": f"第 {i} 期"} for i in range(1, 11)]
+
+        async def sparse_companies(rkey: str, use_cache: bool = True):
+            if rkey == "round10":
+                return [
+                    {
+                        "_id": "c_last",
+                        "companyName": "第十屆倖存者",
+                        "lastPrice": 1200,
+                        "totalRelease": 500,
+                        "totalValue": 600_000,
+                        "profit": 100_000,
+                        "isSeal": False,
+                    }
+                ]
+            if rkey in ("round01", "round02", "round03"):
+                raise RuntimeError("transient error")
+            return []
+
+        api_sparse = SimpleNamespace(get_museum_round_companies=sparse_companies)
+        # 即使前 9 個被抽到的賽季全空或失敗，仍應後備查到第 10 個有效賽季
+        embed, meta = await draw_museum_gacha(api_sparse, rounds, mode=GACHA_MODE_ALL, rng=random.Random(3))
+        self.assertEqual(meta["company_name"], "第十屆倖存者")
+        self.assertIn("第十屆倖存者", embed.title)
+
+        async def all_fail(rkey: str, use_cache: bool = True):
+            raise RuntimeError("all down")
+
+        api_fail = SimpleNamespace(get_museum_round_companies=all_fail)
+        with self.assertRaisesRegex(ValueError, "資料請求失敗"):
+            await draw_museum_gacha(api_fail, rounds, mode=GACHA_MODE_ALL, rng=random.Random(3))
 
 if __name__ == "__main__":
     unittest.main()
