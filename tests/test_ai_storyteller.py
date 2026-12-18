@@ -1154,11 +1154,11 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
 
         fake_bot = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
         fake_bot._owner_ids = {888}
-        fake_bot._owner_ids_fetched_at = max(1.0, bot_mod.time.monotonic() - 200.0)
+        fake_bot._owner_ids_fetched_at = bot_mod.time.monotonic()
         fake_bot._owner_ids_next_retry_at = 0.0
         fake_bot._owner_refresh_lock = None
-        fake_bot.OWNER_CACHE_TTL_SEC = 60.0
-        fake_bot.OWNER_CACHE_MAX_STALE_SEC = 120.0
+        fake_bot.OWNER_CACHE_TTL_SEC = 0.01
+        fake_bot.OWNER_CACHE_MAX_STALE_SEC = 0.02
         fake_bot.OWNER_CACHE_RETRY_BACKOFF_SEC = 10.0
         fake_bot.OWNER_REFRESH_TIMEOUT_SEC = 0.05
         fake_bot._get_env_owner_ids = lambda: {999}
@@ -1197,7 +1197,8 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
                 payload={"seasons_count": 5},
                 storyteller=fake_bot.storyteller,
             )
-            # 超過 max_stale（1000 + 200 > 120）且 application_info() 掛起：應在 ~0.05s 內逾時並 fail-closed 拒絕 888
+            # 真實經過超過 max_stale（0.03s > 0.02s，不受新開機 CI VM uptime 過短影響）且 application_info() 掛起：應在 ~0.05s 內逾時並 fail-closed 拒絕 888
+            await asyncio.sleep(0.03)
             await asyncio.wait_for(story_view._on_story(inter), timeout=1.0)
             self.assertEqual(len(sent), 1)
             self.assertTrue(sent[0].get("ephemeral"))
