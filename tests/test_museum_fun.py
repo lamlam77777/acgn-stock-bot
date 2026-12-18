@@ -2337,5 +2337,108 @@ class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
             bot_mod.bot.get_verified_museum_rounds = orig_get_rounds
             museum_mod.bot = orig_museum_bot
 
+    async def test_player_url_uid_never_falls_back_to_same_name_other_uid(self) -> None:
+        import bot as bot_mod
+        import acgnbot.museum as museum_mod
+
+        rounds = [{"round": "round01", "num": 1, "title": "第 1 期"}]
+        missing_uid = "u_missing_link_uid"
+
+        async def get_rounds():
+            return rounds
+
+        # 名冊中沒有 missing_uid，但另一位帳號 u_other 的顯示名稱恰好等於 missing_uid
+        async def get_users_strict(rkey: str, use_cache: bool = True):
+            return {"u_other": missing_uid}
+
+        async def get_wealth_strict(rkey: str, use_cache: bool = True):
+            return {"rows": [{"userId": "u_other", "name": missing_uid, "totalWealth": 8_000_000}]}
+
+        async def get_detail_strict(rkey: str, uid: str, use_cache: bool = True):
+            if uid == "u_other":
+                return {"wealth": {"money": 8_000_000, "isInVacation": False}, "stocks": []}
+            return None
+
+        async def get_companies(rkey: str, use_cache: bool = True):
+            return []
+
+        fake_api = SimpleNamespace(
+            get_museum_round_users_strict=get_users_strict,
+            get_museum_round_users=get_users_strict,
+            get_museum_round_wealth_rank_strict=get_wealth_strict,
+            get_museum_round_wealth_rank=get_wealth_strict,
+            get_museum_player_detail_strict=get_detail_strict,
+            get_museum_player_detail=get_detail_strict,
+            get_museum_round_companies=get_companies,
+        )
+
+        def _make_interaction():
+            sent: list[dict] = []
+
+            async def _defer(**kwargs):
+                return None
+
+            async def _send_followup(content=None, **kwargs):
+                sent.append({"content": content, **kwargs})
+
+            return (
+                SimpleNamespace(
+                    user=SimpleNamespace(id=123456),
+                    response=SimpleNamespace(defer=_defer),
+                    followup=SimpleNamespace(send=_send_followup),
+                ),
+                sent,
+            )
+
+        orig_api = bot_mod.bot.api
+        orig_get_rounds = bot_mod.bot.get_verified_museum_rounds
+        orig_museum_bot = museum_mod.bot
+        try:
+            bot_mod.bot.api = fake_api
+            bot_mod.bot.get_verified_museum_rounds = get_rounds
+            museum_mod.bot = bot_mod.bot
+
+            cmd_player_fn = getattr(bot_mod.cmd_museum_player, "callback", bot_mod.cmd_museum_player)
+            cmd_career_fn = getattr(bot_mod.cmd_museum_career, "callback", bot_mod.cmd_museum_career)
+
+            # 1. /museum_player 單賽季（博物館玩家網址）：不可回退模糊搜尋改查 u_other
+            inter_s, sent_s = _make_interaction()
+            await cmd_player_fn(
+                inter_s,
+                player=f"https://museum.acgn-stock.com/round01/accountInfo/{missing_uid}",
+                round=None,
+            )
+            self.assertEqual(len(sent_s), 1)
+            self.assertIsNone(sent_s[0].get("embed"))
+            self.assertIn("找不到", sent_s[0]["content"])
+            self.assertNotIn("u_other", sent_s[0]["content"])
+
+            # 2. /museum_player 跨賽季（正式服玩家網址）：不可回退模糊搜尋改查 u_other
+            inter_c, sent_c = _make_interaction()
+            await cmd_player_fn(
+                inter_c,
+                player=f"https://acgn-stock.com/accountInfo/{missing_uid}",
+                round=None,
+            )
+            self.assertEqual(len(sent_c), 1)
+            self.assertIsNone(sent_c[0].get("embed"))
+            self.assertIn("找不到", sent_c[0]["content"])
+            self.assertNotIn("u_other", sent_c[0]["content"])
+
+            # 3. /museum_career（博物館玩家網址）：不可解析成同名 u_other 並顯示其戰績
+            inter_car, sent_car = _make_interaction()
+            await cmd_career_fn(
+                inter_car,
+                player=f"https://museum.acgn-stock.com/round01/accountInfo/{missing_uid}",
+            )
+            self.assertEqual(len(sent_car), 1)
+            self.assertIsNone(sent_car[0].get("embed"))
+            self.assertIn("找不到", sent_car[0]["content"])
+            self.assertNotIn("u_other", sent_car[0]["content"])
+        finally:
+            bot_mod.bot.api = orig_api
+            bot_mod.bot.get_verified_museum_rounds = orig_get_rounds
+            museum_mod.bot = orig_museum_bot
+
 if __name__ == "__main__":
     unittest.main()

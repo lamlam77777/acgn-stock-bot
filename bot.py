@@ -9212,14 +9212,17 @@ async def cmd_museum_player(
     url_rkey: str | None = None
     bound_fallback_name: str | None = None
     is_bound_lookup = False
+    from_link_uid = False
     if raw_query:
         parsed_links = extract_acgn_links(raw_query)
         for kind, val in parsed_links:
             if kind == "museum_player":
                 url_rkey, raw_query = val.split(":", 1)
+                from_link_uid = True
                 break
             if kind == "player":
                 raw_query = val
+                from_link_uid = True
                 break
     else:
         bound = await bot._run_db(bot.store.get_bound_account, interaction.user.id)
@@ -9268,9 +9271,10 @@ async def cmd_museum_player(
                 fetch_museum_wealth_rank_checked(bot.api, round_info["round"]),
             )
             wealth_rows = (wealth_data or {}).get("rows") or []
+            is_proven_uid = is_bound_lookup or from_link_uid
             if raw_query in user_map:
                 raw_matches = [(raw_query, user_map[raw_query])]
-            elif is_bound_lookup:
+            elif is_proven_uid:
                 raw_matches = []
             else:
                 raw_matches = search_museum_players_fuzzy(user_map, raw_query, wealth_rows=wealth_rows, limit=25)
@@ -9331,12 +9335,13 @@ async def cmd_museum_player(
             await interaction.followup.send(content=content, embed=embed, view=view)
             return
 
-        # 跨全部歷史賽季搜尋模式（已綁定帳號僅限精確 UID，並嚴格區分名冊讀取失敗與查無紀錄）
+        # 跨全部歷史賽季搜尋模式（已綁定帳號與玩家網址皆僅限精確 UID，並嚴格區分名冊讀取失敗與查無紀錄）
+        is_proven_uid = is_bound_lookup or from_link_uid
         search_res = await search_museum_players_across_rounds_with_status(
             rounds,
             raw_query,
             limit=None,
-            exact_id_only=is_bound_lookup,
+            exact_id_only=is_proven_uid,
         )
         matches = search_res["matches"]
         failed_rounds = search_res["failed_rounds"]
@@ -9532,26 +9537,28 @@ async def cmd_museum_career(
 
         target_uid = raw_query
         target_name = bound_fallback_name or ""
+        # 僅將已綁定帳號或自玩家網址解析出的 ID 視為明確 UID，全程強制精確 UID 匹配
+        is_proven_uid = is_bound_lookup or from_link_uid
         search_res = await search_museum_players_across_rounds_with_status(
             rounds,
             raw_query,
             limit=10,
-            exact_id_only=is_bound_lookup,
+            exact_id_only=is_proven_uid,
             dedupe_by_uid=True,
         )
         matches = search_res["matches"]
         search_failed_rounds = search_res["failed_rounds"]
-        # 若跨賽季名冊搜尋有部分失敗，非精確 UID 的名稱搜尋不可把單一候選自動視為唯一身份
+        # 若為明確 UID 或跨賽季名冊搜尋有部分失敗，不可把非精確 UID 的單一候選自動視為目標身份
         resolved, candidates = resolve_museum_career_candidates(
             matches,
             raw_query,
-            require_exact_uid=(is_bound_lookup or bool(search_failed_rounds)),
+            require_exact_uid=(is_proven_uid or bool(search_failed_rounds)),
         )
         needs_confirm = (
             resolved is None
             and (
                 len(candidates) > 1
-                or (len(candidates) == 1 and bool(search_failed_rounds) and not is_bound_lookup)
+                or (len(candidates) == 1 and bool(search_failed_rounds) and not is_proven_uid)
             )
         )
         if needs_confirm:
@@ -9589,8 +9596,6 @@ async def cmd_museum_career(
             )
             await interaction.followup.send(embed=pick_embed, view=pick_view)
             return
-        # 僅將已綁定帳號或自玩家網址解析出的 ID 視為明確 UID，避免 17 碼英數或 ! 開頭的玩家名稱被誤判為 UID
-        is_proven_uid = is_bound_lookup or from_link_uid
         if resolved is None and not candidates and search_failed_rounds and not is_proven_uid:
             f_preview = "、".join(search_failed_rounds[:5])
             if len(search_failed_rounds) > 5:
