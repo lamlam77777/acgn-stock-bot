@@ -1015,5 +1015,46 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recs[0]["port"], 443)
         self.assertEqual(recs[0]["flags"], socket.AI_NUMERICHOST)
 
+    async def test_env_owner_trigger_still_refreshes_and_revokes_removed_team_admin(self) -> None:
+        from unittest.mock import patch
+        import bot as bot_mod
+
+        fake_bot = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        fake_bot._owner_ids = None
+        fake_bot._owner_ids_fetched_at = 0.0
+        fake_bot._owner_ids_next_retry_at = 0.0
+        fake_bot._owner_refresh_lock = None
+        fake_bot.OWNER_CACHE_TTL_SEC = 60.0
+        fake_bot.OWNER_CACHE_MAX_STALE_SEC = 180.0
+        fake_bot.OWNER_CACHE_RETRY_BACKOFF_SEC = 10.0
+        fake_bot._get_env_owner_ids = lambda: {999}
+        fake_bot._cache_user_install_count_from_app_info = lambda *a, **kw: None
+        fake_bot.storyteller = MuseumAIStoryteller(
+            api_key="test-key",
+            owner_only=True,
+            allowed_user_ids={999},
+        )
+
+        team_v1 = types.SimpleNamespace(
+            owner_id=100,
+            members=[types.SimpleNamespace(id=888, role="admin", membership_state="accepted")],
+        )
+        team_v2 = types.SimpleNamespace(owner_id=100, members=[])
+        fake_bot.application_info = AsyncMock(
+            side_effect=[types.SimpleNamespace(team=team_v1), types.SimpleNamespace(team=team_v2)]
+        )
+
+        now = [1000.0]
+        with patch.object(bot_mod.time, "monotonic", side_effect=lambda: now[0]):
+            await fake_bot._ensure_storyteller_owners_synced(999)
+            self.assertTrue(fake_bot.storyteller.can_use(999))
+            self.assertTrue(fake_bot.storyteller.can_use(888))
+
+            now[0] += 120.0
+            await fake_bot._ensure_storyteller_owners_synced(999)
+            self.assertTrue(fake_bot.storyteller.can_use(999))
+            self.assertTrue(fake_bot.storyteller.can_use(100))
+            self.assertFalse(fake_bot.storyteller.can_use(888))
+
 if __name__ == "__main__":
     unittest.main()

@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -602,6 +603,7 @@ class SubscriptionStore:
         }
 
     NON_DAILY_BACKUP_MAX_DAYS = 30
+    _BACKUP_PRUNE_LOCK = threading.RLock()
     _REMOTE_BACKUP_NAME_RE = re.compile(
         r"^(daily|manual|pre_round)_(\d{8})_(\d{6})(?:_\d+)?\.db\.gz(?:\.sha256)?$"
     )
@@ -619,11 +621,15 @@ class SubscriptionStore:
         if not bdir.exists():
             return []
         now = time.time()
-        matched = sorted(
-            [p for p in bdir.iterdir() if p.is_file() and p.name.startswith(f"{prefix}_") and p.name.endswith(".db.gz")],
-            key=lambda p: (p.stat().st_mtime, p.name),
-            reverse=True,
-        )
+        matched_with_key: list[tuple[Path, float, str]] = []
+        for p in bdir.iterdir():
+            try:
+                if p.is_file() and p.name.startswith(f"{prefix}_") and p.name.endswith(".db.gz"):
+                    matched_with_key.append((p, p.stat().st_mtime, p.name))
+            except OSError:
+                continue
+        matched_with_key.sort(key=lambda item: (item[1], item[2]), reverse=True)
+        matched = [item[0] for item in matched_with_key]
         pruned_files: list[str] = []
         if prefix == "daily":
             cutoff = now - max(1, int(retention_days)) * 86400.0
@@ -690,16 +696,17 @@ class SubscriptionStore:
             if ep and ep not in prefixes:
                 prefixes.append(ep)
         pruned_files: list[str] = []
-        for pref in prefixes:
-            pruned_files.extend(
-                cls._prune_prefix_backups(
-                    bdir,
-                    prefix=pref,
-                    retention_days=retention_days,
-                    non_daily_max_days=non_daily_max_days,
+        with cls._BACKUP_PRUNE_LOCK:
+            for pref in prefixes:
+                pruned_files.extend(
+                    cls._prune_prefix_backups(
+                        bdir,
+                        prefix=pref,
+                        retention_days=retention_days,
+                        non_daily_max_days=non_daily_max_days,
+                    )
                 )
-            )
-        pruned_files.extend(cls._prune_pre_restore_dirs(bdir))
+            pruned_files.extend(cls._prune_pre_restore_dirs(bdir))
         return pruned_files
 
     @classmethod
@@ -714,15 +721,18 @@ class SubscriptionStore:
         if not bdir.exists():
             return []
         cutoff = time.time() - max(1, int(max_days)) * 86400
-        dirs = sorted(
-            (p for p in bdir.glob("pre_restore_*") if p.is_dir()),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        pruned: list[str] = []
-        for idx, d in enumerate(dirs):
+        dirs_with_mtime: list[tuple[Path, float]] = []
+        for p in bdir.glob("pre_restore_*"):
             try:
-                if idx >= max_keep or d.stat().st_mtime < cutoff:
+                if p.is_dir():
+                    dirs_with_mtime.append((p, p.stat().st_mtime))
+            except OSError:
+                continue
+        dirs_with_mtime.sort(key=lambda item: item[1], reverse=True)
+        pruned: list[str] = []
+        for idx, (d, mtime) in enumerate(dirs_with_mtime):
+            try:
+                if idx >= max_keep or mtime < cutoff:
                     shutil.rmtree(d)
                     pruned.append(d.name)
             except OSError:

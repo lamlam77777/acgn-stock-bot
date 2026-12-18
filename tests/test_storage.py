@@ -1673,5 +1673,30 @@ class TestSubscriptionStore(unittest.TestCase):
             for kept in dirs[:5]:
                 self.assertTrue(kept.exists())
 
+    def test_concurrent_prune_all_backups_is_thread_safe(self) -> None:
+        import concurrent.futures
+
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / "backups"
+            bdir.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            for i in range(12):
+                d = bdir / f"pre_restore_202612{i:02d}_000000"
+                d.mkdir()
+                (d / "acgn_bot.db").write_bytes(b"old")
+                mtime = now - (i + 1) * 86400
+                os.utime(d, (mtime, mtime))
+                f = bdir / f"manual_202612{i:02d}_000000.db.gz"
+                f.write_bytes(b"gz")
+                os.utime(f, (mtime, mtime))
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                futs = [ex.submit(SubscriptionStore.prune_all_backups, bdir, retention_days=7) for _ in range(4)]
+                results = [f.result() for f in futs]
+
+            remaining_dirs = list(bdir.glob("pre_restore_*"))
+            self.assertLessEqual(len(remaining_dirs), 5)
+            self.assertGreaterEqual(sum(len(r) for r in results), 7)
+
 if __name__ == "__main__":
     unittest.main()

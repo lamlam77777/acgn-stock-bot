@@ -553,23 +553,8 @@ class ACGNStockBot(discord.Client):
             merged |= set(self._owner_ids)
         self.storyteller.set_allowed_user_ids(merged)
 
-    async def _ensure_storyteller_owners_synced(self, user_id: int) -> None:
-        """於 owner_only 模式每次操作皆執行受 TTL 與 fail-closed 保護的擁有者同步，確保已撤銷 Team 管理員及時失效。"""
-        if (
-            self.storyteller is not None
-            and self.storyteller.is_enabled
-            and self.storyteller.owner_only
-        ):
-            await self.is_bot_owner(user_id)
-
-    async def is_bot_owner(self, user_id: int, *, force_refresh: bool = False) -> bool:
-        """檢查使用者是否為 Bot 擁有者／Developer Team 管理員。
-        環境變數指定的擁有者獨立常駐有效；Discord Team 名單依 TTL 刷新並設最長寬限期（超時未刷新則 fail-closed）。
-        """
-        uid = int(user_id)
-        if uid in self._get_env_owner_ids():
-            return True
-
+    async def _refresh_discord_owner_ids(self, *, force_refresh: bool = False) -> float:
+        """依 TTL、退避與最長寬限期刷新 Discord App Owner／Team 管理員快取，並同步至 AI 說書人白名單。"""
         ttl = float(getattr(self, "OWNER_CACHE_TTL_SEC", 600.0))
         max_stale = max(ttl, float(getattr(self, "OWNER_CACHE_MAX_STALE_SEC", 1800.0)))
         retry_backoff = max(0.0, float(getattr(self, "OWNER_CACHE_RETRY_BACKOFF_SEC", 60.0)))
@@ -628,6 +613,32 @@ class ACGNStockBot(discord.Client):
                             self._owner_ids = None
                             self._sync_storyteller_owner_ids()
 
+        # 若因退避尚未重試但已超過 max_stale，亦主動 fail-closed 收窄白名單
+        fetched_at = float(getattr(self, "_owner_ids_fetched_at", 0.0))
+        if self._owner_ids is not None and fetched_at > 0.0 and (time.monotonic() - fetched_at) >= max_stale:
+            self._owner_ids = None
+            self._sync_storyteller_owner_ids()
+        return max_stale
+
+    async def _ensure_storyteller_owners_synced(self, user_id: int) -> None:
+        """於 owner_only 模式每次操作皆執行受 TTL 與 fail-closed 保護的 Team 名單同步（即使觸發者為環境變數擁有者亦然）。"""
+        _ = user_id
+        if (
+            self.storyteller is not None
+            and self.storyteller.is_enabled
+            and self.storyteller.owner_only
+        ):
+            await self._refresh_discord_owner_ids()
+
+    async def is_bot_owner(self, user_id: int, *, force_refresh: bool = False) -> bool:
+        """檢查使用者是否為 Bot 擁有者／Developer Team 管理員。
+        環境變數指定的擁有者與 Discord Team 名單採合併模式：環境變數常駐有效，Discord Team 名單依 TTL 刷新並設最長寬限期（超時未刷新則 fail-closed）。
+        """
+        uid = int(user_id)
+        if uid in self._get_env_owner_ids():
+            return True
+
+        max_stale = await self._refresh_discord_owner_ids(force_refresh=force_refresh)
         if self._owner_ids is None:
             return False
         fetched_at = float(getattr(self, "_owner_ids_fetched_at", 0.0))

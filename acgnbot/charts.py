@@ -1393,7 +1393,8 @@ def render_museum_player_trend_chart(
                 r_max = max(only_ranks)
                 r_min = min(only_ranks)
                 r_pad = max(1.0, (r_max - r_min) * 0.22)
-                ax_r.set_ylim(r_max + r_pad, max(0.3, r_min - r_pad * 0.7))
+                r_top_pad = max(1.0, (r_max - r_min) * 0.12)
+                ax_r.set_ylim(r_max + r_pad, r_min - r_top_pad)
                 ax_r.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"#{int(round(v))}" if v >= 1 else ""))
                 if len(xs) <= 14:
                     for x, r in ranked_pts:

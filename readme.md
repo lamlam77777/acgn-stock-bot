@@ -206,7 +206,7 @@ DB_AUTO_RESTORE_ON_STARTUP=true
 USER_SUB_QUOTA_PER_TYPE=30
 
 # 選填：AI 博物館說書人（支援通用 OpenAI 相容端點或 Gemini API；留空則自動隱藏 AI 講評按鈕）
-# 預設僅限 Bot 擁有者使用（AI_STORY_OWNER_ONLY=true）；若手動設定 BOT_OWNER_ID，白名單將以該設定為主而不自動合併 Discord Team 管理員
+# 預設僅限 Bot 擁有者使用（AI_STORY_OWNER_ONLY=true）；BOT_OWNER_ID 與 Discord App Owner／Team 管理員採合併授權（Team 名單受 TTL 刷新與逾時 fail-closed 保護）
 # AI_PROVIDER=openai
 # AI_API_BASE_URL=https://api.openai.com/v1
 # AI_API_KEY=
