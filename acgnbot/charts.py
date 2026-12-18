@@ -2029,15 +2029,15 @@ async def build_ownership_donut_message(
     embed.set_image(url=f"attachment://{filename}")
     if sell_status == "unavailable":
         embed.set_footer(
-            text=f"總釋股 {effective_total:,} 股 ｜ 掛賣資料暫不可用 ｜ 顯示前 {len(holders)} 大股東與其餘持股比例（即時估算）"
+            text=f"總釋股 {effective_total:,} 股 ｜ 掛賣資料暫不可用 ｜ 顯示前 {len(holders)} 大股東與其餘持股比例（即時估算，快取 30 秒）"
         )
     elif pending_sell_shares > 0 or sell_status == "partial":
         suffix = "（部分資料）" if sell_status == "partial" else ""
         embed.set_footer(
-            text=f"總釋股 {effective_total:,} 股 ｜ 掛賣中 {pending_sell_shares:,} 股{suffix} ｜ 顯示前 {len(holders)} 大股東與其餘持股比例（即時估算）"
+            text=f"總釋股 {effective_total:,} 股 ｜ 掛賣中 {pending_sell_shares:,} 股{suffix} ｜ 顯示前 {len(holders)} 大股東與其餘持股比例（即時估算，快取 30 秒）"
         )
     else:
-        embed.set_footer(text=f"總釋股 {effective_total:,} 股 ｜ 顯示前 {len(holders)} 大股東與其餘持股比例（即時估算）")
+        embed.set_footer(text=f"總釋股 {effective_total:,} 股 ｜ 顯示前 {len(holders)} 大股東與其餘持股比例（即時估算，快取 30 秒）")
     return embed, file
 
 

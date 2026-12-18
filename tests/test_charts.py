@@ -2124,7 +2124,7 @@ class OwnershipPendingSellTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order_calls, [(0, False)])
         footer1 = emb1.footer.get("text", "") if isinstance(emb1.footer, dict) else (getattr(emb1.footer, "text", "") or "")
         self.assertIn("掛賣中 100 股", footer1)
-        self.assertIn("即時估算", footer1)
+        self.assertIn("即時估算，快取 30 秒", footer1)
         self.assertNotIn("（以上）", footer1)
 
         # Second call within TTL hits unified snapshot cache -> 0 extra DDP fetches for either endpoint
