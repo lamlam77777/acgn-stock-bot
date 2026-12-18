@@ -1575,12 +1575,13 @@ class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
     async def test_company_schema_requires_explicit_bool_is_seal_and_positive_value_or_release(self) -> None:
         from acgnbot.museum_fun import _is_valid_museum_company
 
-        self.assertFalse(
+        # 真實 museum.acgn-stock.com company-list-data.js 對未查封公司會省略 isSeal（或為 None），應視為有效未查封
+        self.assertTrue(
             _is_valid_museum_company(
                 {"_id": "c1", "companyName": "缺isSeal", "lastPrice": 100, "totalValue": 10_000, "profit": 500}
             )
         )
-        self.assertFalse(
+        self.assertTrue(
             _is_valid_museum_company(
                 {
                     "_id": "c2",
@@ -1589,6 +1590,19 @@ class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
                     "totalValue": 10_000,
                     "profit": 500,
                     "isSeal": None,
+                }
+            )
+        )
+        # 若 isSeal 存在但非布林（如字串／數字），仍須拒絕
+        self.assertFalse(
+            _is_valid_museum_company(
+                {
+                    "_id": "c2_bad",
+                    "companyName": "非布林isSeal",
+                    "lastPrice": 100,
+                    "totalValue": 10_000,
+                    "profit": 500,
+                    "isSeal": "false",
                 }
             )
         )
@@ -1634,7 +1648,7 @@ class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
 
         async def edge_companies(rkey: str, use_cache: bool = True):
             return [
-                {"_id": "c_no_seal", "companyName": "缺isSeal", "lastPrice": 100, "totalValue": 10_000, "profit": 500},
+                {"_id": "c_bad_seal", "companyName": "壞isSeal", "lastPrice": 100, "totalValue": 10_000, "profit": 500, "isSeal": 1},
                 {
                     "_id": "c_zero_tv",
                     "companyName": "零市值缺釋股",
