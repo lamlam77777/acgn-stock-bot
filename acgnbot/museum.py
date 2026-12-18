@@ -899,79 +899,125 @@ async def museum_company_autocomplete(
     if bot.is_blacklisted(interaction.user.id):
         return []
     try:
-        rounds = await bot.get_verified_museum_rounds(timeout=1.5)
-    except Exception:
-        return []
-    if not rounds:
-        return []
-    ns_round = getattr(interaction.namespace, "round", None)
-    r_raw = str(ns_round).strip().lower() if ns_round else ""
-    specific = _resolve_museum_round(rounds, r_raw)
+        overall_deadline = time.monotonic() + 2.2
 
-    if specific:
+        def _remaining(cap: float) -> float:
+            return max(0.0, min(cap, overall_deadline - time.monotonic()))
+
+        rounds_timeout = _remaining(0.8)
+        if rounds_timeout <= 0.05:
+            return []
+        rounds = await bot.get_verified_museum_rounds(timeout=rounds_timeout)
+        if not rounds:
+            return []
+        ns_round = getattr(interaction.namespace, "round", None)
+        r_raw = str(ns_round).strip().lower() if ns_round else ""
+        specific = _resolve_museum_round(rounds, r_raw)
+
+        if specific:
+            spec_timeout = _remaining(1.2)
+            if spec_timeout <= 0.05:
+                return []
+            companies = await asyncio.wait_for(
+                bot.api.get_museum_round_companies(specific["round"], use_cache=True),
+                timeout=spec_timeout,
+            )
+            matched = search_museum_companies_fuzzy(companies, current, limit=25)
+            choices: list[app_commands.Choice[str]] = []
+            for c in matched:
+                cid = str(c.get("_id") or "")
+                cname = str(c.get("companyName") or cid)
+                price = c.get("lastPrice") if c.get("lastPrice") is not None else c.get("listPrice")
+                seal_tag = " [查封]" if c.get("isSeal") else ""
+                label = truncate_label(f"{cname}{seal_tag} (${fmt_num(price)})", 100)
+                choices.append(app_commands.Choice(name=label, value=cid))
+            return choices
+
+        # 跨賽季即時補全：先掃描零 I/O 的記憶體快取，不足時再於嚴格限時內補掃磁碟快取，避免超過 Discord 3 秒上限
+        kw = current.strip().lower()
+
+        scan_timeout = _remaining(1.2)
+        if scan_timeout <= 0.05:
+            return []
+        scan_deadline = min(time.monotonic() + 0.85, overall_deadline - 0.15)
+
+        def _scan_company_caches_sync() -> tuple[list[tuple[float, int, float, dict, dict]], bool]:
+            deadline = scan_deadline
+            hits: list[tuple[float, int, float, dict, dict]] = []
+            any_loaded = False
+            total_r = len(rounds)
+            ram_rounds: list[tuple[int, dict, list]] = []
+            disk_rounds: list[tuple[int, dict, str]] = []
+            for idx_r, rinfo in enumerate(rounds):
+                key = f"museum:companies:{rinfo['round']}"
+                cos = bot.api._get_cached(key)
+                if cos:
+                    ram_rounds.append((idx_r, rinfo, cos))
+                else:
+                    disk_rounds.append((idx_r, rinfo, key))
+
+            def _scan_one(idx_r: int, rinfo: dict, cos: list) -> None:
+                nonlocal any_loaded
+                any_loaded = True
+                rec = total_r - idx_r
+                for idx_c, c in enumerate(cos):
+                    if (idx_c & 255) == 0 and time.monotonic() >= deadline:
+                        break
+                    if not kw:
+                        hits.append((1.0, rec, float(c.get("totalValue") or 0), rinfo, c))
+                        if len(hits) >= 25:
+                            break
+                        continue
+                    cname_l = str(c.get("companyName") or "").lower()
+                    cid_l = str(c.get("_id") or "").lower()
+                    if kw == cid_l or kw == cname_l:
+                        sc = 100.0
+                    elif cname_l.startswith(kw):
+                        sc = 90.0
+                    elif kw in cname_l or kw in cid_l:
+                        sc = 80.0
+                    elif any(kw in str(t).lower() for t in (c.get("tags") or [])):
+                        sc = 70.0
+                    else:
+                        continue
+                    hits.append((sc, rec, float(c.get("totalValue") or 0), rinfo, c))
+                    if len(hits) >= 50:
+                        break
+
+            for idx_r, rinfo, cos in ram_rounds:
+                if time.monotonic() >= deadline:
+                    break
+                _scan_one(idx_r, rinfo, cos)
+                if (not kw and len(hits) >= 25) or len(hits) >= 50:
+                    return hits, any_loaded
+
+            if (not kw and len(hits) < 25) or (kw and len(hits) < 25):
+                for idx_r, rinfo, key in disk_rounds:
+                    if time.monotonic() >= deadline:
+                        break
+                    cos = bot.api._read_museum_disk_sync(key)
+                    if not cos:
+                        continue
+                    _scan_one(idx_r, rinfo, cos)
+                    if (not kw and len(hits) >= 25) or len(hits) >= 50:
+                        break
+            return hits, any_loaded
+
         try:
-            companies = await bot.api.get_museum_round_companies(specific["round"], use_cache=True)
+            scored, any_loaded = await asyncio.wait_for(
+                asyncio.to_thread(_scan_company_caches_sync),
+                timeout=scan_timeout,
+            )
         except Exception:
             return []
-        matched = search_museum_companies_fuzzy(companies, current, limit=25)
-        choices: list[app_commands.Choice[str]] = []
-        for c in matched:
-            cid = str(c.get("_id") or "")
-            cname = str(c.get("companyName") or cid)
-            price = c.get("lastPrice") if c.get("lastPrice") is not None else c.get("listPrice")
-            seal_tag = " [查封]" if c.get("isSeal") else ""
-            label = truncate_label(f"{cname}{seal_tag} (${fmt_num(price)})", 100)
-            choices.append(app_commands.Choice(name=label, value=cid))
-        return choices
 
-    # 跨賽季即時補全：於背景執行緒串流掃描記憶體＋本地磁碟快取（不佔 RAM、限時 1.4 秒內必回應）
-    kw = current.strip().lower()
-
-    def _scan_company_caches_sync() -> tuple[list[tuple[float, int, float, dict, dict]], bool]:
-        deadline = time.monotonic() + 1.4
-        hits: list[tuple[float, int, float, dict, dict]] = []
-        any_loaded = False
-        total_r = len(rounds)
-        for idx_r, rinfo in enumerate(rounds):
-            if time.monotonic() >= deadline:
-                break
-            key = f"museum:companies:{rinfo['round']}"
-            cos = bot.api._get_cached(key)
-            if cos is None:
-                cos = bot.api._read_museum_disk_sync(key)
-            if not cos:
-                continue
-            any_loaded = True
-            rec = total_r - idx_r
-            for c in cos:
-                if not kw:
-                    hits.append((1.0, rec, float(c.get("totalValue") or 0), rinfo, c))
-                    if len(hits) >= 25:
-                        break
-                    continue
-                cname_l = str(c.get("companyName") or "").lower()
-                cid_l = str(c.get("_id") or "").lower()
-                if kw == cid_l or kw == cname_l:
-                    sc = 100.0
-                elif cname_l.startswith(kw):
-                    sc = 90.0
-                elif kw in cname_l or kw in cid_l:
-                    sc = 80.0
-                elif any(kw in str(t).lower() for t in (c.get("tags") or [])):
-                    sc = 70.0
-                else:
-                    continue
-                hits.append((sc, rec, float(c.get("totalValue") or 0), rinfo, c))
-            if (not kw and len(hits) >= 25) or len(hits) >= 80:
-                break
-        return hits, any_loaded
-
-    scored, any_loaded = await asyncio.to_thread(_scan_company_caches_sync)
-    if not any_loaded:
-        try:
+        if not any_loaded:
+            fallback_timeout = _remaining(1.0)
+            if fallback_timeout <= 0.15:
+                return []
             latest_cos = await asyncio.wait_for(
                 bot.api.get_museum_round_companies(rounds[0]["round"], use_cache=True),
-                timeout=1.8,
+                timeout=fallback_timeout,
             )
             for c in latest_cos:
                 if not kw:
@@ -992,21 +1038,21 @@ async def museum_company_autocomplete(
                 else:
                     continue
                 scored.append((sc, 1, float(c.get("totalValue") or 0), rounds[0], c))
-        except Exception:
-            return []
 
-    scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
 
-    choices = []
-    for _, _, _, rinfo, c in scored[:25]:
-        cid = str(c.get("_id") or "")
-        cname = str(c.get("companyName") or cid)
-        price = c.get("lastPrice") if c.get("lastPrice") is not None else c.get("listPrice")
-        seal_tag = " [查封]" if c.get("isSeal") else ""
-        label = truncate_label(f"[{rinfo['round']}] {cname}{seal_tag} (${fmt_num(price)})", 100)
-        val = f"{MUSEUM_BASE_URL}/{rinfo['round']}/company/detail/{cid}"
-        choices.append(app_commands.Choice(name=label, value=val[:100]))
-    return choices
+        choices = []
+        for _, _, _, rinfo, c in scored[:25]:
+            cid = str(c.get("_id") or "")
+            cname = str(c.get("companyName") or cid)
+            price = c.get("lastPrice") if c.get("lastPrice") is not None else c.get("listPrice")
+            seal_tag = " [查封]" if c.get("isSeal") else ""
+            label = truncate_label(f"[{rinfo['round']}] {cname}{seal_tag} (${fmt_num(price)})", 100)
+            val = f"{MUSEUM_BASE_URL}/{rinfo['round']}/company/detail/{cid}"
+            choices.append(app_commands.Choice(name=label, value=val[:100]))
+        return choices
+    except Exception:
+        return []
 
 
 def build_museum_player_embed(
@@ -1800,8 +1846,16 @@ async def museum_player_autocomplete(
     if bot.is_blacklisted(interaction.user.id):
         return []
     try:
+        overall_deadline = time.monotonic() + 2.2
+
+        def _remaining(cap: float) -> float:
+            return max(0.0, min(cap, overall_deadline - time.monotonic()))
+
         if hasattr(bot, "get_verified_museum_rounds"):
-            rounds = await bot.get_verified_museum_rounds(timeout=1.5)
+            rounds_timeout = _remaining(0.8)
+            if rounds_timeout <= 0.05:
+                return []
+            rounds = await bot.get_verified_museum_rounds(timeout=rounds_timeout)
         else:
             rounds = list(getattr(bot, "museum_rounds", None) or [])
         if not rounds:
@@ -1811,7 +1865,13 @@ async def museum_player_autocomplete(
         specific = _resolve_museum_round(rounds, r_raw)
 
         if specific:
-            user_map = await bot.api.get_museum_round_users(specific["round"], use_cache=True)
+            spec_timeout = _remaining(1.2)
+            if spec_timeout <= 0.05:
+                return []
+            user_map = await asyncio.wait_for(
+                bot.api.get_museum_round_users(specific["round"], use_cache=True),
+                timeout=spec_timeout,
+            )
             if not user_map:
                 return []
             kw_s = current.strip()
@@ -1833,43 +1893,85 @@ async def museum_player_autocomplete(
                 for uid, uname in matches[:25]
             ]
 
-        # 於背景執行緒串流掃描記憶體＋本地磁碟快取（純字串比對、不佔 RAM、限時 1.4 秒內必回應）
+        # 跨賽季即時補全：先掃描零 I/O 的記憶體快取並依 uid 去重；因各期 user-data.js 皆含全站帳號，磁碟回退最多讀 1 期即可
         kw = current.strip().lower()
 
+        scan_timeout = _remaining(1.2)
+        if scan_timeout <= 0.05:
+            return []
+        scan_deadline = min(time.monotonic() + 0.85, overall_deadline - 0.15)
+
         def _scan_player_caches_sync() -> tuple[list[tuple[float, int, dict, str, str]], bool]:
-            deadline = time.monotonic() + 1.4
+            deadline = scan_deadline
             hits: list[tuple[float, int, dict, str, str]] = []
+            seen_uids: set[str] = set()
             any_loaded = False
             total_r = len(rounds)
+            ram_rounds: list[tuple[int, dict, dict]] = []
+            disk_rounds: list[tuple[int, dict, str]] = []
             for idx_r, rinfo in enumerate(rounds):
-                if time.monotonic() >= deadline:
-                    break
                 key = f"museum:users:v2:{rinfo['round']}"
                 umap = bot.api._get_cached(key)
-                if umap is None:
-                    umap = bot.api._read_museum_disk_sync(key)
-                if not umap:
-                    continue
+                if umap:
+                    ram_rounds.append((idx_r, rinfo, umap))
+                else:
+                    disk_rounds.append((idx_r, rinfo, key))
+
+            def _scan_one(idx_r: int, rinfo: dict, umap: dict) -> None:
+                nonlocal any_loaded
                 any_loaded = True
                 rec = total_r - idx_r
-                for uid, uname in umap.items():
+                for idx_u, (uid, uname) in enumerate(umap.items()):
+                    if (idx_u & 255) == 0 and time.monotonic() >= deadline:
+                        break
+                    if uid in seen_uids:
+                        continue
                     if not kw:
+                        seen_uids.add(uid)
                         hits.append((1.0, rec, rinfo, uid, uname))
                         if len(hits) >= 25:
                             break
                         continue
                     sc = _score_museum_player_match(uid, uname, kw, allow_fuzzy=False)
                     if sc > 0:
+                        seen_uids.add(uid)
                         hits.append((sc, rec, rinfo, uid, uname))
-                if (not kw and len(hits) >= 25) or len(hits) >= 80:
+                        if len(hits) >= 40:
+                            break
+
+            for idx_r, rinfo, umap in ram_rounds:
+                if time.monotonic() >= deadline:
+                    break
+                _scan_one(idx_r, rinfo, umap)
+                if (not kw and len(hits) >= 25) or len(hits) >= 40:
+                    return hits, any_loaded
+
+            if (not any_loaded or len(hits) < 25) and time.monotonic() < deadline:
+                for idx_r, rinfo, key in disk_rounds:
+                    if time.monotonic() >= deadline:
+                        break
+                    umap = bot.api._read_museum_disk_sync(key)
+                    if not umap:
+                        continue
+                    _scan_one(idx_r, rinfo, umap)
                     break
             return hits, any_loaded
 
-        scored, any_loaded = await asyncio.to_thread(_scan_player_caches_sync)
+        try:
+            scored, any_loaded = await asyncio.wait_for(
+                asyncio.to_thread(_scan_player_caches_sync),
+                timeout=scan_timeout,
+            )
+        except Exception:
+            return []
+
         if not any_loaded:
+            fallback_timeout = _remaining(1.0)
+            if fallback_timeout <= 0.15:
+                return []
             latest_u = await asyncio.wait_for(
                 bot.api.get_museum_round_users(rounds[0]["round"], use_cache=True),
-                timeout=1.8,
+                timeout=fallback_timeout,
             )
             if latest_u:
                 for uid, uname in latest_u.items():
