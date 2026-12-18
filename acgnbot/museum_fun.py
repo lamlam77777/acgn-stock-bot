@@ -77,7 +77,7 @@ def _round_label(rinfo: dict[str, Any]) -> str:
 
 
 def _is_valid_museum_company(item: Any) -> bool:
-    """驗證博物館公司項目是否具備必要識別欄位、至少一項價格／市值指標與合法欄位型別。"""
+    """驗證博物館公司項目是否具備排行與編年史所需的完整欄位（識別、股價、市值／釋股、營利與布林 isSeal）。"""
     if not isinstance(item, dict):
         return False
     if not str(item.get("_id") or "").strip():
@@ -87,7 +87,7 @@ def _is_valid_museum_company(item: Any) -> bool:
     raw_seal = item.get("isSeal")
     if raw_seal is not None and not isinstance(raw_seal, bool):
         return False
-    has_core_metric = False
+    present_nums: set[str] = set()
     for fk in ("lastPrice", "listPrice", "totalRelease", "totalValue", "profit", "capital"):
         raw_v = item.get(fk)
         if raw_v is None:
@@ -100,9 +100,11 @@ def _is_valid_museum_company(item: Any) -> bool:
             return False
         if not math.isfinite(fv):
             return False
-        if fk in ("lastPrice", "listPrice", "totalValue"):
-            has_core_metric = True
-    return has_core_metric
+        present_nums.add(fk)
+    has_price = "lastPrice" in present_nums or "listPrice" in present_nums
+    has_value_basis = "totalValue" in present_nums or "totalRelease" in present_nums
+    has_profit = "profit" in present_nums
+    return has_price and has_value_basis and has_profit
 
 
 def _company_effective_price(company: dict[str, Any]) -> float:
@@ -884,6 +886,8 @@ async def draw_museum_gacha(
     chosen_round: dict[str, Any] | None = None
     unsealed: list[dict[str, Any]] = []
     chosen_malformed_count = 0
+    total_malformed_entries = 0
+    malformed_skipped_rounds = 0
     failed_attempts = 0
     checked_attempts = 0
     for rinfo in candidate_rounds:
@@ -901,12 +905,15 @@ async def draw_museum_gacha(
             continue
         valid_all = [c for c in comps if _is_valid_museum_company(c)]
         malformed_count = len(comps) - len(valid_all)
+        total_malformed_entries += malformed_count
         valid = [c for c in valid_all if not c.get("isSeal")]
         if valid:
             chosen_round = rinfo
             unsealed = valid
             chosen_malformed_count = malformed_count
             break
+        if malformed_count > 0:
+            malformed_skipped_rounds += 1
 
     if chosen_round is None or not unsealed:
         if failed_attempts > 0:
@@ -989,11 +996,13 @@ async def draw_museum_gacha(
         f"出場賽季：**{rtitle}**（`{rlabel}`）｜卡池：{mode_label}",
         f"💬 *{commentary}*",
     ]
-    is_partial_pool = chosen_malformed_count > 0 or failed_attempts > 0
+    is_partial_pool = total_malformed_entries > 0 or failed_attempts > 0 or malformed_skipped_rounds > 0
     if is_partial_pool:
         partial_reasons: list[str] = []
         if failed_attempts > 0:
             partial_reasons.append(f"抽取前有 `{failed_attempts}` 屆賽季請求失敗已略過")
+        if malformed_skipped_rounds > 0:
+            partial_reasons.append(f"抽取前有 `{malformed_skipped_rounds}` 屆因公司資料全數異常已略過")
         if chosen_malformed_count > 0:
             partial_reasons.append(f"該屆公司清單含 `{chosen_malformed_count}` 筆異常項目已略過")
         desc_parts.append(f"⚠️ 部分資料池：{'；'.join(partial_reasons)}，抽樣與排名範圍可能不完整")
@@ -1031,8 +1040,10 @@ async def draw_museum_gacha(
         footer_tags: list[str] = []
         if failed_attempts > 0:
             footer_tags.append(f"略過 {failed_attempts} 屆失敗賽季")
-        if chosen_malformed_count > 0:
-            footer_tags.append(f"略過 {chosen_malformed_count} 筆異常項目")
+        if malformed_skipped_rounds > 0:
+            footer_tags.append(f"略過 {malformed_skipped_rounds} 屆異常賽季")
+        if total_malformed_entries > 0:
+            footer_tags.append(f"累計 {total_malformed_entries} 筆異常項目")
         footer_text = f"部分資料池（{'、'.join(footer_tags)}）｜抽樣規則：先隨機選賽季、再從該屆抽出"
     else:
         footer_text = "抽樣規則：先隨機選賽季、再從該屆抽出｜點擊按鈕可再抽、切換三強池或看歷屆走勢"
@@ -1044,7 +1055,8 @@ async def draw_museum_gacha(
         "round_label": rlabel,
         "rarity": rarity,
         "status": "partial" if is_partial_pool else "complete",
-        "malformed_entries": chosen_malformed_count,
+        "malformed_entries": total_malformed_entries,
+        "malformed_skipped_rounds": malformed_skipped_rounds,
         "failed_rounds": failed_attempts,
         "mode": norm_mode,
         "value_rank": v_rank,

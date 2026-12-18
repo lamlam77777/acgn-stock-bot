@@ -1328,5 +1328,130 @@ class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
         finally:
             museum_mod.bot = prev_bot
 
+    async def test_career_with_explicit_uid_never_merges_same_name_other_uid(self) -> None:
+        from acgnbot.charts import collect_museum_player_history
+
+        rounds = [
+            {"round": "round01", "num": 1, "title": "第 1 期"},
+            {"round": "round02", "num": 2, "title": "第 2 期"},
+            {"round": "round03", "num": 3, "title": "第 3 期"},
+        ]
+
+        async def get_wealth(rkey: str, use_cache: bool = True):
+            if rkey == "round01":
+                return {
+                    "rows": [
+                        {"userId": "u_other", "name": "Other", "totalWealth": 5_000_000},
+                        {"userId": "u_alice_1", "name": "Alice", "totalWealth": 2_000_000},
+                    ]
+                }
+            if rkey == "round02":
+                # 只有同名的 u_alice_2 上榜，u_alice_1 沒參賽
+                return {
+                    "rows": [
+                        {"userId": "u_alice_2", "name": "Alice", "totalWealth": 9_000_000},
+                    ]
+                }
+            return {"rows": []}
+
+        async def get_users(rkey: str, use_cache: bool = True):
+            if rkey == "round01":
+                return {"u_alice_1": "Alice", "u_other": "Other"}
+            if rkey == "round02":
+                return {"u_alice_2": "Alice"}
+            # Round 3 未入榜路徑也只有同名 u_alice_2
+            return {"u_alice_2": "Alice"}
+
+        async def get_detail(rkey: str, uid: str, use_cache: bool = True):
+            if rkey == "round03" and uid == "u_alice_2":
+                return {"wealth": {"money": 3_000_000, "isInVacation": False}, "stocks": []}
+            return {"wealth": {"money": 100_000, "isInVacation": False}, "stocks": []}
+
+        async def get_companies(rkey: str, use_cache: bool = True):
+            return []
+
+        api = SimpleNamespace(
+            get_museum_round_wealth_rank=get_wealth,
+            get_museum_round_users=get_users,
+            get_museum_player_detail=get_detail,
+            get_museum_round_companies=get_companies,
+        )
+
+        # 指定 u_alice_1 時，絕不可把同名 u_alice_2 的第 2 屆 #1 或第 3 屆補查資產混入
+        career = await collect_museum_player_career(api, rounds, "u_alice_1", player_name="Alice")
+        self.assertEqual(career["status"], "complete")
+        self.assertEqual(career["seasons_count"], 1)
+        self.assertEqual(career["best_rank"], 2)
+        self.assertEqual(career["top1_count"], 0)
+        self.assertEqual(career["peak_wealth"], 2_000_000.0)
+        self.assertEqual([h["round"] for h in career["history"]], ["round01"])
+
+        # 未指定 UID 時，才允許依名稱 fallback
+        by_name_only = await collect_museum_player_history(api, rounds, "", player_name="Alice")
+        self.assertEqual([h["round"] for h in by_name_only], ["round01", "round02", "round03"])
+
+    async def test_gacha_all_malformed_earlier_round_marks_partial(self) -> None:
+        rounds = [
+            {"round": "round01", "num": 1, "title": "第 1 期"},
+            {"round": "round02", "num": 2, "title": "第 2 期"},
+        ]
+
+        async def companies_with_all_bad_r1(rkey: str, use_cache: bool = True):
+            if rkey == "round01":
+                return [
+                    "not-a-dict",
+                    {"_id": "c_incomplete", "companyName": "缺營利欄位", "lastPrice": 500, "totalRelease": 100},
+                ]
+            return [
+                {
+                    "_id": "c_valid",
+                    "companyName": "正常角色",
+                    "lastPrice": 1200,
+                    "totalRelease": 1000,
+                    "totalValue": 1_200_000,
+                    "profit": 200_000,
+                    "isSeal": False,
+                }
+            ]
+
+        class _NoShuffleRng(random.Random):
+            def shuffle(self, x):
+                return None
+
+        api = SimpleNamespace(get_museum_round_companies=companies_with_all_bad_r1)
+        embed, meta = await draw_museum_gacha(api, rounds, mode=GACHA_MODE_ALL, rng=_NoShuffleRng(0))
+        self.assertEqual(meta["round"], "round02")
+        self.assertEqual(meta["status"], "partial")
+        self.assertEqual(meta["malformed_skipped_rounds"], 1)
+        self.assertEqual(meta["malformed_entries"], 2)
+        self.assertIn("部分資料池", embed.description)
+        self.assertIn("全數異常已略過", embed.description)
+
+    async def test_company_schema_requires_price_value_and_profit_metrics(self) -> None:
+        rounds = [{"round": "round01", "num": 1, "title": "第 1 期"}]
+
+        async def missing_metrics_companies(rkey: str, use_cache: bool = True):
+            return [
+                {"_id": "c_no_val_profit", "companyName": "只有股價", "lastPrice": 1000},
+                {"_id": "c_no_profit", "companyName": "缺營利", "lastPrice": 1000, "totalRelease": 500},
+                {
+                    "_id": "c_ok",
+                    "companyName": "完整角色",
+                    "lastPrice": 1000,
+                    "totalRelease": 500,
+                    "totalValue": 500_000,
+                    "profit": 50_000,
+                    "isSeal": False,
+                },
+            ]
+
+        api = SimpleNamespace(get_museum_round_companies=missing_metrics_companies)
+        chron = await collect_museum_company_chronicle_with_status(api, rounds, "完整角色")
+        self.assertEqual(chron["status"], "partial")
+        self.assertEqual(chron["failed_rounds"], ["R1"])
+        _, g_meta = await draw_museum_gacha(api, rounds, mode=GACHA_MODE_ALL, rng=random.Random(1))
+        self.assertEqual(g_meta["status"], "partial")
+        self.assertEqual(g_meta["malformed_entries"], 2)
+
 if __name__ == "__main__":
     unittest.main()
