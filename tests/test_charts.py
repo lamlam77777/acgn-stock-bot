@@ -2058,5 +2058,32 @@ class OwnershipPendingSellTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((total_2, status_2), (300, "partial"))
         self.assertEqual(len(calls), 3)
 
+    async def test_fetch_pending_sell_shares_single_flight_dedups_concurrent_callers(self):
+        import acgnbot.charts as charts_mod
+
+        calls: list[int] = []
+        cache_store: dict[str, tuple[int, str]] = {}
+
+        async def slow_orders(cid, side, offset=0, use_cache=True):
+            calls.append(offset)
+            await asyncio.sleep(0.02)
+            return [
+                {"_id": f"sf_{offset}_{i}", "userId": f"u_{i}", "orderType": "賣出", "amount": 5, "done": 0}
+                for i in range(10)
+            ]
+
+        api_sf = SimpleNamespace(
+            get_company_orders=AsyncMock(side_effect=slow_orders),
+            _get_cached=lambda k: cache_store.get(k),
+            _set_cached=lambda k, v, ttl=30.0: cache_store.__setitem__(k, v),
+        )
+        results = await asyncio.gather(
+            *(charts_mod._fetch_pending_sell_shares(api_sf, "c_sf") for _ in range(5))
+        )
+        self.assertEqual(results, [(150, "partial")] * 5)
+        # 5 concurrent callers share a single 3-page scan instead of firing 15 DDP calls
+        self.assertEqual(calls, [0, 10, 20])
+        self.assertEqual(charts_mod._PENDING_SELL_INFLIGHT, {})
+
 if __name__ == "__main__":
     unittest.main()

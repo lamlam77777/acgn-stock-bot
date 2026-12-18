@@ -1746,6 +1746,9 @@ def _render_donut_chart(
         finally:
             plt.close(fig)
 
+_PENDING_SELL_INFLIGHT: dict[tuple[int, str, int], asyncio.Task[tuple[int, str]]] = {}
+
+
 async def _fetch_pending_sell_shares(
     api: Any,
     company_id: str,
@@ -1763,7 +1766,7 @@ async def _fetch_pending_sell_shares(
     配額與快取策略：
     - 預設 ``max_pages=3``（最多 3 次 ``companyOrders`` 訂閱），避免單次圖表操作耗盡全域 18/60s DDP 配額。
     - 分頁查詢一律強制 ``use_cache=False``（若實作支援），避免混用不同時間點的單頁快取。
-    - 若 ``api`` 提供 ``_get_cached`` / ``_set_cached``，則於彙總層快取結果 ``cache_ttl`` 秒以吸收連點請求。
+    - 同公司並發查詢採 single-flight 合併，並於彙總層快取結果 ``cache_ttl`` 秒以吸收連點請求。
 
     註：依 ACGN-stock 官方伺服器實作（``createOrder.js`` / ``retrieveOrder.js``），
     下賣單時會即時從 ``dbDirectors.stocks`` 扣除賣單股數，撤單時才補回；
@@ -1774,12 +1777,15 @@ async def _fetch_pending_sell_shares(
         return 0, "unavailable"
 
     agg_cache_key = f"ownershipPendingSell:{company_id}:{max_pages}"
-    get_cached = getattr(api, "_get_cached", None)
-    set_cached = getattr(api, "_set_cached", None)
-    if callable(get_cached) and cache_ttl > 0:
-        cached = get_cached(agg_cache_key)
+    if cache_ttl > 0 and hasattr(api, "_get_cached"):
+        cached = api._get_cached(agg_cache_key)
         if isinstance(cached, tuple) and len(cached) == 2:
             return int(cached[0]), str(cached[1])
+
+    inflight_key = (id(api), company_id, max_pages)
+    existing_task = _PENDING_SELL_INFLIGHT.get(inflight_key)
+    if existing_task is not None and not existing_task.done():
+        return await asyncio.shield(existing_task)
 
     async def _fetch_page(offset: int) -> Any:
         try:
@@ -1789,74 +1795,83 @@ async def _fetch_pending_sell_shares(
                 raise
             return await api.get_company_orders(company_id, "sell", offset=offset)
 
-    total_sell = 0
-    seen_ids: set[str] = set()
-    seen_prev_idless: set[tuple[Any, ...]] = set()
-    prev_page: list[dict[str, Any]] | None = None
-    status = "complete"
-    page_size = 10
-
-    for page_idx in range(max_pages):
+    async def _run_scan() -> tuple[int, str]:
         try:
-            page = await _fetch_page(page_idx * page_size)
-        except Exception:
-            status = "unavailable" if page_idx == 0 else "partial"
-            break
-        if not page:
-            if page_idx > 0:
-                status = "partial"
-            break
+            total_sell = 0
+            seen_ids: set[str] = set()
+            seen_prev_idless: set[tuple[Any, ...]] = set()
+            prev_page: list[dict[str, Any]] | None = None
+            status = "complete"
+            page_size = 10
 
-        if page_idx > 0:
-            # companyOrders 以即時 skip/limit 排序且無伺服器快照游標，跨頁結果一律保守標示 partial。
-            status = "partial"
-            if page == prev_page:
-                break
-        prev_page = list(page)
+            for page_idx in range(max_pages):
+                try:
+                    page = await _fetch_page(page_idx * page_size)
+                except Exception:
+                    status = "unavailable" if page_idx == 0 else "partial"
+                    break
+                if not page:
+                    if page_idx > 0:
+                        status = "partial"
+                    break
 
-        page_idless: set[tuple[Any, ...]] = set()
-        added_new = 0
-        for o in page:
-            if not isinstance(o, dict):
-                continue
-            oid = o.get("_id")
-            if oid is not None:
-                oid_str = str(oid)
-                if oid_str in seen_ids:
-                    continue
-                seen_ids.add(oid_str)
-            else:
-                sig = (
-                    str(o.get("userId") or ""),
-                    str(o.get("orderType") or ""),
-                    int(o.get("unitPrice") or 0),
-                    int(o.get("amount") or 0),
-                    int(o.get("done") or 0),
-                    str(o.get("createdAt") or ""),
-                )
-                if sig in seen_prev_idless:
-                    continue
-                page_idless.add(sig)
-            added_new += 1
-            otype = o.get("orderType")
-            if otype is not None and str(otype) != "賣出":
-                continue
-            rem = max(0, int(o.get("amount") or 0) - int(o.get("done") or 0))
-            total_sell += rem
+                if page_idx > 0:
+                    # companyOrders 以即時 skip/limit 排序且無伺服器快照游標，跨頁結果一律保守標示 partial。
+                    status = "partial"
+                    if page == prev_page:
+                        break
+                prev_page = list(page)
 
-        seen_prev_idless.update(page_idless)
-        if added_new == 0:
-            status = "partial"
-            break
-        if len(page) < page_size:
-            break
-        if page_idx == max_pages - 1:
-            status = "partial"
+                page_idless: set[tuple[Any, ...]] = set()
+                added_new = 0
+                for o in page:
+                    if not isinstance(o, dict):
+                        continue
+                    oid = o.get("_id")
+                    if oid is not None:
+                        oid_str = str(oid)
+                        if oid_str in seen_ids:
+                            continue
+                        seen_ids.add(oid_str)
+                    else:
+                        sig = (
+                            str(o.get("userId") or ""),
+                            str(o.get("orderType") or ""),
+                            int(o.get("unitPrice") or 0),
+                            int(o.get("amount") or 0),
+                            int(o.get("done") or 0),
+                            str(o.get("createdAt") or ""),
+                        )
+                        if sig in seen_prev_idless:
+                            continue
+                        page_idless.add(sig)
+                    added_new += 1
+                    otype = o.get("orderType")
+                    if otype is not None and str(otype) != "賣出":
+                        continue
+                    rem = max(0, int(o.get("amount") or 0) - int(o.get("done") or 0))
+                    total_sell += rem
 
-    if callable(set_cached) and cache_ttl > 0 and status != "unavailable":
-        set_cached(agg_cache_key, (total_sell, status), ttl=cache_ttl)
+                seen_prev_idless.update(page_idless)
+                if added_new == 0:
+                    status = "partial"
+                    break
+                if len(page) < page_size:
+                    break
+                if page_idx == max_pages - 1:
+                    status = "partial"
 
-    return total_sell, status
+            if cache_ttl > 0 and status != "unavailable" and hasattr(api, "_set_cached"):
+                api._set_cached(agg_cache_key, (total_sell, status), ttl=cache_ttl)
+
+            return total_sell, status
+        finally:
+            if _PENDING_SELL_INFLIGHT.get(inflight_key) is task:
+                _PENDING_SELL_INFLIGHT.pop(inflight_key, None)
+
+    task = asyncio.create_task(_run_scan())
+    _PENDING_SELL_INFLIGHT[inflight_key] = task
+    return await asyncio.shield(task)
 
 
 def render_ownership_donut_chart(
