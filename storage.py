@@ -27,6 +27,7 @@ import shutil
 import sqlite3
 import threading
 import time
+import uuid
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -523,7 +524,8 @@ class SubscriptionStore:
         bdir.mkdir(parents=True, exist_ok=True)
 
         ts_tag = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
-        base_name = f"{safe_prefix}_{ts_tag}_{int(time.time() * 1000) % 1000:03d}"
+        uniq_tag = uuid.uuid4().hex[:8]
+        base_name = f"{safe_prefix}_{ts_tag}_{int(time.time() * 1000) % 1000:03d}_{uniq_tag}"
         tmp_db = bdir / f".{base_name}.db.tmp"
         tmp_gz = bdir / f".{base_name}.db.gz.tmp"
         tmp_sha = bdir / f".{base_name}.db.gz.sha256.tmp"
@@ -605,7 +607,7 @@ class SubscriptionStore:
     NON_DAILY_BACKUP_MAX_DAYS = 30
     _BACKUP_PRUNE_LOCK = threading.RLock()
     _REMOTE_BACKUP_NAME_RE = re.compile(
-        r"^(daily|manual|pre_round)_(\d{8})_(\d{6})(?:_\d+)?\.db\.gz(?:\.sha256)?$"
+        r"^(daily|manual|pre_round)_(\d{8})_(\d{6})(?:_[0-9A-Za-z]+)*\.db\.gz(?:\.sha256)?$"
     )
 
     @classmethod

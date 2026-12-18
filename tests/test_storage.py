@@ -1698,5 +1698,35 @@ class TestSubscriptionStore(unittest.TestCase):
             self.assertLessEqual(len(remaining_dirs), 5)
             self.assertGreaterEqual(sum(len(r) for r in results), 7)
 
+    def test_concurrent_same_millisecond_hot_backups_do_not_collide(self) -> None:
+        import concurrent.futures
+        from unittest.mock import patch
+        import storage as storage_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "prod.db"
+            bdir = Path(td) / "backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir, auto_restore_on_startup=False)
+            store.upsert_price_alert(1001, 101, "c1", "公司1", 10, 10)
+
+            frozen_ts = 1766000000.123
+            with (
+                patch.object(storage_mod.time, "time", return_value=frozen_ts),
+                patch.object(storage_mod.time, "strftime", return_value="20261218_120000"),
+            ):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                    futs = [
+                        ex.submit(store.create_hot_backup, prefix="manual", retention_days=7)
+                        for _ in range(4)
+                    ]
+                    infos = [f.result() for f in futs]
+
+            filenames = [info["filename"] for info in infos]
+            self.assertEqual(len(set(filenames)), 4)
+            for info in infos:
+                self.assertTrue(Path(info["path"]).is_file())
+                self.assertTrue(Path(info["sha256_path"]).is_file())
+                self.assertIsNotNone(SubscriptionStore._REMOTE_BACKUP_NAME_RE.match(info["filename"]))
+
 if __name__ == "__main__":
     unittest.main()

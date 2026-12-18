@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import io
 import math
 import random
@@ -1165,6 +1166,18 @@ def _storyteller_allows_user(st: Any, user_id: int) -> bool:
     return True
 
 
+async def _sync_storyteller_owners(user_id: int) -> None:
+    """於按鈕互動前執行受 TTL 與 fail-closed 保護的 Discord Team 擁有者白名單刷新。"""
+    sync_fn = getattr(bot, "_ensure_storyteller_owners_synced", None)
+    if callable(sync_fn):
+        try:
+            res = sync_fn(int(user_id))
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            pass
+
+
 class MuseumStoryView(discord.ui.View):
     """附掛於 /museum_history 與 /museum_career 卡片的 AI 說書人講評按鈕視圖。"""
 
@@ -1207,6 +1220,7 @@ class MuseumStoryView(discord.ui.View):
             return
         self._last_click_ts = now
 
+        await _sync_storyteller_owners(interaction.user.id)
         st = self._storyteller_override if self._storyteller_override is not None else _get_enabled_storyteller()
         if st is None or not getattr(st, "is_enabled", False):
             await interaction.response.send_message(
@@ -1385,6 +1399,7 @@ class MuseumGachaView(discord.ui.View):
                 self.rounds,
                 self.last_company_name,
             )
+            await _sync_storyteller_owners(interaction.user.id)
             st = self._storyteller_override if self._storyteller_override is not None else _get_enabled_storyteller()
             if _storyteller_allows_user(st, interaction.user.id):
                 h_view = MuseumStoryView(
@@ -1406,10 +1421,17 @@ class MuseumGachaView(discord.ui.View):
         if not self.last_meta and not self.last_company_name:
             await interaction.response.send_message("尚無可講評的盲盒角色資料。", ephemeral=True)
             return
+        await _sync_storyteller_owners(interaction.user.id)
         st = self._storyteller_override if self._storyteller_override is not None else _get_enabled_storyteller()
         if st is None or not getattr(st, "is_enabled", False):
             await interaction.response.send_message(
                 "目前尚未啟用 AI 說書人功能（未設定 `GEMINI_API_KEY`）。",
+                ephemeral=True,
+            )
+            return
+        if not _storyteller_allows_user(st, interaction.user.id):
+            await interaction.response.send_message(
+                "AI 說書人目前僅限 Bot 擁有者使用或暫時停用中。",
                 ephemeral=True,
             )
             return
@@ -1546,6 +1568,7 @@ class MuseumCareerSelectView(discord.ui.View):
                 selected_uid,
                 player_name=selected_name,
             )
+            await _sync_storyteller_owners(interaction.user.id)
             st = _get_enabled_storyteller()
             story_view = (
                 MuseumStoryView(

@@ -1056,5 +1056,97 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(fake_bot.storyteller.can_use(100))
             self.assertFalse(fake_bot.storyteller.can_use(888))
 
+    async def test_story_and_gacha_button_callbacks_refresh_and_block_revoked_team_admin(self) -> None:
+        from unittest.mock import patch
+        import bot as bot_mod
+        import acgnbot.museum_fun as museum_fun_mod
+
+        fake_bot = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        fake_bot._owner_ids = None
+        fake_bot._owner_ids_fetched_at = 0.0
+        fake_bot._owner_ids_next_retry_at = 0.0
+        fake_bot._owner_refresh_lock = None
+        fake_bot.OWNER_CACHE_TTL_SEC = 60.0
+        fake_bot.OWNER_CACHE_MAX_STALE_SEC = 180.0
+        fake_bot.OWNER_CACHE_RETRY_BACKOFF_SEC = 10.0
+        fake_bot._get_env_owner_ids = lambda: {999}
+        fake_bot._cache_user_install_count_from_app_info = lambda *a, **kw: None
+        fake_bot.storyteller = MuseumAIStoryteller(
+            api_key="test-key",
+            owner_only=True,
+            allowed_user_ids={999},
+        )
+        fake_bot.storyteller.generate_story = AsyncMock(
+            side_effect=AssertionError("撤權後不應呼叫 generate_story")
+        )
+
+        team_v1 = types.SimpleNamespace(
+            owner_id=100,
+            members=[types.SimpleNamespace(id=888, role="admin", membership_state="accepted")],
+        )
+        team_v2 = types.SimpleNamespace(owner_id=100, members=[])
+        fake_bot.application_info = AsyncMock(
+            side_effect=[types.SimpleNamespace(team=team_v1), types.SimpleNamespace(team=team_v2)]
+        )
+
+        def _make_inter(uid: int):
+            sent: list[dict] = []
+
+            async def _send_message(content="", **kwargs):
+                sent.append({"content": content, **kwargs})
+
+            inter = types.SimpleNamespace(
+                user=types.SimpleNamespace(id=uid),
+                response=types.SimpleNamespace(
+                    send_message=_send_message,
+                    defer=AsyncMock(),
+                ),
+                followup=types.SimpleNamespace(send=AsyncMock()),
+            )
+            return inter, sent
+
+        now = [2000.0]
+        orig_bot = museum_fun_mod.bot
+        try:
+            museum_fun_mod.bot = fake_bot
+            with patch.object(bot_mod.time, "monotonic", side_effect=lambda: now[0]):
+                # 首次同步：888 仍在 Team 管理員名單中，建立按鈕視圖時仍具權限
+                await fake_bot._ensure_storyteller_owners_synced(888)
+                self.assertTrue(fake_bot.storyteller.can_use(888))
+
+                story_view = museum_fun_mod.MuseumStoryView(
+                    kind="history",
+                    subject="初音未來",
+                    payload={"seasons_count": 5},
+                    storyteller=fake_bot.storyteller,
+                )
+                gacha_view = museum_fun_mod.MuseumGachaView(
+                    owner_id=888,
+                    rounds=[{"round": "round36", "num": 36, "title": "第 36 期"}],
+                    last_company_name="初音未來",
+                    last_meta={"company_name": "初音未來"},
+                    story_enabled=True,
+                    storyteller=fake_bot.storyteller,
+                )
+
+                # TTL 到期後 888 已遭移除，實際點擊 MuseumStoryView 與 MuseumGachaView 的 AI 按鈕都必須觸發刷新並拒絕
+                now[0] += 120.0
+                inter_story, sent_story = _make_inter(888)
+                await story_view._on_story(inter_story)
+                self.assertEqual(len(sent_story), 1)
+                self.assertTrue(sent_story[0].get("ephemeral"))
+                self.assertIn("僅限 Bot 擁有者", sent_story[0]["content"])
+
+                inter_gacha, sent_gacha = _make_inter(888)
+                await gacha_view._on_story(inter_gacha)
+                self.assertEqual(len(sent_gacha), 1)
+                self.assertTrue(sent_gacha[0].get("ephemeral"))
+                self.assertIn("僅限 Bot 擁有者", sent_gacha[0]["content"])
+
+                fake_bot.storyteller.generate_story.assert_not_called()
+                self.assertEqual(fake_bot.application_info.await_count, 2)
+        finally:
+            museum_fun_mod.bot = orig_bot
+
 if __name__ == "__main__":
     unittest.main()
