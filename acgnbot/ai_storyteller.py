@@ -17,6 +17,7 @@ import json
 import logging
 import math
 import re
+import socket
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass
@@ -162,6 +163,38 @@ def normalize_openai_base_url(raw: str | None) -> str:
     except ValueError:
         pass
     return candidate
+
+
+async def _verify_public_host_dns(url: str) -> None:
+    """驗證目標 URL 解析出之所有 IP 均為公開位址，防止自訂端點透過 DNS 指向內網（SSRF 防禦深化）。"""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise AIStorytellerError("AI 說書人端點網址缺少主機名稱，已拒絕連線。")
+    port = parsed.port or 443
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise AIStorytellerError("無法解析 AI 說書人端點網域，請管理員檢查 `AI_API_BASE_URL` 設定。") from exc
+    if not infos:
+        raise AIStorytellerError("AI 說書人端點網域未解析出任何位址，已拒絕連線。")
+    for _family, _type, _proto, _canon, sockaddr in infos:
+        addr_str = str(sockaddr[0])
+        try:
+            ip = ipaddress.ip_address(addr_str)
+        except ValueError as exc:
+            raise AIStorytellerError("AI 說書人端點解析結果異常，已拒絕連線。") from exc
+        if (
+            not ip.is_global
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            raise AIStorytellerError("AI 說書人端點解析至非公開網路位址，已拒絕連線。")
 
 
 def sanitize_story_output(text: str, *, max_chars: int = _MAX_OUTPUT_CHARS) -> str:
@@ -546,6 +579,7 @@ class MuseumAIStoryteller:
         self._persistence_broken: bool = False
         self._persistence_error: str = ""
         self._persistence_dirty: bool = False
+        self._state_version: int = 0
 
         self._cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
         self._inflight: dict[str, asyncio.Future[str]] = {}
@@ -665,6 +699,7 @@ class MuseumAIStoryteller:
             now_mono = self._now()
             now_wall = self._wall_now()
             self._prune_windows(now_mono)
+            snapshot_version = self._state_version
             day_unix = [
                 round(now_wall - max(0.0, now_mono - ts), 3)
                 for ts in self._day_ts
@@ -677,7 +712,8 @@ class MuseumAIStoryteller:
             }
             try:
                 await asyncio.to_thread(self._write_persisted_state_sync, day_unix, user_unix)
-                self._persistence_dirty = False
+                if self._state_version == snapshot_version:
+                    self._persistence_dirty = False
             except Exception as exc:
                 log.error("持久化 AI 說書人額度狀態失敗: %s", exc)
                 if fail_closed:
@@ -701,8 +737,12 @@ class MuseumAIStoryteller:
             self._user_last_ts.pop(uid, None)
             pruned += 1
         if pruned > 0:
-            self._persistence_dirty = True
+            self._mark_state_mutated()
         return pruned
+
+    def _mark_state_mutated(self) -> None:
+        self._state_version += 1
+        self._persistence_dirty = True
 
     async def prune_persisted_state(self) -> int:
         """定期主動清理記憶體與 SQLite 中已過期的 24 小時額度與 Discord User ID 冷卻紀錄。"""
@@ -783,7 +823,9 @@ class MuseumAIStoryteller:
         timeout_sec: float,
     ) -> tuple[int, dict[str, str], bytes]:
         if aiohttp is None:
-            raise AIStorytellerError("目前環境缺少 aiohttp 套件，無法連線至 Gemini API。")
+            raise AIStorytellerError("目前環境缺少 aiohttp 套件，無法連線至 AI API。")
+        if self.provider == "openai":
+            await _verify_public_host_dns(url)
         if self._session is None or getattr(self._session, "closed", False):
             self._session = aiohttp.ClientSession()
         timeout = aiohttp.ClientTimeout(total=timeout_sec)
@@ -902,6 +944,10 @@ class MuseumAIStoryteller:
     ) -> StoryResult:
         """生成（或自快取／Single-Flight 取得）歷史博物館 AI 說書講評。"""
         if not self.is_enabled:
+            if self.provider == "openai":
+                raise AIStorytellerDisabledError(
+                    "目前尚未啟用 AI 說書人功能（請設定 `AI_API_KEY` 與有效的 `AI_API_BASE_URL`）。"
+                )
             raise AIStorytellerDisabledError("目前尚未啟用 AI 說書人功能（未設定 `GEMINI_API_KEY`）。")
         if self.owner_only and int(user_id) not in self.allowed_user_ids:
             raise AIStorytellerDisabledError("AI 說書人目前僅限 Bot 擁有者使用。")
@@ -980,6 +1026,7 @@ class MuseumAIStoryteller:
         self._minute_ts.append(now)
         self._day_ts.append(now)
         self._user_last_ts[uid] = now
+        self._mark_state_mutated()
 
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[str] = loop.create_future()
@@ -1027,6 +1074,7 @@ class MuseumAIStoryteller:
                         self._user_last_ts[uid] = prev_user_ts
                     else:
                         self._user_last_ts.pop(uid, None)
+                    self._mark_state_mutated()
                     if not isinstance(exc, asyncio.CancelledError):
                         await self._persist_state(fail_closed=False)
             if not fut.done():

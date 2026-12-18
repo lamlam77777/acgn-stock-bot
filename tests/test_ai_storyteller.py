@@ -857,5 +857,96 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(stats["enabled"])
         self.assertFalse(stats["persistence_ok"])
 
+    async def test_persist_state_preserves_dirty_flag_when_get_stats_prunes_during_write(self) -> None:
+        import tempfile
+        import threading
+        from pathlib import Path
+        from storage import SubscriptionStore
+
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(Path(td) / "bot.db")
+            mono = [100.0]
+            wall = [1_760_000_000.0]
+
+            async def ok_post(*args: Any) -> tuple[int, dict[str, str], bytes]:
+                return 200, {}, _ok_gemini_bytes("ok")
+
+            st = MuseumAIStoryteller(
+                api_key="test-key",
+                store=store,
+                user_cooldown_sec=30,
+                clock=lambda: mono[0],
+                wall_clock=lambda: wall[0],
+                http_post=ok_post,
+            )
+            await st.generate_story(kind="history", subject="A", payload={"company_name": "A"}, user_id=11111)
+            mono[0] += 10.0
+            wall[0] += 10.0
+
+            write_entered = threading.Event()
+            release_write = threading.Event()
+            orig_write = st._write_persisted_state_sync
+
+            def slow_write(day_unix: list[float], user_unix: dict[str, float]) -> None:
+                write_entered.set()
+                release_write.wait(timeout=5.0)
+                orig_write(day_unix, user_unix)
+
+            st._write_persisted_state_sync = slow_write  # type: ignore[method-assign]
+            persist_task = asyncio.create_task(st._persist_state(fail_closed=False))
+
+            # 等待背景執行緒進入寫入（此時快照仍包含 11111）
+            for _ in range(50):
+                if write_entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            self.assertTrue(write_entered.is_set())
+
+            # 寫入進行中：推進時間並由 /status (get_stats) 清掉記憶體中過期的 11111
+            mono[0] += 60.0
+            wall[0] += 60.0
+            st.get_stats()
+            self.assertNotIn(11111, st._user_last_ts)
+
+            # 釋放舊快照寫入完成：因為期間發生了新修改，dirty flag 必須維持 True
+            release_write.set()
+            await persist_task
+            self.assertTrue(st._persistence_dirty)
+            self.assertIn("11111", json.loads(store.get_meta("ai_story_user_cd_json") or "{}"))
+
+            # 後續定期清理應寫回乾淨狀態並重設 dirty flag
+            st._write_persisted_state_sync = orig_write  # type: ignore[method-assign]
+            purged = await st.prune_persisted_state()
+            self.assertGreaterEqual(purged, 1)
+            self.assertFalse(st._persistence_dirty)
+            self.assertEqual(json.loads(store.get_meta("ai_story_user_cd_json") or "{}"), {})
+
+    async def test_verify_public_host_dns_rejects_private_and_allows_public(self) -> None:
+        from unittest.mock import patch
+        from acgnbot.ai_storyteller import _verify_public_host_dns
+
+        loop = asyncio.get_running_loop()
+        for bad_ip in ("127.0.0.1", "10.0.0.5", "169.254.169.254", "::1"):
+            fake_info = [(2, 1, 6, "", (bad_ip, 443))]
+            with patch.object(loop, "getaddrinfo", new=AsyncMock(return_value=fake_info)):
+                with self.assertRaises(AIStorytellerError):
+                    await _verify_public_host_dns("https://api.example.com/v1/chat/completions")
+
+        good_info = [(2, 1, 6, "", ("93.184.216.34", 443))]
+        with patch.object(loop, "getaddrinfo", new=AsyncMock(return_value=good_info)):
+            await _verify_public_host_dns("https://api.example.com/v1/chat/completions")
+
+    async def test_disabled_error_message_matches_provider(self) -> None:
+        st_openai = MuseumAIStoryteller(provider="openai", base_url="", api_key="")
+        with self.assertRaises(AIStorytellerDisabledError) as ctx_o:
+            await st_openai.generate_story(kind="history", subject="A", payload={"company_name": "A"}, user_id=1)
+        self.assertIn("AI_API_KEY", str(ctx_o.exception))
+        self.assertNotIn("GEMINI_API_KEY", str(ctx_o.exception))
+
+        st_gemini = MuseumAIStoryteller(provider="gemini", api_key="")
+        with self.assertRaises(AIStorytellerDisabledError) as ctx_g:
+            await st_gemini.generate_story(kind="history", subject="A", payload={"company_name": "A"}, user_id=1)
+        self.assertIn("GEMINI_API_KEY", str(ctx_g.exception))
+
 if __name__ == "__main__":
     unittest.main()

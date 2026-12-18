@@ -345,6 +345,7 @@ class ACGNCommandTree(app_commands.CommandTree):
 
 
 class ACGNStockBot(discord.Client):
+    storyteller: Optional[MuseumAIStoryteller] = None
     _ddp_disconnect_grace_task: asyncio.Task | None = None
     _ddp_disconnect_grace_gen: int | None = None
     _ddp_disconnect_started_mono: float = 0.0

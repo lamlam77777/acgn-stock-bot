@@ -28,7 +28,8 @@
 3. **可選 AI 博物館說書人（支援 OpenAI 相容端點／Google Gemini API）**：預設為關閉，且即使設定 `AI_API_KEY` 或 `GEMINI_API_KEY` 亦預設僅限 Bot 擁有者使用（`AI_STORY_OWNER_ONLY=1`，回覆一律以私密 ephemeral 訊息僅顯示給擁有者本人，不對公開使用者開放亦不公開張貼至頻道）。觸發「🎙️ AI 說書人講評」按鈕時，本機器人僅會將**公開角色歷史統計**或**粗略分級之去識別化玩家類型摘要**（僅含參賽活躍層級、身價量級、名次層級與投資風格類型，**不傳送**玩家名稱、精確財富數字、特定賽季時間線、公司名稱／持股明細、Discord User ID、ACGN User ID 或私訊內容）傳送至管理員設定之 AI 服務端點（通用 OpenAI 相容端點 `AI_API_BASE_URL`，如 OpenAI／Groq／Cloudflare Workers AI，或 Google Gemini Developer API `generativelanguage.googleapis.com`）。為防止重啟繞過限流，本機 SQLite（`bot_meta`）會短期保存滾動 24 小時全域呼叫時間戳與仍在冷卻期內之 **Discord User ID 與冷卻時間戳**（純供本機防濫用冷卻使用，絕不傳送至 Gemini，並於 Bot 啟動時及每 6 小時背景維護排程中主動清除過期紀錄）。依 [Google Gemini API Additional Terms](https://ai.google.dev/gemini-api/terms)：
    - 若管理員使用**免費方案（Unpaid Services，未啟用 Cloud Billing 之 Google AI Studio 金鑰）**，Google 可能使用所傳送之提示內容與生成輸出以改善其產品與機器學習技術，並可能由人工審閱者檢視（請勿傳送任何個人或敏感資料）。
    - 若管理員改用已啟用帳單之**付費方案（Paid Services）**，則適用付費服務之資料處理條款。
-   - 依 Google Gemini API 條款，此選配 AI 功能僅供 **年滿 18 歲** 之合規使用者使用；在未確認符合 Google 年齡、地區（含 EEA／英國／瑞士 Paid Services 規定）及用途條款前，不對公開伺服器開放。
+   - 依 Google Gemini API 條款，若管理員選用 Gemini API，該功能僅供 **年滿 18 歲** 之合規使用者使用；在未確認符合 Google 年齡、地區（含 EEA／英國／瑞士 Paid Services 規定）及用途條款前，不應對公開伺服器啟用 Gemini。
+   - 若管理員改用**通用 OpenAI 相容端點**（`AI_PROVIDER=openai` 與 `AI_API_BASE_URL`，例如 OpenAI、Groq、Cloudflare Workers AI、DeepSeek、Mistral 等），所傳送之去識別化提示內容與生成輸出的保存期限、是否用於模型訓練或人工審閱，以及適用地區限制，均依管理員所指定之第三方 AI 供應商服務條款與隱私權政策為準；管理員啟用前應自行確認目標供應商條款與資料處理規範。
 4. 本機器人**不會**將您儲存於資料庫的資料出售、出租或提供給任何第三方廣告商或資料仲介。
 
 ## 3. 資料安全
