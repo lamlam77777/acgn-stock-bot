@@ -2227,5 +2227,102 @@ class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
         finally:
             museum_mod.bot = orig_museum_bot
 
+    async def test_museum_career_zero_candidates_with_partial_failure_reports_incomplete_instead_of_not_found(
+        self,
+    ) -> None:
+        import bot as bot_mod
+        import acgnbot.museum as museum_mod
+
+        rounds = [
+            {"round": "round01", "num": 1, "title": "第 1 期"},
+            {"round": "round02", "num": 2, "title": "第 2 期"},
+        ]
+
+        async def get_rounds():
+            return rounds
+
+        # 模擬 R1 第一次搜尋時名冊失敗，後續若直接進入生涯查詢則 R1 已恢復（內含真實 UID 的 Alice）
+        r1_user_calls = {"n": 0}
+
+        async def get_users_strict(rkey: str, use_cache: bool = True):
+            if rkey == "round01":
+                r1_user_calls["n"] += 1
+                if r1_user_calls["n"] == 1:
+                    raise RuntimeError("HTTP 503 transient")
+                return {"aBcDeFgHiJkLmNoPq": "Alice"}
+            return {"u_other": "Other"}
+
+        async def get_wealth_strict(rkey: str, use_cache: bool = True):
+            if rkey == "round01":
+                return {"rows": [{"userId": "aBcDeFgHiJkLmNoPq", "name": "Alice", "totalWealth": 3_000_000}]}
+            return {"rows": []}
+
+        async def get_detail_strict(rkey: str, uid: str, use_cache: bool = True):
+            return {"wealth": {"money": 3_000_000, "isInVacation": False}, "stocks": []}
+
+        async def get_companies(rkey: str, use_cache: bool = True):
+            return []
+
+        fake_api = SimpleNamespace(
+            get_museum_round_users_strict=get_users_strict,
+            get_museum_round_users=get_users_strict,
+            get_museum_round_wealth_rank_strict=get_wealth_strict,
+            get_museum_round_wealth_rank=get_wealth_strict,
+            get_museum_player_detail_strict=get_detail_strict,
+            get_museum_player_detail=get_detail_strict,
+            get_museum_round_companies=get_companies,
+        )
+
+        def _make_interaction():
+            sent: list[dict] = []
+
+            async def _defer(**kwargs):
+                return None
+
+            async def _send_followup(content=None, **kwargs):
+                sent.append({"content": content, **kwargs})
+
+            return (
+                SimpleNamespace(
+                    user=SimpleNamespace(id=123456),
+                    response=SimpleNamespace(defer=_defer),
+                    followup=SimpleNamespace(send=_send_followup),
+                ),
+                sent,
+            )
+
+        orig_api = bot_mod.bot.api
+        orig_get_rounds = bot_mod.bot.get_verified_museum_rounds
+        orig_museum_bot = museum_mod.bot
+        try:
+            bot_mod.bot.api = fake_api
+            bot_mod.bot.get_verified_museum_rounds = get_rounds
+            museum_mod.bot = bot_mod.bot
+
+            cmd_career_fn = getattr(bot_mod.cmd_museum_career, "callback", bot_mod.cmd_museum_career)
+
+            # 1. 名稱搜尋零候選＋R1 失敗：必須回報搜尋不完整，絕不可把 "Alice" 當成 UID 而誤報找不到紀錄
+            inter_name, sent_name = _make_interaction()
+            await cmd_career_fn(inter_name, player="Alice")
+            self.assertEqual(len(sent_name), 1)
+            self.assertIsNone(sent_name[0].get("embed"))
+            self.assertTrue(sent_name[0].get("ephemeral"))
+            self.assertIn("名冊讀取失敗", sent_name[0]["content"])
+            self.assertIn("R1", sent_name[0]["content"])
+            self.assertIn("暫無法確認", sent_name[0]["content"])
+            self.assertNotIn("找不到「Alice」", sent_name[0]["content"])
+
+            # 2. 手動輸入 17 碼精確 Meteor UID 時，即使搜尋階段 R1 失敗，仍允許直接以精確 UID 重試建牆
+            r1_user_calls["n"] = 0
+            inter_uid, sent_uid = _make_interaction()
+            await cmd_career_fn(inter_uid, player="aBcDeFgHiJkLmNoPq")
+            self.assertEqual(len(sent_uid), 1)
+            self.assertIsNotNone(sent_uid[0].get("embed"))
+            self.assertIn("歷屆生涯戰績牆", sent_uid[0]["embed"].title)
+        finally:
+            bot_mod.bot.api = orig_api
+            bot_mod.bot.get_verified_museum_rounds = orig_get_rounds
+            museum_mod.bot = orig_museum_bot
+
 if __name__ == "__main__":
     unittest.main()

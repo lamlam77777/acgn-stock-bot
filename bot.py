@@ -9500,13 +9500,16 @@ async def cmd_museum_career(
     raw_query = (player or "").strip()
     bound_fallback_name: str | None = None
     is_bound_lookup = False
+    from_link_uid = False
     if raw_query:
         for kind, val in extract_acgn_links(raw_query):
             if kind == "museum_player":
                 _, raw_query = val.split(":", 1)
+                from_link_uid = True
                 break
             if kind == "player":
                 raw_query = val
+                from_link_uid = True
                 break
     else:
         bound = await bot._run_db(bot.store.get_bound_account, interaction.user.id)
@@ -9585,6 +9588,22 @@ async def cmd_museum_career(
                 candidates=candidates,
             )
             await interaction.followup.send(embed=pick_embed, view=pick_view)
+            return
+        is_explicit_uid = (
+            is_bound_lookup
+            or from_link_uid
+            or (len(raw_query) == 17 and raw_query.isalnum())
+            or raw_query.startswith("!")
+        )
+        if resolved is None and not candidates and search_failed_rounds and not is_explicit_uid:
+            f_preview = "、".join(search_failed_rounds[:5])
+            if len(search_failed_rounds) > 5:
+                f_preview += f" 等 {len(search_failed_rounds)} 屆"
+            await interaction.followup.send(
+                f"⚠️ 歷史博物館部分或全部賽季玩家名冊讀取失敗（成功 `{search_res['succeeded_rounds']}/{search_res['total_rounds']}` 屆；失敗：`{f_preview}`），"
+                f"且在成功讀取的賽季中未命中「`{raw_query}`」，暫無法確認是否有跨賽季參賽紀錄，請稍後重試。",
+                ephemeral=True,
+            )
             return
         if resolved is not None:
             target_uid, target_name = resolved
