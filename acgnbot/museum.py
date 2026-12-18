@@ -894,6 +894,10 @@ class MuseumStockView(discord.ui.View):
 
 
 _MUSEUM_AC_MAX_CONCURRENT_SCANS = 2
+_MUSEUM_AC_RAM_FALLBACK_BUDGET_SEC = 0.15
+_MUSEUM_AC_RAM_FALLBACK_COMPANY_MAX_ITEMS = 4000
+_MUSEUM_AC_RAM_FALLBACK_PLAYER_MAX_ITEMS = 6000
+_MUSEUM_AC_RAM_FALLBACK_YIELD_EVERY = 512
 _MUSEUM_AC_SCAN_LOCK = threading.Lock()
 _MUSEUM_AC_ACTIVE_SCANS = 0
 _MUSEUM_AC_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
@@ -917,6 +921,40 @@ def _release_museum_ac_slot() -> None:
     global _MUSEUM_AC_ACTIVE_SCANS
     with _MUSEUM_AC_SCAN_LOCK:
         _MUSEUM_AC_ACTIVE_SCANS = max(0, _MUSEUM_AC_ACTIVE_SCANS - 1)
+
+
+class _MuseumAcScanSlot:
+    """管理單次自動補全磁碟掃描名額，確保啟動前取消或正常結束都恰好歸還一次。"""
+
+    def __init__(self) -> None:
+        self._started = False
+        self._released = False
+
+    def try_begin(self) -> bool:
+        """工作執行緒啟動時呼叫；若已提前取消釋放則回傳 False 以略過磁碟掃描。"""
+        with _MUSEUM_AC_SCAN_LOCK:
+            if self._released:
+                return False
+            self._started = True
+            return True
+
+    def release_from_worker(self) -> None:
+        """工作執行緒結束時歸還名額。"""
+        global _MUSEUM_AC_ACTIVE_SCANS
+        with _MUSEUM_AC_SCAN_LOCK:
+            if self._released:
+                return
+            self._released = True
+            _MUSEUM_AC_ACTIVE_SCANS = max(0, _MUSEUM_AC_ACTIVE_SCANS - 1)
+
+    def release_if_not_started(self, _fut: object = None) -> None:
+        """Future 完成／取消回呼或提交失敗時呼叫：若執行緒尚未開始則立即歸還名額。"""
+        global _MUSEUM_AC_ACTIVE_SCANS
+        with _MUSEUM_AC_SCAN_LOCK:
+            if self._started or self._released:
+                return
+            self._released = True
+            _MUSEUM_AC_ACTIVE_SCANS = max(0, _MUSEUM_AC_ACTIVE_SCANS - 1)
 
 
 async def museum_company_autocomplete(
@@ -1031,17 +1069,33 @@ async def museum_company_autocomplete(
                         break
             return hits, any_loaded
 
-        def _scan_company_ram_only() -> tuple[list[tuple[float, int, float, dict, dict]], bool]:
+        async def _scan_company_ram_only() -> tuple[list[tuple[float, int, float, dict, dict]], bool]:
             hits_r: list[tuple[float, int, float, dict, dict]] = []
             loaded_r = False
             total_r = len(rounds)
+            ram_deadline = min(
+                time.monotonic() + _MUSEUM_AC_RAM_FALLBACK_BUDGET_SEC,
+                overall_deadline - 0.15,
+            )
+            scanned = 0
             for idx_r, rinfo in enumerate(rounds):
+                if time.monotonic() >= ram_deadline or scanned >= _MUSEUM_AC_RAM_FALLBACK_COMPANY_MAX_ITEMS:
+                    break
                 cos = bot.api._get_cached(f"museum:companies:{rinfo['round']}")
                 if not cos:
                     continue
                 loaded_r = True
                 rec = total_r - idx_r
                 for c in cos:
+                    scanned += 1
+                    if scanned > _MUSEUM_AC_RAM_FALLBACK_COMPANY_MAX_ITEMS:
+                        return hits_r, loaded_r
+                    if scanned % _MUSEUM_AC_RAM_FALLBACK_YIELD_EVERY == 0:
+                        if time.monotonic() >= ram_deadline:
+                            return hits_r, loaded_r
+                        await asyncio.sleep(0)
+                        if time.monotonic() >= ram_deadline:
+                            return hits_r, loaded_r
                     if not kw:
                         hits_r.append((1.0, rec, float(c.get("totalValue") or 0), rinfo, c))
                         if len(hits_r) >= 25:
@@ -1065,21 +1119,28 @@ async def museum_company_autocomplete(
             return hits_r, loaded_r
 
         if not _try_acquire_museum_ac_slot():
-            scored, any_loaded = _scan_company_ram_only()
+            scored, any_loaded = await _scan_company_ram_only()
         else:
+            slot = _MuseumAcScanSlot()
+
             def _run_comp_scan() -> tuple[list[tuple[float, int, float, dict, dict]], bool]:
+                if not slot.try_begin():
+                    return [], False
                 try:
                     return _scan_company_caches_sync()
                 finally:
-                    _release_museum_ac_slot()
+                    slot.release_from_worker()
 
             try:
                 loop = asyncio.get_running_loop()
-                scored, any_loaded = await asyncio.wait_for(
-                    loop.run_in_executor(_MUSEUM_AC_EXECUTOR, _run_comp_scan),
-                    timeout=scan_timeout,
-                )
+                fut = loop.run_in_executor(_MUSEUM_AC_EXECUTOR, _run_comp_scan)
+                fut.add_done_callback(slot.release_if_not_started)
+                scored, any_loaded = await asyncio.wait_for(fut, timeout=scan_timeout)
+            except asyncio.CancelledError:
+                slot.release_if_not_started()
+                raise
             except Exception:
+                slot.release_if_not_started()
                 return []
 
         if not any_loaded:
@@ -2028,18 +2089,34 @@ async def museum_player_autocomplete(
                     break
             return hits, any_loaded
 
-        def _scan_player_ram_only() -> tuple[list[tuple[float, int, dict, str, str]], bool]:
+        async def _scan_player_ram_only() -> tuple[list[tuple[float, int, dict, str, str]], bool]:
             hits_r: list[tuple[float, int, dict, str, str]] = []
             seen_r: set[str] = set()
             loaded_r = False
             total_r = len(rounds)
+            ram_deadline = min(
+                time.monotonic() + _MUSEUM_AC_RAM_FALLBACK_BUDGET_SEC,
+                overall_deadline - 0.15,
+            )
+            scanned = 0
             for idx_r, rinfo in enumerate(rounds):
+                if time.monotonic() >= ram_deadline or scanned >= _MUSEUM_AC_RAM_FALLBACK_PLAYER_MAX_ITEMS:
+                    break
                 umap = bot.api._get_cached(f"museum:users:v2:{rinfo['round']}")
                 if not umap:
                     continue
                 loaded_r = True
                 rec = total_r - idx_r
                 for uid, uname in umap.items():
+                    scanned += 1
+                    if scanned > _MUSEUM_AC_RAM_FALLBACK_PLAYER_MAX_ITEMS:
+                        return hits_r, loaded_r
+                    if scanned % _MUSEUM_AC_RAM_FALLBACK_YIELD_EVERY == 0:
+                        if time.monotonic() >= ram_deadline:
+                            return hits_r, loaded_r
+                        await asyncio.sleep(0)
+                        if time.monotonic() >= ram_deadline:
+                            return hits_r, loaded_r
                     if uid in seen_r:
                         continue
                     if not kw:
@@ -2057,21 +2134,28 @@ async def museum_player_autocomplete(
             return hits_r, loaded_r
 
         if not _try_acquire_museum_ac_slot():
-            scored, any_loaded = _scan_player_ram_only()
+            scored, any_loaded = await _scan_player_ram_only()
         else:
+            slot = _MuseumAcScanSlot()
+
             def _run_pl_scan() -> tuple[list[tuple[float, int, dict, str, str]], bool]:
+                if not slot.try_begin():
+                    return [], False
                 try:
                     return _scan_player_caches_sync()
                 finally:
-                    _release_museum_ac_slot()
+                    slot.release_from_worker()
 
             try:
                 loop = asyncio.get_running_loop()
-                scored, any_loaded = await asyncio.wait_for(
-                    loop.run_in_executor(_MUSEUM_AC_EXECUTOR, _run_pl_scan),
-                    timeout=scan_timeout,
-                )
+                fut = loop.run_in_executor(_MUSEUM_AC_EXECUTOR, _run_pl_scan)
+                fut.add_done_callback(slot.release_if_not_started)
+                scored, any_loaded = await asyncio.wait_for(fut, timeout=scan_timeout)
+            except asyncio.CancelledError:
+                slot.release_if_not_started()
+                raise
             except Exception:
+                slot.release_if_not_started()
                 return []
 
         if not any_loaded:

@@ -2834,5 +2834,170 @@ class TestMuseumHotfix404AndAutocomplete(unittest.IsolatedAsyncioTestCase):
             museum_mod._MUSEUM_AC_ACTIVE_SCANS = orig_active
             museum_mod.bot = orig_bot
 
+    async def test_autocomplete_ram_fallback_caps_items_and_yields_event_loop(self):
+        """磁碟掃描滿載改走 RAM 回退時，無匹配結果應受筆數上限約束且定期讓出事件迴圈。"""
+        import asyncio
+        from types import SimpleNamespace
+        from acgnbot import museum as museum_mod
+
+        rounds = [{"round": "round10", "label": "第10季"}]
+        comp_cap = museum_mod._MUSEUM_AC_RAM_FALLBACK_COMPANY_MAX_ITEMS
+        player_cap = museum_mod._MUSEUM_AC_RAM_FALLBACK_PLAYER_MAX_ITEMS
+
+        # 刻意將唯一匹配項放在上限之後，確認掃描會在上限處提早停止而非掃完整份快取
+        companies = [
+            {"_id": f"c{i}", "companyName": f"未匹配公司{i}", "totalValue": 100}
+            for i in range(comp_cap + 200)
+        ]
+        companies.append({"_id": "c_tail", "companyName": "唯一目標公司", "totalValue": 999})
+
+        users = {f"u{i}": f"UnmatchedUser{i}" for i in range(player_cap + 200)}
+        users["u_tail"] = "UniqueTargetPlayer"
+
+        class _LargeRamAPI:
+            def _get_cached(self, key: str):
+                if key == "museum:companies:round10":
+                    return companies
+                if key == "museum:users:v2:round10":
+                    return users
+                return None
+
+            def _read_museum_disk_sync(self, key: str):
+                raise AssertionError("RAM fallback must not read disk")
+
+        class _LargeRamBot:
+            api = _LargeRamAPI()
+
+            def is_blacklisted(self, uid: int) -> bool:
+                return False
+
+            async def get_verified_museum_rounds(self, *, timeout: float | None = None):
+                return rounds
+
+        inter = SimpleNamespace(
+            user=SimpleNamespace(id=1),
+            namespace=SimpleNamespace(round=None),
+        )
+        orig_bot = museum_mod.bot
+        orig_active = museum_mod._MUSEUM_AC_ACTIVE_SCANS
+        try:
+            museum_mod.bot = _LargeRamBot()
+            museum_mod._MUSEUM_AC_ACTIVE_SCANS = museum_mod._MUSEUM_AC_MAX_CONCURRENT_SCANS
+
+            # 驗證掃描期間事件迴圈有讓出控制權，背景協程得以即時執行
+            yielded_ticks = 0
+
+            async def _ticker():
+                nonlocal yielded_ticks
+                for _ in range(3):
+                    yielded_ticks += 1
+                    await asyncio.sleep(0)
+
+            tick_task = asyncio.create_task(_ticker())
+            comp_choices = await museum_mod.museum_company_autocomplete(inter, "唯一目標公司")
+            pl_choices = await museum_mod.museum_player_autocomplete(inter, "UniqueTargetPlayer")
+            await tick_task
+
+            self.assertEqual(comp_choices, [])
+            self.assertEqual(pl_choices, [])
+            self.assertGreaterEqual(yielded_ticks, 3)
+        finally:
+            museum_mod._MUSEUM_AC_ACTIVE_SCANS = orig_active
+            museum_mod.bot = orig_bot
+
+    async def test_autocomplete_releases_slot_on_pre_start_cancellation(self):
+        """執行緒工作尚未啟動即遭逾時取消時，掃描名額必須由 Future 回呼歸還且不可漏釋。"""
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from acgnbot import museum as museum_mod
+
+        rounds = [{"round": "round10", "label": "第10季"}]
+
+        class _StubAPI:
+            def _get_cached(self, key: str):
+                return None
+
+            def _read_museum_disk_sync(self, key: str):
+                return []
+
+        class _StubBot:
+            api = _StubAPI()
+
+            def is_blacklisted(self, uid: int) -> bool:
+                return False
+
+            async def get_verified_museum_rounds(self, *, timeout: float | None = None):
+                return rounds
+
+        inter = SimpleNamespace(
+            user=SimpleNamespace(id=1),
+            namespace=SimpleNamespace(round=None),
+        )
+        loop = asyncio.get_running_loop()
+        pending_futs: list[asyncio.Future] = []
+        captured_workers: list = []
+
+        def _fake_run_in_executor(executor, func, *args):
+            captured_workers.append(func)
+            fut = loop.create_future()
+            pending_futs.append(fut)
+            # 模擬排隊中尚未開始即被取消
+            fut.cancel()
+            return fut
+
+        orig_bot = museum_mod.bot
+        orig_active = museum_mod._MUSEUM_AC_ACTIVE_SCANS
+        try:
+            museum_mod.bot = _StubBot()
+            museum_mod._MUSEUM_AC_ACTIVE_SCANS = 0
+
+            # 情境 1：Future 在啟動前即遭取消（觸發 CancelledError）
+            with patch.object(loop, "run_in_executor", side_effect=_fake_run_in_executor):
+                with self.assertRaises(asyncio.CancelledError):
+                    await museum_mod.museum_company_autocomplete(inter, "abc")
+                with self.assertRaises(asyncio.CancelledError):
+                    await museum_mod.museum_player_autocomplete(inter, "xyz")
+                await asyncio.sleep(0)
+
+            self.assertEqual(museum_mod._MUSEUM_AC_ACTIVE_SCANS, 0)
+            self.assertEqual(len(captured_workers), 2)
+
+            # 情境 2：排隊中的 Future 遭 wait_for 逾時取消（回傳 [] 且名額歸還）
+            timeout_futs: list[asyncio.Future] = []
+
+            def _fake_pending_executor(executor, func, *args):
+                captured_workers.append(func)
+                fut = loop.create_future()
+                timeout_futs.append(fut)
+                return fut
+
+            orig_wait_for = asyncio.wait_for
+
+            async def _fast_wait_for(aw, timeout=None):
+                return await orig_wait_for(aw, timeout=0.01)
+
+            with (
+                patch.object(loop, "run_in_executor", side_effect=_fake_pending_executor),
+                patch.object(museum_mod.asyncio, "wait_for", side_effect=_fast_wait_for),
+            ):
+                comp_res = await museum_mod.museum_company_autocomplete(inter, "abc")
+                pl_res = await museum_mod.museum_player_autocomplete(inter, "xyz")
+                await asyncio.sleep(0)
+
+            self.assertEqual(comp_res, [])
+            self.assertEqual(pl_res, [])
+            self.assertTrue(all(f.cancelled() for f in timeout_futs))
+            self.assertEqual(museum_mod._MUSEUM_AC_ACTIVE_SCANS, 0)
+            self.assertEqual(len(captured_workers), 4)
+
+            # 即使取消後工作函式才被執行緒撈起，也不得重複扣減或執行磁碟掃描
+            for worker in captured_workers:
+                self.assertEqual(worker(), ([], False))
+            self.assertEqual(museum_mod._MUSEUM_AC_ACTIVE_SCANS, 0)
+        finally:
+            museum_mod._MUSEUM_AC_ACTIVE_SCANS = orig_active
+            museum_mod.bot = orig_bot
+
 if __name__ == "__main__":
     unittest.main()
