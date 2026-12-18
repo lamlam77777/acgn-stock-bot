@@ -1192,7 +1192,7 @@ def build_museum_player_embed(
     return embed, total_pages
 
 
-async def search_museum_players_across_rounds(
+async def search_museum_players_across_rounds_with_status(
     rounds: list[dict],
     query: str,
     limit: int | None = None,
@@ -1200,9 +1200,10 @@ async def search_museum_players_across_rounds(
     exact_id_only: bool = False,
     allow_fuzzy: bool = True,
     dedupe_by_uid: bool = False,
-) -> list[tuple[dict, str, str]]:
+) -> dict[str, Any]:
     """
-    跨所有歷史賽季串流搜尋玩家（低記憶體、不卡住事件迴圈）：
+    跨所有歷史賽季串流搜尋玩家並回報各屆名冊讀取完整性（低記憶體、不卡住事件迴圈）：
+    - 優先呼叫嚴格版 get_museum_round_users_strict()，逐屆記錄讀取失敗賽季，避免把失敗誤判成「無紀錄」。
     - 第一階段（快速掃描）：O(1) 精確 User ID 與純字串子字串比對；全程包在 Semaphore 內避免同時載入多份大型字典。
     - 第二階段（低優先容錯補查）：僅在所有賽季皆無任何快速命中、且查詢字詞並非 17 碼 Meteor User ID 時，
       以單執行緒分季執行 difflib 容錯比對，徹底避免在 0.25 vCPU 環境下搶佔 GIL 造成 Discord／DDP 逾時斷線。
@@ -1212,6 +1213,19 @@ async def search_museum_players_across_rounds(
     total_rounds = len(rounds)
     is_meteor_id = (len(kw) == 17 and kw.isalnum()) or kw.startswith("!")
     effective_fuzzy = allow_fuzzy and (not exact_id_only) and (not is_meteor_id)
+
+    def _round_label(rinfo: dict) -> str:
+        num = int(rinfo.get("num") or 0)
+        return f"R{num}" if num > 0 else str(rinfo.get("round") or "")
+
+    async def _fetch_users(rkey: str) -> dict[str, str]:
+        if hasattr(bot.api, "get_museum_round_users_strict"):
+            umap = await bot.api.get_museum_round_users_strict(rkey, use_cache=True)
+        else:
+            umap = await bot.api.get_museum_round_users(rkey, use_cache=True)
+        if not isinstance(umap, dict):
+            raise RuntimeError(f"博物館名冊格式異常：{rkey}")
+        return umap
 
     def _scan_fast_sync(rinfo: dict, recency: int, umap: dict[str, str]) -> list[tuple[float, int, dict, str, str]]:
         # 1. O(1) 精確 User ID 命中（毫秒級完成）
@@ -1248,13 +1262,22 @@ async def search_museum_players_across_rounds(
 
     # 第一階段：控制在 Semaphore(2) 內逐批讀取與快速比對，兼顧速度與 1 GB RAM／0.25 vCPU 穩定度
     sem = asyncio.Semaphore(2)
+    failed_rkeys: set[str] = set()
+    round_meta_map: dict[str, tuple[int, str]] = {
+        str(r.get("round") or ""): (int(r.get("num") or 0), _round_label(r))
+        for r in rounds
+        if isinstance(r, dict) and str(r.get("round") or "").strip()
+    }
 
     async def _scan_one_fast(r_idx: int, rinfo: dict) -> list[tuple[float, int, dict, str, str]]:
         recency = total_rounds - r_idx
+        rkey = str(rinfo.get("round") or "")
         async with sem:
             try:
-                umap = await bot.api.get_museum_round_users(rinfo["round"], use_cache=True)
+                umap = await _fetch_users(rkey)
             except Exception:
+                if rkey:
+                    failed_rkeys.add(rkey)
                 return []
             if not umap:
                 return []
@@ -1269,9 +1292,14 @@ async def search_museum_players_across_rounds(
     if not merged and effective_fuzzy:
         for r_idx, rinfo in enumerate(rounds):
             recency = total_rounds - r_idx
+            rkey = str(rinfo.get("round") or "")
+            if rkey in failed_rkeys:
+                continue
             try:
-                umap = await bot.api.get_museum_round_users(rinfo["round"], use_cache=True)
+                umap = await _fetch_users(rkey)
             except Exception:
+                if rkey:
+                    failed_rkeys.add(rkey)
                 continue
             if not umap:
                 continue
@@ -1292,7 +1320,40 @@ async def search_museum_players_across_rounds(
             deduped.append(item)
         merged = deduped
     final_items = merged[:limit] if limit is not None else merged
-    return [(rinfo, uid, uname) for _, _, rinfo, uid, uname in final_items]
+    failed_sorted = sorted(
+        failed_rkeys,
+        key=lambda rk: (round_meta_map.get(rk, (0, rk))[0], rk),
+    )
+    failed_labels = [round_meta_map.get(rk, (0, rk))[1] for rk in failed_sorted]
+    succeeded_rounds = max(0, total_rounds - len(failed_labels))
+    return {
+        "matches": [(rinfo, uid, uname) for _, _, rinfo, uid, uname in final_items],
+        "failed_rounds": failed_labels,
+        "total_rounds": total_rounds,
+        "succeeded_rounds": succeeded_rounds,
+        "status": "partial" if failed_labels else "complete",
+    }
+
+
+async def search_museum_players_across_rounds(
+    rounds: list[dict],
+    query: str,
+    limit: int | None = None,
+    *,
+    exact_id_only: bool = False,
+    allow_fuzzy: bool = True,
+    dedupe_by_uid: bool = False,
+) -> list[tuple[dict, str, str]]:
+    """相容包裝：跨所有歷史賽季串流搜尋玩家並直接回傳命中清單。"""
+    res = await search_museum_players_across_rounds_with_status(
+        rounds,
+        query,
+        limit=limit,
+        exact_id_only=exact_id_only,
+        allow_fuzzy=allow_fuzzy,
+        dedupe_by_uid=dedupe_by_uid,
+    )
+    return res["matches"]
 
 
 class MuseumPlayerView(discord.ui.View):

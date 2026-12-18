@@ -1662,5 +1662,261 @@ class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(g_meta["status"], "partial")
         self.assertEqual(g_meta["malformed_entries"], 2)
 
+    async def test_cross_round_player_search_and_cmd_museum_player_distinguish_fetch_failure_from_not_found(self) -> None:
+        import bot as bot_mod
+        import acgnbot.museum as museum_mod
+
+        rounds = [
+            {"round": "round01", "num": 1, "title": "第 1 期"},
+            {"round": "round02", "num": 2, "title": "第 2 期"},
+        ]
+
+        async def get_rounds():
+            return rounds
+
+        async def get_users_strict(rkey: str, use_cache: bool = True):
+            if rkey == "round01":
+                raise RuntimeError("HTTP 503")
+            return {"u_other": "Other"}
+
+        async def get_users_lenient(rkey: str, use_cache: bool = True):
+            # 非嚴格版在失敗時會回傳空 dict，驗證搜尋路徑確實改呼叫 strict 版本
+            return {} if rkey == "round01" else {"u_other": "Other"}
+
+        fake_api = SimpleNamespace(
+            get_museum_round_users_strict=get_users_strict,
+            get_museum_round_users=get_users_lenient,
+            get_museum_round_companies=lambda rk, use_cache=True: [],
+            get_museum_round_wealth_rank=lambda rk, use_cache=True: {"rows": []},
+        )
+        fake_bound = SimpleNamespace(acgn_user_id="u_alice_A", acgn_user_name="Alice")
+        fake_store = SimpleNamespace(get_bound_account=lambda uid: fake_bound)
+
+        async def _run_db(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        def _make_interaction():
+            sent: list[dict] = []
+
+            async def _defer(**kwargs):
+                return None
+
+            async def _send_followup(content=None, **kwargs):
+                sent.append({"content": content, **kwargs})
+
+            return (
+                SimpleNamespace(
+                    user=SimpleNamespace(id=123456),
+                    response=SimpleNamespace(defer=_defer),
+                    followup=SimpleNamespace(send=_send_followup),
+                ),
+                sent,
+            )
+
+        orig_api = bot_mod.bot.api
+        orig_store = bot_mod.bot.store
+        orig_run_db = bot_mod.bot._run_db
+        orig_get_rounds = bot_mod.bot.get_verified_museum_rounds
+        orig_museum_bot = museum_mod.bot
+        try:
+            bot_mod.bot.api = fake_api
+            bot_mod.bot.store = fake_store
+            bot_mod.bot._run_db = _run_db
+            bot_mod.bot.get_verified_museum_rounds = get_rounds
+            museum_mod.bot = bot_mod.bot
+
+            # 1. search_museum_players_across_rounds_with_status 應回報 partial 與失敗賽季 R1
+            res = await museum_mod.search_museum_players_across_rounds_with_status(
+                rounds,
+                "u_alice_A",
+                exact_id_only=True,
+            )
+            self.assertEqual(res["matches"], [])
+            self.assertEqual(res["status"], "partial")
+            self.assertEqual(res["failed_rounds"], ["R1"])
+            self.assertEqual(res["succeeded_rounds"], 1)
+
+            cmd_player_fn = getattr(bot_mod.cmd_museum_player, "callback", bot_mod.cmd_museum_player)
+
+            # 2. /museum_player 跨賽季：不可斷言「找不到」，必須回報部分名冊讀取失敗
+            inter_cross, sent_cross = _make_interaction()
+            await cmd_player_fn(inter_cross, player=None, round=None)
+            self.assertEqual(len(sent_cross), 1)
+            self.assertIn("名冊讀取失敗", sent_cross[0]["content"])
+            self.assertIn("R1", sent_cross[0]["content"])
+            self.assertNotIn("皆找不到", sent_cross[0]["content"])
+
+            # 3. /museum_player 單賽季：round01 名冊失敗時不可回報「找不到」
+            inter_single, sent_single = _make_interaction()
+            await cmd_player_fn(inter_single, player=None, round="1")
+            self.assertEqual(len(sent_single), 1)
+            self.assertIn("名冊讀取失敗", sent_single[0]["content"])
+            self.assertNotIn("找不到你綁定的帳號", sent_single[0]["content"])
+        finally:
+            bot_mod.bot.api = orig_api
+            bot_mod.bot.store = orig_store
+            bot_mod.bot._run_db = orig_run_db
+            bot_mod.bot.get_verified_museum_rounds = orig_get_rounds
+            museum_mod.bot = orig_museum_bot
+
+    async def test_company_schema_rejects_negative_total_release_and_prices(self) -> None:
+        from acgnbot.museum_fun import _is_valid_museum_company
+
+        # 負數 totalRelease（無論 totalValue 為 0 或正數）皆須拒絕
+        self.assertFalse(
+            _is_valid_museum_company(
+                {
+                    "_id": "c_neg_rel_zero_tv",
+                    "companyName": "負釋股零市值",
+                    "lastPrice": 100,
+                    "totalRelease": -50,
+                    "totalValue": 0,
+                    "profit": 100,
+                    "isSeal": False,
+                }
+            )
+        )
+        self.assertFalse(
+            _is_valid_museum_company(
+                {
+                    "_id": "c_neg_rel_pos_tv",
+                    "companyName": "負釋股正市值",
+                    "lastPrice": 100,
+                    "totalRelease": -10,
+                    "totalValue": 10_000,
+                    "profit": 100,
+                    "isSeal": False,
+                }
+            )
+        )
+        self.assertFalse(
+            _is_valid_museum_company(
+                {
+                    "_id": "c_neg_price",
+                    "companyName": "負股價",
+                    "lastPrice": -10,
+                    "totalRelease": 100,
+                    "totalValue": 1_000,
+                    "profit": 100,
+                    "isSeal": False,
+                }
+            )
+        )
+        # 允許負營利與 0 釋股（非負）
+        self.assertTrue(
+            _is_valid_museum_company(
+                {
+                    "_id": "c_neg_profit_ok",
+                    "companyName": "虧損公司",
+                    "lastPrice": 100,
+                    "totalRelease": 0,
+                    "totalValue": 0,
+                    "profit": -5_000,
+                    "isSeal": False,
+                }
+            )
+        )
+
+        rounds = [{"round": "round01", "num": 1, "title": "第 1 期"}]
+
+        async def companies_with_negative_release(rkey: str, use_cache: bool = True):
+            return [
+                {
+                    "_id": "c_bad",
+                    "companyName": "負釋股角色",
+                    "lastPrice": 100,
+                    "totalRelease": -50,
+                    "totalValue": 0,
+                    "profit": 100,
+                    "isSeal": False,
+                },
+                {
+                    "_id": "c_ok",
+                    "companyName": "正常角色",
+                    "lastPrice": 1000,
+                    "totalRelease": 500,
+                    "totalValue": 500_000,
+                    "profit": 50_000,
+                    "isSeal": False,
+                },
+            ]
+
+        api = SimpleNamespace(get_museum_round_companies=companies_with_negative_release)
+        chron = await collect_museum_company_chronicle_with_status(api, rounds, "正常角色")
+        self.assertEqual(chron["status"], "partial")
+        self.assertEqual(chron["failed_rounds"], ["R1"])
+        _, g_meta = await draw_museum_gacha(api, rounds, mode=GACHA_MODE_ALL, rng=random.Random(1))
+        self.assertEqual(g_meta["status"], "partial")
+        self.assertEqual(g_meta["malformed_entries"], 1)
+        self.assertEqual(g_meta["company_name"], "正常角色")
+
+    async def test_career_separates_officer_seasons_from_company_tenures_and_title(self) -> None:
+        rounds = [{"round": "round01", "num": 1, "title": "第 1 期"}]
+
+        async def get_wealth(rkey: str, use_cache: bool = True):
+            return {"rows": [{"userId": "u_boss", "name": "Boss", "totalWealth": 1_000_000}]}
+
+        async def get_users(rkey: str, use_cache: bool = True):
+            return {"u_boss": "Boss"}
+
+        async def get_detail(rkey: str, uid: str, use_cache: bool = True):
+            return {"wealth": {"money": 1_000_000, "isInVacation": False}, "stocks": []}
+
+        async def get_companies(rkey: str, use_cache: bool = True):
+            # 同一賽季內同時擔任 5 家董事長、2 家經理
+            return [
+                {
+                    "_id": f"c_{i}",
+                    "companyName": f"公司{i}",
+                    "lastPrice": 100,
+                    "totalRelease": 100,
+                    "totalValue": 10_000,
+                    "profit": 500,
+                    "isSeal": False,
+                    "chairman": "u_boss",
+                    "manager": "u_boss" if i < 2 else "u_other",
+                    "founder": "u_other",
+                }
+                for i in range(5)
+            ]
+
+        api = SimpleNamespace(
+            get_museum_round_wealth_rank=get_wealth,
+            get_museum_round_users=get_users,
+            get_museum_player_detail=get_detail,
+            get_museum_round_companies=get_companies,
+        )
+
+        career = await collect_museum_player_career(api, rounds, "u_boss", player_name="Boss")
+        self.assertEqual(career["chairman_seasons"], 1)
+        self.assertEqual(career["chairman_count"], 5)
+        self.assertEqual(career["manager_seasons"], 1)
+        self.assertEqual(career["manager_count"], 2)
+
+        # 用 top1_count=0 的情況測試稱號：同一屆 5 家董事長不應提前觸發「企業經營教父」
+        async def get_wealth_no_top1(rkey: str, use_cache: bool = True):
+            return {
+                "rows": [
+                    {"userId": f"u_top_{i}", "name": f"Top{i}", "totalWealth": 9_000_000 - i * 1000}
+                    for i in range(15)
+                ]
+                + [{"userId": "u_boss", "name": "Boss", "totalWealth": 1_000_000}]
+            }
+
+        api2 = SimpleNamespace(
+            get_museum_round_wealth_rank=get_wealth_no_top1,
+            get_museum_round_users=get_users,
+            get_museum_player_detail=get_detail,
+            get_museum_round_companies=get_companies,
+        )
+        embed, _ = await build_museum_career_message(api2, rounds, "u_boss", player_name="Boss")
+        self.assertNotIn("企業經營教父", embed.description)
+        officer_field = next(
+            f for f in embed.fields if "經營與創辦履歷" in (f["name"] if isinstance(f, dict) else f.name)
+        )
+        officer_val = officer_field["value"] if isinstance(officer_field, dict) else officer_field.value
+        self.assertIn("`1`** 屆（`5` 家次）", officer_val)
+        self.assertIn("`1`** 屆（`2` 家次）", officer_val)
+
 if __name__ == "__main__":
     unittest.main()

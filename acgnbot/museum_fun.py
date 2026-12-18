@@ -87,6 +87,7 @@ def _is_valid_museum_company(item: Any) -> bool:
     if not isinstance(item.get("isSeal"), bool):
         return False
     parsed_nums: dict[str, float] = {}
+    non_negative_fields = ("lastPrice", "listPrice", "totalRelease", "totalValue")
     for fk in ("lastPrice", "listPrice", "totalRelease", "totalValue", "profit", "capital"):
         raw_v = item.get(fk)
         if raw_v is None:
@@ -99,10 +100,13 @@ def _is_valid_museum_company(item: Any) -> bool:
             return False
         if not math.isfinite(fv):
             return False
+        if fk in non_negative_fields and fv < 0:
+            return False
         parsed_nums[fk] = fv
     has_price = "lastPrice" in parsed_nums or "listPrice" in parsed_nums
     tv = parsed_nums.get("totalValue")
-    has_value_basis = (tv is not None and tv > 0) or ("totalRelease" in parsed_nums)
+    tr = parsed_nums.get("totalRelease")
+    has_value_basis = (tv is not None and tv > 0) or (tr is not None and tr >= 0)
     has_profit = "profit" in parsed_nums
     return has_price and has_value_basis and has_profit
 
@@ -618,10 +622,16 @@ async def collect_museum_player_career(
                 fd_list.append(cname)
         return (rinfo, ch_list, mg_list, fd_list)
 
+    chairman_seasons = 0
+    manager_seasons = 0
     officer_results = await asyncio.gather(*(_scan_officers(r) for r in valid_rounds))
     for rinfo, ch_list, mg_list, fd_list in officer_results:
         if ch_list or mg_list or fd_list:
             officer_rounds.append(rinfo)
+        if ch_list:
+            chairman_seasons += 1
+        if mg_list:
+            manager_seasons += 1
         chairman_counter.update(ch_list)
         manager_counter.update(mg_list)
         founder_counter.update(fd_list)
@@ -732,8 +742,10 @@ async def collect_museum_player_career(
         "peak_wealth": float(peak_wealth_entry["total_wealth"]) if peak_wealth_entry else 0.0,
         "peak_wealth_label": str(peak_wealth_entry["label"]) if peak_wealth_entry else "",
         "total_accumulated_wealth": total_acc_wealth,
+        "chairman_seasons": chairman_seasons,
         "chairman_count": sum(chairman_counter.values()),
         "chairman_top": chairman_counter.most_common(3),
+        "manager_seasons": manager_seasons,
         "manager_count": sum(manager_counter.values()),
         "founder_count": sum(founder_counter.values()),
         "favorite_stocks": favorite_stocks,
@@ -767,7 +779,7 @@ async def build_museum_career_message(
         top1_cnt=career["top1_count"],
         top3_cnt=career["top3_count"],
         top10_cnt=career["top10_count"],
-        chairman_cnt=career["chairman_count"],
+        chairman_cnt=career["chairman_seasons"],
         founder_cnt=career["founder_count"],
     )
 
@@ -817,9 +829,23 @@ async def build_museum_career_message(
         )
     embed.add_field(name="🏅 財富榜里程碑", value="\n".join(milestone_lines), inline=False)
 
-    # 2. 經營與創辦履歷
+    # 2. 經營與創辦履歷（區分任職賽季數與任職公司家次）
+    ch_seasons = career["chairman_seasons"]
+    ch_companies = career["chairman_count"]
+    mg_seasons = career["manager_seasons"]
+    mg_companies = career["manager_count"]
+    ch_txt = (
+        f"**`{ch_seasons}`** 屆（`{ch_companies}` 家次）"
+        if ch_companies != ch_seasons
+        else f"**`{ch_seasons}`** 屆"
+    )
+    mg_txt = (
+        f"**`{mg_seasons}`** 屆（`{mg_companies}` 家次）"
+        if mg_companies != mg_seasons
+        else f"**`{mg_seasons}`** 屆"
+    )
     officer_lines = [
-        f"• 董事長：**`{career['chairman_count']}`** 屆次｜經理：**`{career['manager_count']}`** 屆次｜創辦公司：**`{career['founder_count']}`** 家",
+        f"• 董事長：{ch_txt}｜經理：{mg_txt}｜創辦公司：**`{career['founder_count']}`** 家",
     ]
     if career["chairman_top"]:
         top_ch = "、".join(
