@@ -574,7 +574,8 @@ class ACGNStockBot(discord.Client):
                     team_owners: set[int] = set()
                     app_info_ok = False
                     try:
-                        app_info = await self.application_info()
+                        refresh_timeout = max(0.1, float(getattr(self, "OWNER_REFRESH_TIMEOUT_SEC", 1.5)))
+                        app_info = await asyncio.wait_for(self.application_info(), timeout=refresh_timeout)
                         self._cache_user_install_count_from_app_info(app_info, now_mono)
                         team = getattr(app_info, "team", None)
                         if team:

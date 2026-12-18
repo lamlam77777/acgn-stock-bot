@@ -1148,5 +1148,65 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         finally:
             museum_fun_mod.bot = orig_bot
 
+    async def test_owner_refresh_times_out_bounded_and_fails_closed_for_ai_buttons(self) -> None:
+        import bot as bot_mod
+        import acgnbot.museum_fun as museum_fun_mod
+
+        fake_bot = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        fake_bot._owner_ids = {888}
+        fake_bot._owner_ids_fetched_at = max(1.0, bot_mod.time.monotonic() - 200.0)
+        fake_bot._owner_ids_next_retry_at = 0.0
+        fake_bot._owner_refresh_lock = None
+        fake_bot.OWNER_CACHE_TTL_SEC = 60.0
+        fake_bot.OWNER_CACHE_MAX_STALE_SEC = 120.0
+        fake_bot.OWNER_CACHE_RETRY_BACKOFF_SEC = 10.0
+        fake_bot.OWNER_REFRESH_TIMEOUT_SEC = 0.05
+        fake_bot._get_env_owner_ids = lambda: {999}
+        fake_bot._cache_user_install_count_from_app_info = lambda *a, **kw: None
+        fake_bot.storyteller = MuseumAIStoryteller(
+            api_key="test-key",
+            owner_only=True,
+            allowed_user_ids={999, 888},
+        )
+        fake_bot.storyteller.generate_story = AsyncMock(
+            side_effect=AssertionError("逾時且超過寬限期後不應呼叫 generate_story")
+        )
+
+        async def _slow_app_info():
+            await asyncio.sleep(5.0)
+
+        fake_bot.application_info = _slow_app_info
+
+        sent: list[dict] = []
+
+        async def _send_message(content="", **kwargs):
+            sent.append({"content": content, **kwargs})
+
+        inter = types.SimpleNamespace(
+            user=types.SimpleNamespace(id=888),
+            response=types.SimpleNamespace(send_message=_send_message, defer=AsyncMock()),
+            followup=types.SimpleNamespace(send=AsyncMock()),
+        )
+
+        orig_bot = museum_fun_mod.bot
+        try:
+            museum_fun_mod.bot = fake_bot
+            story_view = museum_fun_mod.MuseumStoryView(
+                kind="history",
+                subject="初音未來",
+                payload={"seasons_count": 5},
+                storyteller=fake_bot.storyteller,
+            )
+            # 超過 max_stale（1000 + 200 > 120）且 application_info() 掛起：應在 ~0.05s 內逾時並 fail-closed 拒絕 888
+            await asyncio.wait_for(story_view._on_story(inter), timeout=1.0)
+            self.assertEqual(len(sent), 1)
+            self.assertTrue(sent[0].get("ephemeral"))
+            self.assertIn("僅限 Bot 擁有者", sent[0]["content"])
+            self.assertFalse(fake_bot.storyteller.can_use(888))
+            self.assertTrue(fake_bot.storyteller.can_use(999))
+            fake_bot.storyteller.generate_story.assert_not_called()
+        finally:
+            museum_fun_mod.bot = orig_bot
+
 if __name__ == "__main__":
     unittest.main()

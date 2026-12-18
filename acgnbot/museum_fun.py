@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import io
 import math
 import random
@@ -1170,14 +1169,12 @@ def _storyteller_allows_user(st: Any, user_id: int) -> bool:
 
 async def _sync_storyteller_owners(user_id: int) -> None:
     """於按鈕互動前執行受 TTL 與 fail-closed 保護的 Discord Team 擁有者白名單刷新。"""
-    sync_fn = getattr(bot, "_ensure_storyteller_owners_synced", None)
-    if callable(sync_fn):
-        try:
-            res = sync_fn(int(user_id))
-            if inspect.isawaitable(res):
-                await res
-        except Exception:
-            pass
+    if not hasattr(bot, "_ensure_storyteller_owners_synced"):
+        return
+    try:
+        await bot._ensure_storyteller_owners_synced(int(user_id))
+    except Exception:
+        pass
 
 
 class MuseumStoryView(discord.ui.View):
