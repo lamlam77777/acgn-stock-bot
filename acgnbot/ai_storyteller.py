@@ -20,6 +20,7 @@ import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from collections.abc import Iterable
 from typing import Any, Awaitable, Callable
 
 import discord
@@ -190,7 +191,7 @@ def build_history_story_payload(chronicle: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_career_story_payload(career: dict[str, Any]) -> dict[str, Any]:
-    """將 collect_museum_player_career() 結果整理為精簡、不含敏感 ID 的純事實 AI 輸入資料。"""
+    """將 collect_museum_player_career() 結果整理為去識別化、不含玩家名稱與敏感 ID 的純事實 AI 輸入資料。"""
     history = career.get("history") if isinstance(career.get("history"), list) else []
     sampled = _sample_records(history, max_items=12)
     timeline = [
@@ -213,7 +214,7 @@ def build_career_story_payload(career: dict[str, Any]) -> dict[str, Any]:
     failed = career.get("failed_rounds") or []
     return {
         "kind": "career",
-        "player_name": truncate_label(str(career.get("display_name") or "未知玩家"), 80),
+        "player_label": "某位傳奇投資人",
         "seasons_count": int(career.get("seasons_count") or 0),
         "ranked_count": int(career.get("ranked_count") or 0),
         "best_rank": career.get("best_rank"),
@@ -278,7 +279,7 @@ def _build_user_prompt(kind: str, payload: dict[str, Any]) -> str:
     if kind == "history":
         lead = "請為以下「角色歷屆身價編年史」撰寫一段歷史說書講評，點出它的高低起伏、巔峰賽季與市場定位："
     elif kind == "career":
-        lead = "請為以下「玩家歷屆生涯戰績牆」撰寫一段傳奇說書講評，點出他的投資風格、大富翁戰績、董監履歷或常駐愛股："
+        lead = "請為以下去識別化的「玩家歷屆生涯戰績牆」撰寫一段傳奇說書講評（統一稱呼為「這位傳奇投資人」，勿臆測真實身分），點出其投資風格、大富翁戰績、董監履歷或常駐愛股："
     elif kind == "gacha":
         lead = "請為以下剛從歷史博物館盲盒抽出的角色撰寫一段開箱說書講評，結合稀有度、當屆三榜名次與身價表現："
     else:
@@ -354,6 +355,8 @@ class MuseumAIStoryteller:
         max_concurrent: int = AI_STORY_MAX_CONCURRENT,
         max_cache_entries: int = _MAX_CACHE_ENTRIES,
         store: Any = None,
+        owner_only: bool = False,
+        allowed_user_ids: Iterable[int] | None = None,
         clock: Callable[[], float] | None = None,
         wall_clock: Callable[[], float] | None = None,
         http_post: Callable[[str, dict[str, str], dict[str, Any], float], Awaitable[tuple[int, dict[str, str], bytes]]]
@@ -369,6 +372,8 @@ class MuseumAIStoryteller:
         self.max_concurrent: int = max(1, int(max_concurrent))
         self.max_cache_entries: int = max(8, int(max_cache_entries))
         self._store: Any = store
+        self.owner_only: bool = bool(owner_only)
+        self.allowed_user_ids: frozenset[int] = frozenset(int(u) for u in (allowed_user_ids or ()))
 
         if clock is not None:
             self._now = clock  # type: ignore[method-assign]
@@ -378,6 +383,9 @@ class MuseumAIStoryteller:
             self._post_json = http_post  # type: ignore[method-assign]
         self._session: Any = None
         self._semaphore: asyncio.Semaphore | None = None
+        self._persist_lock: asyncio.Lock | None = None
+        self._persistence_broken: bool = False
+        self._persistence_error: str = ""
 
         self._cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
         self._inflight: dict[str, asyncio.Future[str]] = {}
@@ -391,14 +399,27 @@ class MuseumAIStoryteller:
     def is_enabled(self) -> bool:
         return bool(self.api_key)
 
+    def can_use(self, user_id: int) -> bool:
+        """檢查指定使用者是否允許使用 AI 說書人（含金鑰啟用、持久化健康度與擁有者白名單）。"""
+        if not self.is_enabled or self._persistence_broken:
+            return False
+        if self.owner_only:
+            return int(user_id) in self.allowed_user_ids
+        return True
+
     def _now(self) -> float:
         return time.monotonic()
 
     def _wall_now(self) -> float:
         return time.time()
 
+    def _get_persist_lock(self) -> asyncio.Lock:
+        if self._persist_lock is None:
+            self._persist_lock = asyncio.Lock()
+        return self._persist_lock
+
     def _restore_persisted_state(self) -> None:
-        """啟動時自 SQLite bot_meta 載入過去 24 小時配額紀錄與仍在效期內的使用者冷卻時間。"""
+        """啟動時自 SQLite bot_meta 載入過去 24 小時配額紀錄與仍在效期內的使用者冷卻時間（失敗採 fail-closed）。"""
         if self._store is None:
             return
         now_mono = self._now()
@@ -407,70 +428,75 @@ class MuseumAIStoryteller:
             raw_day = self._store.get_meta(_META_KEY_DAY_TS)
             if raw_day:
                 parsed_day = json.loads(raw_day)
-                if isinstance(parsed_day, list):
-                    restored_day: list[float] = []
-                    for item in parsed_day:
-                        try:
-                            uts = float(item)
-                        except (TypeError, ValueError):
-                            continue
-                        if not math.isfinite(uts) or uts > now_wall + 300.0:
-                            continue
-                        age = max(0.0, now_wall - uts)
-                        if age < 86400.0:
-                            restored_day.append(now_mono - age)
-                    restored_day.sort()
-                    for ts in restored_day[-max(self.daily_limit * 2, 1000) :]:
-                        self._day_ts.append(ts)
-        except Exception as exc:
-            log.warning("載入 AI 說書人 24 小時額度紀錄失敗: %s", exc)
+                if not isinstance(parsed_day, list):
+                    raise ValueError(f"{_META_KEY_DAY_TS} must be a JSON list")
+                restored_day: list[float] = []
+                for item in parsed_day:
+                    uts = float(item)
+                    if not math.isfinite(uts) or uts > now_wall + 300.0:
+                        continue
+                    age = max(0.0, now_wall - uts)
+                    if age < 86400.0:
+                        restored_day.append(now_mono - age)
+                restored_day.sort()
+                for ts in restored_day[-max(self.daily_limit * 2, 1000) :]:
+                    self._day_ts.append(ts)
 
-        try:
             raw_cd = self._store.get_meta(_META_KEY_USER_CD)
             if raw_cd:
                 parsed_cd = json.loads(raw_cd)
-                if isinstance(parsed_cd, dict):
-                    for k, v in parsed_cd.items():
-                        try:
-                            uid = int(k)
-                            uts = float(v)
-                        except (TypeError, ValueError):
-                            continue
-                        if not math.isfinite(uts) or uts > now_wall + 300.0:
-                            continue
-                        age = max(0.0, now_wall - uts)
-                        if age < self.user_cooldown_sec:
-                            self._user_last_ts[uid] = now_mono - age
+                if not isinstance(parsed_cd, dict):
+                    raise ValueError(f"{_META_KEY_USER_CD} must be a JSON object")
+                for k, v in parsed_cd.items():
+                    uid = int(k)
+                    uts = float(v)
+                    if not math.isfinite(uts) or uts > now_wall + 300.0:
+                        continue
+                    age = max(0.0, now_wall - uts)
+                    if age < self.user_cooldown_sec:
+                        self._user_last_ts[uid] = now_mono - age
         except Exception as exc:
-            log.warning("載入 AI 說書人使用者冷卻紀錄失敗: %s", exc)
+            self._persistence_broken = True
+            self._persistence_error = f"{type(exc).__name__}: {exc}"
+            log.error("載入 AI 說書人持久化額度紀錄失敗，已啟用 fail-closed 暫停 AI 服務: %s", exc)
 
     def _write_persisted_state_sync(self, day_unix: list[float], user_unix: dict[str, float]) -> None:
         if self._store is None:
             return
-        self._store.set_meta(_META_KEY_DAY_TS, json.dumps(day_unix, separators=(",", ":")))
-        self._store.set_meta(_META_KEY_USER_CD, json.dumps(user_unix, separators=(",", ":")))
+        items = {
+            _META_KEY_DAY_TS: json.dumps(day_unix, separators=(",", ":")),
+            _META_KEY_USER_CD: json.dumps(user_unix, separators=(",", ":")),
+        }
+        if hasattr(self._store, "set_meta_many"):
+            self._store.set_meta_many(items)
+        else:
+            for k, v in items.items():
+                self._store.set_meta(k, v)
 
-    async def _persist_state(self) -> None:
-        """將 24 小時配額與有效使用者冷卻非同步寫入 SQLite（offload 至背景執行緒）。"""
+    async def _persist_state(self, *, fail_closed: bool = True) -> None:
+        """以非同步鎖序列化快照並於單一 SQLite 交易中原子寫入 24 小時配額與使用者冷卻。"""
         if self._store is None:
             return
-        now_mono = self._now()
-        now_wall = self._wall_now()
-        self._prune_windows(now_mono)
-        day_unix = [
-            round(now_wall - max(0.0, now_mono - ts), 3)
-            for ts in self._day_ts
-            if (now_mono - ts) < 86400.0
-        ]
-        user_unix = {
-            str(uid): round(now_wall - max(0.0, now_mono - ts), 3)
-            for uid, ts in self._user_last_ts.items()
-            if (now_mono - ts) < self.user_cooldown_sec
-        }
-        try:
-            await asyncio.to_thread(self._write_persisted_state_sync, day_unix, user_unix)
-        except Exception as exc:
-            log.warning("持久化 AI 說書人額度狀態失敗: %s", exc)
+        async with self._get_persist_lock():
+            now_mono = self._now()
+            now_wall = self._wall_now()
+            self._prune_windows(now_mono)
+            day_unix = [
+                round(now_wall - max(0.0, now_mono - ts), 3)
+                for ts in self._day_ts
+                if (now_mono - ts) < 86400.0
+            ]
+            user_unix = {
+                str(uid): round(now_wall - max(0.0, now_mono - ts), 3)
+                for uid, ts in self._user_last_ts.items()
+                if (now_mono - ts) < self.user_cooldown_sec
+            }
+            try:
+                await asyncio.to_thread(self._write_persisted_state_sync, day_unix, user_unix)
+            except Exception as exc:
+                log.error("持久化 AI 說書人額度狀態失敗: %s", exc)
+                if fail_closed:
+                    raise AIStorytellerError("AI 說書人額度狀態寫入失敗，已中止本次請求以保護配額。") from exc
 
     def _get_semaphore(self) -> asyncio.Semaphore:
         if self._semaphore is None:
@@ -536,6 +562,8 @@ class MuseumAIStoryteller:
             "daily_used": len(self._day_ts),
             "daily_limit": self.daily_limit,
             "backoff_remaining_sec": backoff_rem,
+            "owner_only": self.owner_only,
+            "persistence_ok": not self._persistence_broken,
         }
 
     def _sanitize_secret(self, msg: str) -> str:
@@ -643,6 +671,10 @@ class MuseumAIStoryteller:
         """生成（或自快取／Single-Flight 取得）歷史博物館 AI 說書講評。"""
         if not self.is_enabled:
             raise AIStorytellerDisabledError("目前尚未啟用 AI 說書人功能（未設定 `GEMINI_API_KEY`）。")
+        if self.owner_only and int(user_id) not in self.allowed_user_ids:
+            raise AIStorytellerDisabledError("AI 說書人目前僅限 Bot 擁有者使用。")
+        if self._persistence_broken:
+            raise AIStorytellerError("AI 說書人額度狀態讀取異常，已暫停服務以保護配額。")
 
         is_partial = str(payload.get("status") or "") == "partial"
         cache_key = self._cache_key(kind, payload)
@@ -720,8 +752,10 @@ class MuseumAIStoryteller:
         fut.add_done_callback(lambda f: f.exception() if (not f.cancelled() and f.done()) else None)
         self._inflight[cache_key] = fut
 
+        persisted_ok = False
         try:
-            await self._persist_state()
+            await self._persist_state(fail_closed=True)
+            persisted_ok = True
             async with sem:
                 text = await self._request_gemini(kind, payload)
             self._set_cached(cache_key, text, self._now())
@@ -736,15 +770,30 @@ class MuseumAIStoryteller:
                 is_partial=is_partial,
             )
         except BaseException as exc:
-            # 非 429 的暫時失敗退還個人冷卻，避免單次網路波動讓使用者白等
-            if not isinstance(exc, AIStorytellerRateLimitError):
+            if not persisted_ok:
+                # 寫入 SQLite 失敗（fail-closed）：未曾呼叫 Gemini，回滾記憶體預留
+                try:
+                    self._minute_ts.remove(now)
+                except ValueError:
+                    pass
+                try:
+                    self._day_ts.remove(now)
+                except ValueError:
+                    pass
+                if self._user_last_ts.get(uid) == now:
+                    if prev_user_ts is not None:
+                        self._user_last_ts[uid] = prev_user_ts
+                    else:
+                        self._user_last_ts.pop(uid, None)
+            elif not isinstance(exc, AIStorytellerRateLimitError):
+                # 非 429 的暫時失敗退還個人冷卻，避免單次網路波動讓使用者白等
                 if self._user_last_ts.get(uid) == now:
                     if prev_user_ts is not None:
                         self._user_last_ts[uid] = prev_user_ts
                     else:
                         self._user_last_ts.pop(uid, None)
                     if not isinstance(exc, asyncio.CancelledError):
-                        await self._persist_state()
+                        await self._persist_state(fail_closed=False)
             if not fut.done():
                 if isinstance(exc, asyncio.CancelledError):
                     fut.cancel()

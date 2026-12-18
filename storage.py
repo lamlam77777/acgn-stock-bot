@@ -736,7 +736,9 @@ class SubscriptionStore:
             uri = str(raw_uri or "").strip()
             if not uri or uri.endswith("/"):
                 continue
-            fname = uri.rsplit("/", 1)[-1]
+            # 去除 GCS Object Versioning 的 #GENERATION 後綴，回傳去重後的基本物件 URI 供 --all-versions 刪除所有版本
+            base_uri = uri.split("#", 1)[0]
+            fname = base_uri.rsplit("/", 1)[-1]
             m = cls._REMOTE_BACKUP_NAME_RE.match(fname)
             if not m:
                 continue
@@ -748,9 +750,9 @@ class SubscriptionStore:
             base_gz = fname[:-7] if fname.endswith(".sha256") else fname
             bucket_map = groups[prefix]
             if base_gz not in bucket_map:
-                bucket_map[base_gz] = (ts, [uri])
-            else:
-                bucket_map[base_gz][1].append(uri)
+                bucket_map[base_gz] = (ts, [base_uri])
+            elif base_uri not in bucket_map[base_gz][1]:
+                bucket_map[base_gz][1].append(base_uri)
 
         expired_uris: list[str] = []
         daily_cutoff = now_ts - max(1, int(retention_days)) * 86400.0

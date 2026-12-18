@@ -1155,6 +1155,14 @@ async def draw_museum_gacha(
     return embed, meta
 
 
+def _storyteller_allows_user(st: Any, user_id: int) -> bool:
+    if st is None or not getattr(st, "is_enabled", False):
+        return False
+    if hasattr(st, "can_use"):
+        return bool(st.can_use(user_id))
+    return True
+
+
 class MuseumStoryView(discord.ui.View):
     """附掛於 /museum_history 與 /museum_career 卡片的 AI 說書人講評按鈕視圖。"""
 
@@ -1201,6 +1209,18 @@ class MuseumStoryView(discord.ui.View):
         if st is None or not getattr(st, "is_enabled", False):
             await interaction.response.send_message(
                 "目前尚未啟用 AI 說書人功能（未設定 `GEMINI_API_KEY`）。",
+                ephemeral=True,
+            )
+            return
+        if not _storyteller_allows_user(st, interaction.user.id):
+            await interaction.response.send_message(
+                "AI 說書人目前僅限 Bot 擁有者使用或暫時停用中。",
+                ephemeral=True,
+            )
+            return
+        if not _storyteller_allows_user(st, interaction.user.id):
+            await interaction.response.send_message(
+                "AI 說書人目前僅限 Bot 擁有者使用或暫時停用中。",
                 ephemeral=True,
             )
             return
@@ -1278,14 +1298,11 @@ class MuseumGachaView(discord.ui.View):
         self.history_btn.callback = self._on_history  # type: ignore[method-assign]
         self.add_item(self.history_btn)
 
+        effective_st = storyteller if storyteller is not None else _get_enabled_storyteller()
         enable_story = (
             bool(story_enabled)
             if story_enabled is not None
-            else (
-                bool(getattr(storyteller, "is_enabled", False))
-                if storyteller is not None
-                else (_get_enabled_storyteller() is not None)
-            )
+            else _storyteller_allows_user(effective_st, self.owner_id)
         )
         self.story_btn: discord.ui.Button[MuseumGachaView] | None = None
         if enable_story:
@@ -1372,7 +1389,7 @@ class MuseumGachaView(discord.ui.View):
                 self.last_company_name,
             )
             st = self._storyteller_override if self._storyteller_override is not None else _get_enabled_storyteller()
-            if st is not None and getattr(st, "is_enabled", False):
+            if _storyteller_allows_user(st, interaction.user.id):
                 h_view = MuseumStoryView(
                     kind="history",
                     subject=str(story_data.get("canonical_name") or self.last_company_name),
@@ -1539,7 +1556,7 @@ class MuseumCareerSelectView(discord.ui.View):
                     payload=build_career_story_payload(career),
                     storyteller=st,
                 )
-                if st is not None
+                if _storyteller_allows_user(st, interaction.user.id)
                 else None
             )
             if file is not None:

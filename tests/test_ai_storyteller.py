@@ -137,7 +137,9 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         payload = build_career_story_payload(career)
         serialized = json.dumps(payload, ensure_ascii=False)
         self.assertNotIn("SECRET_ACGN_UID_999", serialized)
-        self.assertEqual(payload["player_name"], "股神小明")
+        self.assertNotIn("股神小明", serialized)
+        self.assertNotIn("player_name", payload)
+        self.assertEqual(payload["player_label"], "某位傳奇投資人")
         self.assertEqual(payload["status"], "partial")
         self.assertEqual(payload["failed_rounds_count"], 1)
 
@@ -575,6 +577,104 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
             )
             with self.assertRaises(AIStorytellerRateLimitError):
                 await st3.generate_story(kind="history", subject="C", payload={"company_name": "C"}, user_id=303)
+
+    async def test_persistence_restore_and_write_failures_fail_closed(self) -> None:
+        called = 0
+
+        async def ok_post(*args: Any) -> tuple[int, dict[str, str], bytes]:
+            nonlocal called
+            called += 1
+            return 200, {}, _ok_gemini_bytes("ok")
+
+        # 1) 啟動時讀取到損毀 JSON -> fail-closed，不可呼叫 Gemini
+        class _BrokenReadStore:
+            def get_meta(self, key: str) -> str | None:
+                return "{invalid-json"
+
+            def set_meta_many(self, items: dict[str, str]) -> None:
+                pass
+
+        st_broken = MuseumAIStoryteller(api_key="test-key", store=_BrokenReadStore(), http_post=ok_post)
+        self.assertFalse(st_broken.get_stats()["persistence_ok"])
+        self.assertFalse(st_broken.can_use(101))
+        with self.assertRaises(AIStorytellerError):
+            await st_broken.generate_story(kind="history", subject="A", payload={"company_name": "A"}, user_id=101)
+        self.assertEqual(called, 0)
+
+        # 2) 寫入時 SQLite 失敗 -> fail-closed，不可呼叫 Gemini 且必須回滾記憶體配額
+        class _BrokenWriteStore:
+            def get_meta(self, key: str) -> str | None:
+                return None
+
+            def set_meta_many(self, items: dict[str, str]) -> None:
+                raise RuntimeError("disk full")
+
+        st_write_fail = MuseumAIStoryteller(api_key="test-key", store=_BrokenWriteStore(), http_post=ok_post)
+        self.assertTrue(st_write_fail.get_stats()["persistence_ok"])
+        with self.assertRaises(AIStorytellerError):
+            await st_write_fail.generate_story(kind="history", subject="A", payload={"company_name": "A"}, user_id=101)
+        self.assertEqual(called, 0)
+        self.assertEqual(st_write_fail.get_stats()["daily_used"], 0)
+        self.assertEqual(st_write_fail.get_stats()["rpm_used"], 0)
+
+        # 3) 正常寫入時應使用單一交易 set_meta_many 原子保存兩個鍵
+        saved_batches: list[dict[str, str]] = []
+
+        class _AtomicStore:
+            def get_meta(self, key: str) -> str | None:
+                return None
+
+            def set_meta_many(self, items: dict[str, str]) -> None:
+                saved_batches.append(dict(items))
+
+        st_ok = MuseumAIStoryteller(api_key="test-key", store=_AtomicStore(), http_post=ok_post)
+        await st_ok.generate_story(kind="history", subject="A", payload={"company_name": "A"}, user_id=101)
+        self.assertEqual(called, 1)
+        self.assertEqual(len(saved_batches), 1)
+        self.assertEqual(set(saved_batches[0].keys()), {"ai_story_day_ts_json", "ai_story_user_cd_json"})
+
+    async def test_owner_only_gate_blocks_public_users(self) -> None:
+        called = 0
+
+        async def ok_post(*args: Any) -> tuple[int, dict[str, str], bytes]:
+            nonlocal called
+            called += 1
+            return 200, {}, _ok_gemini_bytes("owner ok")
+
+        st = MuseumAIStoryteller(
+            api_key="test-key",
+            owner_only=True,
+            allowed_user_ids={999},
+            http_post=ok_post,
+        )
+        self.assertTrue(st.can_use(999))
+        self.assertFalse(st.can_use(123))
+
+        # 非擁有者無法在 MuseumGachaView 看到 AI 按鈕，擁有者則可見
+        gview_public = museum_fun_mod.MuseumGachaView(
+            owner_id=123,
+            rounds=[{"round": "round1", "num": 1, "title": "R1"}],
+            last_company_name="A",
+            last_meta={"company_name": "A"},
+            storyteller=st,
+        )
+        self.assertIsNone(gview_public.story_btn)
+        gview_owner = museum_fun_mod.MuseumGachaView(
+            owner_id=999,
+            rounds=[{"round": "round1", "num": 1, "title": "R1"}],
+            last_company_name="A",
+            last_meta={"company_name": "A"},
+            storyteller=st,
+        )
+        self.assertIsNotNone(gview_owner.story_btn)
+
+        with self.assertRaises(AIStorytellerDisabledError):
+            await st.generate_story(kind="history", subject="A", payload={"company_name": "A"}, user_id=123)
+        self.assertEqual(called, 0)
+
+        res = await st.generate_story(kind="history", subject="A", payload={"company_name": "A"}, user_id=999)
+        self.assertEqual(res.text, "owner ok")
+        self.assertEqual(called, 1)
 
 if __name__ == "__main__":
     unittest.main()

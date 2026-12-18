@@ -198,3 +198,10 @@ AI_STORY_DAILY_LIMIT = _env_int("AI_STORY_DAILY_LIMIT", 200, min_value=1, max_va
 AI_STORY_TIMEOUT_SEC = _env_float("AI_STORY_TIMEOUT_SEC", 20.0, min_value=5.0, max_value=60.0)
 AI_STORY_CACHE_TTL_SEC = _env_int("AI_STORY_CACHE_TTL_SEC", 3600, min_value=60, max_value=86400)
 AI_STORY_MAX_CONCURRENT = _env_int("AI_STORY_MAX_CONCURRENT", 2, min_value=1, max_value=5)
+# 預設僅限 Bot 擁有者使用 AI 說書人（避免公開 Bot 在未確認 Gemini API 18+/地區/商業條款前對外開放）
+AI_STORY_OWNER_ONLY = os.getenv("AI_STORY_OWNER_ONLY", "true").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)

@@ -1627,5 +1627,23 @@ class TestSubscriptionStore(unittest.TestCase):
             },
         )
 
+    def test_select_expired_remote_backups_handles_versioned_uris(self):
+        from datetime import datetime, timezone
+        now_ts = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc).timestamp()
+        uris = [
+            "gs://my-bucket/manual_20261101_000000_001.db.gz#1700000000000001",
+            "gs://my-bucket/manual_20261101_000000_001.db.gz#1700000000000002",
+            "gs://my-bucket/manual_20261101_000000_001.db.gz.sha256#1700000000000003",
+            "gs://my-bucket/manual_20261215_000000_001.db.gz#1700000000000004",
+        ]
+        expired = SubscriptionStore.select_expired_remote_backups(uris, now=now_ts, retention_days=7)
+        self.assertEqual(
+            expired,
+            [
+                "gs://my-bucket/manual_20261101_000000_001.db.gz",
+                "gs://my-bucket/manual_20261101_000000_001.db.gz.sha256",
+            ],
+        )
+
 if __name__ == "__main__":
     unittest.main()

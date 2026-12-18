@@ -125,6 +125,7 @@ from acgnbot.config import (  # noqa: E402
     DB_BACKUP_INTERVAL_HOURS,
     DB_BACKUP_RETENTION_DAYS,
     DDP_DISCONNECT_GRACE_SEC,
+    AI_STORY_OWNER_ONLY,
     GCS_BACKUP_BUCKET,
     VIP_WATCH_MINUTES,
 )
@@ -374,7 +375,11 @@ class ACGNStockBot(discord.Client):
             auto_restore_on_startup=DB_AUTO_RESTORE_ON_STARTUP,
             require_existing_db=DB_REQUIRE_EXISTING_ON_STARTUP,
         )
-        self.storyteller = MuseumAIStoryteller(store=self.store)
+        self.storyteller = MuseumAIStoryteller(
+            store=self.store,
+            owner_only=AI_STORY_OWNER_ONLY,
+            allowed_user_ids=self._get_env_owner_ids(),
+        )
         self.blacklisted_user_ids: set[int] = self.store.list_blacklisted_user_ids()
         self._channel_guild_cache: dict[int, int] = {}
         self.company_catalog: list[dict] = self._load_json_meta("cache_company_catalog")
@@ -1376,6 +1381,7 @@ class ACGNStockBot(discord.Client):
                 "gcloud",
                 "storage",
                 "ls",
+                "--all-versions",
                 dest,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -1403,6 +1409,7 @@ class ACGNStockBot(discord.Client):
                     "gcloud",
                     "storage",
                     "rm",
+                    "--all-versions",
                     "--",
                     *chunk,
                     stdout=asyncio.subprocess.PIPE,
@@ -1452,7 +1459,7 @@ class ACGNStockBot(discord.Client):
         info["gcs_prune_error"] = gcs_prune_error
         return info
 
-    @tasks.loop(hours=DB_BACKUP_INTERVAL_HOURS)
+    @tasks.loop(hours=min(24, DB_BACKUP_INTERVAL_HOURS))
     async def daily_db_backup_loop(self) -> None:
         try:
             existing = await self._run_db(self.store.list_backups)
@@ -9579,7 +9586,7 @@ async def cmd_museum_history(
                     canonical_name = str(picked["companyName"]).strip()
 
         embed, file, story_data = await build_museum_history_with_data(bot.api, rounds, canonical_name)
-        if getattr(bot, "storyteller", None) and bot.storyteller.is_enabled:
+        if getattr(bot, "storyteller", None) and bot.storyteller.can_use(interaction.user.id):
             story_view = MuseumStoryView(
                 kind="history",
                 subject=str(story_data.get("canonical_name") or canonical_name),
@@ -9731,7 +9738,7 @@ async def cmd_museum_career(
                 payload=build_career_story_payload(career),
                 storyteller=bot.storyteller,
             )
-            if (getattr(bot, "storyteller", None) and bot.storyteller.is_enabled)
+            if (getattr(bot, "storyteller", None) and bot.storyteller.can_use(interaction.user.id))
             else None
         )
         if file is not None and story_view is not None:
