@@ -1849,5 +1849,290 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
         finally:
             bind_view_mod.install(bot=orig_bot)
 
+
+class OwnershipPendingSellTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ownership_donut_carves_out_pending_sell_shares_across_pages(self):
+        from unittest.mock import patch
+        import acgnbot.charts as charts_mod
+
+        # ACGN-stock 伺服器下賣單時已即時自 dbDirectors.stocks 扣除賣單股數：
+        # u1 持有 400 未鎖定股 + 掛賣中 100 股（含同 userId 賣單），加上 u2 200 股與其他賣單 35 股，其餘 265 股屬其他股東
+        page0 = [
+            {"_id": f"s{i}", "userId": "u1", "orderType": "賣出", "amount": 15, "done": 5}
+            for i in range(10)
+        ]
+        page1 = [
+            {"_id": "s9", "userId": "u1", "orderType": "賣出", "amount": 15, "done": 5},  # duplicate _id
+            {"_id": "s10", "userId": "u3", "orderType": "賣出", "amount": 50, "done": 15},  # 35 remaining
+            {"_id": "b1", "userId": "u4", "orderType": "購入", "amount": 999, "done": 0},  # non-sell ignored
+        ]
+
+        async def fake_orders(cid, side, offset=0):
+            self.assertEqual(side, "sell")
+            if offset == 0:
+                return page0
+            if offset == 10:
+                return page1
+            return []
+
+        api = SimpleNamespace(
+            get_company_directors=AsyncMock(
+                return_value=[{"userId": "u1", "stocks": 400}, {"userId": "u2", "stocks": 200}]
+            ),
+            get_company_orders=AsyncMock(side_effect=fake_orders),
+            get_user_info_http=AsyncMock(side_effect=lambda u: {"name": f"股東_{u}"}),
+        )
+        comp = {"_id": "c_sell", "companyName": "賣單測試公司", "totalRelease": 1000}
+
+        captured: dict[str, object] = {}
+        orig_donut = charts_mod._render_donut_chart
+
+        def spy_donut(title, subtitle, slices, center_label, center_value, *, value_fmt="money"):
+            captured["subtitle"] = subtitle
+            captured["slices"] = list(slices)
+            return orig_donut(title, subtitle, slices, center_label, center_value, value_fmt=value_fmt)
+
+        with patch.object(charts_mod, "_render_donut_chart", side_effect=spy_donut):
+            emb, f = await build_ownership_donut_message(api, comp)
+            f.close()
+
+        slice_map = {name: int(val) for name, val, _ in captured["slices"]}
+        self.assertEqual(slice_map["股東_u1"], 400)
+        self.assertEqual(slice_map["股東_u2"], 200)
+        self.assertEqual(slice_map["掛賣中"], 135)
+        self.assertEqual(slice_map["其他股東"], 265)
+        self.assertIn("掛賣中：13.5%", str(captured["subtitle"]))
+        footer_txt = emb.footer.get("text", "") if isinstance(emb.footer, dict) else (getattr(emb.footer, "text", "") or "")
+        self.assertIn("掛賣中 135 股（部分資料）", footer_txt)
+
+    async def test_ownership_donut_first_page_error_shows_unavailable_and_all_sell_edge(self):
+        # 1) Page 0 fetch fails -> still renders chart, and footer explicitly marks pending sell data unavailable
+        api_err = SimpleNamespace(
+            get_company_directors=AsyncMock(return_value=[{"userId": "u1", "stocks": 300}]),
+            get_company_orders=AsyncMock(side_effect=RuntimeError("ddp timeout")),
+            get_user_info_http=AsyncMock(return_value={"name": "股東甲"}),
+        )
+        comp = {"_id": "c_err", "companyName": "容錯公司", "totalRelease": 500}
+        emb, f = await build_ownership_donut_message(api_err, comp)
+        f.close()
+        footer_txt = emb.footer.get("text", "") if isinstance(emb.footer, dict) else (getattr(emb.footer, "text", "") or "")
+        self.assertIn("掛賣資料暫不可用", footer_txt)
+        self.assertNotIn("掛賣中", footer_txt)
+
+        # 2) All shares on sell order (no directors) -> renders without IndexError
+        png = render_ownership_donut_chart("全掛賣公司", [], total_release=200, pending_sell_shares=200)
+        self.assertTrue(png.startswith(b"\x89PNG"))
+
+    async def test_fetch_pending_sell_shares_partial_on_max_pages_and_later_page_error(self):
+        import acgnbot.charts as charts_mod
+
+        # 1) Reaching max_pages cap marks status as "partial" and shows （以上） in footer
+        async def full_20_pages(cid, side, offset=0):
+            base = offset
+            return [
+                {"_id": f"s{base + i}", "userId": f"u{base + i}", "orderType": "賣出", "amount": 5, "done": 0}
+                for i in range(10)
+            ]
+
+        api_cap = SimpleNamespace(
+            get_company_directors=AsyncMock(return_value=[{"userId": "u1", "stocks": 500}]),
+            get_company_orders=AsyncMock(side_effect=full_20_pages),
+            get_user_info_http=AsyncMock(return_value={"name": "股東甲"}),
+        )
+        total, status = await charts_mod._fetch_pending_sell_shares(api_cap, "c_cap", max_pages=20)
+        self.assertEqual(total, 20 * 10 * 5)
+        self.assertEqual(status, "partial")
+
+        emb, f = await build_ownership_donut_message(
+            api_cap, {"_id": "c_cap", "companyName": "滿頁公司", "totalRelease": 2000}
+        )
+        f.close()
+        footer_txt = emb.footer.get("text", "") if isinstance(emb.footer, dict) else (getattr(emb.footer, "text", "") or "")
+        self.assertIn("掛賣中 150 股（部分資料）", footer_txt)
+
+        # 2) Error on page 1 (after page 0 succeeds) returns partial status while keeping page 0 total
+        async def fail_on_page1(cid, side, offset=0):
+            if offset == 0:
+                return [{"_id": f"p0_{i}", "orderType": "賣出", "amount": 10, "done": 0} for i in range(10)]
+            raise RuntimeError("page 1 failed")
+
+        api_p1 = SimpleNamespace(get_company_orders=AsyncMock(side_effect=fail_on_page1))
+        total_p1, status_p1 = await charts_mod._fetch_pending_sell_shares(api_p1, "c_p1")
+        self.assertEqual(total_p1, 100)
+        self.assertEqual(status_p1, "partial")
+
+    async def test_fetch_pending_sell_shares_dedups_mixed_id_and_idless_pages(self):
+        import acgnbot.charts as charts_mod
+
+        # Page 0 mixes _id records and id-less records (including two identical id-less orders on the same page)
+        page0 = [
+            {"_id": f"s{i}", "userId": f"u{i}", "orderType": "賣出", "amount": 10, "done": 0}
+            for i in range(8)
+        ] + [
+            {"userId": "u_noid", "orderType": "賣出", "unitPrice": 50, "amount": 20, "done": 5},  # 15
+            {"userId": "u_noid", "orderType": "賣出", "unitPrice": 50, "amount": 20, "done": 5},  # 15 (same page)
+        ]
+        # Page 1 overlaps with both an _id record and the id-less record from page 0, plus one new sell order
+        page1 = [
+            {"_id": "s7", "userId": "u7", "orderType": "賣出", "amount": 10, "done": 0},  # dup _id
+            {"userId": "u_noid", "orderType": "賣出", "unitPrice": 50, "amount": 20, "done": 5},  # dup id-less
+            {"_id": "s8", "userId": "u8", "orderType": "賣出", "amount": 25, "done": 5},  # +20 new
+        ]
+
+        async def mixed_overlap(cid, side, offset=0):
+            if offset == 0:
+                return page0
+            if offset == 10:
+                return page1
+            return []
+
+        api_mixed = SimpleNamespace(get_company_orders=AsyncMock(side_effect=mixed_overlap))
+        total, status = await charts_mod._fetch_pending_sell_shares(api_mixed, "c_mix")
+        # 8*10 + 15 + 15 + 20 = 130 (dup s7 and dup u_noid on page 1 not double-counted)
+        self.assertEqual(total, 130)
+        self.assertEqual(status, "partial")
+
+        # Repeated identical mixed page stops immediately and marks status as "partial" (showing （以上）)
+        api_repeat = SimpleNamespace(
+            get_company_directors=AsyncMock(return_value=[{"userId": "u1", "stocks": 200}]),
+            get_company_orders=AsyncMock(return_value=page0),
+            get_user_info_http=AsyncMock(return_value={"name": "股東甲"}),
+        )
+        total_rep, status_rep = await charts_mod._fetch_pending_sell_shares(api_repeat, "c_rep", max_pages=5)
+        self.assertEqual(total_rep, 110)
+        self.assertEqual(status_rep, "partial")
+        self.assertEqual(api_repeat.get_company_orders.await_count, 2)
+
+        emb_rep, f_rep = await build_ownership_donut_message(
+            api_repeat, {"_id": "c_rep", "companyName": "重複分頁公司", "totalRelease": 500}
+        )
+        f_rep.close()
+        footer_rep = emb_rep.footer.get("text", "") if isinstance(emb_rep.footer, dict) else (getattr(emb_rep.footer, "text", "") or "")
+        self.assertIn("掛賣中 110 股（部分資料）", footer_rep)
+
+        # Reordered/overlapping non-identical page with 0 new records also marks status as "partial"
+        page1_reordered = list(reversed(page0))
+        async def overlap_reordered(cid, side, offset=0):
+            return page0 if offset == 0 else page1_reordered
+        api_overlap = SimpleNamespace(get_company_orders=AsyncMock(side_effect=overlap_reordered))
+        total_ov, status_ov = await charts_mod._fetch_pending_sell_shares(api_overlap, "c_ov", max_pages=5)
+        self.assertEqual(total_ov, 110)
+        self.assertEqual(status_ov, "partial")
+
+    async def test_fetch_pending_sell_shares_quota_cap_uncached_pages_and_agg_cache(self):
+        import acgnbot.charts as charts_mod
+
+        # 1) Single short page (< 10) is a single-subscription atomic snapshot -> "complete"
+        api_single = SimpleNamespace(
+            get_company_orders=AsyncMock(
+                return_value=[{"_id": "only1", "userId": "u1", "orderType": "賣出", "amount": 40, "done": 10}]
+            )
+        )
+        total_s, status_s = await charts_mod._fetch_pending_sell_shares(api_single, "c_single")
+        self.assertEqual(total_s, 30)
+        self.assertEqual(status_s, "complete")
+
+        # 2) Default max_pages caps DDP calls at 3, always passes use_cache=False, and caches aggregate result
+        calls: list[tuple[int, object]] = []
+        cache_store: dict[str, tuple[int, str]] = {}
+
+        async def fake_orders(cid, side, offset=0, use_cache=True):
+            calls.append((offset, use_cache))
+            return [
+                {"_id": f"o_{offset}_{i}", "userId": f"u_{i}", "orderType": "賣出", "amount": 10, "done": 0}
+                for i in range(10)
+            ]
+
+        api_cached = SimpleNamespace(
+            get_company_orders=AsyncMock(side_effect=fake_orders),
+            _get_cached=lambda k: cache_store.get(k),
+            _set_cached=lambda k, v, ttl=30.0: cache_store.__setitem__(k, v),
+        )
+        total_1, status_1 = await charts_mod._fetch_pending_sell_shares(api_cached, "c_quota")
+        self.assertEqual(total_1, 300)
+        self.assertEqual(status_1, "partial")
+        self.assertEqual(calls, [(0, False), (10, False), (20, False)])
+
+        # Second call hits aggregate cache -> zero extra DDP calls
+        total_2, status_2 = await charts_mod._fetch_pending_sell_shares(api_cached, "c_quota")
+        self.assertEqual((total_2, status_2), (300, "partial"))
+        self.assertEqual(len(calls), 3)
+
+    async def test_fetch_pending_sell_shares_single_flight_dedups_concurrent_callers(self):
+        import acgnbot.charts as charts_mod
+
+        calls: list[int] = []
+        cache_store: dict[str, tuple[int, str]] = {}
+
+        async def slow_orders(cid, side, offset=0, use_cache=True):
+            calls.append(offset)
+            await asyncio.sleep(0.02)
+            return [
+                {"_id": f"sf_{offset}_{i}", "userId": f"u_{i}", "orderType": "賣出", "amount": 5, "done": 0}
+                for i in range(10)
+            ]
+
+        api_sf = SimpleNamespace(
+            get_company_orders=AsyncMock(side_effect=slow_orders),
+            _get_cached=lambda k: cache_store.get(k),
+            _set_cached=lambda k, v, ttl=30.0: cache_store.__setitem__(k, v),
+        )
+        results = await asyncio.gather(
+            *(charts_mod._fetch_pending_sell_shares(api_sf, "c_sf") for _ in range(5))
+        )
+        self.assertEqual(results, [(150, "partial")] * 5)
+        # 5 concurrent callers share a single 3-page scan instead of firing 15 DDP calls
+        self.assertEqual(calls, [0, 10, 20])
+        self.assertEqual(charts_mod._PENDING_SELL_INFLIGHT, {})
+
+    async def test_ownership_donut_syncs_directors_and_sells_without_stale_cache_mismatch(self):
+        import acgnbot.charts as charts_mod
+
+        dir_calls: list[object] = []
+        order_calls: list[tuple[int, object]] = []
+        # Pre-populate stale per-endpoint caches to ensure build_ownership_donut_message bypasses both
+        cache_store: dict[str, object] = {
+            "companyDirector:c_sync:0": [{"userId": "u1", "stocks": 400}],
+            "ownershipPendingSell:c_sync:3": (0, "complete"),
+        }
+
+        async def fake_directors(cid, offset=0, use_cache=True):
+            dir_calls.append(use_cache)
+            if use_cache:
+                return cache_store["companyDirector:c_sync:0"]
+            # Fresh state after u1 placed a 100-share sell order
+            return [{"userId": "u1", "stocks": 300}]
+
+        async def fake_orders(cid, side, offset=0, use_cache=True):
+            order_calls.append((offset, use_cache))
+            if offset == 0:
+                return [{"_id": "o1", "userId": "u1", "orderType": "賣出", "amount": 100, "done": 0}]
+            return []
+
+        api_sync = SimpleNamespace(
+            get_company_directors=AsyncMock(side_effect=fake_directors),
+            get_company_orders=AsyncMock(side_effect=fake_orders),
+            get_user_info_http=AsyncMock(return_value={"name": "股東甲"}),
+            _get_cached=lambda k: cache_store.get(k),
+            _set_cached=lambda k, v, ttl=30.0: cache_store.__setitem__(k, v),
+        )
+        comp = {"_id": "c_sync", "companyName": "同步快照公司", "totalRelease": 1000}
+
+        emb1, f1 = await build_ownership_donut_message(api_sync, comp)
+        f1.close()
+        self.assertEqual(dir_calls, [False])
+        self.assertEqual(order_calls, [(0, False)])
+        footer1 = emb1.footer.get("text", "") if isinstance(emb1.footer, dict) else (getattr(emb1.footer, "text", "") or "")
+        self.assertIn("掛賣中 100 股", footer1)
+        self.assertIn("即時估算，快取 30 秒", footer1)
+        self.assertNotIn("（以上）", footer1)
+
+        # Second call within TTL hits unified snapshot cache -> 0 extra DDP fetches for either endpoint
+        emb2, f2 = await build_ownership_donut_message(api_sync, comp)
+        f2.close()
+        self.assertEqual(len(dir_calls), 1)
+        self.assertEqual(len(order_calls), 1)
+        self.assertEqual(charts_mod._OWNERSHIP_SNAPSHOT_INFLIGHT, {})
+
 if __name__ == "__main__":
     unittest.main()

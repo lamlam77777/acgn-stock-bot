@@ -1746,30 +1746,172 @@ def _render_donut_chart(
         finally:
             plt.close(fig)
 
+_PENDING_SELL_INFLIGHT: dict[tuple[int, str, int], asyncio.Task[tuple[int, str]]] = {}
+
+
+async def _fetch_pending_sell_shares(
+    api: Any,
+    company_id: str,
+    *,
+    max_pages: int = 3,
+    cache_ttl: float = 30.0,
+) -> tuple[int, str]:
+    """分頁抓取公司未成交賣單並合計掛賣中股數，回傳 (pending_sell_shares, status)。
+
+    status 取值：
+    - ``"complete"``：單頁即完整取得（``len(page0) < 10`` 或無掛賣單），屬單次訂閱原子快照。
+    - ``"partial"``：跨頁讀取（offset 無伺服器快照保證）、後續分頁失敗、重複頁或達 ``max_pages`` 上限。
+    - ``"unavailable"``：未提供訂單查詢介面，或第 1 頁查詢即失敗。
+
+    配額與快取策略：
+    - 預設 ``max_pages=3``（最多 3 次 ``companyOrders`` 訂閱），避免單次圖表操作耗盡全域 18/60s DDP 配額。
+    - 分頁查詢一律強制 ``use_cache=False``（若實作支援），避免混用不同時間點的單頁快取。
+    - 同公司並發查詢採 single-flight 合併，並於彙總層快取結果 ``cache_ttl`` 秒以吸收連點請求。
+
+    註：依 ACGN-stock 官方伺服器實作（``createOrder.js`` / ``retrieveOrder.js``），
+    下賣單時會即時從 ``dbDirectors.stocks`` 扣除賣單股數，撤單時才補回；
+    因此 ``companyDirector`` 回傳的是未鎖定持股，與此處掛賣中股數互不重疊。
+    買單鎖定現金、不計入股權分母；僅統計賣單（orderType 若存在須為「賣出」）的 (amount - done)。
+    """
+    if not hasattr(api, "get_company_orders"):
+        return 0, "unavailable"
+
+    agg_cache_key = f"ownershipPendingSell:{company_id}:{max_pages}"
+    if cache_ttl > 0 and hasattr(api, "_get_cached"):
+        cached = api._get_cached(agg_cache_key)
+        if isinstance(cached, tuple) and len(cached) == 2:
+            return int(cached[0]), str(cached[1])
+
+    inflight_key = (id(api), company_id, max_pages)
+    existing_task = _PENDING_SELL_INFLIGHT.get(inflight_key)
+    if existing_task is not None and not existing_task.done():
+        return await asyncio.shield(existing_task)
+
+    async def _fetch_page(offset: int) -> Any:
+        try:
+            return await api.get_company_orders(company_id, "sell", offset=offset, use_cache=False)
+        except TypeError as exc:
+            if "use_cache" not in str(exc):
+                raise
+            return await api.get_company_orders(company_id, "sell", offset=offset)
+
+    async def _run_scan() -> tuple[int, str]:
+        try:
+            total_sell = 0
+            seen_ids: set[str] = set()
+            seen_prev_idless: set[tuple[Any, ...]] = set()
+            prev_page: list[dict[str, Any]] | None = None
+            status = "complete"
+            page_size = 10
+
+            for page_idx in range(max_pages):
+                try:
+                    page = await _fetch_page(page_idx * page_size)
+                except Exception:
+                    status = "unavailable" if page_idx == 0 else "partial"
+                    break
+                if not page:
+                    if page_idx > 0:
+                        status = "partial"
+                    break
+
+                if page_idx > 0:
+                    # companyOrders 以即時 skip/limit 排序且無伺服器快照游標，跨頁結果一律保守標示 partial。
+                    status = "partial"
+                    if page == prev_page:
+                        break
+                prev_page = list(page)
+
+                page_idless: set[tuple[Any, ...]] = set()
+                added_new = 0
+                for o in page:
+                    if not isinstance(o, dict):
+                        continue
+                    oid = o.get("_id")
+                    if oid is not None:
+                        oid_str = str(oid)
+                        if oid_str in seen_ids:
+                            continue
+                        seen_ids.add(oid_str)
+                    else:
+                        sig = (
+                            str(o.get("userId") or ""),
+                            str(o.get("orderType") or ""),
+                            int(o.get("unitPrice") or 0),
+                            int(o.get("amount") or 0),
+                            int(o.get("done") or 0),
+                            str(o.get("createdAt") or ""),
+                        )
+                        if sig in seen_prev_idless:
+                            continue
+                        page_idless.add(sig)
+                    added_new += 1
+                    otype = o.get("orderType")
+                    if otype is not None and str(otype) != "賣出":
+                        continue
+                    rem = max(0, int(o.get("amount") or 0) - int(o.get("done") or 0))
+                    total_sell += rem
+
+                seen_prev_idless.update(page_idless)
+                if added_new == 0:
+                    status = "partial"
+                    break
+                if len(page) < page_size:
+                    break
+                if page_idx == max_pages - 1:
+                    status = "partial"
+
+            if cache_ttl > 0 and status != "unavailable" and hasattr(api, "_set_cached"):
+                api._set_cached(agg_cache_key, (total_sell, status), ttl=cache_ttl)
+
+            return total_sell, status
+        finally:
+            if _PENDING_SELL_INFLIGHT.get(inflight_key) is task:
+                _PENDING_SELL_INFLIGHT.pop(inflight_key, None)
+
+    task = asyncio.create_task(_run_scan())
+    _PENDING_SELL_INFLIGHT[inflight_key] = task
+    return await asyncio.shield(task)
+
+
 def render_ownership_donut_chart(
     company_name: str,
     holders: list[tuple[str, int]],
     *,
     total_release: int,
+    pending_sell_shares: int = 0,
 ) -> bytes:
-    """將公司前幾大股東與其餘散戶持股渲染為股權集中度甜甜圈圖 PNG。"""
+    """將公司前幾大股東、掛賣中股數與其餘散戶持股渲染為股權集中度甜甜圈圖 PNG。"""
     clean = [(str(n), int(q)) for n, q in (holders or []) if int(q) > 0]
-    if not clean:
+    pending_sell = max(0, int(pending_sell_shares or 0))
+    if not clean and pending_sell <= 0:
         raise ValueError(f"**{company_name}** 查無股東持股資料。")
     clean.sort(key=lambda x: x[1], reverse=True)
     top = clean[:8]
     top_sum = sum(q for _, q in top)
-    total_shares = max(int(total_release or 0), top_sum)
-    others = max(0, total_shares - top_sum)
+    total_shares = max(int(total_release or 0), top_sum + pending_sell)
+    others = max(0, total_shares - top_sum - pending_sell)
 
     slices: list[tuple[str, float, str | None]] = [(n, float(q), None) for n, q in top]
+    if pending_sell > 0:
+        slices.append(("掛賣中", float(pending_sell), "#EB459E"))
     if others > 0:
         slices.append(("其他股東", float(others), "#6D727E"))
 
     top3_pct = (sum(q for _, q in top[:3]) / total_shares * 100.0) if total_shares > 0 else 0.0
-    top1_name, top1_q = top[0]
-    top1_pct = (top1_q / total_shares * 100.0) if total_shares > 0 else 0.0
-    subtitle = f"最大股東：{top1_name}（{top1_pct:.1f}%）  |  前 3 大合計：{top3_pct:.1f}%  |  總釋股：{total_shares:,} 股"
+    sell_pct = (pending_sell / total_shares * 100.0) if total_shares > 0 else 0.0
+    if top:
+        top1_name, top1_q = top[0]
+        top1_pct = (top1_q / total_shares * 100.0) if total_shares > 0 else 0.0
+        if pending_sell > 0:
+            subtitle = (
+                f"最大股東：{top1_name}（{top1_pct:.1f}%）  |  前 3 大：{top3_pct:.1f}%  |  "
+                f"掛賣中：{sell_pct:.1f}%  |  總釋股：{total_shares:,} 股"
+            )
+        else:
+            subtitle = f"最大股東：{top1_name}（{top1_pct:.1f}%）  |  前 3 大合計：{top3_pct:.1f}%  |  總釋股：{total_shares:,} 股"
+    else:
+        subtitle = f"掛賣中：{pending_sell:,} 股（{sell_pct:.1f}%）  |  總釋股：{total_shares:,} 股"
     return _render_donut_chart(
         f"{company_name}｜股權集中度分佈",
         subtitle,
@@ -1780,17 +1922,71 @@ def render_ownership_donut_chart(
     )
 
 
+_OWNERSHIP_SNAPSHOT_INFLIGHT: dict[
+    tuple[int, str, int],
+    asyncio.Task[tuple[list[dict[str, Any]], int, str]],
+] = {}
+
+
+async def _fetch_ownership_snapshot(
+    api: Any,
+    company_id: str,
+    *,
+    max_pages: int = 3,
+    cache_ttl: float = 30.0,
+) -> tuple[list[dict[str, Any]], int, str]:
+    """同步拉取大股東名單與未成交賣單並共用單一 TTL 快取，避免兩組資料命中不同時間點的舊快取。"""
+    snapshot_key = f"ownershipSnapshot:{company_id}:{max_pages}"
+    if cache_ttl > 0 and hasattr(api, "_get_cached"):
+        cached = api._get_cached(snapshot_key)
+        if isinstance(cached, tuple) and len(cached) == 3:
+            return list(cached[0]), int(cached[1]), str(cached[2])
+
+    inflight_key = (id(api), company_id, max_pages)
+    existing_task = _OWNERSHIP_SNAPSHOT_INFLIGHT.get(inflight_key)
+    if existing_task is not None and not existing_task.done():
+        dirs, sells, status = await asyncio.shield(existing_task)
+        return list(dirs), sells, status
+
+    async def _fetch_directors_fresh() -> Any:
+        try:
+            return await api.get_company_directors(company_id, offset=0, use_cache=False)
+        except TypeError as exc:
+            if "use_cache" not in str(exc):
+                raise
+            return await api.get_company_directors(company_id, offset=0)
+
+    async def _run_snapshot() -> tuple[list[dict[str, Any]], int, str]:
+        try:
+            raw_directors, (pending_sell, sell_status) = await asyncio.gather(
+                _fetch_directors_fresh(),
+                _fetch_pending_sell_shares(api, company_id, max_pages=max_pages, cache_ttl=0.0),
+            )
+            directors_list = list(raw_directors or [])
+            if cache_ttl > 0 and sell_status != "unavailable" and hasattr(api, "_set_cached"):
+                api._set_cached(snapshot_key, (directors_list, pending_sell, sell_status), ttl=cache_ttl)
+            return directors_list, pending_sell, sell_status
+        finally:
+            if _OWNERSHIP_SNAPSHOT_INFLIGHT.get(inflight_key) is task:
+                _OWNERSHIP_SNAPSHOT_INFLIGHT.pop(inflight_key, None)
+
+    task = asyncio.create_task(_run_snapshot())
+    _OWNERSHIP_SNAPSHOT_INFLIGHT[inflight_key] = task
+    dirs, sells, status = await asyncio.shield(task)
+    return list(dirs), sells, status
+
+
 async def build_ownership_donut_message(
     api: Any,
     company: dict[str, Any],
     *,
     user_names: dict[str, str] | None = None,
 ) -> tuple[discord.Embed, discord.File]:
-    """抓取公司大股東清單並繪製股權集中度甜甜圈圖，回傳 (Embed, File)。"""
+    """抓取公司大股東清單與市場未成交賣單並繪製股權集中度甜甜圈圖，回傳 (Embed, File)。"""
     cid = str(company.get("_id") or "")
     cname = str(company.get("companyName") or cid)
-    directors = await api.get_company_directors(cid, offset=0)
-    if not directors:
+    directors, pending_sell_shares, sell_status = await _fetch_ownership_snapshot(api, cid)
+    if not directors and pending_sell_shares <= 0:
         raise ValueError(f"**{cname}** 查無股東持股名單。")
 
     name_map = dict(user_names or {})
@@ -1814,11 +2010,13 @@ async def build_ownership_donut_message(
             holders.append((label, qty))
 
     total_release = int(company.get("totalRelease") or 0)
+    effective_total = max(total_release, sum(q for _, q in holders) + pending_sell_shares)
     png_bytes = await asyncio.to_thread(
         render_ownership_donut_chart,
         cname,
         holders,
         total_release=total_release,
+        pending_sell_shares=pending_sell_shares,
     )
     filename = f"ownership_{cid}.png"
     file = discord.File(io.BytesIO(png_bytes), filename=filename)
@@ -1829,7 +2027,17 @@ async def build_ownership_donut_message(
         timestamp=datetime.now(timezone.utc),
     )
     embed.set_image(url=f"attachment://{filename}")
-    embed.set_footer(text=f"總釋股 {total_release:,} 股 ｜ 顯示前 {len(holders)} 大股東與其餘持股比例")
+    if sell_status == "unavailable":
+        embed.set_footer(
+            text=f"總釋股 {effective_total:,} 股 ｜ 掛賣資料暫不可用 ｜ 顯示前 {len(holders)} 大股東與其餘持股比例（即時估算，快取 30 秒）"
+        )
+    elif pending_sell_shares > 0 or sell_status == "partial":
+        suffix = "（部分資料）" if sell_status == "partial" else ""
+        embed.set_footer(
+            text=f"總釋股 {effective_total:,} 股 ｜ 掛賣中 {pending_sell_shares:,} 股{suffix} ｜ 顯示前 {len(holders)} 大股東與其餘持股比例（即時估算，快取 30 秒）"
+        )
+    else:
+        embed.set_footer(text=f"總釋股 {effective_total:,} 股 ｜ 顯示前 {len(holders)} 大股東與其餘持股比例（即時估算，快取 30 秒）")
     return embed, file
 
 

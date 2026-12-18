@@ -285,47 +285,49 @@ def build_bot_help_embed(bot_user: discord.ClientUser | None = None) -> discord.
         title=f"📘 {bot_name} 使用說明",
         description=(
             "提供 **ACGN 股票交易市場**（`acgn-stock.com`）與**歷史博物館**（`museum.acgn-stock.com`）"
-            "的即時查詢、VIP 產品規劃、連結預覽與即時推播。\n"
-            "輸入 `/` 即可瀏覽指令清單與自動補全。"
+            "的即時行情、原生圖表、VIP 規劃、連結預覽與即時推播。\n"
+            "輸入 `/help` 開啟互動式分類指南，或直接輸入 `/` 瀏覽完整指令自動補全。"
         ),
         color=discord.Color.blurple(),
     )
     embed.add_field(
-        name="📊 市場、帳號與 VIP 查詢（伺服器／個人安裝皆可用）",
+        name="📊 市場、圖表與帳號查詢（伺服器／個人安裝皆可用）",
         value=(
-            "• `/stock`：公司五頁儀表板（總覽／買賣單／股東／簡介／競選）\n"
-            "• `/bind` `/unbind` `/me`：綁定帳號與個人資產／持股總覽\n"
-            "• `/dividends` `/vip_plan`：本季分紅估算、VIP 保級／逐階試算與本季購買明細\n"
-            "• `/player` `/foundations` `/market_events`：玩家查詢、新創詳情與市場事件倒數"
+            "• `/stock` `/chart`：公司五頁儀表板、股權集中度／買賣盤深度／VIP 競爭線與 K 線圖\n"
+            "• `/bind` `/unbind` `/me` `/set_display_name`：綁定帳號、個人資產持股與自訂公開顯示名稱\n"
+            "• `/dividends` `/vip_plan`：本季分紅估算、VIP 保級／逐階試算與消費額度分佈\n"
+            "• `/player` `/foundations` `/market_events` `/user_add` `/user_remove`：玩家名冊、新創與市場事件"
         ),
         inline=False,
     )
     embed.add_field(
         name="🏛️ 商業季報與歷史博物館（支援跨賽季模糊搜尋）",
         value=(
-            "• `/season_report`：最新商業季報五大排行榜\n"
+            "• `/season_report`：最新商業季報五大排行榜與 Top 10 長條圖\n"
             "• `/museum_top3`：各歷史賽季五榜前三名多卡片\n"
-            "• `/museum_stock` `/museum_player`：跨賽季模糊搜尋歷史公司與玩家"
+            "• `/museum_stock` `/museum_player`：跨賽季模糊搜尋歷史公司、玩家與跨季走勢圖"
         ),
         inline=False,
     )
     embed.add_field(
-        name="🔗 連結即時預覽",
+        name="🔗 連結預覽與右鍵選單",
         value=(
-            "• 直接 `@Bot + 網址` 或對訊息右鍵「**解析 ACGN 連結**」\n"
-            "• 支援主站（公司／玩家／新創）與博物館（歷史公司／歷史玩家／賽季季報）"
+            "• **連結預覽**：直接 `@Bot + 網址` 或對訊息右鍵「**解析 ACGN 連結**」（支援主站與博物館）\n"
+            "• **訊息右鍵**：「**查看此訊息股價圖表**」、「**快速訂閱此訊息標的**」\n"
+            "• **成員右鍵**：「**查詢 ACGN 玩家檔案**」、「**管理此成員本頻道訂閱**」"
         ),
         inline=False,
     )
     embed.add_field(
-        name="🔔 頻道即時推播訂閱（僅限伺服器）",
+        name="🔔 頻道即時推播與跨頻道訂閱管理",
         value=(
-            "• `/sub_schedule` `/sub_price` `/sub_target` `/sub_orders` `/sub_trades`\n"
-            "• `/sub_foundation` `/sub_foundation_invest` `/sub_market_events` `/sub_vip`｜管理：`/subscriptions` `/unsubscribe`"
+            "• `/sub_price` `/sub_target` `/sub_orders` `/sub_trades` `/sub_vip` `/sub_schedule`\n"
+            "• `/sub_foundation_invest` `/sub_foundation` `/sub_market_events`\n"
+            "• `/subscriptions`（含私密跨頻道總覽與批次退訂）／`/unsubscribe`"
         ),
         inline=False,
     )
-    embed.set_footer(text="提示：查詢指令多數可直接貼上 ACGN／博物館網址｜@Bot 內含網址將自動解析預覽")
+    embed.set_footer(text="輸入 /help 開啟互動分類指南｜@Bot 內含 ACGN／博物館網址將自動展開預覽")
     return embed
 
 
