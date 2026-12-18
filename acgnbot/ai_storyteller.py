@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -20,12 +21,17 @@ import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 from collections.abc import Iterable
 from typing import Any, Awaitable, Callable
 
 import discord
 
 from acgnbot.config import (
+    AI_API_BASE_URL,
+    AI_API_KEY,
+    AI_MODEL,
+    AI_PROVIDER,
     AI_STORY_CACHE_TTL_SEC,
     AI_STORY_DAILY_LIMIT,
     AI_STORY_GLOBAL_RPM,
@@ -45,8 +51,12 @@ except ImportError:  # pragma: no cover - 零依賴離線 stub 測試環境
 log = logging.getLogger("acgn-bot")
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_OPENAI_MODEL_RE = re.compile(r"^[A-Za-z0-9@][A-Za-z0-9._/@:-]{0,127}$")
 _GEMINI_API_URL_TMPL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+_THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 _MAX_RESPONSE_BYTES = 256 * 1024
 _MAX_OUTPUT_CHARS = 1500
@@ -105,6 +115,7 @@ class StoryResult:
     kind: str
     subject: str
     is_partial: bool = False
+    provider: str = "gemini"
 
 
 def normalize_gemini_model(raw: str | None) -> str:
@@ -115,6 +126,42 @@ def normalize_gemini_model(raw: str | None) -> str:
     if candidate and _MODEL_NAME_RE.fullmatch(candidate):
         return candidate
     return DEFAULT_GEMINI_MODEL
+
+
+def normalize_openai_model(raw: str | None) -> str:
+    """驗證並正規化 OpenAI 相容模型名稱（支援含 /、@、: 之名稱，但禁止路徑穿越）。"""
+    candidate = str(raw or "").strip()
+    if candidate and ".." not in candidate and _OPENAI_MODEL_RE.fullmatch(candidate):
+        return candidate
+    return DEFAULT_OPENAI_MODEL
+
+
+def normalize_openai_base_url(raw: str | None) -> str:
+    """嚴格驗證 OpenAI 相容端點基底網址（僅允許公開網域 HTTPS，防禦 SSRF 至內網或本機）。"""
+    candidate = str(raw or "").strip().rstrip("/")
+    if not candidate:
+        return ""
+    try:
+        parsed = urlparse(candidate)
+    except Exception:
+        return ""
+    if parsed.scheme.lower() != "https":
+        return ""
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    if parsed.query or parsed.fragment:
+        return ""
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or "." not in host:
+        return ""
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".arpa")):
+        return ""
+    try:
+        ipaddress.ip_address(host)
+        return ""  # 禁止直接連線至任何 IP（防止 127.0.0.1 / 169.254.169.254 / 內網 SSRF）
+    except ValueError:
+        pass
+    return candidate
 
 
 def sanitize_story_output(text: str, *, max_chars: int = _MAX_OUTPUT_CHARS) -> str:
@@ -372,6 +419,42 @@ def _extract_gemini_text(resp_data: Any) -> str:
     return sanitize_story_output(combined)
 
 
+def _extract_openai_text(resp_data: Any) -> str:
+    """從 OpenAI Chat Completions 相容 JSON 回應安全擷取純文字（自動移除 <think> 推理區塊）。"""
+    if not isinstance(resp_data, dict):
+        raise AIStorytellerError("AI 說書人回傳格式異常，請稍後再試。")
+
+    choices = resp_data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise AIStorytellerError("AI 說書人暫時沒有靈感（回應為空），請稍後再試。")
+
+    first = choices[0]
+    if not isinstance(first, dict):
+        raise AIStorytellerError("AI 說書人回傳格式異常，請稍後再試。")
+
+    finish_reason = str(first.get("finish_reason") or "").lower()
+    if finish_reason == "content_filter":
+        raise AIStorytellerError("AI 說書人因安全政策限制無法生成此筆講評。")
+
+    message = first.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    texts: list[str] = []
+    if isinstance(content, str):
+        texts.append(content)
+    elif isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in (None, "text"):
+                t = part.get("text")
+                if isinstance(t, str) and t.strip():
+                    texts.append(t)
+
+    combined = "\n".join(texts)
+    combined = _THINK_TAG_RE.sub("", combined).strip()
+    if not combined:
+        raise AIStorytellerError("AI 說書人未產生有效文字內容，請稍後再試。")
+    return sanitize_story_output(combined)
+
+
 def _parse_retry_after(header_val: str | None, default_sec: float = _DEFAULT_429_BACKOFF_SEC) -> float:
     if not header_val:
         return default_sec
@@ -390,6 +473,8 @@ class MuseumAIStoryteller:
     def __init__(
         self,
         *,
+        provider: str | None = None,
+        base_url: str | None = None,
         api_key: str | None = None,
         model: str | None = None,
         user_cooldown_sec: int = AI_STORY_USER_COOLDOWN_SEC,
@@ -407,8 +492,37 @@ class MuseumAIStoryteller:
         http_post: Callable[[str, dict[str, str], dict[str, Any], float], Awaitable[tuple[int, dict[str, str], bytes]]]
         | None = None,
     ) -> None:
-        self.api_key: str = str(GEMINI_API_KEY if api_key is None else api_key).strip()
-        self.model: str = normalize_gemini_model(GEMINI_MODEL if model is None else model)
+        raw_prov = str(provider or "").strip().lower()
+        if raw_prov in ("openai", "openai-compatible", "openai_compatible"):
+            resolved_provider = "openai"
+        elif raw_prov == "gemini":
+            resolved_provider = "gemini"
+        elif base_url is not None:
+            resolved_provider = "openai"
+        elif api_key is not None:
+            # 明確僅傳入 api_key 時維持向後相容（預設 Gemini）
+            resolved_provider = "gemini"
+        elif AI_PROVIDER in ("openai", "openai-compatible", "openai_compatible"):
+            resolved_provider = "openai"
+        elif AI_PROVIDER == "gemini":
+            resolved_provider = "gemini"
+        elif AI_API_KEY:
+            resolved_provider = "openai"
+        else:
+            resolved_provider = "gemini"
+
+        self.provider: str = resolved_provider
+        if self.provider == "openai":
+            self.base_url: str = normalize_openai_base_url(
+                AI_API_BASE_URL if base_url is None else base_url
+            )
+            self.api_key: str = str(AI_API_KEY if api_key is None else api_key).strip()
+            self.model: str = normalize_openai_model(AI_MODEL if model is None else model)
+        else:
+            self.base_url = ""
+            self.api_key = str(GEMINI_API_KEY if api_key is None else api_key).strip()
+            self.model = normalize_gemini_model(GEMINI_MODEL if model is None else model)
+
         self.user_cooldown_sec: int = max(5, int(user_cooldown_sec))
         self.global_rpm: int = max(1, int(global_rpm))
         self.daily_limit: int = max(1, int(daily_limit))
@@ -431,6 +545,7 @@ class MuseumAIStoryteller:
         self._persist_lock: asyncio.Lock | None = None
         self._persistence_broken: bool = False
         self._persistence_error: str = ""
+        self._persistence_dirty: bool = False
 
         self._cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
         self._inflight: dict[str, asyncio.Future[str]] = {}
@@ -442,7 +557,13 @@ class MuseumAIStoryteller:
 
     @property
     def is_enabled(self) -> bool:
+        if self.provider == "openai":
+            return bool(self.api_key and self.base_url)
         return bool(self.api_key)
+
+    def set_allowed_user_ids(self, user_ids: Iterable[int]) -> None:
+        """同步更新允許使用 AI 說書人的 Bot 擁有者白名單（含環境變數與 Discord App Owner）。"""
+        self.allowed_user_ids = frozenset(int(u) for u in user_ids)
 
     def can_use(self, user_id: int) -> bool:
         """檢查指定使用者是否允許使用 AI 說書人（含金鑰啟用、持久化健康度與擁有者白名單）。"""
@@ -556,6 +677,7 @@ class MuseumAIStoryteller:
             }
             try:
                 await asyncio.to_thread(self._write_persisted_state_sync, day_unix, user_unix)
+                self._persistence_dirty = False
             except Exception as exc:
                 log.error("持久化 AI 說書人額度狀態失敗: %s", exc)
                 if fail_closed:
@@ -578,6 +700,8 @@ class MuseumAIStoryteller:
         for uid in expired:
             self._user_last_ts.pop(uid, None)
             pruned += 1
+        if pruned > 0:
+            self._persistence_dirty = True
         return pruned
 
     async def prune_persisted_state(self) -> int:
@@ -586,13 +710,15 @@ class MuseumAIStoryteller:
             return 0
         now = self._now()
         pruned = self._prune_windows(now)
-        if pruned > 0:
+        was_dirty = self._persistence_dirty
+        if pruned > 0 or was_dirty:
             await self._persist_state(fail_closed=False)
-        return pruned
+            return max(pruned, 1)
+        return 0
 
     def _cache_key(self, kind: str, payload: dict[str, Any]) -> str:
         raw = json.dumps(
-            {"v": 1, "model": self.model, "kind": kind, "payload": payload},
+            {"v": 2, "provider": self.provider, "base_url": self.base_url, "model": self.model, "kind": kind, "payload": payload},
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
@@ -631,6 +757,7 @@ class MuseumAIStoryteller:
         backoff_rem = max(0, int(math.ceil(self._upstream_backoff_until - now)))
         return {
             "enabled": self.is_enabled,
+            "provider": self.provider,
             "model": self.model,
             "cache_size": len(self._cache),
             "rpm_used": len(self._minute_ts),
@@ -639,6 +766,7 @@ class MuseumAIStoryteller:
             "daily_limit": self.daily_limit,
             "backoff_remaining_sec": backoff_rem,
             "owner_only": self.owner_only,
+            "allowed_owners_count": len(self.allowed_user_ids),
             "persistence_ok": not self._persistence_broken,
         }
 
@@ -677,26 +805,52 @@ class MuseumAIStoryteller:
             return int(resp.status), resp_headers, b"".join(chunks)
 
     async def _request_gemini(self, kind: str, payload: dict[str, Any]) -> str:
-        url = _GEMINI_API_URL_TMPL.format(model=self.model)
-        headers = {
-            "Content-Type": "application/json",
-            "x-goog-api-key": self.api_key,
-        }
-        body: dict[str, Any] = {
-            "systemInstruction": {
-                "parts": [{"text": _SYSTEM_INSTRUCTION}],
-            },
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [{"text": _build_user_prompt(kind, payload)}],
-                }
-            ],
-            "generationConfig": {
+        user_prompt = _build_user_prompt(kind, payload)
+        if self.provider == "openai":
+            url = (
+                self.base_url
+                if self.base_url.endswith("/chat/completions")
+                else f"{self.base_url}/chat/completions"
+            )
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.api_key}",
+            }
+            body: dict[str, Any] = {
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": _SYSTEM_INSTRUCTION},
+                    {"role": "user", "content": user_prompt},
+                ],
                 "temperature": 0.85,
-                "maxOutputTokens": 512,
-            },
-        }
+                "max_tokens": 512,
+            }
+            provider_label = "OpenAI-Compatible AI"
+            model_env_hint = "AI_MODEL"
+        else:
+            url = _GEMINI_API_URL_TMPL.format(model=self.model)
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": self.api_key,
+            }
+            body = {
+                "systemInstruction": {
+                    "parts": [{"text": _SYSTEM_INSTRUCTION}],
+                },
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [{"text": user_prompt}],
+                    }
+                ],
+                "generationConfig": {
+                    "temperature": 0.85,
+                    "maxOutputTokens": 512,
+                },
+            }
+            provider_label = "Gemini AI"
+            model_env_hint = "GEMINI_MODEL"
+
         try:
             status, resp_headers, raw_bytes = await self._post_json(url, headers, body, self.timeout_sec)
         except asyncio.TimeoutError as exc:
@@ -704,29 +858,29 @@ class MuseumAIStoryteller:
         except AIStorytellerError:
             raise
         except Exception as exc:
-            log.warning("Gemini API 請求失敗 (%s): %s", type(exc).__name__, self._sanitize_secret(str(exc)))
-            raise AIStorytellerError("連線至 Gemini AI 服務失敗，請稍後再試。") from exc
+            log.warning("%s API 請求失敗 (%s): %s", provider_label, type(exc).__name__, self._sanitize_secret(str(exc)))
+            raise AIStorytellerError(f"連線至 {provider_label} 服務失敗，請稍後再試。") from exc
 
         now = self._now()
         if status == 429:
             retry_after = _parse_retry_after(resp_headers.get("retry-after"), _DEFAULT_429_BACKOFF_SEC)
             self._upstream_backoff_until = max(self._upstream_backoff_until, now + retry_after)
             raise AIStorytellerRateLimitError(
-                f"AI 說書人目前達到免費額度上限，請約 `{int(math.ceil(retry_after))}` 秒後再試。",
+                f"AI 說書人目前達到額度上限，請約 `{int(math.ceil(retry_after))}` 秒後再試。",
                 retry_after=retry_after,
             )
         if status in (401, 403):
-            log.warning("Gemini API 驗證或地區權限失敗 (HTTP %s, model=%s)", status, self.model)
+            log.warning("%s API 驗證或地區權限失敗 (HTTP %s, model=%s)", provider_label, status, self.model)
             raise AIStorytellerError("AI 說書人金鑰無效或所在地區不支援，請管理員檢查設定。")
         if status == 404:
-            log.warning("Gemini API 模型不存在 (HTTP 404, model=%s)", self.model)
-            raise AIStorytellerError(f"AI 說書人設定的模型（`{self.model}`）目前無法使用，請管理員檢查 `GEMINI_MODEL` 設定。")
+            log.warning("%s API 模型或端點不存在 (HTTP 404, model=%s)", provider_label, self.model)
+            raise AIStorytellerError(f"AI 說書人設定的模型（`{self.model}`）目前無法使用，請管理員檢查 `{model_env_hint}` 設定。")
         if status >= 500:
             self._upstream_backoff_until = max(self._upstream_backoff_until, now + _DEFAULT_5XX_BACKOFF_SEC)
-            log.warning("Gemini API 上游暫時錯誤 (HTTP %s, model=%s)", status, self.model)
-            raise AIStorytellerError("Gemini AI 服務暫時忙碌，請稍候再試。")
+            log.warning("%s API 上游暫時錯誤 (HTTP %s, model=%s)", provider_label, status, self.model)
+            raise AIStorytellerError(f"{provider_label} 服務暫時忙碌，請稍候再試。")
         if status != 200:
-            log.warning("Gemini API 非預期回應 (HTTP %s, model=%s)", status, self.model)
+            log.warning("%s API 非預期回應 (HTTP %s, model=%s)", provider_label, status, self.model)
             raise AIStorytellerError(f"AI 說書人請求失敗（HTTP {status}），請稍後再試。")
 
         try:
@@ -734,6 +888,8 @@ class MuseumAIStoryteller:
         except Exception as exc:
             raise AIStorytellerError("AI 說書人回應無法解析，請稍後再試。") from exc
 
+        if self.provider == "openai":
+            return _extract_openai_text(resp_data)
         return _extract_gemini_text(resp_data)
 
     async def generate_story(
@@ -766,6 +922,7 @@ class MuseumAIStoryteller:
                 kind=kind,
                 subject=subject,
                 is_partial=is_partial,
+                provider=self.provider,
             )
 
         # 2. Single-Flight 合併（同目標正在生成時共用同一筆上游請求）
@@ -779,6 +936,7 @@ class MuseumAIStoryteller:
                 kind=kind,
                 subject=subject,
                 is_partial=is_partial,
+                provider=self.provider,
             )
 
         # 3. 限流、冷卻與退避檢查（檢查與預留間不經過 await，避免並發競態）
@@ -844,6 +1002,7 @@ class MuseumAIStoryteller:
                 kind=kind,
                 subject=subject,
                 is_partial=is_partial,
+                provider=self.provider,
             )
         except BaseException as exc:
             if not persisted_ok:
@@ -899,7 +1058,8 @@ def build_story_embed(result: StoryResult) -> discord.Embed:
         color=discord.Color.purple(),
         timestamp=datetime.now(timezone.utc),
     )
-    footer_parts = [f"Gemini AI 說書人（{result.model}）", kind_label]
+    ai_tag = f"Gemini AI 說書人（{result.model}）" if result.provider == "gemini" else f"AI 說書人（{result.model}）"
+    footer_parts = [ai_tag, kind_label]
     if result.cached:
         footer_parts.append("快取命中")
     if result.is_partial:

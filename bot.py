@@ -543,6 +543,25 @@ class ACGNStockBot(discord.Client):
                 log.debug("取得 Discord 使用者安裝估計人數失敗，沿用快取或顯示未知: %s", exc)
                 return cached
 
+    def _sync_storyteller_owner_ids(self) -> None:
+        """將環境變數擁有者與已驗證的 Discord App Owner／Team 管理員同步至 AI 說書人白名單。"""
+        if self.storyteller is None:
+            return
+        merged = self._get_env_owner_ids()
+        if self._owner_ids:
+            merged |= set(self._owner_ids)
+        self.storyteller.set_allowed_user_ids(merged)
+
+    async def _ensure_storyteller_owners_synced(self, user_id: int) -> None:
+        """若處於 owner_only 模式且尚未載入任何擁有者白名單，先向 Discord 驗證 App Owner。"""
+        if (
+            self.storyteller is not None
+            and self.storyteller.is_enabled
+            and self.storyteller.owner_only
+            and not self.storyteller.allowed_user_ids
+        ):
+            await self.is_bot_owner(user_id)
+
     async def is_bot_owner(self, user_id: int, *, force_refresh: bool = False) -> bool:
         """檢查使用者是否為 Bot 擁有者／Developer Team 管理員。
         環境變數指定的擁有者獨立常駐有效；Discord Team 名單依 TTL 刷新並設最長寬限期（超時未刷新則 fail-closed）。
@@ -600,12 +619,14 @@ class ACGNStockBot(discord.Client):
                         self._owner_ids = team_owners
                         self._owner_ids_fetched_at = now_mono
                         self._owner_ids_next_retry_at = 0.0
+                        self._sync_storyteller_owner_ids()
                     else:
                         # 無論首次失敗或過期刷新失敗一律設定退避時間，防止 Discord API 故障時反覆呼叫
                         self._owner_ids_next_retry_at = now_mono + min(retry_backoff, ttl)
                         if self._owner_ids is not None and (now_mono - fetched_at) >= max_stale:
                             # 超過最長寬限期仍無法向 Discord 驗證：fail-closed 失效過期 Team 管理員快取並保留退避
                             self._owner_ids = None
+                            self._sync_storyteller_owner_ids()
 
         if self._owner_ids is None:
             return False
@@ -9590,6 +9611,7 @@ async def cmd_museum_history(
                     canonical_name = str(picked["companyName"]).strip()
 
         embed, file, story_data = await build_museum_history_with_data(bot.api, rounds, canonical_name)
+        await bot._ensure_storyteller_owners_synced(interaction.user.id)
         if getattr(bot, "storyteller", None) and bot.storyteller.can_use(interaction.user.id):
             story_view = MuseumStoryView(
                 kind="history",
@@ -9735,6 +9757,7 @@ async def cmd_museum_career(
             target_uid,
             player_name=target_name,
         )
+        await bot._ensure_storyteller_owners_synced(interaction.user.id)
         story_view = (
             MuseumStoryView(
                 kind="career",
@@ -9797,6 +9820,7 @@ async def cmd_museum_gacha(
             return
 
         embed, meta = await draw_museum_gacha(bot.api, rounds, mode=chosen_mode)
+        await bot._ensure_storyteller_owners_synced(interaction.user.id)
         view = MuseumGachaView(
             interaction.user.id,
             rounds,

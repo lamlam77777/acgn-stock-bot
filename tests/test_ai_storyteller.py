@@ -746,5 +746,116 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         it.response.defer.assert_awaited_once_with(ephemeral=True)
         self.assertTrue(it.followup.send.call_args.kwargs.get("ephemeral"))
 
+    async def test_get_stats_prune_marks_dirty_and_prune_persisted_state_flushes_sqlite(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from storage import SubscriptionStore
+
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(Path(td) / "bot.db")
+            mono = [100.0]
+            wall = [1_760_000_000.0]
+
+            async def ok_post(*args: Any) -> tuple[int, dict[str, str], bytes]:
+                return 200, {}, _ok_gemini_bytes("ok")
+
+            st = MuseumAIStoryteller(
+                api_key="test-key",
+                store=store,
+                user_cooldown_sec=30,
+                clock=lambda: mono[0],
+                wall_clock=lambda: wall[0],
+                http_post=ok_post,
+            )
+            await st.generate_story(kind="history", subject="A", payload={"company_name": "A"}, user_id=88888)
+            self.assertIn("88888", json.loads(store.get_meta("ai_story_user_cd_json") or "{}"))
+
+            # 推進時間超過冷卻期，先由 /status 呼叫 get_stats() 清空記憶體紀錄
+            mono[0] += 60.0
+            wall[0] += 60.0
+            st.get_stats()
+            # 此時記憶體已被清除，但 dirty 旗標必須確保隨後排程 prune_persisted_state() 仍會寫回清空 SQLite
+            flushed = await st.prune_persisted_state()
+            self.assertGreaterEqual(flushed, 1)
+            self.assertEqual(json.loads(store.get_meta("ai_story_user_cd_json") or "{}"), {})
+
+    async def test_openai_compatible_endpoint_ssrf_validation_and_chat_completions(self) -> None:
+        from acgnbot.ai_storyteller import normalize_openai_base_url, normalize_openai_model
+
+        # SSRF 防護：拒絕 http、本機、IP 與帶帳密網址
+        for bad_url in (
+            "http://api.openai.com/v1",
+            "https://localhost/v1",
+            "https://127.0.0.1/v1",
+            "https://169.254.169.254/latest/meta-data",
+            "https://user:pass@api.openai.com/v1",
+            "https://api.openai.com/v1?foo=bar",
+        ):
+            self.assertEqual(normalize_openai_base_url(bad_url), "", f"Should reject {bad_url}")
+
+        self.assertEqual(
+            normalize_openai_base_url("https://api.groq.com/openai/v1/"),
+            "https://api.groq.com/openai/v1",
+        )
+        self.assertEqual(normalize_openai_model("qwen/qwen3.8-27b"), "qwen/qwen3.8-27b")
+        self.assertEqual(normalize_openai_model("@cf/zai-org/glm-4.7-flash"), "@cf/zai-org/glm-4.7-flash")
+        self.assertEqual(normalize_openai_model("../etc/passwd"), "gpt-4o-mini")
+
+        captured: dict[str, Any] = {}
+
+        async def fake_openai_post(
+            url: str, headers: dict[str, str], body: dict[str, Any], timeout_sec: float
+        ) -> tuple[int, dict[str, str], bytes]:
+            captured["url"] = url
+            captured["headers"] = headers
+            captured["body"] = body
+            resp = {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "<think>內部推理</think>這是一段來自 OpenAI 相容端點的精彩講評！",
+                        },
+                    }
+                ]
+            }
+            return 200, {}, json.dumps(resp).encode("utf-8")
+
+        st = MuseumAIStoryteller(
+            provider="openai",
+            base_url="https://api.groq.com/openai/v1",
+            api_key="gsk_secret_123",
+            model="qwen/qwen3.8-27b",
+            http_post=fake_openai_post,
+        )
+        self.assertTrue(st.is_enabled)
+        res = await st.generate_story(kind="history", subject="初音", payload={"company_name": "初音"}, user_id=1)
+        self.assertEqual(captured["url"], "https://api.groq.com/openai/v1/chat/completions")
+        self.assertEqual(captured["headers"]["Authorization"], "Bearer gsk_secret_123")
+        self.assertEqual(captured["body"]["model"], "qwen/qwen3.8-27b")
+        self.assertEqual(res.provider, "openai")
+        self.assertEqual(res.text, "這是一段來自 OpenAI 相容端點的精彩講評！")
+        self.assertNotIn("內部推理", res.text)
+        emb = build_story_embed(res)
+        self.assertIn("AI 說書人（qwen/qwen3.8-27b）", _footer_text(emb))
+
+    def test_owner_whitelist_sync_and_status_panel_fail_closed_display(self) -> None:
+        st = MuseumAIStoryteller(api_key="test-key", owner_only=True, allowed_user_ids=set())
+        self.assertFalse(st.can_use(42))
+        self.assertEqual(st.get_stats()["allowed_owners_count"], 0)
+        st.set_allowed_user_ids({42})
+        self.assertTrue(st.can_use(42))
+        self.assertEqual(st.get_stats()["allowed_owners_count"], 1)
+
+        class _BrokenStore:
+            def get_meta(self, key: str) -> str | None:
+                return "{broken"
+
+        st_broken = MuseumAIStoryteller(api_key="test-key", store=_BrokenStore())
+        stats = st_broken.get_stats()
+        self.assertTrue(stats["enabled"])
+        self.assertFalse(stats["persistence_ok"])
+
 if __name__ == "__main__":
     unittest.main()

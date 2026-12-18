@@ -251,14 +251,26 @@ async def build_status_embed() -> discord.Embed:
     if hasattr(bot, "storyteller") and bot.storyteller is not None:
         st_stats = bot.storyteller.get_stats()
         if st_stats.get("enabled"):
-            bo = int(st_stats.get("backoff_remaining_sec") or 0)
-            bo_txt = f"｜退避 `{bo}`s" if bo > 0 else ""
-            ai_line = (
-                f"• **AI 說書人**：🟢 已啟用（`{st_stats['model']}`｜快取 `{st_stats['cache_size']}`｜"
-                f"RPM `{st_stats['rpm_used']}/{st_stats['rpm_limit']}`｜24h `{st_stats['daily_used']}/{st_stats['daily_limit']}`{bo_txt}）"
-            )
+            prov = str(st_stats.get("provider") or "gemini")
+            mode_txt = "僅擁有者" if st_stats.get("owner_only") else "公開"
+            if not st_stats.get("persistence_ok", True):
+                ai_line = (
+                    f"• **AI 說書人**：🔴 配額資料庫異常／AI 暫停服務（fail-closed｜`{prov}:{st_stats['model']}`）"
+                )
+            else:
+                bo = int(st_stats.get("backoff_remaining_sec") or 0)
+                bo_txt = f"｜退避 `{bo}`s" if bo > 0 else ""
+                owner_warn = (
+                    "｜⚠️ 尚未同步擁有者白名單"
+                    if st_stats.get("owner_only") and int(st_stats.get("allowed_owners_count") or 0) == 0
+                    else ""
+                )
+                ai_line = (
+                    f"• **AI 說書人**：🟢 已啟用（`{prov}:{st_stats['model']}`｜{mode_txt}｜快取 `{st_stats['cache_size']}`｜"
+                    f"RPM `{st_stats['rpm_used']}/{st_stats['rpm_limit']}`｜24h `{st_stats['daily_used']}/{st_stats['daily_limit']}`{bo_txt}{owner_warn}）"
+                )
         else:
-            ai_line = "• **AI 說書人**：⚪ 未啟用（未設定 `GEMINI_API_KEY`）"
+            ai_line = "• **AI 說書人**：⚪ 未啟用（未設定 `AI_API_KEY`／`GEMINI_API_KEY`）"
     else:
         ai_line = "• **AI 說書人**：⚪ 未啟用"
     embed.add_field(

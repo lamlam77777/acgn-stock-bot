@@ -189,7 +189,11 @@ SUB_QUOTA_TYPE_LABELS: dict[str, str] = {
     "vip": "VIP 監察通知",
 }
 
-# ── AI 博物館說書人（Google AI Studio 免費方案 GEMINI_API_KEY）──────────────────
+# ── AI 博物館說書人（支援通用 OpenAI 相容端點與 Google Gemini API）─────────────
+AI_PROVIDER = os.getenv("AI_PROVIDER", "").strip().lower()
+AI_API_BASE_URL = os.getenv("AI_API_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
+AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
+AI_MODEL = os.getenv("AI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 AI_STORY_USER_COOLDOWN_SEC = _env_int("AI_STORY_USER_COOLDOWN_SEC", 30, min_value=5, max_value=3600)
