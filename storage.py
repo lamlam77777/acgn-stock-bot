@@ -699,7 +699,35 @@ class SubscriptionStore:
                     non_daily_max_days=non_daily_max_days,
                 )
             )
+        pruned_files.extend(cls._prune_pre_restore_dirs(bdir))
         return pruned_files
+
+    @classmethod
+    def _prune_pre_restore_dirs(
+        cls,
+        bdir: Path,
+        *,
+        max_days: int = 7,
+        max_keep: int = 5,
+    ) -> list[str]:
+        """清理還原流程（db-restore.yml）遺留之 pre_restore_* 隔離目錄，最多保留最新 5 份且最長 7 天。"""
+        if not bdir.exists():
+            return []
+        cutoff = time.time() - max(1, int(max_days)) * 86400
+        dirs = sorted(
+            (p for p in bdir.glob("pre_restore_*") if p.is_dir()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        pruned: list[str] = []
+        for idx, d in enumerate(dirs):
+            try:
+                if idx >= max_keep or d.stat().st_mtime < cutoff:
+                    shutil.rmtree(d)
+                    pruned.append(d.name)
+            except OSError:
+                pass
+        return pruned
 
     def prune_expired_backups(
         self,

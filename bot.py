@@ -554,12 +554,11 @@ class ACGNStockBot(discord.Client):
         self.storyteller.set_allowed_user_ids(merged)
 
     async def _ensure_storyteller_owners_synced(self, user_id: int) -> None:
-        """若處於 owner_only 模式且尚未載入任何擁有者白名單，先向 Discord 驗證 App Owner。"""
+        """於 owner_only 模式每次操作皆執行受 TTL 與 fail-closed 保護的擁有者同步，確保已撤銷 Team 管理員及時失效。"""
         if (
             self.storyteller is not None
             and self.storyteller.is_enabled
             and self.storyteller.owner_only
-            and not self.storyteller.allowed_user_ids
         ):
             await self.is_bot_owner(user_id)
 

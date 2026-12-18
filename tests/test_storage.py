@@ -1645,5 +1645,33 @@ class TestSubscriptionStore(unittest.TestCase):
             ],
         )
 
+    def test_prune_all_backups_cleans_expired_and_excess_pre_restore_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / "backups"
+            bdir.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            # 建立 6 個近期 pre_restore_ 目錄 + 1 個超過 7 天的舊目錄
+            dirs = []
+            for i in range(6):
+                d = bdir / f"pre_restore_2026121{i}_000000"
+                d.mkdir()
+                (d / "acgn_bot.db").write_bytes(b"old-db")
+                mtime = now - (i + 1) * 3600
+                os.utime(d, (mtime, mtime))
+                dirs.append(d)
+            old_dir = bdir / "pre_restore_20261201_000000"
+            old_dir.mkdir()
+            (old_dir / "acgn_bot.db").write_bytes(b"expired-db")
+            old_mtime = now - 10 * 86400
+            os.utime(old_dir, (old_mtime, old_mtime))
+
+            pruned = SubscriptionStore.prune_all_backups(bdir, retention_days=7)
+            self.assertIn(old_dir.name, pruned)
+            self.assertIn(dirs[5].name, pruned)  # 第 6 新（超過 max_keep=5）應被清除
+            self.assertFalse(old_dir.exists())
+            self.assertFalse(dirs[5].exists())
+            for kept in dirs[:5]:
+                self.assertTrue(kept.exists())
+
 if __name__ == "__main__":
     unittest.main()

@@ -165,36 +165,87 @@ def normalize_openai_base_url(raw: str | None) -> str:
     return candidate
 
 
-async def _verify_public_host_dns(url: str) -> None:
-    """驗證目標 URL 解析出之所有 IP 均為公開位址，防止自訂端點透過 DNS 指向內網（SSRF 防禦深化）。"""
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").strip()
-    if not host:
+def _validate_public_ip(addr_str: str) -> None:
+    """驗證單一解析出之 IP 字串必須為公開全球可路由位址，否則拒絕連線。"""
+    try:
+        ip = ipaddress.ip_address(addr_str)
+    except ValueError as exc:
+        raise AIStorytellerError("AI 說書人端點解析結果異常，已拒絕連線。") from exc
+    if (
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        raise AIStorytellerError("AI 說書人端點解析至非公開網路位址，已拒絕連線。")
+
+
+async def _resolve_public_host_records(
+    host: str,
+    port: int,
+    family: int = socket.AF_UNSPEC,
+) -> list[dict[str, Any]]:
+    """解析主機名稱並驗證全部 IP 均為公開位址，回傳供 aiohttp TCPConnector 直接固定連線的紀錄（消除 DNS rebinding／TOCTOU）。"""
+    clean_host = str(host or "").strip()
+    if not clean_host:
         raise AIStorytellerError("AI 說書人端點網址缺少主機名稱，已拒絕連線。")
-    port = parsed.port or 443
     loop = asyncio.get_running_loop()
     try:
-        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        infos = await loop.getaddrinfo(clean_host, port, family=family, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise AIStorytellerError("無法解析 AI 說書人端點網域，請管理員檢查 `AI_API_BASE_URL` 設定。") from exc
     if not infos:
         raise AIStorytellerError("AI 說書人端點網域未解析出任何位址，已拒絕連線。")
-    for _family, _type, _proto, _canon, sockaddr in infos:
+    records: list[dict[str, Any]] = []
+    seen: set[tuple[int, str, int]] = set()
+    for fam, _type, proto, _canon, sockaddr in infos:
         addr_str = str(sockaddr[0])
-        try:
-            ip = ipaddress.ip_address(addr_str)
-        except ValueError as exc:
-            raise AIStorytellerError("AI 說書人端點解析結果異常，已拒絕連線。") from exc
-        if (
-            not ip.is_global
-            or ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-        ):
-            raise AIStorytellerError("AI 說書人端點解析至非公開網路位址，已拒絕連線。")
+        _validate_public_ip(addr_str)
+        rec_port = int(sockaddr[1]) if len(sockaddr) > 1 and sockaddr[1] else int(port or 443)
+        key = (int(fam), addr_str, rec_port)
+        if key in seen:
+            continue
+        seen.add(key)
+        records.append(
+            {
+                "hostname": clean_host,
+                "host": addr_str,
+                "port": rec_port,
+                "family": fam,
+                "proto": proto,
+                "flags": socket.AI_NUMERICHOST,
+            }
+        )
+    return records
+
+
+async def _verify_public_host_dns(url: str) -> None:
+    """驗證目標 URL 解析出之所有 IP 均為公開位址（供獨立檢查與向下相容測試）。"""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip()
+    port = parsed.port or 443
+    await _resolve_public_host_records(host, port)
+
+
+_AbstractResolverBase = getattr(getattr(aiohttp, "abc", None), "AbstractResolver", object) if aiohttp is not None else object
+
+
+class _PublicOnlyResolver(_AbstractResolverBase):  # type: ignore[misc,valid-type]
+    """aiohttp 自訂解析器：連線階段直接固定已驗證公開 IP，防止兩次解析間的 DNS rebinding。"""
+
+    async def resolve(
+        self,
+        host: str,
+        port: int = 0,
+        family: int = socket.AF_UNSPEC,
+    ) -> list[dict[str, Any]]:
+        return await _resolve_public_host_records(host, port or 443, family=family)
+
+    async def close(self) -> None:
+        return None
 
 
 def sanitize_story_output(text: str, *, max_chars: int = _MAX_OUTPUT_CHARS) -> str:
@@ -824,10 +875,14 @@ class MuseumAIStoryteller:
     ) -> tuple[int, dict[str, str], bytes]:
         if aiohttp is None:
             raise AIStorytellerError("目前環境缺少 aiohttp 套件，無法連線至 AI API。")
-        if self.provider == "openai":
-            await _verify_public_host_dns(url)
         if self._session is None or getattr(self._session, "closed", False):
-            self._session = aiohttp.ClientSession()
+            if self.provider == "openai" and hasattr(aiohttp, "TCPConnector"):
+                connector = aiohttp.TCPConnector(resolver=_PublicOnlyResolver(), ttl_dns_cache=0)
+                self._session = aiohttp.ClientSession(connector=connector)
+            else:
+                if self.provider == "openai":
+                    await _verify_public_host_dns(url)
+                self._session = aiohttp.ClientSession()
         timeout = aiohttp.ClientTimeout(total=timeout_sec)
         async with self._session.post(
             url,

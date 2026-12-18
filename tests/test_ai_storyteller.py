@@ -948,5 +948,72 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
             await st_gemini.generate_story(kind="history", subject="A", payload={"company_name": "A"}, user_id=1)
         self.assertIn("GEMINI_API_KEY", str(ctx_g.exception))
 
+    async def test_owner_only_sync_revokes_removed_team_admin_after_ttl(self) -> None:
+        from unittest.mock import patch
+        import bot as bot_mod
+
+        fake_bot = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        fake_bot._owner_ids = None
+        fake_bot._owner_ids_fetched_at = 0.0
+        fake_bot._owner_ids_next_retry_at = 0.0
+        fake_bot._owner_refresh_lock = None
+        fake_bot.OWNER_CACHE_TTL_SEC = 60.0
+        fake_bot.OWNER_CACHE_MAX_STALE_SEC = 180.0
+        fake_bot.OWNER_CACHE_RETRY_BACKOFF_SEC = 10.0
+        fake_bot._get_env_owner_ids = lambda: set()
+        fake_bot._cache_user_install_count_from_app_info = lambda *a, **kw: None
+        fake_bot.storyteller = MuseumAIStoryteller(
+            api_key="test-key",
+            owner_only=True,
+            allowed_user_ids=set(),
+        )
+
+        # 第 1 次：888 是 Team 管理員
+        team_v1 = types.SimpleNamespace(
+            owner_id=100,
+            members=[types.SimpleNamespace(id=888, role="admin", membership_state="accepted")],
+        )
+        # 第 2 次（TTL 到期後）：888 已被移除
+        team_v2 = types.SimpleNamespace(owner_id=100, members=[])
+        app_infos = [types.SimpleNamespace(team=team_v1), types.SimpleNamespace(team=team_v2)]
+        fake_bot.application_info = AsyncMock(side_effect=app_infos)
+
+        now = [1000.0]
+        with patch.object(bot_mod.time, "monotonic", side_effect=lambda: now[0]):
+            await fake_bot._ensure_storyteller_owners_synced(888)
+            self.assertTrue(fake_bot.storyteller.can_use(888))
+
+            # 推進時間超過 TTL，再次同步應刷新 Team 名單並即時撤銷 888
+            now[0] += 120.0
+            await fake_bot._ensure_storyteller_owners_synced(888)
+            self.assertFalse(fake_bot.storyteller.can_use(888))
+            self.assertNotIn(888, fake_bot.storyteller.allowed_user_ids)
+            self.assertIn(100, fake_bot.storyteller.allowed_user_ids)
+
+    async def test_public_only_resolver_pins_validated_ip_and_rejects_private_ips(self) -> None:
+        import socket
+        from unittest.mock import patch
+        from acgnbot.ai_storyteller import _PublicOnlyResolver
+
+        resolver = _PublicOnlyResolver()
+        loop = asyncio.get_running_loop()
+
+        # 拒絕私網／回環／metadata IP
+        for bad_ip in ("127.0.0.1", "10.0.0.1", "169.254.169.254", "::1"):
+            fake_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (bad_ip, 443))]
+            with patch.object(loop, "getaddrinfo", new=AsyncMock(return_value=fake_info)):
+                with self.assertRaises(AIStorytellerError):
+                    await resolver.resolve("api.example.com", 443)
+
+        # 公開 IP 回傳固定 AI_NUMERICHOST 紀錄（避免 aiohttp 二次 DNS 解析）
+        good_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with patch.object(loop, "getaddrinfo", new=AsyncMock(return_value=good_info)):
+            recs = await resolver.resolve("api.example.com", 443)
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["hostname"], "api.example.com")
+        self.assertEqual(recs[0]["host"], "93.184.216.34")
+        self.assertEqual(recs[0]["port"], 443)
+        self.assertEqual(recs[0]["flags"], socket.AI_NUMERICHOST)
+
 if __name__ == "__main__":
     unittest.main()
