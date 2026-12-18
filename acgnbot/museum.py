@@ -1674,52 +1674,75 @@ class MuseumPlayerView(discord.ui.View):
         )
 
         await interaction.response.defer()
-        if picked_rkey != self.round_info["round"]:
-            companies, user_map, (wealth_data, wealth_failed), (player_detail, detail_failed) = await asyncio.gather(
-                bot.api.get_museum_round_companies(picked_rkey, use_cache=True),
-                bot.api.get_museum_round_users(picked_rkey, use_cache=True),
-                fetch_museum_wealth_rank_checked(bot.api, picked_rkey),
-                fetch_museum_player_detail_checked(bot.api, picked_rkey, picked_uid),
-            )
-        else:
-            companies, user_map, wealth_data = self.companies, self.user_map, self.wealth_data
-            wealth_failed = self.wealth_fetch_failed
-            player_detail, detail_failed = await fetch_museum_player_detail_checked(bot.api, picked_rkey, picked_uid)
-        player_stocks = player_detail.get("stocks") or []
-        player_wealth = player_detail.get("wealth") or {}
+        try:
+            if picked_rkey != self.round_info["round"]:
+                async def _fetch_round_users_strict(rk: str) -> dict[str, str]:
+                    if hasattr(bot.api, "get_museum_round_users_strict"):
+                        umap = await bot.api.get_museum_round_users_strict(rk, use_cache=True)
+                    else:
+                        umap = await bot.api.get_museum_round_users(rk, use_cache=True)
+                    if not isinstance(umap, dict):
+                        raise RuntimeError(f"博物館名冊格式異常：{rk}")
+                    return umap
 
-        embed, total_pages = build_museum_player_embed(
-            picked_rinfo,
-            picked_uid,
-            user_map=user_map,
-            companies=companies,
-            wealth_data=wealth_data,
-            player_stocks=player_stocks,
-            player_wealth=player_wealth,
-            active_tab=self.active_tab,
-            page=0,
-            wealth_fetch_failed=wealth_failed,
-            detail_fetch_failed=detail_failed,
-        )
-        new_view = MuseumPlayerView(
-            picked_rinfo,
-            self.matches,
-            user_map=user_map,
-            companies=companies,
-            wealth_data=wealth_data,
-            player_stocks=player_stocks,
-            player_wealth=player_wealth,
-            selected_uid=picked_uid,
-            selected_round=picked_rkey,
-            active_tab=self.active_tab,
-            page=0,
-            total_pages=total_pages,
-            matches_page=self.matches_page,
-            ephemeral=self.ephemeral,
-            wealth_fetch_failed=wealth_failed,
-            detail_fetch_failed=detail_failed,
-        )
-        await interaction.edit_original_response(embed=embed, view=new_view)
+                async def _fetch_round_companies_checked(rk: str) -> list[dict]:
+                    comps = await bot.api.get_museum_round_companies(rk, use_cache=True)
+                    if not isinstance(comps, list):
+                        raise RuntimeError(f"博物館公司清單格式異常：{rk}")
+                    return comps
+
+                companies, user_map, (wealth_data, wealth_failed), (player_detail, detail_failed) = await asyncio.gather(
+                    _fetch_round_companies_checked(picked_rkey),
+                    _fetch_round_users_strict(picked_rkey),
+                    fetch_museum_wealth_rank_checked(bot.api, picked_rkey),
+                    fetch_museum_player_detail_checked(bot.api, picked_rkey, picked_uid),
+                )
+            else:
+                companies, user_map, wealth_data = self.companies, self.user_map, self.wealth_data
+                wealth_failed = self.wealth_fetch_failed
+                player_detail, detail_failed = await fetch_museum_player_detail_checked(bot.api, picked_rkey, picked_uid)
+
+            player_stocks = player_detail.get("stocks") or []
+            player_wealth = player_detail.get("wealth") or {}
+
+            embed, total_pages = build_museum_player_embed(
+                picked_rinfo,
+                picked_uid,
+                user_map=user_map,
+                companies=companies,
+                wealth_data=wealth_data,
+                player_stocks=player_stocks,
+                player_wealth=player_wealth,
+                active_tab=self.active_tab,
+                page=0,
+                wealth_fetch_failed=wealth_failed,
+                detail_fetch_failed=detail_failed,
+            )
+            new_view = MuseumPlayerView(
+                picked_rinfo,
+                self.matches,
+                user_map=user_map,
+                companies=companies,
+                wealth_data=wealth_data,
+                player_stocks=player_stocks,
+                player_wealth=player_wealth,
+                selected_uid=picked_uid,
+                selected_round=picked_rkey,
+                active_tab=self.active_tab,
+                page=0,
+                total_pages=total_pages,
+                matches_page=self.matches_page,
+                ephemeral=self.ephemeral,
+                wealth_fetch_failed=wealth_failed,
+                detail_fetch_failed=detail_failed,
+            )
+            await interaction.edit_original_response(embed=embed, view=new_view)
+        except Exception:
+            rtitle = picked_rinfo.get("title") or picked_rkey
+            await interaction.followup.send(
+                f"⚠️ 切換至 **{rtitle}** 時讀取賽季公司或玩家名冊失敗，已保留目前畫面，請稍後重試。",
+                ephemeral=True,
+            )
 
     async def _on_matches_prev(self, interaction: discord.Interaction) -> None:
         new_view = MuseumPlayerView(

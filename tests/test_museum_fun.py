@@ -2112,5 +2112,120 @@ class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
             bot_mod.bot.get_verified_museum_rounds = orig_get_rounds
             museum_mod.bot = orig_museum_bot
 
+    async def test_museum_player_view_on_select_preserves_state_on_companies_or_roster_failure(self) -> None:
+        import acgnbot.museum as museum_mod
+
+        r1 = {"round": "round01", "num": 1, "title": "第 1 期"}
+        r2 = {"round": "round02", "num": 2, "title": "第 2 期"}
+        matches = [(r1, "u_alice", "Alice"), (r2, "u_alice", "Alice")]
+
+        def _make_select_interaction(val: str):
+            edits: list[dict] = []
+            followups: list[dict] = []
+
+            async def _defer(**kwargs):
+                return None
+
+            async def _edit_orig(**kwargs):
+                edits.append(kwargs)
+
+            async def _followup(content=None, **kwargs):
+                followups.append({"content": content, **kwargs})
+
+            inter = SimpleNamespace(
+                data={"values": [val]},
+                response=SimpleNamespace(defer=_defer),
+                edit_original_response=_edit_orig,
+                followup=SimpleNamespace(send=_followup),
+            )
+            return inter, edits, followups
+
+        async def _ok_wealth(rk: str, use_cache: bool = True):
+            return {"rows": []}
+
+        async def _ok_detail(rk: str, uid: str, use_cache: bool = True):
+            return {"stocks": [], "wealth": {"money": 1000}}
+
+        orig_museum_bot = museum_mod.bot
+        try:
+            view = museum_mod.MuseumPlayerView(
+                r1,
+                matches,
+                user_map={"u_alice": "Alice"},
+                companies=[],
+                wealth_data={"rows": []},
+                player_stocks=[],
+                selected_uid="u_alice",
+                selected_round="round01",
+            )
+
+            # 1. 切換賽季時公司清單 API 失敗：保留原畫面並以 ephemeral 提示重試
+            async def _fail_companies(rk: str, use_cache: bool = True):
+                raise RuntimeError("HTTP 502 companies")
+
+            async def _ok_users(rk: str, use_cache: bool = True):
+                return {"u_alice": "Alice"}
+
+            museum_mod.bot = SimpleNamespace(
+                api=SimpleNamespace(
+                    get_museum_round_companies=_fail_companies,
+                    get_museum_round_users_strict=_ok_users,
+                    get_museum_round_users=_ok_users,
+                    get_museum_round_wealth_rank_strict=_ok_wealth,
+                    get_museum_player_detail_strict=_ok_detail,
+                )
+            )
+            inter1, edits1, followups1 = _make_select_interaction("round02:u_alice")
+            await view._on_select(inter1)
+            self.assertEqual(edits1, [])
+            self.assertEqual(len(followups1), 1)
+            self.assertTrue(followups1[0].get("ephemeral"))
+            self.assertIn("已保留目前畫面", followups1[0]["content"])
+            self.assertIn("第 2 期", followups1[0]["content"])
+
+            # 2. 切換賽季時嚴格名冊 API 失敗（即使非嚴格版回傳空 dict）：保留原畫面並提示重試
+            async def _ok_companies(rk: str, use_cache: bool = True):
+                return []
+
+            async def _fail_users_strict(rk: str, use_cache: bool = True):
+                raise RuntimeError("HTTP 503 users")
+
+            async def _lenient_empty_users(rk: str, use_cache: bool = True):
+                return {}
+
+            museum_mod.bot = SimpleNamespace(
+                api=SimpleNamespace(
+                    get_museum_round_companies=_ok_companies,
+                    get_museum_round_users_strict=_fail_users_strict,
+                    get_museum_round_users=_lenient_empty_users,
+                    get_museum_round_wealth_rank_strict=_ok_wealth,
+                    get_museum_player_detail_strict=_ok_detail,
+                )
+            )
+            inter2, edits2, followups2 = _make_select_interaction("round02:u_alice")
+            await view._on_select(inter2)
+            self.assertEqual(edits2, [])
+            self.assertEqual(len(followups2), 1)
+            self.assertTrue(followups2[0].get("ephemeral"))
+            self.assertIn("已保留目前畫面", followups2[0]["content"])
+
+            # 3. 兩者皆成功時正常切換並更新原訊息
+            museum_mod.bot = SimpleNamespace(
+                api=SimpleNamespace(
+                    get_museum_round_companies=_ok_companies,
+                    get_museum_round_users_strict=_ok_users,
+                    get_museum_round_users=_ok_users,
+                    get_museum_round_wealth_rank_strict=_ok_wealth,
+                    get_museum_player_detail_strict=_ok_detail,
+                )
+            )
+            inter3, edits3, followups3 = _make_select_interaction("round02:u_alice")
+            await view._on_select(inter3)
+            self.assertEqual(len(edits3), 1)
+            self.assertEqual(followups3, [])
+            self.assertIn("第 2 期", edits3[0]["embed"].title)
+        finally:
+            museum_mod.bot = orig_museum_bot
+
 if __name__ == "__main__":
     unittest.main()
