@@ -200,6 +200,8 @@ from acgnbot.museum import (  # noqa: E402
     museum_player_autocomplete,
     museum_round_autocomplete,
     search_museum_companies_across_rounds,
+    fetch_museum_player_detail_checked,
+    fetch_museum_wealth_rank_checked,
     search_museum_players_across_rounds,
     search_museum_players_across_rounds_with_status,
 )
@@ -9261,9 +9263,9 @@ async def cmd_museum_player(
                     f"⚠️ 歷史博物館 **{round_info['title']}** 的玩家名冊讀取失敗，暫無法確認「`{raw_query}`」的紀錄，請稍後重試。"
                 )
                 return
-            companies, wealth_data = await asyncio.gather(
+            companies, (wealth_data, wealth_failed) = await asyncio.gather(
                 bot.api.get_museum_round_companies(round_info["round"], use_cache=True),
-                bot.api.get_museum_round_wealth_rank(round_info["round"], use_cache=True),
+                fetch_museum_wealth_rank_checked(bot.api, round_info["round"]),
             )
             wealth_rows = (wealth_data or {}).get("rows") or []
             if raw_query in user_map:
@@ -9287,8 +9289,8 @@ async def cmd_museum_player(
 
             matches = [(round_info, uid, uname) for uid, uname in raw_matches]
             first_uid = matches[0][1]
-            player_detail = await bot.api.get_museum_player_detail(
-                round_info["round"], first_uid, use_cache=True
+            player_detail, detail_failed = await fetch_museum_player_detail_checked(
+                bot.api, round_info["round"], first_uid
             )
             player_stocks = player_detail.get("stocks") or []
             player_wealth = player_detail.get("wealth") or {}
@@ -9302,6 +9304,8 @@ async def cmd_museum_player(
                 player_wealth=player_wealth,
                 active_tab="overview",
                 page=0,
+                wealth_fetch_failed=wealth_failed,
+                detail_fetch_failed=detail_failed,
             )
             view = MuseumPlayerView(
                 round_info,
@@ -9316,6 +9320,8 @@ async def cmd_museum_player(
                 active_tab="overview",
                 page=0,
                 total_pages=total_pages,
+                wealth_fetch_failed=wealth_failed,
+                detail_fetch_failed=detail_failed,
             )
             content = (
                 f"共找到 `{len(matches)}` 位相近歷史玩家，已顯示最接近結果（可用下方選單切換）："
@@ -9365,11 +9371,11 @@ async def cmd_museum_player(
             return
 
         first_round, first_uid, _ = matches[0]
-        companies, user_map, wealth_data, player_detail = await asyncio.gather(
+        companies, user_map, (wealth_data, wealth_failed), (player_detail, detail_failed) = await asyncio.gather(
             bot.api.get_museum_round_companies(first_round["round"], use_cache=True),
             bot.api.get_museum_round_users(first_round["round"], use_cache=True),
-            bot.api.get_museum_round_wealth_rank(first_round["round"], use_cache=True),
-            bot.api.get_museum_player_detail(first_round["round"], first_uid, use_cache=True),
+            fetch_museum_wealth_rank_checked(bot.api, first_round["round"]),
+            fetch_museum_player_detail_checked(bot.api, first_round["round"], first_uid),
         )
         player_stocks = player_detail.get("stocks") or []
         player_wealth = player_detail.get("wealth") or {}
@@ -9383,6 +9389,8 @@ async def cmd_museum_player(
             player_wealth=player_wealth,
             active_tab="overview",
             page=0,
+            wealth_fetch_failed=wealth_failed,
+            detail_fetch_failed=detail_failed,
         )
         matched_rounds_cnt = len({rinfo["round"] for rinfo, _, _ in matches})
         view = MuseumPlayerView(
@@ -9398,6 +9406,8 @@ async def cmd_museum_player(
             active_tab="overview",
             page=0,
             total_pages=total_pages,
+            wealth_fetch_failed=wealth_failed,
+            detail_fetch_failed=detail_failed,
         )
         content_parts: list[str] = []
         if len(matches) > 1:
@@ -9528,12 +9538,20 @@ async def cmd_museum_career(
         )
         matches = search_res["matches"]
         search_failed_rounds = search_res["failed_rounds"]
+        # 若跨賽季名冊搜尋有部分失敗，非精確 UID 的名稱搜尋不可把單一候選自動視為唯一身份
         resolved, candidates = resolve_museum_career_candidates(
             matches,
             raw_query,
-            require_exact_uid=is_bound_lookup,
+            require_exact_uid=(is_bound_lookup or bool(search_failed_rounds)),
         )
-        if resolved is None and len(candidates) > 1:
+        needs_confirm = (
+            resolved is None
+            and (
+                len(candidates) > 1
+                or (len(candidates) == 1 and bool(search_failed_rounds) and not is_bound_lookup)
+            )
+        )
+        if needs_confirm:
             preview_lines = [
                 f"• **{uname}**（`{uid}`）"
                 for _, uid, uname in candidates[:10]
@@ -9545,16 +9563,21 @@ async def cmd_museum_career(
                     f_preview += f" 等 {len(search_failed_rounds)} 屆"
                 partial_note = (
                     f"\n\n⚠️ 另有 `{len(search_failed_rounds)}/{search_res['total_rounds']}` 屆名冊讀取失敗"
-                    f"（`{f_preview}`），候選清單可能不完整。"
+                    f"（`{f_preview}`），候選清單可能不完整（未讀取賽季中可能存在其他同名帳號）。"
                 )
+            if len(candidates) == 1:
+                pick_title = "⚠️ 部分名冊讀取失敗，請確認目標玩家"
+                pick_lead = (
+                    f"關鍵字 `{raw_query}` 在成功讀取的賽季中僅命中以下 1 位帳號，"
+                    "請從下方選單確認是否要查詢此 User ID："
+                )
+            else:
+                pick_title = "🔎 找到多位符合的歷史玩家"
+                pick_lead = f"關鍵字 `{raw_query}` 命中了多位不同帳號，請從下方選單確認要查詢的玩家："
             pick_embed = discord.Embed(
-                title="🔎 找到多位符合的歷史玩家",
-                description=(
-                    f"關鍵字 `{raw_query}` 命中了多位不同帳號，請從下方選單確認要查詢的玩家：\n\n"
-                    + "\n".join(preview_lines)
-                    + partial_note
-                ),
-                color=discord.Color.blurple(),
+                title=pick_title,
+                description=pick_lead + "\n\n" + "\n".join(preview_lines) + partial_note,
+                color=discord.Color.orange() if len(candidates) == 1 else discord.Color.blurple(),
             )
             pick_view = MuseumCareerSelectView(
                 owner_id=interaction.user.id,

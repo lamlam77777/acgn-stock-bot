@@ -1020,6 +1020,8 @@ def build_museum_player_embed(
     active_tab: str = "overview",
     page: int = 0,
     per_page: int = 8,
+    wealth_fetch_failed: bool = False,
+    detail_fetch_failed: bool = False,
 ) -> tuple[discord.Embed, int]:
     """
     建立歷史博物館玩家詳情 Embed（雙頁分頁：overview 總覽與職位／stocks 歷史持股明細），
@@ -1083,7 +1085,9 @@ def build_museum_player_embed(
         embed.add_field(name="參考持股總值", value=f"`${fmt_num(total_stock_val)}`", inline=True)
         embed.add_field(name="合計持股數", value=f"`{fmt_num(total_shares)}` 股", inline=True)
 
-        if not enriched_stocks:
+        if detail_fetch_failed:
+            embed.description = "⚠️ 玩家持股資料讀取失敗，暫無法顯示該賽季持股清單，請稍後重試。"
+        elif not enriched_stocks:
             embed.description = "該賽季查無持股資料（或博物館頁面未收錄持股清單）。"
         else:
             chunk = enriched_stocks[start : start + stocks_per_page]
@@ -1120,16 +1124,20 @@ def build_museum_player_embed(
     start = page * per_page
 
     pw = player_wealth or {}
-    museum_vac_desc: str | None = None
+    desc_parts: list[str] = []
     if pw.get("isInVacation"):
-        museum_vac_desc = "🏖️ **該季結算時處於渡假中**"
+        vac_txt = "🏖️ **該季結算時處於渡假中**"
         if pw.get("isEndingVacation"):
-            museum_vac_desc += "（將於本商業季度結束渡假）"
+            vac_txt += "（將於本商業季度結束渡假）"
+        desc_parts.append(vac_txt)
+    if detail_fetch_failed:
+        desc_parts.append("⚠️ 玩家詳情與持股資料讀取失敗（現金與持股欄位暫缺，顯示可能不完整）")
+    museum_desc = "\n".join(desc_parts) if desc_parts else None
 
     embed = discord.Embed(
         title=f"🏛️ 歷史博物館｜{rtitle} 玩家：{uname}",
         url=f"{MUSEUM_BASE_URL}/{rkey}/accountInfo/{user_id}/",
-        description=museum_vac_desc,
+        description=museum_desc,
         color=discord.Color.blue() if pw.get("isInVacation") else discord.Color.gold(),
     )
     if "money" in pw:
@@ -1145,6 +1153,12 @@ def build_museum_player_embed(
                 f"第 **`#{w_rank}`** 名｜季報總財富 **`${fmt_num(w_row.get('totalWealth', 0))}`**"
                 f"（現金 `${fmt_num(w_row.get('money', 0))}` ＋ 持股 `${fmt_num(w_row.get('stocksValue', 0))}`）"
             ),
+            inline=False,
+        )
+    elif wealth_fetch_failed:
+        embed.add_field(
+            name="🏆 最終季報財富排行",
+            value="⚠️ 財富排行榜資料讀取失敗，暫無法確認名次",
             inline=False,
         )
     else:
@@ -1356,6 +1370,34 @@ async def search_museum_players_across_rounds(
     return res["matches"]
 
 
+async def fetch_museum_wealth_rank_checked(api: Any, rkey: str) -> tuple[dict | None, bool]:
+    """嚴格讀取賽季財富排行榜；回傳 (wealth_data, fetch_failed)。"""
+    try:
+        if hasattr(api, "get_museum_round_wealth_rank_strict"):
+            data = await api.get_museum_round_wealth_rank_strict(rkey, use_cache=True)
+        else:
+            data = await api.get_museum_round_wealth_rank(rkey, use_cache=True)
+        if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
+            return (None, True)
+        return (data, False)
+    except Exception:
+        return (None, True)
+
+
+async def fetch_museum_player_detail_checked(api: Any, rkey: str, uid: str) -> tuple[dict, bool]:
+    """嚴格讀取玩家詳情（現金與持股）；回傳 (detail_dict, fetch_failed)。"""
+    try:
+        if hasattr(api, "get_museum_player_detail_strict"):
+            data = await api.get_museum_player_detail_strict(rkey, uid, use_cache=True)
+        else:
+            data = await api.get_museum_player_detail(rkey, uid, use_cache=True)
+        if not isinstance(data, dict) or not isinstance(data.get("stocks"), list):
+            return ({"stocks": [], "wealth": {}}, True)
+        return (data, False)
+    except Exception:
+        return ({"stocks": [], "wealth": {}}, True)
+
+
 class MuseumPlayerView(discord.ui.View):
     """歷史博物館玩家互動面板（總覽與職位／歷史持股明細雙頁切換＋分頁瀏覽＋一鍵查詢本賽季資料＋單／跨賽季玩家切換）。"""
 
@@ -1375,9 +1417,13 @@ class MuseumPlayerView(discord.ui.View):
         matches_page: int = 0,
         player_wealth: dict[str, Any] | None = None,
         ephemeral: bool = False,
+        wealth_fetch_failed: bool = False,
+        detail_fetch_failed: bool = False,
     ) -> None:
         super().__init__(timeout=300)
         self.ephemeral = bool(ephemeral)
+        self.wealth_fetch_failed = bool(wealth_fetch_failed)
+        self.detail_fetch_failed = bool(detail_fetch_failed)
         self.round_info = round_info
         self.matches = list(matches)
         self.user_map = user_map
@@ -1564,6 +1610,8 @@ class MuseumPlayerView(discord.ui.View):
             player_wealth=self.player_wealth,
             active_tab=tab,
             page=new_page,
+            wealth_fetch_failed=self.wealth_fetch_failed,
+            detail_fetch_failed=self.detail_fetch_failed,
         )
         new_view = MuseumPlayerView(
             self.round_info,
@@ -1580,6 +1628,8 @@ class MuseumPlayerView(discord.ui.View):
             total_pages=total_pages,
             matches_page=self.matches_page,
             ephemeral=self.ephemeral,
+            wealth_fetch_failed=self.wealth_fetch_failed,
+            detail_fetch_failed=self.detail_fetch_failed,
         )
         await interaction.response.edit_message(embed=embed, view=new_view)
 
@@ -1625,15 +1675,16 @@ class MuseumPlayerView(discord.ui.View):
 
         await interaction.response.defer()
         if picked_rkey != self.round_info["round"]:
-            companies, user_map, wealth_data, player_detail = await asyncio.gather(
+            companies, user_map, (wealth_data, wealth_failed), (player_detail, detail_failed) = await asyncio.gather(
                 bot.api.get_museum_round_companies(picked_rkey, use_cache=True),
                 bot.api.get_museum_round_users(picked_rkey, use_cache=True),
-                bot.api.get_museum_round_wealth_rank(picked_rkey, use_cache=True),
-                bot.api.get_museum_player_detail(picked_rkey, picked_uid, use_cache=True),
+                fetch_museum_wealth_rank_checked(bot.api, picked_rkey),
+                fetch_museum_player_detail_checked(bot.api, picked_rkey, picked_uid),
             )
         else:
             companies, user_map, wealth_data = self.companies, self.user_map, self.wealth_data
-            player_detail = await bot.api.get_museum_player_detail(picked_rkey, picked_uid, use_cache=True)
+            wealth_failed = self.wealth_fetch_failed
+            player_detail, detail_failed = await fetch_museum_player_detail_checked(bot.api, picked_rkey, picked_uid)
         player_stocks = player_detail.get("stocks") or []
         player_wealth = player_detail.get("wealth") or {}
 
@@ -1647,6 +1698,8 @@ class MuseumPlayerView(discord.ui.View):
             player_wealth=player_wealth,
             active_tab=self.active_tab,
             page=0,
+            wealth_fetch_failed=wealth_failed,
+            detail_fetch_failed=detail_failed,
         )
         new_view = MuseumPlayerView(
             picked_rinfo,
@@ -1663,6 +1716,8 @@ class MuseumPlayerView(discord.ui.View):
             total_pages=total_pages,
             matches_page=self.matches_page,
             ephemeral=self.ephemeral,
+            wealth_fetch_failed=wealth_failed,
+            detail_fetch_failed=detail_failed,
         )
         await interaction.edit_original_response(embed=embed, view=new_view)
 
@@ -1682,6 +1737,8 @@ class MuseumPlayerView(discord.ui.View):
             total_pages=self.total_pages,
             matches_page=max(0, self.matches_page - 1),
             ephemeral=self.ephemeral,
+            wealth_fetch_failed=self.wealth_fetch_failed,
+            detail_fetch_failed=self.detail_fetch_failed,
         )
         await interaction.response.edit_message(view=new_view)
 
@@ -1701,6 +1758,8 @@ class MuseumPlayerView(discord.ui.View):
             total_pages=self.total_pages,
             matches_page=min(self.matches_total_pages - 1, self.matches_page + 1),
             ephemeral=self.ephemeral,
+            wealth_fetch_failed=self.wealth_fetch_failed,
+            detail_fetch_failed=self.detail_fetch_failed,
         )
         await interaction.response.edit_message(view=new_view)
 

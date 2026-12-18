@@ -1918,5 +1918,199 @@ class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
         self.assertIn("`1`** 屆（`5` 家次）", officer_val)
         self.assertIn("`1`** 屆（`2` 家次）", officer_val)
 
+    async def test_museum_career_partial_roster_failure_requires_confirmation_for_single_name_candidate_but_allows_exact_uid(
+        self,
+    ) -> None:
+        import bot as bot_mod
+        import acgnbot.museum as museum_mod
+
+        rounds = [
+            {"round": "round01", "num": 1, "title": "第 1 期"},
+            {"round": "round02", "num": 2, "title": "第 2 期"},
+        ]
+
+        async def get_rounds():
+            return rounds
+
+        async def get_users_strict(rkey: str, use_cache: bool = True):
+            if rkey == "round01":
+                raise RuntimeError("HTTP 503")
+            return {"u_alice_B": "Alice"}
+
+        async def get_wealth_strict(rkey: str, use_cache: bool = True):
+            if rkey == "round01":
+                raise RuntimeError("HTTP 503")
+            return {"rows": [{"userId": "u_alice_B", "name": "Alice", "totalWealth": 2_000_000}]}
+
+        async def get_detail_strict(rkey: str, uid: str, use_cache: bool = True):
+            if rkey == "round01":
+                raise RuntimeError("HTTP 503")
+            return {"wealth": {"money": 2_000_000, "isInVacation": False}, "stocks": []}
+
+        async def get_companies(rkey: str, use_cache: bool = True):
+            return []
+
+        fake_api = SimpleNamespace(
+            get_museum_round_users_strict=get_users_strict,
+            get_museum_round_users=get_users_strict,
+            get_museum_round_wealth_rank_strict=get_wealth_strict,
+            get_museum_round_wealth_rank=get_wealth_strict,
+            get_museum_player_detail_strict=get_detail_strict,
+            get_museum_player_detail=get_detail_strict,
+            get_museum_round_companies=get_companies,
+        )
+
+        def _make_interaction():
+            sent: list[dict] = []
+
+            async def _defer(**kwargs):
+                return None
+
+            async def _send_followup(content=None, **kwargs):
+                sent.append({"content": content, **kwargs})
+
+            return (
+                SimpleNamespace(
+                    user=SimpleNamespace(id=123456),
+                    response=SimpleNamespace(defer=_defer),
+                    followup=SimpleNamespace(send=_send_followup),
+                ),
+                sent,
+            )
+
+        orig_api = bot_mod.bot.api
+        orig_get_rounds = bot_mod.bot.get_verified_museum_rounds
+        orig_museum_bot = museum_mod.bot
+        try:
+            bot_mod.bot.api = fake_api
+            bot_mod.bot.get_verified_museum_rounds = get_rounds
+            museum_mod.bot = bot_mod.bot
+
+            cmd_career_fn = getattr(bot_mod.cmd_museum_career, "callback", bot_mod.cmd_museum_career)
+
+            # 1. 名稱搜尋在 R1 名冊失敗時，即使僅有單一候選 u_alice_B 也必須跳出確認選單
+            inter_name, sent_name = _make_interaction()
+            await cmd_career_fn(inter_name, player="Alice")
+            self.assertEqual(len(sent_name), 1)
+            self.assertIsInstance(sent_name[0].get("view"), MuseumCareerSelectView)
+            embed_name = sent_name[0]["embed"]
+            self.assertIn("部分名冊讀取失敗", embed_name.title)
+            self.assertIn("R1", embed_name.description)
+            self.assertIn("u_alice_B", embed_name.description)
+
+            # 2. 精確 UID 搜尋仍可直接自動解析並建立生涯戰績牆
+            inter_uid, sent_uid = _make_interaction()
+            await cmd_career_fn(inter_uid, player="u_alice_B")
+            self.assertEqual(len(sent_uid), 1)
+            self.assertIsNone(sent_uid[0].get("view"))
+            embed_uid = sent_uid[0]["embed"]
+            self.assertIn("歷屆生涯戰績牆", embed_uid.title)
+            self.assertIn("部分賽季資料請求失敗", embed_uid.description)
+        finally:
+            bot_mod.bot.api = orig_api
+            bot_mod.bot.get_verified_museum_rounds = orig_get_rounds
+            museum_mod.bot = orig_museum_bot
+
+    async def test_museum_player_distinguishes_wealth_rank_and_detail_fetch_failure_from_unranked_and_empty_stocks(
+        self,
+    ) -> None:
+        import bot as bot_mod
+        import acgnbot.museum as museum_mod
+
+        rounds = [{"round": "round01", "num": 1, "title": "第 1 期"}]
+
+        async def get_rounds():
+            return rounds
+
+        async def get_users_strict(rkey: str, use_cache: bool = True):
+            return {"u_alice": "Alice"}
+
+        async def get_wealth_strict(rkey: str, use_cache: bool = True):
+            raise RuntimeError("HTTP 502 wealth rank")
+
+        async def get_wealth_lenient(rkey: str, use_cache: bool = True):
+            return {"seasonId": "", "url": "", "rows": []}
+
+        async def get_detail_strict(rkey: str, uid: str, use_cache: bool = True):
+            raise RuntimeError("HTTP 502 player detail")
+
+        async def get_detail_lenient(rkey: str, uid: str, use_cache: bool = True):
+            return {"stocks": [], "wealth": {}}
+
+        async def get_companies(rkey: str, use_cache: bool = True):
+            return []
+
+        fake_api = SimpleNamespace(
+            get_museum_round_users_strict=get_users_strict,
+            get_museum_round_users=get_users_strict,
+            get_museum_round_wealth_rank_strict=get_wealth_strict,
+            get_museum_round_wealth_rank=get_wealth_lenient,
+            get_museum_player_detail_strict=get_detail_strict,
+            get_museum_player_detail=get_detail_lenient,
+            get_museum_round_companies=get_companies,
+        )
+
+        def _make_interaction():
+            sent: list[dict] = []
+
+            async def _defer(**kwargs):
+                return None
+
+            async def _send_followup(content=None, **kwargs):
+                sent.append({"content": content, **kwargs})
+
+            return (
+                SimpleNamespace(
+                    user=SimpleNamespace(id=123456),
+                    response=SimpleNamespace(defer=_defer),
+                    followup=SimpleNamespace(send=_send_followup),
+                ),
+                sent,
+            )
+
+        orig_api = bot_mod.bot.api
+        orig_get_rounds = bot_mod.bot.get_verified_museum_rounds
+        orig_museum_bot = museum_mod.bot
+        try:
+            bot_mod.bot.api = fake_api
+            bot_mod.bot.get_verified_museum_rounds = get_rounds
+            museum_mod.bot = bot_mod.bot
+
+            cmd_player_fn = getattr(bot_mod.cmd_museum_player, "callback", bot_mod.cmd_museum_player)
+
+            for round_arg in ("1", None):
+                inter, sent = _make_interaction()
+                await cmd_player_fn(inter, player="u_alice", round=round_arg)
+                self.assertEqual(len(sent), 1)
+                embed = sent[0]["embed"]
+                self.assertIn("玩家詳情與持股資料讀取失敗", embed.description or "")
+                wealth_field = next(
+                    f for f in embed.fields if "財富排行" in (f["name"] if isinstance(f, dict) else f.name)
+                )
+                wealth_val = wealth_field["value"] if isinstance(wealth_field, dict) else wealth_field.value
+                self.assertIn("財富排行榜資料讀取失敗", wealth_val)
+                self.assertNotIn("未進入最終季報大富翁前段榜單", wealth_val)
+
+            # 持股分頁在 detail_fetch_failed=True 時不應顯示「查無持股資料」
+            stocks_embed, _ = museum_mod.build_museum_player_embed(
+                rounds[0],
+                "u_alice",
+                user_map={"u_alice": "Alice"},
+                companies=[],
+                wealth_data=None,
+                player_stocks=[],
+                player_wealth={},
+                active_tab="stocks",
+                page=0,
+                wealth_fetch_failed=True,
+                detail_fetch_failed=True,
+            )
+            self.assertIn("玩家持股資料讀取失敗", stocks_embed.description or "")
+            self.assertNotIn("查無持股資料", stocks_embed.description or "")
+        finally:
+            bot_mod.bot.api = orig_api
+            bot_mod.bot.get_verified_museum_rounds = orig_get_rounds
+            museum_mod.bot = orig_museum_bot
+
 if __name__ == "__main__":
     unittest.main()
