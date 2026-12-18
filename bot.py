@@ -206,10 +206,12 @@ import acgnbot.museum_fun as _museum_fun_mod  # noqa: E402
 from acgnbot.museum_fun import (  # noqa: E402
     GACHA_MODE_ALL,
     GACHA_MODE_TOP3,
+    MuseumCareerSelectView,
     MuseumGachaView,
     build_museum_career_message,
     build_museum_history_message,
     draw_museum_gacha,
+    resolve_museum_career_candidates,
 )
 import acgnbot.foundations as _foundations_mod  # noqa: E402
 from acgnbot.foundations import (  # noqa: E402
@@ -9460,8 +9462,29 @@ async def cmd_museum_career(
         matches = await search_museum_players_across_rounds(rounds, raw_query, limit=10)
         if not matches and bound_fallback_name:
             matches = await search_museum_players_across_rounds(rounds, bound_fallback_name, limit=10)
-        if matches:
-            _, target_uid, target_name = matches[0]
+        resolved, candidates = resolve_museum_career_candidates(matches, raw_query)
+        if resolved is None and len(candidates) > 1:
+            preview_lines = [
+                f"• **{uname}**（`{uid}`）"
+                for _, uid, uname in candidates[:10]
+            ]
+            pick_embed = discord.Embed(
+                title="🔎 找到多位符合的歷史玩家",
+                description=(
+                    f"關鍵字 `{raw_query}` 命中了多位不同帳號，請從下方選單確認要查詢的玩家：\n\n"
+                    + "\n".join(preview_lines)
+                ),
+                color=discord.Color.blurple(),
+            )
+            pick_view = MuseumCareerSelectView(
+                owner_id=interaction.user.id,
+                rounds=rounds,
+                candidates=candidates,
+            )
+            await interaction.followup.send(embed=pick_embed, view=pick_view)
+            return
+        if resolved is not None:
+            target_uid, target_name = resolved
         elif not target_name:
             target_name = raw_query
 

@@ -853,6 +853,7 @@ async def draw_museum_gacha(
 
     chosen_round: dict[str, Any] | None = None
     unsealed: list[dict[str, Any]] = []
+    chosen_malformed_count = 0
     failed_attempts = 0
     checked_attempts = 0
     for rinfo in candidate_rounds:
@@ -865,10 +866,15 @@ async def draw_museum_gacha(
         except Exception:
             failed_attempts += 1
             continue
-        valid = [c for c in (comps if isinstance(comps, list) else []) if isinstance(c, dict) and not c.get("isSeal")]
+        if not isinstance(comps, list):
+            failed_attempts += 1
+            continue
+        malformed_count = sum(1 for c in comps if not isinstance(c, dict))
+        valid = [c for c in comps if isinstance(c, dict) and not c.get("isSeal")]
         if valid:
             chosen_round = rinfo
             unsealed = valid
+            chosen_malformed_count = malformed_count
             break
 
     if chosen_round is None or not unsealed:
@@ -948,13 +954,18 @@ async def draw_museum_gacha(
         else "🎲 隨機賽季角色池（先抽賽季再抽角色）"
     )
 
+    desc_parts = [
+        f"出場賽季：**{rtitle}**（`{rlabel}`）｜卡池：{mode_label}",
+        f"💬 *{commentary}*",
+    ]
+    if chosen_malformed_count > 0:
+        desc_parts.append(
+            f"⚠️ 部分資料池：該屆公司清單含 `{chosen_malformed_count}` 筆異常項目已略過，排名與抽樣範圍可能不完整"
+        )
     embed = discord.Embed(
         title=f"🎁 【{rarity}】{cname}",
         url=comp_url,
-        description=(
-            f"出場賽季：**{rtitle}**（`{rlabel}`）｜卡池：{mode_label}\n"
-            f"💬 *{commentary}*"
-        ),
+        description="\n".join(desc_parts),
         color=color,
         timestamp=datetime.now(timezone.utc),
     )
@@ -981,13 +992,20 @@ async def draw_museum_gacha(
         inline=False,
     )
 
-    _set_timed_footer(embed, "抽樣規則：先隨機選賽季、再從該屆抽出｜點擊按鈕可再抽、切換三強池或看歷屆走勢")
+    footer_text = (
+        f"部分資料池（略過 {chosen_malformed_count} 筆異常項目）｜抽樣規則：先隨機選賽季、再從該屆抽出"
+        if chosen_malformed_count > 0
+        else "抽樣規則：先隨機選賽季、再從該屆抽出｜點擊按鈕可再抽、切換三強池或看歷屆走勢"
+    )
+    _set_timed_footer(embed, footer_text)
     meta = {
         "company_name": cname,
         "company_id": cid,
         "round": rkey,
         "round_label": rlabel,
         "rarity": rarity,
+        "status": "partial" if chosen_malformed_count > 0 else "complete",
+        "malformed_entries": chosen_malformed_count,
         "mode": norm_mode,
         "value_rank": v_rank,
         "price_rank": p_rank,
@@ -1070,13 +1088,19 @@ class MuseumGachaView(discord.ui.View):
         if not await self._guard_interaction(interaction):
             return
         await interaction.response.defer()
-        self.mode = GACHA_MODE_ALL if self.mode == GACHA_MODE_TOP3 else GACHA_MODE_TOP3
-        self._sync_toggle_button_label()
+        prev_mode = self.mode
+        prev_company = self.last_company_name
+        next_mode = GACHA_MODE_ALL if prev_mode == GACHA_MODE_TOP3 else GACHA_MODE_TOP3
         try:
-            embed, meta = await draw_museum_gacha(bot.api, self.rounds, mode=self.mode)
+            embed, meta = await draw_museum_gacha(bot.api, self.rounds, mode=next_mode)
+            self.mode = next_mode
+            self._sync_toggle_button_label()
             self.last_company_name = str(meta.get("company_name") or "")
             await interaction.edit_original_response(embed=embed, view=self)
         except Exception as exc:
+            self.mode = prev_mode
+            self._sync_toggle_button_label()
+            self.last_company_name = prev_company
             await interaction.followup.send(_format_safe_error("切換歷史角色盲盒卡池", exc), ephemeral=True)
 
     async def _on_history(self, interaction: discord.Interaction) -> None:
@@ -1095,3 +1119,103 @@ class MuseumGachaView(discord.ui.View):
             await interaction.followup.send(embed=embed, file=file, ephemeral=True)
         except Exception as exc:
             await interaction.followup.send(_format_safe_error("查詢角色歷屆身價編年史", exc), ephemeral=True)
+
+
+def resolve_museum_career_candidates(
+    matches: list[tuple[dict[str, Any], str, str]],
+    raw_query: str,
+) -> tuple[tuple[str, str] | None, list[tuple[dict[str, Any], str, str]]]:
+    """整理跨賽季玩家搜尋結果並判斷是否存在多筆同名／模糊歧義。
+
+    回傳 (resolved_pair, unique_candidates)：
+    - 若能唯一確定玩家（單一候選、精確 User ID 命中、或唯一精確名稱命中），resolved_pair 為 (uid, name)。
+    - 若有多位不同 User ID 的候選玩家，resolved_pair 為 None，並回傳去重後最多 10 筆候選清單供使用者確認。
+    """
+    unique: list[tuple[dict[str, Any], str, str]] = []
+    seen_uids: set[str] = set()
+    for rinfo, uid, uname in matches or []:
+        uid_s = str(uid or "").strip()
+        if not uid_s or uid_s in seen_uids:
+            continue
+        seen_uids.add(uid_s)
+        unique.append((rinfo, uid_s, str(uname or uid_s).strip()))
+
+    if not unique:
+        return (None, [])
+
+    kw = str(raw_query or "").strip()
+    kw_cf = kw.casefold()
+    for rinfo, uid_s, uname in unique:
+        if kw and uid_s == kw:
+            return ((uid_s, uname), [(rinfo, uid_s, uname)])
+
+    if len(unique) == 1:
+        return ((unique[0][1], unique[0][2]), unique)
+
+    exact_name_hits = [item for item in unique if item[2].casefold() == kw_cf]
+    if len(exact_name_hits) == 1:
+        _, uid_s, uname = exact_name_hits[0]
+        return ((uid_s, uname), exact_name_hits)
+
+    return (None, unique[:10])
+
+
+class MuseumCareerSelectView(discord.ui.View):
+    """當 /museum_career 名稱搜尋命中多位不同玩家時，提供下拉選單讓使用者確認目標 User ID。"""
+
+    def __init__(
+        self,
+        *,
+        owner_id: int,
+        rounds: list[dict[str, Any]],
+        candidates: list[tuple[dict[str, Any], str, str]],
+    ) -> None:
+        super().__init__(timeout=120)
+        self.owner_id = int(owner_id)
+        self.rounds = list(rounds)
+        self._candidate_map: dict[str, str] = {}
+        options: list[discord.SelectOption] = []
+        for rinfo, uid, uname in candidates[:10]:
+            self._candidate_map[uid] = uname
+            rlabel = _round_label(rinfo) if isinstance(rinfo, dict) else ""
+            desc = f"ID: {uid[:17]}" + (f"｜最近出現：{rlabel}" if rlabel else "")
+            options.append(
+                discord.SelectOption(
+                    label=truncate_label(uname, 80),
+                    value=uid,
+                    description=truncate_label(desc, 100),
+                )
+            )
+
+        self.select: discord.ui.Select[MuseumCareerSelectView] = discord.ui.Select(
+            placeholder="請選擇要查詢歷屆生涯戰績的玩家...",
+            options=options,
+            min_values=1,
+            max_values=1,
+        )
+        self.select.callback = self._on_select  # type: ignore[method-assign]
+        self.add_item(self.select)
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "僅限發起查詢的使用者選擇玩家。",
+                ephemeral=True,
+            )
+            return
+        selected_uid = str(self.select.values[0]) if self.select.values else ""
+        selected_name = self._candidate_map.get(selected_uid, selected_uid)
+        await interaction.response.defer()
+        try:
+            embed, file = await build_museum_career_message(
+                bot.api,
+                self.rounds,
+                selected_uid,
+                player_name=selected_name,
+            )
+            if file is not None:
+                await interaction.edit_original_response(content=None, embed=embed, attachments=[file], view=None)
+            else:
+                await interaction.edit_original_response(content=None, embed=embed, attachments=[], view=None)
+        except Exception as exc:
+            await interaction.followup.send(_format_safe_error("查詢玩家歷屆生涯戰績牆", exc), ephemeral=True)

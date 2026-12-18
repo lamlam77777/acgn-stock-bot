@@ -21,7 +21,9 @@ import acgnbot.museum_fun as museum_fun_mod  # noqa: E402
 from acgnbot.museum_fun import (  # noqa: E402
     GACHA_MODE_ALL,
     GACHA_MODE_TOP3,
+    MuseumCareerSelectView,
     MuseumGachaView,
+    resolve_museum_career_candidates,
     build_museum_career_message,
     build_museum_history_message,
     collect_museum_company_chronicle,
@@ -601,7 +603,8 @@ class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
                 if url.endswith("/round02/seasonalReport/"):
                     return ('<meta http-equiv="refresh" content="0;url=/round02/seasonalReport/s2/">', url)
                 if url.endswith("/round02/seasonalReport/s2/"):
-                    return ('<astro-island props="{}"></astro-island>', url)
+                    empty_w_props = _html.escape(_json.dumps({"rankUserWealthData": [1, []]}), quote=True)
+                    return (f'<astro-island props="{empty_w_props}"></astro-island>', url)
                 if "/json/user-data.js" in url:
                     return ('export const data = [{"i": "u_alice", "n": "Alice"}];', url)
                 if "/json/company-list-data.js" in url:
@@ -711,6 +714,168 @@ class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
         self.assertIn("先抽賽季再抽角色", embed.description)
         footer_text = embed.footer.get("text", "") if isinstance(embed.footer, dict) else (embed.footer.text or "")
         self.assertIn("先隨機選賽季", footer_text)
+
+    async def test_real_ddp_client_http_200_malformed_and_missing_structures_not_cached(self) -> None:
+        import html as _html
+        import json as _json
+        from ddp_client import ACGNStockClient
+
+        client = ACGNStockClient(cache_ttl=0)
+        try:
+            async def fake_get_http():
+                return object()
+
+            client._get_http = fake_get_http  # type: ignore[method-assign]
+
+            empty_stocklist_props = _html.escape(_json.dumps({"data": [1, []]}), quote=True)
+            valid_empty_detail_html = (
+                "<div>上季度財富統計：$0</div>"
+                f'<astro-island component-url="/_astro/StockList.js" props="{empty_stocklist_props}"></astro-island>'
+            )
+
+            responses: dict[str, tuple[str | None, str | None]] = {
+                "users_bad": ('export const data = [{"i": "u1", "n": "Alice"}, {"bad": 1}];', "https://museum.acgn-stock.com/round01/json/user-data.js"),
+                "wealth_index": ('<meta http-equiv="refresh" content="0;url=/round01/seasonalReport/s1/">', "https://museum.acgn-stock.com/round01/seasonalReport/"),
+                "wealth_missing": ('<astro-island props="{}"></astro-island>', "https://museum.acgn-stock.com/round01/seasonalReport/s1/"),
+                "detail_empty": ("   ", "https://museum.acgn-stock.com/round01/accountInfo/u_empty/"),
+                "detail_missing_island": ("<div>維護中頁面</div>", "https://museum.acgn-stock.com/round01/accountInfo/u_noisland/"),
+                "detail_valid_empty": (valid_empty_detail_html, "https://museum.acgn-stock.com/round01/accountInfo/u_zero/"),
+            }
+
+            async def fake_fetch(session, url, **kwargs):
+                if "/json/user-data.js" in url:
+                    return responses["users_bad"]
+                if url.endswith("/round01/seasonalReport/"):
+                    return responses["wealth_index"]
+                if url.endswith("/round01/seasonalReport/s1/"):
+                    return responses["wealth_missing"]
+                if "/accountInfo/u_empty/" in url:
+                    return responses["detail_empty"]
+                if "/accountInfo/u_noisland/" in url:
+                    return responses["detail_missing_island"]
+                if "/accountInfo/u_zero/" in url:
+                    return responses["detail_valid_empty"]
+                return (None, None)
+
+            client._fetch_museum_text_safe = fake_fetch  # type: ignore[method-assign]
+
+            # 1) 部分損壞名冊：非嚴格不快取，嚴格拋出 RuntimeError
+            non_strict_users = await client.get_museum_round_users("round01", use_cache=True)
+            self.assertEqual(non_strict_users, {"u1": "Alice"})
+            with self.assertRaisesRegex(RuntimeError, "格式異常"):
+                await client.get_museum_round_users_strict("round01", use_cache=True)
+
+            # 2) HTTP 200 缺少 rankUserWealthData：非嚴格回傳空哨兵且不快取，嚴格拋出 RuntimeError
+            non_strict_w = await client.get_museum_round_wealth_rank("round01", use_cache=True)
+            self.assertEqual(non_strict_w["rows"], [])
+            with self.assertRaisesRegex(RuntimeError, "rankUserWealthData"):
+                await client.get_museum_round_wealth_rank_strict("round01", use_cache=True)
+
+            # 3) HTTP 200 空內容與缺少 StockList Astro island：不快取，嚴格拋出 RuntimeError
+            self.assertEqual(await client.get_museum_player_detail("round01", "u_empty", use_cache=True), {"stocks": [], "wealth": {}})
+            with self.assertRaises(RuntimeError):
+                await client.get_museum_player_detail_strict("round01", "u_empty", use_cache=True)
+
+            self.assertEqual(await client.get_museum_player_detail("round01", "u_noisland", use_cache=True), {"stocks": [], "wealth": {}})
+            with self.assertRaisesRegex(RuntimeError, "StockList"):
+                await client.get_museum_player_detail_strict("round01", "u_noisland", use_cache=True)
+
+            # 4) 合法空持股（StockList 存在且 data=[]）：嚴格模式成功回傳空清單
+            zero_detail = await client.get_museum_player_detail_strict("round01", "u_zero", use_cache=True)
+            self.assertEqual(zero_detail["stocks"], [])
+            self.assertEqual(zero_detail["wealth"].get("lastSeasonTotalWealth"), 0)
+        finally:
+            await client.close()
+
+    async def test_gacha_corrupted_entries_mark_partial_and_toggle_failure_preserves_state(self) -> None:
+        rounds = [{"round": "round01", "num": 1, "title": "第 1 期"}]
+
+        async def corrupted_companies(rkey: str, use_cache: bool = True):
+            return [
+                "bad-entry",
+                {
+                    "_id": "c_ok",
+                    "companyName": "完整角色",
+                    "lastPrice": 1500,
+                    "totalRelease": 1000,
+                    "totalValue": 1_500_000,
+                    "profit": 300_000,
+                    "isSeal": False,
+                },
+            ]
+
+        api = SimpleNamespace(get_museum_round_companies=corrupted_companies)
+        embed, meta = await draw_museum_gacha(api, rounds, mode=GACHA_MODE_ALL, rng=random.Random(1))
+        self.assertEqual(meta["status"], "partial")
+        self.assertEqual(meta["malformed_entries"], 1)
+        self.assertIn("部分資料池", embed.description)
+        footer_text = embed.footer.get("text", "") if isinstance(embed.footer, dict) else (embed.footer.text or "")
+        self.assertIn("部分資料池", footer_text)
+
+        # 切換卡池若抽卡失敗，不應提前改壞 self.mode 與按鈕文字
+        async def failing_companies(rkey: str, use_cache: bool = True):
+            raise RuntimeError("draw failed")
+
+        import acgnbot.museum_fun as mf_mod
+
+        prev_bot = mf_mod.bot
+        try:
+            mf_mod.install(bot=SimpleNamespace(api=SimpleNamespace(get_museum_round_companies=failing_companies)))  # type: ignore[arg-type]
+            view = MuseumGachaView(owner_id=42, rounds=rounds, mode=GACHA_MODE_ALL, last_company_name="舊角色")
+            orig_label = view.toggle_mode_btn.label
+
+            sent_errors: list[str] = []
+
+            class _FakeResp:
+                async def defer(self, **kwargs):
+                    return None
+
+                async def send_message(self, msg, **kwargs):
+                    sent_errors.append(str(msg))
+
+            class _FakeFollowup:
+                async def send(self, msg, **kwargs):
+                    sent_errors.append(str(msg))
+
+            fake_interaction = SimpleNamespace(
+                user=SimpleNamespace(id=42),
+                response=_FakeResp(),
+                followup=_FakeFollowup(),
+            )
+            await view._on_toggle_mode(fake_interaction)  # type: ignore[arg-type]
+            self.assertEqual(view.mode, GACHA_MODE_ALL)
+            self.assertEqual(view.toggle_mode_btn.label, orig_label)
+            self.assertEqual(view.last_company_name, "舊角色")
+            self.assertTrue(sent_errors)
+        finally:
+            mf_mod.install(bot=prev_bot)
+
+    async def test_career_candidate_disambiguation(self) -> None:
+        r1 = {"round": "round01", "num": 1, "title": "第 1 期"}
+        r2 = {"round": "round02", "num": 2, "title": "第 2 期"}
+
+        # 1) 同一 uid 跨多屆出現：去重後直接解析成功
+        resolved, cands = resolve_museum_career_candidates(
+            [(r2, "u_same", "Alice"), (r1, "u_same", "Alice")],
+            "Alice",
+        )
+        self.assertEqual(resolved, ("u_same", "Alice"))
+        self.assertEqual(len(cands), 1)
+
+        # 2) 多位不同 uid 同名或模糊命中：回傳 None + 去重候選清單供使用者確認
+        resolved2, cands2 = resolve_museum_career_candidates(
+            [(r2, "u_1", "Alice"), (r1, "u_2", "Alice")],
+            "Alice",
+        )
+        self.assertIsNone(resolved2)
+        self.assertEqual([u for _, u, _ in cands2], ["u_1", "u_2"])
+
+        # 3) 精確 User ID 命中：直接鎖定該 uid
+        resolved3, _ = resolve_museum_career_candidates(
+            [(r2, "u_1", "Alice"), (r1, "u_2", "Alice")],
+            "u_2",
+        )
+        self.assertEqual(resolved3, ("u_2", "Alice"))
 
 if __name__ == "__main__":
     unittest.main()

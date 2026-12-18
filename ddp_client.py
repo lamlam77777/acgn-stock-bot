@@ -2655,11 +2655,19 @@ class ACGNStockClient:
                 if raise_on_error:
                     raise RuntimeError(f"博物館玩家名冊非清單格式 ({round_key})")
                 return {}
-            mapping = {
-                str(u.get("i")): str(u.get("n"))
-                for u in items
-                if isinstance(u, dict) and u.get("i") and u.get("n")
-            }
+            mapping: dict[str, str] = {}
+            malformed_count = 0
+            for u in items:
+                if isinstance(u, dict) and u.get("i") and u.get("n"):
+                    mapping[str(u.get("i"))] = str(u.get("n"))
+                else:
+                    malformed_count += 1
+            if malformed_count > 0:
+                if raise_on_error:
+                    raise RuntimeError(
+                        f"博物館玩家名冊包含 {malformed_count} 筆格式異常項目 ({round_key})"
+                    )
+                return mapping
             await self._set_museum_cached(cache_key, mapping, ttl=21600.0)
             return mapping
         except Exception:
@@ -2783,6 +2791,8 @@ class ACGNStockClient:
 
             rows: list[dict[str, Any]] = []
             season_id = ""
+            found_wealth_island = False
+            malformed_rows = 0
             for raw_props in re.findall(r'props="([^"]+)"', page_html):
                 decoded_str = html.unescape(raw_props)
                 if "rankUserWealthData" not in decoded_str:
@@ -2790,14 +2800,28 @@ class ACGNStockClient:
                 obj = _decode_astro_props(json.loads(decoded_str))
                 wealth_list = obj.get("rankUserWealthData")
                 if isinstance(wealth_list, list):
+                    found_wealth_island = True
+                    valid_rows = [r for r in wealth_list if isinstance(r, dict)]
+                    malformed_rows = len(wealth_list) - len(valid_rows)
                     rows = sorted(
-                        [r for r in wealth_list if isinstance(r, dict)],
+                        valid_rows,
                         key=lambda r: float(r.get("totalWealth") or 0),
                         reverse=True,
                     )
                     if rows:
                         season_id = str(rows[0].get("seasonId") or "")
                     break
+
+            if not found_wealth_island:
+                if raise_on_error:
+                    raise RuntimeError(f"博物館季報頁面缺少可辨認的 rankUserWealthData 結構 ({round_key})")
+                return empty
+            if malformed_rows > 0:
+                if raise_on_error:
+                    raise RuntimeError(
+                        f"博物館季報大富翁排行包含 {malformed_rows} 筆格式異常項目 ({round_key})"
+                    )
+                return {"seasonId": season_id, "url": target_url, "rows": rows}
 
             result = {"seasonId": season_id, "url": target_url, "rows": rows}
             await self._set_museum_cached(cache_key, result, ttl=21600.0)
@@ -2848,9 +2872,9 @@ class ACGNStockClient:
         wealth: dict[str, Any] = {}
         try:
             page_html, _ = await self._fetch_museum_text_safe(session, url)
-            if page_html is None:
+            if page_html is None or not page_html.strip():
                 if raise_on_error:
-                    raise RuntimeError(f"無法安全讀取博物館玩家詳情頁 {round_key}/{user_id}")
+                    raise RuntimeError(f"無法安全讀取博物館玩家詳情頁或回應為空 {round_key}/{user_id}")
                 return empty
 
             # 1. 解析 BasicInfo.astro 的財富統計欄位
@@ -2875,28 +2899,32 @@ class ACGNStockClient:
             wealth["isInVacation"] = "目前正在渡假中" in page_html
             wealth["isEndingVacation"] = "將於本商業季度結束渡假" in page_html
 
-            # 2. 解析 StockList Astro island 持股清單
+            # 2. 解析 StockList Astro island 持股清單（區分合法空清單與缺少結構）
             island_matches = re.findall(
                 r'<astro-island[^>]*component-url="([^"]*)"[^>]*props="([^"]+)"',
                 page_html,
             )
-            candidates: list[str] = [
+            stocklist_props: list[str] = [
                 props_raw for comp_url, props_raw in island_matches if "stocklist" in comp_url.lower()
             ]
-            if not candidates:
-                candidates = re.findall(r'props="([^"]+)"', page_html)
+            has_explicit_stocklist = bool(stocklist_props)
+            candidates: list[str] = stocklist_props if has_explicit_stocklist else re.findall(r'props="([^"]+)"', page_html)
 
+            found_stock_island = False
+            malformed_stocks = 0
             for raw_props in candidates:
                 decoded_str = html.unescape(raw_props)
-                if '"stocks"' not in decoded_str or '"companyId"' not in decoded_str:
+                if not has_explicit_stocklist and ('"stocks"' not in decoded_str or '"companyId"' not in decoded_str):
                     continue
                 obj = _decode_astro_props(json.loads(decoded_str))
-                data_list = obj.get("data")
+                data_list = obj.get("data") if isinstance(obj, dict) else None
                 if not isinstance(data_list, list):
                     continue
+                found_stock_island = True
                 parsed: list[dict[str, Any]] = []
                 for item in data_list:
                     if not isinstance(item, dict) or not item.get("companyId"):
+                        malformed_stocks += 1
                         continue
                     qty = int(item.get("stocks") or 0)
                     if qty <= 0:
@@ -2909,9 +2937,19 @@ class ACGNStockClient:
                             "isSeal": bool(item.get("isSeal", False)),
                         }
                     )
-                if parsed or "stocklist" in (candidates[0] if candidates else "").lower():
-                    stocks = parsed
-                    break
+                stocks = parsed
+                break
+
+            if not found_stock_island:
+                if raise_on_error:
+                    raise RuntimeError(f"博物館玩家詳情頁缺少可辨認的 StockList 結構 ({round_key}/{user_id})")
+                return empty
+            if malformed_stocks > 0:
+                if raise_on_error:
+                    raise RuntimeError(
+                        f"博物館玩家持股清單包含 {malformed_stocks} 筆格式異常項目 ({round_key}/{user_id})"
+                    )
+                return {"stocks": stocks, "wealth": wealth}
 
             result: dict[str, Any] = {"stocks": stocks, "wealth": wealth}
             await self._set_museum_cached(cache_key, result, ttl=10800.0)
