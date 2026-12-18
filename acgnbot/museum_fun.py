@@ -91,14 +91,16 @@ def _round_label(rinfo: dict[str, Any]) -> str:
 
 
 def _is_valid_museum_company(item: Any) -> bool:
-    """驗證博物館公司項目是否具備排行與編年史所需的完整欄位（識別、布林 isSeal、股價、有效市值／釋股與營利）。"""
+    """驗證博物館公司項目是否具備排行與編年史所需的完整欄位（識別、選填布林 isSeal、股價、有效市值／釋股與營利）。"""
     if not isinstance(item, dict):
         return False
     if not str(item.get("_id") or "").strip():
         return False
     if not str(item.get("companyName") or "").strip():
         return False
-    if not isinstance(item.get("isSeal"), bool):
+    # 真實 museum.acgn-stock.com 的 company-list-data.js 對未查封公司會省略 isSeal 欄位（僅查封時或部分版本帶布林值）
+    raw_seal = item.get("isSeal")
+    if raw_seal is not None and not isinstance(raw_seal, bool):
         return False
     parsed_nums: dict[str, float] = {}
     non_negative_fields = ("lastPrice", "listPrice", "totalRelease", "totalValue")
