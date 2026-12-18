@@ -2150,36 +2150,51 @@ class OwnershipPendingSellTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(total_il, 20)
         self.assertEqual(status_il, "partial")
 
-        # 2) Unavailable sell fetch writes short negative cache (8s) so repeated clicks do not hammer DDP
+        # 2) Unavailable sell fetch writes short negative cache (8s), reuses within 8s, and re-fetches after expiry
+        now_t = [100.0]
         ttl_log: list[tuple[str, float]] = []
-        cache_store: dict[str, object] = {}
+        cache_store: dict[str, tuple[float, object]] = {}
         dir_count = 0
         ord_count = 0
+        outage_active = [True]
 
         async def ok_directors(cid, offset=0, use_cache=True):
             nonlocal dir_count
             dir_count += 1
             return [{"userId": "u1", "stocks": 300}]
 
-        async def fail_orders(cid, side, offset=0, use_cache=True):
+        async def flaky_orders(cid, side, offset=0, use_cache=True):
             nonlocal ord_count
             ord_count += 1
-            raise RuntimeError("upstream outage")
+            if outage_active[0]:
+                raise RuntimeError("upstream outage")
+            return [{"_id": "rec1", "userId": "u2", "orderType": "賣出", "amount": 50, "done": 0}]
+
+        def get_cached(k):
+            entry = cache_store.get(k)
+            if entry is None:
+                return None
+            exp, val = entry
+            if now_t[0] >= exp:
+                cache_store.pop(k, None)
+                return None
+            return val
 
         def set_cached(k, v, ttl=30.0):
             ttl_log.append((k, float(ttl)))
-            cache_store[k] = v
+            cache_store[k] = (now_t[0] + float(ttl), v)
 
         api_outage = SimpleNamespace(
             get_company_directors=AsyncMock(side_effect=ok_directors),
-            get_company_orders=AsyncMock(side_effect=fail_orders),
+            get_company_orders=AsyncMock(side_effect=flaky_orders),
             get_user_info_http=AsyncMock(return_value={"name": "股東甲"}),
-            _get_cached=lambda k: cache_store.get(k),
+            _get_cached=get_cached,
             _set_cached=set_cached,
         )
         comp = {"_id": "c_outage", "companyName": "故障公司", "totalRelease": 500}
         emb1, f1 = await build_ownership_donut_message(api_outage, comp)
         f1.close()
+        now_t[0] += 5.0  # still within 8s negative cache
         emb2, f2 = await build_ownership_donut_message(api_outage, comp)
         f2.close()
 
@@ -2189,6 +2204,18 @@ class OwnershipPendingSellTests(unittest.IsolatedAsyncioTestCase):
         footer2 = emb2.footer.get("text", "") if isinstance(emb2.footer, dict) else (getattr(emb2.footer, "text", "") or "")
         self.assertIn("掛賣資料暫不可用", footer2)
         self.assertIn("故障快取 8 秒", footer2)
+
+        # After 8s expiry, next call re-fetches and recovers with 30s normal cache
+        outage_active[0] = False
+        now_t[0] += 4.0  # total +9s > 8s TTL
+        emb3, f3 = await build_ownership_donut_message(api_outage, comp)
+        f3.close()
+        self.assertEqual(dir_count, 2)
+        self.assertEqual(ord_count, 2)
+        self.assertEqual(ttl_log[-1], ("ownershipSnapshot:c_outage:3", 30.0))
+        footer3 = emb3.footer.get("text", "") if isinstance(emb3.footer, dict) else (getattr(emb3.footer, "text", "") or "")
+        self.assertIn("掛賣中 50 股", footer3)
+        self.assertIn("快取 30 秒", footer3)
 
 if __name__ == "__main__":
     unittest.main()

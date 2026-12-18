@@ -1760,14 +1760,14 @@ async def _fetch_pending_sell_shares(
     """分頁抓取公司未成交賣單並合計掛賣中股數，回傳 (pending_sell_shares, status)。
 
     status 取值：
-    - ``"complete"``：單頁即完整取得（``len(page0) < 10`` 或無掛賣單），屬單次訂閱原子快照。
-    - ``"partial"``：跨頁讀取（offset 無伺服器快照保證）、後續分頁失敗、重複頁或達 ``max_pages`` 上限。
+    - ``"complete"``：單頁即完整取得（``len(page0) < 10`` 或無掛賣單）且所有紀錄均具穩定 ``_id``，屬單次訂閱原子快照。
+    - ``"partial"``：跨頁讀取（offset 無伺服器快照保證）、存在缺少 ``_id`` 的紀錄、後續分頁失敗、重複頁或達 ``max_pages`` 上限。
     - ``"unavailable"``：未提供訂單查詢介面，或第 1 頁查詢即失敗。
 
     配額與快取策略：
     - 預設 ``max_pages=3``（最多 3 次 ``companyOrders`` 訂閱），避免單次圖表操作耗盡全域 18/60s DDP 配額。
     - 分頁查詢一律強制 ``use_cache=False``（若實作支援），避免混用不同時間點的單頁快取。
-    - 同公司並發查詢採 single-flight 合併，並於彙總層快取結果 ``cache_ttl`` 秒以吸收連點請求。
+    - 同公司並發查詢採 single-flight 合併，正常／部分結果快取 ``cache_ttl`` 秒，``"unavailable"`` 則採短暫負快取 ``negative_cache_ttl`` 秒（預設 8 秒）。
 
     註：依 ACGN-stock 官方伺服器實作（``createOrder.js`` / ``retrieveOrder.js``），
     下賣單時會即時從 ``dbDirectors.stocks`` 扣除賣單股數，撤單時才補回；
