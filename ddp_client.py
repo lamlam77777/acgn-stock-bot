@@ -789,8 +789,8 @@ class ACGNStockClient:
         results: dict[str, str] = {}
         tasks_spec = (
             ("companies", f"museum:companies:{round_key}", self.get_museum_round_companies),
-            ("users", f"museum:users:{round_key}", self.get_museum_round_users),
-            ("wealth", f"museum:wealth:{round_key}", self.get_museum_round_wealth_rank),
+            ("users", f"museum:users:v2:{round_key}", self.get_museum_round_users),
+            ("wealth", f"museum:wealth:v2:{round_key}", self.get_museum_round_wealth_rank),
         )
         for name, cache_key, fetcher in tasks_spec:
             if self.has_museum_disk_cache(cache_key):
@@ -2629,10 +2629,12 @@ class ACGNStockClient:
         官方 JSON 欄位採精簡鍵名：i = _id, n = name。
         當 raise_on_error=True 時，請求或解析失敗會拋出 RuntimeError 而非回傳空表。
         """
-        cache_key = f"museum:users:{round_key}"
+        cache_key = f"museum:users:v2:{round_key}"
         if use_cache:
             cached = await self._get_museum_cached(cache_key, ttl=21600.0)
-            if cached is not None:
+            if isinstance(cached, dict) and all(
+                isinstance(k, str) and k and isinstance(v, str) and v for k, v in cached.items()
+            ):
                 return cached
 
         session = await self._get_http()
@@ -2747,10 +2749,17 @@ class ACGNStockClient:
         回傳 {"seasonId": str, "url": str, "rows": list[dict]}。
         當 raise_on_error=True 時，請求、重導向或解析失敗會拋出 RuntimeError 而非回傳空哨兵。
         """
-        cache_key = f"museum:wealth:{round_key}"
+        cache_key = f"museum:wealth:v2:{round_key}"
         if use_cache:
             cached = await self._get_museum_cached(cache_key, ttl=21600.0)
-            if cached is not None:
+            if (
+                isinstance(cached, dict)
+                and isinstance(cached.get("rows"), list)
+                and all(
+                    isinstance(r, dict) and bool(str(r.get("userId") or "").strip())
+                    for r in cached["rows"]
+                )
+            ):
                 return cached
 
         base_report_url = f"{MUSEUM_BASE_URL}/{round_key}/seasonalReport/"
@@ -2801,7 +2810,29 @@ class ACGNStockClient:
                 wealth_list = obj.get("rankUserWealthData")
                 if isinstance(wealth_list, list):
                     found_wealth_island = True
-                    valid_rows = [r for r in wealth_list if isinstance(r, dict)]
+
+                    def _is_valid_wealth_row(r: Any) -> bool:
+                        if not isinstance(r, dict):
+                            return False
+                        if not str(r.get("userId") or "").strip():
+                            return False
+                        has_num = False
+                        for fk in ("totalWealth", "money", "stocksValue"):
+                            raw_v = r.get(fk)
+                            if raw_v is None:
+                                continue
+                            if isinstance(raw_v, bool):
+                                return False
+                            try:
+                                fv = float(raw_v)
+                            except (TypeError, ValueError):
+                                return False
+                            if not math.isfinite(fv):
+                                return False
+                            has_num = True
+                        return has_num
+
+                    valid_rows = [r for r in wealth_list if _is_valid_wealth_row(r)]
                     malformed_rows = len(wealth_list) - len(valid_rows)
                     rows = sorted(
                         valid_rows,
@@ -2854,14 +2885,18 @@ class ACGNStockClient:
         共用 museum:player_stocks:{round}:{userId} 快取鍵，若遇舊版純 list 快取會自動重抓升級。
         當 raise_on_error=True 時，請求或解析失敗會拋出 RuntimeError 而非回傳空哨兵。
         """
-        cache_key = f"museum:player_stocks:{round_key}:{user_id}"
+        cache_key = f"museum:player_stocks:v2:{round_key}:{user_id}"
         if use_cache:
             cached = await self._get_museum_cached(cache_key, ttl=10800.0)
             if (
                 isinstance(cached, dict)
-                and "stocks" in cached
+                and isinstance(cached.get("stocks"), list)
                 and isinstance(cached.get("wealth"), dict)
                 and "isInVacation" in cached["wealth"]
+                and (
+                    cached["wealth"].get("money") is not None
+                    or cached["wealth"].get("lastSeasonTotalWealth") is not None
+                )
             ):
                 return cached
 
@@ -2940,10 +2975,18 @@ class ACGNStockClient:
                 stocks = parsed
                 break
 
+            has_basic_wealth = (
+                wealth.get("money") is not None
+                or wealth.get("lastSeasonTotalWealth") is not None
+            )
             if not found_stock_island:
                 if raise_on_error:
                     raise RuntimeError(f"博物館玩家詳情頁缺少可辨認的 StockList 結構 ({round_key}/{user_id})")
                 return empty
+            if not has_basic_wealth:
+                if raise_on_error:
+                    raise RuntimeError(f"博物館玩家詳情頁缺少 BasicInfo 財富欄位 ({round_key}/{user_id})")
+                return {"stocks": stocks, "wealth": wealth}
             if malformed_stocks > 0:
                 if raise_on_error:
                     raise RuntimeError(

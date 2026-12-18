@@ -1199,6 +1199,7 @@ async def search_museum_players_across_rounds(
     *,
     exact_id_only: bool = False,
     allow_fuzzy: bool = True,
+    dedupe_by_uid: bool = False,
 ) -> list[tuple[dict, str, str]]:
     """
     跨所有歷史賽季串流搜尋玩家（低記憶體、不卡住事件迴圈）：
@@ -1278,6 +1279,16 @@ async def search_museum_players_across_rounds(
             await asyncio.sleep(0.02)
 
     merged.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    if dedupe_by_uid:
+        deduped: list[tuple[float, int, dict, str, str]] = []
+        seen_uids: set[str] = set()
+        for item in merged:
+            uid_s = str(item[3] or "").strip()
+            if not uid_s or uid_s in seen_uids:
+                continue
+            seen_uids.add(uid_s)
+            deduped.append(item)
+        merged = deduped
     final_items = merged[:limit] if limit is not None else merged
     return [(rinfo, uid, uname) for _, _, rinfo, uid, uname in final_items]
 
@@ -1688,7 +1699,7 @@ async def museum_player_autocomplete(
             for idx_r, rinfo in enumerate(rounds):
                 if time.monotonic() >= deadline:
                     break
-                key = f"museum:users:{rinfo['round']}"
+                key = f"museum:users:v2:{rinfo['round']}"
                 umap = bot.api._get_cached(key)
                 if umap is None:
                     umap = bot.api._read_museum_disk_sync(key)

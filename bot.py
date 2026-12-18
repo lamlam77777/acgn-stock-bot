@@ -1080,8 +1080,8 @@ class ACGNStockBot(discord.Client):
                     continue
                 all_cached = (
                     self.api.has_museum_disk_cache(f"museum:companies:{rkey}")
-                    and self.api.has_museum_disk_cache(f"museum:users:{rkey}")
-                    and self.api.has_museum_disk_cache(f"museum:wealth:{rkey}")
+                    and self.api.has_museum_disk_cache(f"museum:users:v2:{rkey}")
+                    and self.api.has_museum_disk_cache(f"museum:wealth:v2:{rkey}")
                 )
                 if all_cached:
                     done_rounds += 1
@@ -9459,9 +9459,19 @@ async def cmd_museum_career(
 
         target_uid = raw_query
         target_name = bound_fallback_name or ""
-        matches = await search_museum_players_across_rounds(rounds, raw_query, limit=10)
+        matches = await search_museum_players_across_rounds(
+            rounds,
+            raw_query,
+            limit=10,
+            dedupe_by_uid=True,
+        )
         if not matches and bound_fallback_name:
-            matches = await search_museum_players_across_rounds(rounds, bound_fallback_name, limit=10)
+            matches = await search_museum_players_across_rounds(
+                rounds,
+                bound_fallback_name,
+                limit=10,
+                dedupe_by_uid=True,
+            )
         resolved, candidates = resolve_museum_career_candidates(matches, raw_query)
         if resolved is None and len(candidates) > 1:
             preview_lines = [

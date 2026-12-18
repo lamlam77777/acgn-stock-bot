@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import math
 import random
 import time
 from collections import Counter
@@ -73,6 +74,29 @@ def _round_label(rinfo: dict[str, Any]) -> str:
     rkey = str(rinfo.get("round") or "")
     num = int(rinfo.get("num") or 0)
     return f"R{num}" if num > 0 else rkey
+
+
+def _is_valid_museum_company(item: Any) -> bool:
+    """驗證博物館公司項目是否具備必要識別欄位與合法數值型別。"""
+    if not isinstance(item, dict):
+        return False
+    if not str(item.get("_id") or "").strip():
+        return False
+    if not str(item.get("companyName") or "").strip():
+        return False
+    for fk in ("lastPrice", "listPrice", "totalRelease", "totalValue", "profit", "capital"):
+        raw_v = item.get(fk)
+        if raw_v is None:
+            continue
+        if isinstance(raw_v, bool):
+            return False
+        try:
+            fv = float(raw_v)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(fv):
+            return False
+    return True
 
 
 def _company_effective_price(company: dict[str, Any]) -> float:
@@ -279,7 +303,7 @@ async def collect_museum_company_chronicle_with_status(
 
         if not isinstance(comps, list):
             return ("failed", None, round_meta)
-        valid_comps = [c for c in comps if isinstance(c, dict)]
+        valid_comps = [c for c in comps if _is_valid_museum_company(c)]
         has_corrupted = len(valid_comps) < len(comps)
         degraded_meta = round_meta if has_corrupted else None
         matched = [
@@ -572,7 +596,7 @@ async def collect_museum_player_career(
         mg_list: list[str] = []
         fd_list: list[str] = []
         for c in comps:
-            if not isinstance(c, dict):
+            if not _is_valid_museum_company(c):
                 failed_company_rkeys.add(rkey)
                 continue
             cname = str(c.get("companyName") or c.get("_id") or "").strip()
@@ -869,8 +893,9 @@ async def draw_museum_gacha(
         if not isinstance(comps, list):
             failed_attempts += 1
             continue
-        malformed_count = sum(1 for c in comps if not isinstance(c, dict))
-        valid = [c for c in comps if isinstance(c, dict) and not c.get("isSeal")]
+        valid_all = [c for c in comps if _is_valid_museum_company(c)]
+        malformed_count = len(comps) - len(valid_all)
+        valid = [c for c in valid_all if not c.get("isSeal")]
         if valid:
             chosen_round = rinfo
             unsealed = valid
@@ -958,10 +983,14 @@ async def draw_museum_gacha(
         f"出場賽季：**{rtitle}**（`{rlabel}`）｜卡池：{mode_label}",
         f"💬 *{commentary}*",
     ]
-    if chosen_malformed_count > 0:
-        desc_parts.append(
-            f"⚠️ 部分資料池：該屆公司清單含 `{chosen_malformed_count}` 筆異常項目已略過，排名與抽樣範圍可能不完整"
-        )
+    is_partial_pool = chosen_malformed_count > 0 or failed_attempts > 0
+    if is_partial_pool:
+        partial_reasons: list[str] = []
+        if failed_attempts > 0:
+            partial_reasons.append(f"抽取前有 `{failed_attempts}` 屆賽季請求失敗已略過")
+        if chosen_malformed_count > 0:
+            partial_reasons.append(f"該屆公司清單含 `{chosen_malformed_count}` 筆異常項目已略過")
+        desc_parts.append(f"⚠️ 部分資料池：{'；'.join(partial_reasons)}，抽樣與排名範圍可能不完整")
     embed = discord.Embed(
         title=f"🎁 【{rarity}】{cname}",
         url=comp_url,
@@ -992,11 +1021,15 @@ async def draw_museum_gacha(
         inline=False,
     )
 
-    footer_text = (
-        f"部分資料池（略過 {chosen_malformed_count} 筆異常項目）｜抽樣規則：先隨機選賽季、再從該屆抽出"
-        if chosen_malformed_count > 0
-        else "抽樣規則：先隨機選賽季、再從該屆抽出｜點擊按鈕可再抽、切換三強池或看歷屆走勢"
-    )
+    if is_partial_pool:
+        footer_tags: list[str] = []
+        if failed_attempts > 0:
+            footer_tags.append(f"略過 {failed_attempts} 屆失敗賽季")
+        if chosen_malformed_count > 0:
+            footer_tags.append(f"略過 {chosen_malformed_count} 筆異常項目")
+        footer_text = f"部分資料池（{'、'.join(footer_tags)}）｜抽樣規則：先隨機選賽季、再從該屆抽出"
+    else:
+        footer_text = "抽樣規則：先隨機選賽季、再從該屆抽出｜點擊按鈕可再抽、切換三強池或看歷屆走勢"
     _set_timed_footer(embed, footer_text)
     meta = {
         "company_name": cname,
@@ -1004,8 +1037,9 @@ async def draw_museum_gacha(
         "round": rkey,
         "round_label": rlabel,
         "rarity": rarity,
-        "status": "partial" if chosen_malformed_count > 0 else "complete",
+        "status": "partial" if is_partial_pool else "complete",
         "malformed_entries": chosen_malformed_count,
+        "failed_rounds": failed_attempts,
         "mode": norm_mode,
         "value_rank": v_rank,
         "price_rank": p_rank,
