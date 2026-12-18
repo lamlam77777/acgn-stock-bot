@@ -2188,6 +2188,7 @@ class OwnershipPendingSellTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ttl_log, [("ownershipSnapshot:c_outage:3", 8.0)])
         footer2 = emb2.footer.get("text", "") if isinstance(emb2.footer, dict) else (getattr(emb2.footer, "text", "") or "")
         self.assertIn("掛賣資料暫不可用", footer2)
+        self.assertIn("故障快取 8 秒", footer2)
 
 if __name__ == "__main__":
     unittest.main()
