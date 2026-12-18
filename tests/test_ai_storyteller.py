@@ -1,0 +1,504 @@
+"""AI 博物館說書人（acgnbot/ai_storyteller.py 與 museum_fun 整合）單元測試。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import types
+import unittest
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+# 零依賴離線環境相容（與 test_museum_fun.py 相同）
+if "discord" not in sys.modules:
+    import tests.test_museum_fun  # noqa: F401  # 復用現有 discord stub
+
+import acgnbot.museum_fun as museum_fun_mod
+from acgnbot.ai_storyteller import (
+    DEFAULT_GEMINI_MODEL,
+    AIStorytellerBusyError,
+    AIStorytellerDisabledError,
+    AIStorytellerError,
+    AIStorytellerRateLimitError,
+    MuseumAIStoryteller,
+    StoryResult,
+    _extract_gemini_text,
+    build_career_story_payload,
+    build_gacha_story_payload,
+    build_history_story_payload,
+    build_story_embed,
+    normalize_gemini_model,
+    sanitize_story_output,
+)
+
+
+def _footer_text(emb: Any) -> str:
+    f = getattr(emb, "footer", None)
+    if isinstance(f, dict):
+        return str(f.get("text") or "")
+    return str(getattr(f, "text", "") or "")
+
+
+def _ok_gemini_bytes(text: str, *, thought: str | None = None) -> bytes:
+    parts: list[dict[str, Any]] = []
+    if thought is not None:
+        parts.append({"thought": True, "text": thought})
+    parts.append({"text": text})
+    return json.dumps(
+        {
+            "candidates": [
+                {
+                    "finishReason": "STOP",
+                    "content": {"role": "model", "parts": parts},
+                }
+            ]
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+
+class FakeClock:
+    def __init__(self, start: float = 1000.0) -> None:
+        self.t = start
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, sec: float) -> None:
+        self.t += sec
+
+
+class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
+    def test_normalize_gemini_model_validation(self) -> None:
+        self.assertEqual(normalize_gemini_model("gemini-3.5-flash-lite"), "gemini-3.5-flash-lite")
+        self.assertEqual(normalize_gemini_model("models/gemini-3.8-flash"), "gemini-3.8-flash")
+        self.assertEqual(normalize_gemini_model("../evil/path"), DEFAULT_GEMINI_MODEL)
+        self.assertEqual(normalize_gemini_model("gemini-3.5?key=abc"), DEFAULT_GEMINI_MODEL)
+        self.assertEqual(normalize_gemini_model(""), DEFAULT_GEMINI_MODEL)
+        self.assertEqual(normalize_gemini_model("   "), DEFAULT_GEMINI_MODEL)
+
+    def test_sanitize_story_output_neutralizes_mentions_and_fences(self) -> None:
+        raw = "```markdown\n大家好 @everyone 與 @here！請看 <@123456> 和 <@!789> 與 <@&555> 及 <#999>\n\n\n\n第二段。\n```"
+        out = sanitize_story_output(raw)
+        self.assertNotIn("@everyone", out)
+        self.assertNotIn("@here", out)
+        self.assertIn("@\u200beveryone", out)
+        self.assertIn("@\u200bhere", out)
+        self.assertNotIn("<@123456>", out)
+        self.assertNotIn("<@!789>", out)
+        self.assertNotIn("<@&555>", out)
+        self.assertNotIn("<#999>", out)
+        self.assertNotIn("```", out)
+        self.assertNotIn("\n\n\n", out)
+
+        long_out = sanitize_story_output("A" * 2000, max_chars=100)
+        self.assertEqual(len(long_out), 100)
+        self.assertTrue(long_out.endswith("…"))
+
+    def test_extract_gemini_text_skips_thought_parts_and_handles_safety(self) -> None:
+        data = json.loads(_ok_gemini_bytes("精彩歷史講評！", thought="內部思考過程不應曝光").decode("utf-8"))
+        text = _extract_gemini_text(data)
+        self.assertEqual(text, "精彩歷史講評！")
+        self.assertNotIn("內部思考", text)
+
+        with self.assertRaises(AIStorytellerError):
+            _extract_gemini_text({"promptFeedback": {"blockReason": "SAFETY"}})
+        with self.assertRaises(AIStorytellerError):
+            _extract_gemini_text({"candidates": [{"finishReason": "SAFETY", "content": {"parts": []}}]})
+        with self.assertRaises(AIStorytellerError):
+            _extract_gemini_text({"candidates": []})
+
+    def test_career_payload_excludes_user_ids(self) -> None:
+        career = {
+            "user_id": "SECRET_ACGN_UID_999",
+            "display_name": "股神小明",
+            "seasons_count": 3,
+            "ranked_count": 2,
+            "best_rank": 1,
+            "best_rank_label": "R12",
+            "top1_count": 1,
+            "top3_count": 2,
+            "top10_count": 2,
+            "peak_wealth": 50_000_000,
+            "peak_wealth_label": "R12",
+            "total_accumulated_wealth": 90_000_000,
+            "chairman_seasons": 2,
+            "chairman_count": 3,
+            "chairman_top": [("初音未來", 2)],
+            "manager_seasons": 1,
+            "manager_count": 1,
+            "founder_count": 1,
+            "favorite_stocks": [("初音未來", 3, 1200)],
+            "status": "partial",
+            "failed_rounds": ["R10"],
+            "history": [{"label": "R11", "total_wealth": 40_000_000, "rank": 3}],
+        }
+        payload = build_career_story_payload(career)
+        serialized = json.dumps(payload, ensure_ascii=False)
+        self.assertNotIn("SECRET_ACGN_UID_999", serialized)
+        self.assertEqual(payload["player_name"], "股神小明")
+        self.assertEqual(payload["status"], "partial")
+        self.assertEqual(payload["failed_rounds_count"], 1)
+
+    async def test_disabled_storyteller_raises_without_http(self) -> None:
+        called = False
+
+        async def fake_post(*args: Any) -> tuple[int, dict[str, str], bytes]:
+            nonlocal called
+            called = True
+            return 200, {}, _ok_gemini_bytes("ok")
+
+        st = MuseumAIStoryteller(api_key="", http_post=fake_post)
+        self.assertFalse(st.is_enabled)
+        with self.assertRaises(AIStorytellerDisabledError):
+            await st.generate_story(kind="gacha", subject="測試", payload={"company_name": "測試"}, user_id=1)
+        self.assertFalse(called)
+
+    async def test_api_key_header_only_and_cache_skips_cooldown_and_quota(self) -> None:
+        clock = FakeClock()
+        calls: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+
+        async def fake_post(
+            url: str,
+            headers: dict[str, str],
+            body: dict[str, Any],
+            timeout: float,
+        ) -> tuple[int, dict[str, str], bytes]:
+            calls.append((url, headers, body))
+            return 200, {}, _ok_gemini_bytes("這是一段歷屆股王的傳奇故事。")
+
+        st = MuseumAIStoryteller(
+            api_key="AIzaSySecretKey123",
+            model="gemini-3.5-flash-lite",
+            user_cooldown_sec=30,
+            global_rpm=5,
+            daily_limit=10,
+            cache_ttl_sec=600,
+            clock=clock,
+            http_post=fake_post,
+        )
+        payload = {"company_name": "初音未來", "peak_price": 1000}
+
+        res1 = await st.generate_story(kind="history", subject="初音未來", payload=payload, user_id=101)
+        self.assertFalse(res1.cached)
+        self.assertEqual(res1.text, "這是一段歷屆股王的傳奇故事。")
+        self.assertEqual(len(calls), 1)
+        url, headers, _ = calls[0]
+        self.assertNotIn("AIzaSySecretKey123", url)
+        self.assertEqual(headers.get("x-goog-api-key"), "AIzaSySecretKey123")
+
+        # 同一筆 payload 立刻重查 -> 命中快取，不觸發冷卻、不增加 RPM/RPD
+        res2 = await st.generate_story(kind="history", subject="初音未來", payload=payload, user_id=101)
+        self.assertTrue(res2.cached)
+        self.assertEqual(len(calls), 1)
+        stats = st.get_stats()
+        self.assertEqual(stats["rpm_used"], 1)
+        self.assertEqual(stats["daily_used"], 1)
+        self.assertEqual(stats["cache_size"], 1)
+
+        # 超過 TTL 後再次請求 -> 重新呼叫上游
+        clock.advance(601.0)
+        res3 = await st.generate_story(kind="history", subject="初音未來", payload=payload, user_id=101)
+        self.assertFalse(res3.cached)
+        self.assertEqual(len(calls), 2)
+
+    async def test_single_flight_and_waiter_cancellation_safety(self) -> None:
+        clock = FakeClock()
+        gate = asyncio.Event()
+        call_count = 0
+
+        async def slow_post(
+            url: str,
+            headers: dict[str, str],
+            body: dict[str, Any],
+            timeout: float,
+        ) -> tuple[int, dict[str, str], bytes]:
+            nonlocal call_count
+            call_count += 1
+            await gate.wait()
+            return 200, {}, _ok_gemini_bytes("共享說書結果！")
+
+        st = MuseumAIStoryteller(api_key="test-key", clock=clock, http_post=slow_post)
+        payload = {"company_name": "雷姆"}
+
+        t1 = asyncio.create_task(st.generate_story(kind="history", subject="雷姆", payload=payload, user_id=1))
+        await asyncio.sleep(0)
+        t2 = asyncio.create_task(st.generate_story(kind="history", subject="雷姆", payload=payload, user_id=2))
+        t3 = asyncio.create_task(st.generate_story(kind="history", subject="雷姆", payload=payload, user_id=3))
+        await asyncio.sleep(0)
+
+        # 取消其中一位等待者 t2，不應影響 t1 與 t3
+        t2.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await t2
+
+        gate.set()
+        r1, r3 = await asyncio.gather(t1, t3)
+        self.assertEqual(call_count, 1)
+        self.assertFalse(r1.cached)
+        self.assertTrue(r3.cached)
+        self.assertEqual(r1.text, "共享說書結果！")
+        self.assertEqual(r3.text, "共享說書結果！")
+
+    async def test_user_cooldown_rpm_daily_and_concurrency_limits(self) -> None:
+        clock = FakeClock()
+        idx = 0
+
+        async def ok_post(*args: Any) -> tuple[int, dict[str, str], bytes]:
+            nonlocal idx
+            idx += 1
+            return 200, {}, _ok_gemini_bytes(f"故事 #{idx}")
+
+        st = MuseumAIStoryteller(
+            api_key="test-key",
+            user_cooldown_sec=30,
+            global_rpm=2,
+            daily_limit=3,
+            clock=clock,
+            http_post=ok_post,
+        )
+
+        # user 1 成功
+        await st.generate_story(kind="gacha", subject="A", payload={"id": 1}, user_id=1)
+        # user 1 立刻查不同目標 -> 個人冷卻
+        with self.assertRaises(AIStorytellerRateLimitError):
+            await st.generate_story(kind="gacha", subject="B", payload={"id": 2}, user_id=1)
+
+        # user 2 成功（RPM 達 2/2）
+        await st.generate_story(kind="gacha", subject="B", payload={"id": 2}, user_id=2)
+        # user 3 觸發全域 RPM 上限
+        with self.assertRaises(AIStorytellerRateLimitError):
+            await st.generate_story(kind="gacha", subject="C", payload={"id": 3}, user_id=3)
+
+        # 推進 61 秒後 RPM 恢復，user 3 成功（daily 達 3/3）
+        clock.advance(61.0)
+        await st.generate_story(kind="gacha", subject="C", payload={"id": 3}, user_id=3)
+
+        # 再推進 61 秒，但 24 小時上限已滿（3/3）
+        clock.advance(61.0)
+        with self.assertRaises(AIStorytellerRateLimitError):
+            await st.generate_story(kind="gacha", subject="D", payload={"id": 4}, user_id=4)
+
+        # 推進超過 24 小時後恢復
+        clock.advance(86401.0)
+        res = await st.generate_story(kind="gacha", subject="D", payload={"id": 4}, user_id=4)
+        self.assertEqual(res.text, "故事 #4")
+
+    async def test_concurrency_cap_returns_busy_error(self) -> None:
+        gate = asyncio.Event()
+
+        async def blocked_post(*args: Any) -> tuple[int, dict[str, str], bytes]:
+            await gate.wait()
+            return 200, {}, _ok_gemini_bytes("完成")
+
+        st = MuseumAIStoryteller(api_key="test-key", max_concurrent=1, http_post=blocked_post)
+        t1 = asyncio.create_task(st.generate_story(kind="gacha", subject="A", payload={"id": 1}, user_id=1))
+        await asyncio.sleep(0)
+        with self.assertRaises(AIStorytellerBusyError):
+            await st.generate_story(kind="gacha", subject="B", payload={"id": 2}, user_id=2)
+        gate.set()
+        await t1
+
+    async def test_429_backoff_and_transient_error_refunds_user_cooldown(self) -> None:
+        clock = FakeClock()
+        mode = {"step": "timeout"}
+
+        async def flaky_post(*args: Any) -> tuple[int, dict[str, str], bytes]:
+            if mode["step"] == "timeout":
+                raise asyncio.TimeoutError()
+            if mode["step"] == "429":
+                return 429, {"retry-after": "45"}, b"{}"
+            if mode["step"] == "secret_exc":
+                raise RuntimeError("failed with AIzaSySuperSecret")
+            return 200, {}, _ok_gemini_bytes("恢復成功！")
+
+        st = MuseumAIStoryteller(
+            api_key="AIzaSySuperSecret",
+            user_cooldown_sec=30,
+            global_rpm=10,
+            daily_limit=20,
+            clock=clock,
+            http_post=flaky_post,
+        )
+
+        # 1. Timeout 失敗後應退還個人冷卻，讓使用者可立即重試
+        with self.assertRaises(AIStorytellerError):
+            await st.generate_story(kind="gacha", subject="A", payload={"id": 1}, user_id=1)
+
+        mode["step"] = "secret_exc"
+        with self.assertRaises(AIStorytellerError) as ctx:
+            await st.generate_story(kind="gacha", subject="A", payload={"id": 1}, user_id=1)
+        self.assertNotIn("AIzaSySuperSecret", str(ctx.exception))
+
+        # 2. HTTP 429 應觸發 45 秒上游退避
+        mode["step"] = "429"
+        with self.assertRaises(AIStorytellerRateLimitError) as ctx429:
+            await st.generate_story(kind="gacha", subject="A", payload={"id": 1}, user_id=1)
+        self.assertEqual(ctx429.exception.retry_after, 45.0)
+
+        # 退避期間其他使用者也會被擋下
+        mode["step"] = "ok"
+        with self.assertRaises(AIStorytellerRateLimitError):
+            await st.generate_story(kind="gacha", subject="B", payload={"id": 2}, user_id=2)
+
+        # 退避結束後正常恢復
+        clock.advance(46.0)
+        res = await st.generate_story(kind="gacha", subject="B", payload={"id": 2}, user_id=2)
+        self.assertEqual(res.text, "恢復成功！")
+
+    async def test_museum_story_view_and_gacha_view_integration(self) -> None:
+        clock = FakeClock()
+
+        async def ok_post(*args: Any) -> tuple[int, dict[str, str], bytes]:
+            return 200, {}, _ok_gemini_bytes("這隻角色堪稱歷史股海傳奇！")
+
+        st = MuseumAIStoryteller(api_key="test-key", clock=clock, http_post=ok_post)
+
+        # 1. MuseumStoryView 點擊成功後會發送 Embed 並停用按鈕
+        view = museum_fun_mod.MuseumStoryView(
+            kind="history",
+            subject="初音未來",
+            payload=build_history_story_payload({"canonical_name": "初音未來", "history": [], "status": "partial"}),
+            storyteller=st,
+        )
+        interaction = MagicMock()
+        interaction.user = types.SimpleNamespace(id=555)
+        interaction.response = MagicMock()
+        interaction.response.defer = AsyncMock()
+        interaction.response.send_message = AsyncMock()
+        interaction.followup = MagicMock()
+        interaction.followup.send = AsyncMock()
+        interaction.edit_original_response = AsyncMock()
+
+        await view._on_story(interaction)
+        interaction.followup.send.assert_awaited_once()
+        sent_embed = interaction.followup.send.call_args.kwargs["embed"]
+        self.assertIn("初音未來", sent_embed.title)
+        self.assertIn("依部分可讀賽季資料", _footer_text(sent_embed))
+        self.assertTrue(view.story_btn.disabled)
+        self.assertEqual(view.story_btn.label, "🎙️ 已生成 AI 講評")
+
+        # 2. MuseumGachaView：未啟用時維持 3 顆按鈕；啟用時為 4 顆按鈕
+        gview_off = museum_fun_mod.MuseumGachaView(
+            owner_id=555,
+            rounds=[{"round": "round1", "num": 1, "title": "R1"}],
+            story_enabled=False,
+        )
+        self.assertEqual(len(gview_off.children), 3)
+        self.assertIsNone(gview_off.story_btn)
+
+        gview_on = museum_fun_mod.MuseumGachaView(
+            owner_id=555,
+            rounds=[{"round": "round1", "num": 1, "title": "R1"}],
+            last_company_name="雷姆",
+            last_meta={"company_name": "雷姆", "round_label": "R1", "rarity": "SSR", "price": 500},
+            story_enabled=True,
+            storyteller=st,
+        )
+        self.assertEqual(len(gview_on.children), 4)
+        self.assertIsNotNone(gview_on.story_btn)
+
+        clock.advance(40.0)
+        g_inter = MagicMock()
+        g_inter.user = types.SimpleNamespace(id=555)
+        g_inter.response = MagicMock()
+        g_inter.response.defer = AsyncMock()
+        g_inter.response.send_message = AsyncMock()
+        g_inter.followup = MagicMock()
+        g_inter.followup.send = AsyncMock()
+        g_inter.edit_original_response = AsyncMock()
+
+        await gview_on._on_story(g_inter)
+        g_inter.followup.send.assert_awaited_once()
+        self.assertTrue(gview_on.story_btn.disabled)
+
+        # 重設按鈕（模擬重抽新角色）
+        gview_on._reset_story_button()
+        self.assertFalse(gview_on.story_btn.disabled)
+        self.assertEqual(gview_on.story_btn.label, "🎙️ AI 說書人講評")
+
+    def test_build_story_embed_labels(self) -> None:
+        res = StoryResult(
+            text="精彩講評",
+            cached=True,
+            model="gemini-3.5-flash-lite",
+            kind="career",
+            subject="大富翁",
+            is_partial=False,
+        )
+        emb = build_story_embed(res)
+        self.assertIn("大富翁", emb.title)
+        self.assertEqual(emb.description, "精彩講評")
+        self.assertIn("快取命中", _footer_text(emb))
+        self.assertIn("歷屆生涯戰績牆", _footer_text(emb))
+
+
+    async def test_story_view_double_click_and_gacha_redraw_race_guard(self) -> None:
+        gate = asyncio.Event()
+
+        async def slow_post(*args: Any) -> tuple[int, dict[str, str], bytes]:
+            await gate.wait()
+            return 200, {}, _ok_gemini_bytes("講評完成")
+
+        st = MuseumAIStoryteller(api_key="test-key", http_post=slow_post)
+        view = museum_fun_mod.MuseumStoryView(
+            kind="history",
+            subject="初音未來",
+            payload={"company_name": "初音未來"},
+            storyteller=st,
+        )
+
+        def _make_inter(uid: int) -> MagicMock:
+            it = MagicMock()
+            it.user = types.SimpleNamespace(id=uid)
+            it.response = MagicMock()
+            it.response.defer = AsyncMock()
+            it.response.send_message = AsyncMock()
+            it.followup = MagicMock()
+            it.followup.send = AsyncMock()
+            it.edit_original_response = AsyncMock()
+            return it
+
+        i1 = _make_inter(10)
+        i2 = _make_inter(20)
+        t1 = asyncio.create_task(view._on_story(i1))
+        await asyncio.sleep(0)
+        # 生成進行中時，另一位點擊應收到進行中提示且不重複發公開回覆
+        await view._on_story(i2)
+        i2.response.send_message.assert_awaited_once()
+        self.assertIn("生成講評中", i2.response.send_message.call_args.args[0])
+        gate.set()
+        await t1
+        self.assertTrue(view.story_btn.disabled)
+
+        # Gacha 抽卡期間若已重抽（_reset_story_button 遞增 _draw_seq），舊講評完成後不可停用新角色的按鈕
+        gate2 = asyncio.Event()
+
+        async def slow_post2(*args: Any) -> tuple[int, dict[str, str], bytes]:
+            await gate2.wait()
+            return 200, {}, _ok_gemini_bytes("角色 A 講評")
+
+        st2 = MuseumAIStoryteller(api_key="test-key", http_post=slow_post2)
+        gview = museum_fun_mod.MuseumGachaView(
+            owner_id=555,
+            rounds=[{"round": "round1", "num": 1, "title": "R1"}],
+            last_company_name="角色A",
+            last_meta={"company_name": "角色A", "round_label": "R1"},
+            story_enabled=True,
+            storyteller=st2,
+        )
+        gi = _make_inter(555)
+        gt = asyncio.create_task(gview._on_story(gi))
+        await asyncio.sleep(0)
+        # 模擬使用者在 AI 生成期間重抽了角色 B
+        gview._reset_story_button()
+        gate2.set()
+        await gt
+        # 新角色 B 的按鈕必須仍保持啟用
+        self.assertFalse(gview.story_btn.disabled)
+        self.assertEqual(gview.story_btn.label, "🎙️ AI 說書人講評")
+
+
+if __name__ == "__main__":
+    unittest.main()

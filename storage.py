@@ -597,7 +597,7 @@ class SubscriptionStore:
 
     @staticmethod
     def _prune_old_backups(bdir: Path, *, prefix: str, retention_days: int) -> int:
-        """清理過期備份：daily_* 依天數保留（至少保留最新 1 份）；manual_/pre_round_ 保留最新 10 份。"""
+        """清理過期備份：daily_* 依天數保留（至少保留最新 1 份）；manual_/pre_round_ 保留最新 10 份且最長保留 30 天。"""
         now = time.time()
         matched = sorted(
             [p for p in bdir.iterdir() if p.is_file() and p.name.startswith(f"{prefix}_") and p.name.endswith(".db.gz")],
@@ -620,13 +620,16 @@ class SubscriptionStore:
                 except OSError:
                     pass
         else:
-            for p in matched[10:]:
+            max_age_cutoff = now - max(30, int(retention_days)) * 86400.0
+            for idx, p in enumerate(matched):
                 try:
-                    p.unlink()
-                    sha_p = p.parent / f"{p.name}.sha256"
-                    if sha_p.exists():
-                        sha_p.unlink()
-                    pruned += 1
+                    expired = p.stat().st_mtime < max_age_cutoff
+                    if idx >= 10 or expired:
+                        p.unlink()
+                        sha_p = p.parent / f"{p.name}.sha256"
+                        if sha_p.exists():
+                            sha_p.unlink()
+                        pruned += 1
                 except OSError:
                     pass
         return pruned

@@ -12,7 +12,7 @@
 
 | 資料類別 | 實際儲存欄位 | 用途說明 | 保存期限與清除方式 |
 | :--- | :--- | :--- | :--- |
-| Discord 帳號綁定 | Discord User ID、ACGN 遊戲帳號 ID 與名稱、選填之自訂公開顯示名稱（`/set_display_name`）、更新時間 | 執行 `/me`、`/dividends`、`/vip_plan`、`/player`（留空）、`/museum_career`（留空）、使用者右鍵「查詢 ACGN 玩家檔案」及點擊 `/stock` 卡片「🔒 我的持股」私密按鈕時帶入您的遊戲持股、歷史戰績與分紅試算 | 跨賽季保留；您可隨時執行 `/unbind` 立即刪除（或透過 `/set_display_name` 清除自訂顯示名稱） |
+| Discord 帳號綁定 | Discord User ID、ACGN 遊戲帳號 ID 與名稱、選填之自訂公開顯示名稱（`/set_display_name`）、更新時間 | 執行 `/me`、`/dividends`、`/vip_plan`、`/player`（留空）、`/museum_career`（留空）、使用者右鍵「查詢 ACGN 玩家檔案」及點擊 `/stock` 卡片「🔒 我的持股」私密按鈕時帶入您的遊戲持股、歷史戰績與分紅試算 | 跨賽季保留；您可隨時執行 `/unbind` 立即自線上資料庫刪除（或透過 `/set_display_name` 清除自訂顯示名稱；歷史備份副本依第 3 節輪替期限自然淘汰） |
 | 訂閱與推播設定 | Discord Channel ID、Discord User ID、訂閱之公司 ID／名稱、價位條件、週期設定、新創投資追蹤與上市自動轉追蹤偏好（`foundation_invest_alerts`）、VIP 監察範圍（`vip_alerts`）、已通知紀錄 | 執行定時推播、股價變動、目標價、掛單、即時成交、系統市場事件（股價更新／高價釋股／低量釋股）、新創計畫／新創投資即時追蹤（含上市自動轉追蹤）與 VIP 升級／Lv.5 監察的 `@通知` | 除系統市場事件與全站新創計畫通知外，每賽季（Round）結束自動清空（單一新創投資追蹤另於該新創結算完成時自動清除）；您可隨時執行 `/unsubscribe`、`/subscriptions` 跨頻道退訂或個別取消指令立即刪除 |
 | VIP 監察比對快照 | 已訂閱監察對象之 ACGN 公開玩家 ID、各公司 VIP 等級／分數基線與持股公司清單（`vip_user_monitors`、`vip_user_snapshots`）、受監察公司之公開 Lv.5 名單與第 7 名專屬全數 Lv.4 分數快照（`vip_company_snapshots`） | 供背景輪詢（預設 15 分鐘，可於 `/set_intervals` 調整為 3～180 分鐘）比對個人實際升級、Lv.5 降級、Lv.5 名單進出及第 7 名專屬 Lv.4 逼近威脅，避免冷啟動或網路異常時誤報 | 隨輪詢自動覆寫更新（離開第 7 名或停監／解綁時自動清空對應快照），並於每賽季（Round）結束時全部清空 |
 | 玩家選單名冊 | ACGN 公開玩家 ID、顯示名稱、公開大富翁排名與資產、公開身分標籤（如金管會），以及每位 Discord 使用者獨立的個人釘選與自訂別稱（依 Discord User ID 保存） | 提供每位使用者獨立的指令下拉選單（Autocomplete）快速選擇玩家與顯示身分徽章 | 公開名冊未釘選／未綁定資料於新賽季自動清除；個人釘選與別稱可透過 `/user_remove` 隨時移除 |
@@ -24,12 +24,22 @@
 ## 2. 資料來源與第三方服務
 
 1. 本機器人透過 Discord API 接收您主動觸發的斜線指令（Slash Commands）、右鍵選單與按鈕互動，並發送回覆訊息。
-2. 本機器人僅向 [acgn-stock.com](https://acgn-stock.com/) 與 [museum.acgn-stock.com](https://museum.acgn-stock.com/) 讀取公開的遊戲市場與玩家統計資料。
-3. 本機器人**不會**將您儲存於資料庫的資料出售、出租或提供給任何第三方廣告商或資料仲介。
+2. 本機器人向 [acgn-stock.com](https://acgn-stock.com/) 與 [museum.acgn-stock.com](https://museum.acgn-stock.com/) 讀取公開的遊戲市場與玩家統計資料。
+3. **可選 AI 博物館說書人（Google Gemini API）**：若管理員於伺服器啟用 `GEMINI_API_KEY`，且您主動點擊 `/museum_history`、`/museum_career` 或 `/museum_gacha` 卡片下方之「🎙️ AI 說書人講評」按鈕時，本機器人會將該卡片對應之**公開歷史博物館統計摘要**（角色／玩家公開顯示名稱、公開歷屆股價、市值、財富排名與公開持股彙整）傳送至 Google Gemini Developer API（`generativelanguage.googleapis.com`）以生成娛樂講評；本流程**不會**傳送您的 Discord User ID、ACGN User ID、私訊內容或帳號綁定紀錄。免費方案之資料處理適用 [Google Gemini API 服務條款](https://ai.google.dev/gemini-api/terms)。
+4. 本機器人**不會**將您儲存於資料庫的資料出售、出租或提供給任何第三方廣告商或資料仲介。
 
 ## 3. 資料安全
 
-本機器人部署於受存取控制的雲端伺服器（Google Cloud Platform），資料庫與快取檔案僅限伺服器本機讀取，不會上傳至公開程式碼儲存庫。為防範磁碟異常或資料損毀，系統每日自動執行 SQLite 線上熱備份（`.db.gz` 壓縮檔與 `.sha256` 校驗碼，保留 **7 天** 輪替與換季前快照），並可同步至受權限控管之私有 Google Cloud Storage（GCS）儲存貯體（僅限伺服器服務帳號與受授權之開發者存取）。惟任何網路傳輸或電子儲存方式皆無法保證百分之百安全，請勿透過本機器人指令輸入任何真實個人敏感資訊或密碼。
+本機器人部署於受存取控制的雲端伺服器（Google Cloud Platform），資料庫與快取檔案僅限伺服器本機讀取，不會上傳至公開程式碼儲存庫。
+
+**資料庫備份副本、保存期限與刪除例外**：為防範磁碟異常或資料損毀，系統會建立 SQLite 線上熱備份（`.db.gz` 與 `.sha256`，包含當下之帳號綁定、顯示名稱、訂閱與系統紀錄），並依下列規則輪替與同步：
+- **每日自動備份（`daily_`）**：預設保留 **7 天**（至少保留最新 1 份）。
+- **手動備份（`manual_`）與換季前快照（`pre_round_`）**：各保留最新 **10 份**且最長保存 **30 天**，到期自動清理。
+- **異地備份（GCS）**：可同步至受權限控管之私有 Google Cloud Storage 儲存貯體（僅限伺服器服務帳號與受授權之開發者存取），遵循上述備份生命週期。
+- **管理員手動下載附件**：Bot 擁有者執行 `/db_backup` 時預設**不**透過 Discord 傳送檔案（`attach_file=False`）；僅於擁有者明確指定 `attach_file=True` 且檔案不超過 8 MiB 時，該次備份壓縮檔才會透過 Discord 私密訊息（ephemeral）附件傳送供下載。
+- **備份副本刪除說明**：當您執行 `/unbind`、`/unsubscribe`、`/user_remove` 或申請人工刪除時，系統會立即自**線上 SQLite 資料庫**移除該筆資料；但既有之歷史備份壓縮檔與 GCS 備份副本不會逐檔改寫，該資料將於上述備份輪替期滿（每日備份 7 天、手動／換季備份最長 30 天）後隨舊備份自動淘汰。
+
+惟任何網路傳輸或電子儲存方式皆無法保證百分之百安全，請勿透過本機器人指令輸入任何真實個人敏感資訊或密碼。
 
 **系統日誌與保存說明**：本機器人僅於記憶體中保留最近 500 筆執行日誌供擁有者於 `/status` 除錯，應用程式本身不另寫入磁碟日誌檔；標準錯誤輸出（stderr）會由 GCP 主機之 `systemd`／`journald` 收集，內容僅包含連線狀態、錯誤診斷與必要的事件／頻道／操作識別碼（**不記錄**私訊或頻道聊天本文），僅限受授權之伺服器管理員讀取，並由主機 `journald` 輪替政策限制上限為 **200 MB**、最長保留 **14 天** 後自動清理。
 

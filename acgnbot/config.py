@@ -188,3 +188,13 @@ SUB_QUOTA_TYPE_LABELS: dict[str, str] = {
     "market_event": "系統市場事件通知",
     "vip": "VIP 監察通知",
 }
+
+# ── AI 博物館說書人（Google AI Studio 免費方案 GEMINI_API_KEY）──────────────────
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+AI_STORY_USER_COOLDOWN_SEC = _env_int("AI_STORY_USER_COOLDOWN_SEC", 30, min_value=5, max_value=3600)
+AI_STORY_GLOBAL_RPM = _env_int("AI_STORY_GLOBAL_RPM", 8, min_value=1, max_value=60)
+AI_STORY_DAILY_LIMIT = _env_int("AI_STORY_DAILY_LIMIT", 200, min_value=1, max_value=5000)
+AI_STORY_TIMEOUT_SEC = _env_float("AI_STORY_TIMEOUT_SEC", 20.0, min_value=5.0, max_value=60.0)
+AI_STORY_CACHE_TTL_SEC = _env_int("AI_STORY_CACHE_TTL_SEC", 3600, min_value=60, max_value=86400)
+AI_STORY_MAX_CONCURRENT = _env_int("AI_STORY_MAX_CONCURRENT", 2, min_value=1, max_value=5)

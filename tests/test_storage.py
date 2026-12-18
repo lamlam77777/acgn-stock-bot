@@ -1511,5 +1511,30 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertEqual(self.store.get_user_roster_aliases(9999), {})
 
 
+    def test_prune_old_manual_and_pre_round_backups_by_30_day_max_age(self):
+        import os, time
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / "db_backups"
+            bdir.mkdir()
+            now = time.time()
+            for prefix in ("manual", "pre_round"):
+                old_gz = bdir / f"{prefix}_20260101_000000_000.db.gz"
+                old_sha = bdir / f"{prefix}_20260101_000000_000.db.gz.sha256"
+                fresh_gz = bdir / f"{prefix}_20261218_000000_000.db.gz"
+                fresh_sha = bdir / f"{prefix}_20261218_000000_000.db.gz.sha256"
+                for fp in (old_gz, old_sha, fresh_gz, fresh_sha):
+                    fp.write_bytes(b"stub")
+                old_ts = now - 35 * 86400.0
+                os.utime(old_gz, (old_ts, old_ts))
+                os.utime(old_sha, (old_ts, old_ts))
+                pruned = SubscriptionStore._prune_old_backups(bdir, prefix=prefix, retention_days=7)
+                self.assertEqual(pruned, 1)
+                self.assertFalse(old_gz.exists())
+                self.assertFalse(old_sha.exists())
+                self.assertTrue(fresh_gz.exists())
+                self.assertTrue(fresh_sha.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

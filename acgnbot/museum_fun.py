@@ -29,6 +29,13 @@ from acgnbot.formatting import (
     fmt_num,
     truncate_label,
 )
+from acgnbot.ai_storyteller import (
+    AIStorytellerError,
+    build_career_story_payload,
+    build_gacha_story_payload,
+    build_history_story_payload,
+    build_story_embed,
+)
 from acgnbot.museum import _extract_museum_picture_url, _format_museum_user
 from ddp_client import MUSEUM_BASE_URL
 
@@ -45,6 +52,13 @@ _GACHA_COOLDOWN_SEC = 2.0
 def install(*, bot: ACGNStockBot) -> None:
     """注入主 Bot 實例供互動視圖按鈕回呼使用。"""
     globals().update(bot=bot)
+
+
+def _get_enabled_storyteller() -> Any | None:
+    st = getattr(bot, "storyteller", None) if bot is not None else None
+    if st is not None and getattr(st, "is_enabled", False):
+        return st
+    return None
 
 
 def _fmt_compact_tw(val: float | int) -> str:
@@ -420,12 +434,12 @@ async def collect_museum_company_chronicle(
     return result["history"]
 
 
-async def build_museum_history_message(
+async def build_museum_history_with_data(
     api: Any,
     rounds: list[dict[str, Any]],
     company_name: str,
-) -> tuple[discord.Embed, discord.File]:
-    """建立角色「歷屆身價編年史」跨賽季走勢圖與統計 Embed。"""
+) -> tuple[discord.Embed, discord.File, dict[str, Any]]:
+    """建立角色「歷屆身價編年史」跨賽季走勢圖、Embed 與純事實摘要資料。"""
     chronicle = await collect_museum_company_chronicle_with_status(api, rounds, company_name)
     history = chronicle["history"]
     failed_rounds: list[str] = chronicle["failed_rounds"]
@@ -563,7 +577,32 @@ async def build_museum_history_message(
         else "ACGN 歷史博物館編年史｜資料來源 museum.acgn-stock.com"
     )
     _set_timed_footer(embed, footer_note)
+    story_data = {
+        "canonical_name": canonical_name,
+        "history": history,
+        "peak_price": float(best_price_rec.get("price") or 0),
+        "peak_price_label": str(best_price_rec.get("label") or ""),
+        "peak_value": float(best_value_rec.get("total_value") or 0),
+        "peak_value_label": str(best_value_rec.get("label") or ""),
+        "best_value_rank": int(best_rank_rec["value_rank"]) if best_rank_rec is not None else None,
+        "best_value_rank_label": str(best_rank_rec.get("label") or "") if best_rank_rec is not None else "",
+        "top3_count": top3_cnt,
+        "seal_count": seal_cnt,
+        "status": chronicle.get("status", "complete"),
+        "failed_rounds": failed_rounds,
+    }
+    return embed, file, story_data
+
+
+async def build_museum_history_message(
+    api: Any,
+    rounds: list[dict[str, Any]],
+    company_name: str,
+) -> tuple[discord.Embed, discord.File]:
+    """建立角色「歷屆身價編年史」跨賽季走勢圖與統計 Embed。"""
+    embed, file, _ = await build_museum_history_with_data(api, rounds, company_name)
     return embed, file
+
 
 async def collect_museum_player_career(
     api: Any,
@@ -754,13 +793,13 @@ async def collect_museum_player_career(
     }
 
 
-async def build_museum_career_message(
+async def build_museum_career_with_data(
     api: Any,
     rounds: list[dict[str, Any]],
     user_id: str,
     player_name: str = "",
-) -> tuple[discord.Embed, discord.File | None]:
-    """建立玩家「歷屆生涯戰績牆」Embed 與跨賽季財富／排名圖表。"""
+) -> tuple[discord.Embed, discord.File | None, dict[str, Any]]:
+    """建立玩家「歷屆生涯戰績牆」Embed、跨賽季財富／排名圖表與生涯統計資料。"""
     career = await collect_museum_player_career(api, rounds, user_id, player_name=player_name)
     history = career["history"]
     failed_rounds: list[str] = career["failed_rounds"]
@@ -890,7 +929,24 @@ async def build_museum_career_message(
         else "ACGN 歷史博物館生涯戰績牆｜資料來源 museum.acgn-stock.com"
     )
     _set_timed_footer(embed, footer_note)
+    return embed, file, career
+
+
+async def build_museum_career_message(
+    api: Any,
+    rounds: list[dict[str, Any]],
+    user_id: str,
+    player_name: str = "",
+) -> tuple[discord.Embed, discord.File | None]:
+    """建立玩家「歷屆生涯戰績牆」Embed 與跨賽季財富／排名圖表。"""
+    embed, file, _ = await build_museum_career_with_data(
+        api,
+        rounds,
+        user_id,
+        player_name=player_name,
+    )
     return embed, file
+
 
 async def draw_museum_gacha(
     api: Any,
@@ -1079,17 +1135,101 @@ async def draw_museum_gacha(
         "company_id": cid,
         "round": rkey,
         "round_label": rlabel,
+        "round_title": rtitle,
         "rarity": rarity,
         "status": "partial" if is_partial_pool else "complete",
         "malformed_entries": total_malformed_entries,
         "malformed_skipped_rounds": malformed_skipped_rounds,
         "failed_rounds": failed_attempts,
         "mode": norm_mode,
+        "price": price,
+        "total_value": total_val,
+        "profit": profit,
+        "capital": capital,
+        "total_release": rel,
+        "total_companies": len(unsealed),
         "value_rank": v_rank,
         "price_rank": p_rank,
         "profit_rank": pr_rank,
     }
     return embed, meta
+
+
+class MuseumStoryView(discord.ui.View):
+    """附掛於 /museum_history 與 /museum_career 卡片的 AI 說書人講評按鈕視圖。"""
+
+    def __init__(
+        self,
+        *,
+        kind: str,
+        subject: str,
+        payload: dict[str, Any],
+        ephemeral_reply: bool = False,
+        storyteller: Any | None = None,
+    ) -> None:
+        super().__init__(timeout=180)
+        self.kind = str(kind)
+        self.subject = str(subject)
+        self.payload = dict(payload)
+        self.ephemeral_reply = bool(ephemeral_reply)
+        self._storyteller_override = storyteller
+        self._last_click_ts: float = 0.0
+        self._generating: bool = False
+        self._completed: bool = False
+
+        self.story_btn: discord.ui.Button[MuseumStoryView] = discord.ui.Button(
+            label="🎙️ AI 說書人講評",
+            style=discord.ButtonStyle.primary,
+        )
+        self.story_btn.callback = self._on_story  # type: ignore[method-assign]
+        self.add_item(self.story_btn)
+
+    async def _on_story(self, interaction: discord.Interaction) -> None:
+        if self._completed and not self.ephemeral_reply:
+            await interaction.response.send_message("此卡片已生成 AI 說書人講評。", ephemeral=True)
+            return
+        if self._generating:
+            await interaction.response.send_message("AI 說書人正在為此卡片生成講評中，請稍候片刻！", ephemeral=True)
+            return
+        now = time.monotonic()
+        if now - self._last_click_ts < _GACHA_COOLDOWN_SEC:
+            await interaction.response.send_message("說書人準備中，請稍候 2 秒再點擊！", ephemeral=True)
+            return
+        self._last_click_ts = now
+
+        st = self._storyteller_override if self._storyteller_override is not None else _get_enabled_storyteller()
+        if st is None or not getattr(st, "is_enabled", False):
+            await interaction.response.send_message(
+                "目前尚未啟用 AI 說書人功能（未設定 `GEMINI_API_KEY`）。",
+                ephemeral=True,
+            )
+            return
+
+        self._generating = True
+        try:
+            await interaction.response.defer(ephemeral=self.ephemeral_reply)
+            result = await st.generate_story(
+                kind=self.kind,
+                subject=self.subject,
+                payload=self.payload,
+                user_id=interaction.user.id,
+            )
+            story_embed = build_story_embed(result)
+            await interaction.followup.send(embed=story_embed, ephemeral=self.ephemeral_reply)
+            if not self.ephemeral_reply:
+                self._completed = True
+                self.story_btn.disabled = True
+                self.story_btn.label = "🎙️ 已生成 AI 講評"
+                try:
+                    await interaction.edit_original_response(view=self)
+                except Exception:
+                    pass
+        except AIStorytellerError as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+        except Exception as exc:
+            await interaction.followup.send(_format_safe_error("生成 AI 博物館說書講評", exc), ephemeral=True)
+        finally:
+            self._generating = False
 
 
 class MuseumGachaView(discord.ui.View):
@@ -1102,13 +1242,20 @@ class MuseumGachaView(discord.ui.View):
         *,
         mode: str = GACHA_MODE_ALL,
         last_company_name: str = "",
+        last_meta: dict[str, Any] | None = None,
+        story_enabled: bool | None = None,
+        storyteller: Any | None = None,
     ) -> None:
         super().__init__(timeout=180)
         self.owner_id = int(owner_id)
         self.rounds = list(rounds)
         self.mode = GACHA_MODE_TOP3 if mode == GACHA_MODE_TOP3 else GACHA_MODE_ALL
         self.last_company_name = last_company_name
+        self.last_meta: dict[str, Any] = dict(last_meta) if isinstance(last_meta, dict) else {}
+        self._storyteller_override = storyteller
         self._last_click_ts: float = 0.0
+        self._draw_seq: int = 0
+        self._story_generating_seq: int | None = None
 
         self.redraw_btn: discord.ui.Button[MuseumGachaView] = discord.ui.Button(
             label="🎲 再抽一隻",
@@ -1130,6 +1277,30 @@ class MuseumGachaView(discord.ui.View):
         )
         self.history_btn.callback = self._on_history  # type: ignore[method-assign]
         self.add_item(self.history_btn)
+
+        enable_story = (
+            bool(story_enabled)
+            if story_enabled is not None
+            else (
+                bool(getattr(storyteller, "is_enabled", False))
+                if storyteller is not None
+                else (_get_enabled_storyteller() is not None)
+            )
+        )
+        self.story_btn: discord.ui.Button[MuseumGachaView] | None = None
+        if enable_story:
+            self.story_btn = discord.ui.Button(
+                label="🎙️ AI 說書人講評",
+                style=discord.ButtonStyle.secondary,
+            )
+            self.story_btn.callback = self._on_story  # type: ignore[method-assign]
+            self.add_item(self.story_btn)
+
+    def _reset_story_button(self) -> None:
+        self._draw_seq += 1
+        if self.story_btn is not None:
+            self.story_btn.disabled = False
+            self.story_btn.label = "🎙️ AI 說書人講評"
 
     def _toggle_label(self) -> str:
         return "🎲 切換：全角色池" if self.mode == GACHA_MODE_TOP3 else "🏆 切換：僅抽三強"
@@ -1158,6 +1329,8 @@ class MuseumGachaView(discord.ui.View):
         try:
             embed, meta = await draw_museum_gacha(bot.api, self.rounds, mode=self.mode)
             self.last_company_name = str(meta.get("company_name") or "")
+            self.last_meta = dict(meta)
+            self._reset_story_button()
             await interaction.edit_original_response(embed=embed, view=self)
         except Exception as exc:
             await interaction.followup.send(_format_safe_error("抽取歷史角色盲盒", exc), ephemeral=True)
@@ -1168,17 +1341,21 @@ class MuseumGachaView(discord.ui.View):
         await interaction.response.defer()
         prev_mode = self.mode
         prev_company = self.last_company_name
+        prev_meta = dict(self.last_meta)
         next_mode = GACHA_MODE_ALL if prev_mode == GACHA_MODE_TOP3 else GACHA_MODE_TOP3
         try:
             embed, meta = await draw_museum_gacha(bot.api, self.rounds, mode=next_mode)
             self.mode = next_mode
             self._sync_toggle_button_label()
             self.last_company_name = str(meta.get("company_name") or "")
+            self.last_meta = dict(meta)
+            self._reset_story_button()
             await interaction.edit_original_response(embed=embed, view=self)
         except Exception as exc:
             self.mode = prev_mode
             self._sync_toggle_button_label()
             self.last_company_name = prev_company
+            self.last_meta = prev_meta
             await interaction.followup.send(_format_safe_error("切換歷史角色盲盒卡池", exc), ephemeral=True)
 
     async def _on_history(self, interaction: discord.Interaction) -> None:
@@ -1189,14 +1366,70 @@ class MuseumGachaView(discord.ui.View):
             return
         await interaction.response.defer(ephemeral=True)
         try:
-            embed, file = await build_museum_history_message(
+            embed, file, story_data = await build_museum_history_with_data(
                 bot.api,
                 self.rounds,
                 self.last_company_name,
             )
-            await interaction.followup.send(embed=embed, file=file, ephemeral=True)
+            st = self._storyteller_override if self._storyteller_override is not None else _get_enabled_storyteller()
+            if st is not None and getattr(st, "is_enabled", False):
+                h_view = MuseumStoryView(
+                    kind="history",
+                    subject=str(story_data.get("canonical_name") or self.last_company_name),
+                    payload=build_history_story_payload(story_data),
+                    ephemeral_reply=True,
+                    storyteller=st,
+                )
+                await interaction.followup.send(embed=embed, file=file, view=h_view, ephemeral=True)
+            else:
+                await interaction.followup.send(embed=embed, file=file, ephemeral=True)
         except Exception as exc:
             await interaction.followup.send(_format_safe_error("查詢角色歷屆身價編年史", exc), ephemeral=True)
+
+    async def _on_story(self, interaction: discord.Interaction) -> None:
+        if not await self._guard_interaction(interaction):
+            return
+        if not self.last_meta and not self.last_company_name:
+            await interaction.response.send_message("尚無可講評的盲盒角色資料。", ephemeral=True)
+            return
+        st = self._storyteller_override if self._storyteller_override is not None else _get_enabled_storyteller()
+        if st is None or not getattr(st, "is_enabled", False):
+            await interaction.response.send_message(
+                "目前尚未啟用 AI 說書人功能（未設定 `GEMINI_API_KEY`）。",
+                ephemeral=True,
+            )
+            return
+        seq = self._draw_seq
+        if self._story_generating_seq == seq:
+            await interaction.response.send_message("AI 說書人正在為此角色生成講評中，請稍候片刻！", ephemeral=True)
+            return
+        meta = dict(self.last_meta) if self.last_meta else {"company_name": self.last_company_name}
+        subject = str(meta.get("company_name") or self.last_company_name or "未知角色")
+        self._story_generating_seq = seq
+        try:
+            await interaction.response.defer()
+            result = await st.generate_story(
+                kind="gacha",
+                subject=subject,
+                payload=build_gacha_story_payload(meta),
+                user_id=interaction.user.id,
+            )
+            story_embed = build_story_embed(result)
+            await interaction.followup.send(embed=story_embed)
+            if self.story_btn is not None and self._draw_seq == seq:
+                self.story_btn.disabled = True
+                self.story_btn.label = "🎙️ 已生成 AI 講評"
+                try:
+                    await interaction.edit_original_response(view=self)
+                except Exception:
+                    pass
+        except AIStorytellerError as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+        except Exception as exc:
+            await interaction.followup.send(_format_safe_error("生成 AI 博物館說書講評", exc), ephemeral=True)
+        finally:
+            if self._story_generating_seq == seq:
+                self._story_generating_seq = None
 
 
 def resolve_museum_career_candidates(
@@ -1292,15 +1525,26 @@ class MuseumCareerSelectView(discord.ui.View):
         selected_name = self._candidate_map.get(selected_uid, selected_uid)
         await interaction.response.defer()
         try:
-            embed, file = await build_museum_career_message(
+            embed, file, career = await build_museum_career_with_data(
                 bot.api,
                 self.rounds,
                 selected_uid,
                 player_name=selected_name,
             )
+            st = _get_enabled_storyteller()
+            story_view = (
+                MuseumStoryView(
+                    kind="career",
+                    subject=str(career.get("display_name") or selected_name),
+                    payload=build_career_story_payload(career),
+                    storyteller=st,
+                )
+                if st is not None
+                else None
+            )
             if file is not None:
-                await interaction.edit_original_response(content=None, embed=embed, attachments=[file], view=None)
+                await interaction.edit_original_response(content=None, embed=embed, attachments=[file], view=story_view)
             else:
-                await interaction.edit_original_response(content=None, embed=embed, attachments=[], view=None)
+                await interaction.edit_original_response(content=None, embed=embed, attachments=[], view=story_view)
         except Exception as exc:
             await interaction.followup.send(_format_safe_error("查詢玩家歷屆生涯戰績牆", exc), ephemeral=True)

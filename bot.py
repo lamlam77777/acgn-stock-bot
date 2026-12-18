@@ -206,13 +206,21 @@ from acgnbot.museum import (  # noqa: E402
     search_museum_players_across_rounds_with_status,
 )
 import acgnbot.museum_fun as _museum_fun_mod  # noqa: E402
+from acgnbot.ai_storyteller import (  # noqa: E402
+    MuseumAIStoryteller,
+    build_career_story_payload,
+    build_history_story_payload,
+)
 from acgnbot.museum_fun import (  # noqa: E402
     GACHA_MODE_ALL,
     GACHA_MODE_TOP3,
     MuseumCareerSelectView,
     MuseumGachaView,
+    MuseumStoryView,
     build_museum_career_message,
+    build_museum_career_with_data,
     build_museum_history_message,
+    build_museum_history_with_data,
     draw_museum_gacha,
     resolve_museum_career_candidates,
 )
@@ -360,6 +368,7 @@ class ACGNStockBot(discord.Client):
             museum_cache_dir=museum_cache_dir,
             on_rate_limited=self._on_rate_limited,
         )
+        self.storyteller = MuseumAIStoryteller()
         self.store = SubscriptionStore(
             db_path,
             backup_dir=DB_BACKUP_DIR or None,
@@ -2110,6 +2119,7 @@ class ACGNStockBot(discord.Client):
         self.scheduled_push_loop.cancel()
         self.ddp_sync_watchdog_loop.cancel()
         self.vip_watch_loop.cancel()
+        await self.storyteller.close()
         await self.api.close()
         await super().close()
 
@@ -8548,11 +8558,11 @@ def _read_file_bytes(file_path: str) -> bytes:
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(
-    attach_file="是否將備份壓縮檔（.db.gz）作為私密附件回傳供下載（預設 True；超過 8 MB 時略過附件）",
+    attach_file="是否將備份壓縮檔（.db.gz）作為私密附件回傳供下載（預設 False；超過 8 MB 時略過附件）",
 )
 async def cmd_db_backup(
     interaction: discord.Interaction,
-    attach_file: bool = True,
+    attach_file: bool = False,
 ) -> None:
     if not await bot.is_bot_owner(interaction.user.id):
         await interaction.response.send_message(
@@ -9480,8 +9490,17 @@ async def cmd_museum_history(
                 if picked.get("companyName"):
                     canonical_name = str(picked["companyName"]).strip()
 
-        embed, file = await build_museum_history_message(bot.api, rounds, canonical_name)
-        await interaction.followup.send(embed=embed, file=file)
+        embed, file, story_data = await build_museum_history_with_data(bot.api, rounds, canonical_name)
+        if getattr(bot, "storyteller", None) and bot.storyteller.is_enabled:
+            story_view = MuseumStoryView(
+                kind="history",
+                subject=str(story_data.get("canonical_name") or canonical_name),
+                payload=build_history_story_payload(story_data),
+                storyteller=bot.storyteller,
+            )
+            await interaction.followup.send(embed=embed, file=file, view=story_view)
+        else:
+            await interaction.followup.send(embed=embed, file=file)
     except Exception as exc:
         await interaction.followup.send(_format_safe_error("查詢角色歷屆身價編年史", exc), ephemeral=True)
         return
@@ -9611,14 +9630,28 @@ async def cmd_museum_career(
         elif not target_name:
             target_name = raw_query
 
-        embed, file = await build_museum_career_message(
+        embed, file, career = await build_museum_career_with_data(
             bot.api,
             rounds,
             target_uid,
             player_name=target_name,
         )
-        if file is not None:
+        story_view = (
+            MuseumStoryView(
+                kind="career",
+                subject=str(career.get("display_name") or target_name),
+                payload=build_career_story_payload(career),
+                storyteller=bot.storyteller,
+            )
+            if (getattr(bot, "storyteller", None) and bot.storyteller.is_enabled)
+            else None
+        )
+        if file is not None and story_view is not None:
+            await interaction.followup.send(embed=embed, file=file, view=story_view)
+        elif file is not None:
             await interaction.followup.send(embed=embed, file=file)
+        elif story_view is not None:
+            await interaction.followup.send(embed=embed, view=story_view)
         else:
             await interaction.followup.send(embed=embed)
     except ValueError as exc:
@@ -9670,6 +9703,8 @@ async def cmd_museum_gacha(
             rounds,
             mode=chosen_mode,
             last_company_name=str(meta.get("company_name") or ""),
+            last_meta=meta,
+            storyteller=getattr(bot, "storyteller", None),
         )
         await interaction.followup.send(embed=embed, view=view)
     except Exception as exc:

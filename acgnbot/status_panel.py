@@ -248,9 +248,22 @@ async def build_status_embed() -> discord.Embed:
     catchup_cap_line = (
         f"• **斷線有限補發**：`{CATCHUP_MAX_AGE_SEC // 3600}` 小時內／每公司每類上限 `{CATCHUP_MAX_ITEMS_PER_COMPANY}` 筆（防洗版）"
     )
+    if hasattr(bot, "storyteller") and bot.storyteller is not None:
+        st_stats = bot.storyteller.get_stats()
+        if st_stats.get("enabled"):
+            bo = int(st_stats.get("backoff_remaining_sec") or 0)
+            bo_txt = f"｜退避 `{bo}`s" if bo > 0 else ""
+            ai_line = (
+                f"• **AI 說書人**：🟢 已啟用（`{st_stats['model']}`｜快取 `{st_stats['cache_size']}`｜"
+                f"RPM `{st_stats['rpm_used']}/{st_stats['rpm_limit']}`｜24h `{st_stats['daily_used']}/{st_stats['daily_limit']}`{bo_txt}）"
+            )
+        else:
+            ai_line = "• **AI 說書人**：⚪ 未啟用（未設定 `GEMINI_API_KEY`）"
+    else:
+        ai_line = "• **AI 說書人**：⚪ 未啟用"
     embed.add_field(
         name="🔔 維運與監控",
-        value=f"{sys_notify_line}\n{museum_due_line}\n{catchup_cap_line}",
+        value=f"{sys_notify_line}\n{museum_due_line}\n{catchup_cap_line}\n{ai_line}",
         inline=False,
     )
 
