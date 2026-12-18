@@ -2134,5 +2134,60 @@ class OwnershipPendingSellTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(order_calls), 1)
         self.assertEqual(charts_mod._OWNERSHIP_SNAPSHOT_INFLIGHT, {})
 
+    async def test_idless_orders_downgrade_to_partial_and_unavailable_uses_negative_cache(self):
+        import acgnbot.charts as charts_mod
+
+        # 1) Single short page containing an order without _id downgrades status to "partial"
+        api_idless = SimpleNamespace(
+            get_company_orders=AsyncMock(
+                return_value=[
+                    {"userId": "u1", "orderType": "賣出", "unitPrice": 20, "amount": 15, "done": 5},
+                    {"userId": "u1", "orderType": "賣出", "unitPrice": 20, "amount": 15, "done": 5},
+                ]
+            )
+        )
+        total_il, status_il = await charts_mod._fetch_pending_sell_shares(api_idless, "c_idless")
+        self.assertEqual(total_il, 20)
+        self.assertEqual(status_il, "partial")
+
+        # 2) Unavailable sell fetch writes short negative cache (8s) so repeated clicks do not hammer DDP
+        ttl_log: list[tuple[str, float]] = []
+        cache_store: dict[str, object] = {}
+        dir_count = 0
+        ord_count = 0
+
+        async def ok_directors(cid, offset=0, use_cache=True):
+            nonlocal dir_count
+            dir_count += 1
+            return [{"userId": "u1", "stocks": 300}]
+
+        async def fail_orders(cid, side, offset=0, use_cache=True):
+            nonlocal ord_count
+            ord_count += 1
+            raise RuntimeError("upstream outage")
+
+        def set_cached(k, v, ttl=30.0):
+            ttl_log.append((k, float(ttl)))
+            cache_store[k] = v
+
+        api_outage = SimpleNamespace(
+            get_company_directors=AsyncMock(side_effect=ok_directors),
+            get_company_orders=AsyncMock(side_effect=fail_orders),
+            get_user_info_http=AsyncMock(return_value={"name": "股東甲"}),
+            _get_cached=lambda k: cache_store.get(k),
+            _set_cached=set_cached,
+        )
+        comp = {"_id": "c_outage", "companyName": "故障公司", "totalRelease": 500}
+        emb1, f1 = await build_ownership_donut_message(api_outage, comp)
+        f1.close()
+        emb2, f2 = await build_ownership_donut_message(api_outage, comp)
+        f2.close()
+
+        self.assertEqual(dir_count, 1)
+        self.assertEqual(ord_count, 1)
+        self.assertEqual(ttl_log, [("ownershipSnapshot:c_outage:3", 8.0)])
+        footer2 = emb2.footer.get("text", "") if isinstance(emb2.footer, dict) else (getattr(emb2.footer, "text", "") or "")
+        self.assertIn("掛賣資料暫不可用", footer2)
+
 if __name__ == "__main__":
     unittest.main()

@@ -1755,6 +1755,7 @@ async def _fetch_pending_sell_shares(
     *,
     max_pages: int = 3,
     cache_ttl: float = 30.0,
+    negative_cache_ttl: float = 8.0,
 ) -> tuple[int, str]:
     """分頁抓取公司未成交賣單並合計掛賣中股數，回傳 (pending_sell_shares, status)。
 
@@ -1834,6 +1835,8 @@ async def _fetch_pending_sell_shares(
                             continue
                         seen_ids.add(oid_str)
                     else:
+                        # 缺乏穩定 _id 時無法保證跨頁相同訂單不產生去重歧義，保守標示 partial。
+                        status = "partial"
                         sig = (
                             str(o.get("userId") or ""),
                             str(o.get("orderType") or ""),
@@ -1861,8 +1864,10 @@ async def _fetch_pending_sell_shares(
                 if page_idx == max_pages - 1:
                     status = "partial"
 
-            if cache_ttl > 0 and status != "unavailable" and hasattr(api, "_set_cached"):
-                api._set_cached(agg_cache_key, (total_sell, status), ttl=cache_ttl)
+            if cache_ttl > 0 and hasattr(api, "_set_cached"):
+                eff_ttl = negative_cache_ttl if status == "unavailable" else cache_ttl
+                if eff_ttl > 0:
+                    api._set_cached(agg_cache_key, (total_sell, status), ttl=eff_ttl)
 
             return total_sell, status
         finally:
@@ -1934,6 +1939,7 @@ async def _fetch_ownership_snapshot(
     *,
     max_pages: int = 3,
     cache_ttl: float = 30.0,
+    negative_cache_ttl: float = 8.0,
 ) -> tuple[list[dict[str, Any]], int, str]:
     """同步拉取大股東名單與未成交賣單並共用單一 TTL 快取，避免兩組資料命中不同時間點的舊快取。"""
     snapshot_key = f"ownershipSnapshot:{company_id}:{max_pages}"
@@ -1963,8 +1969,10 @@ async def _fetch_ownership_snapshot(
                 _fetch_pending_sell_shares(api, company_id, max_pages=max_pages, cache_ttl=0.0),
             )
             directors_list = list(raw_directors or [])
-            if cache_ttl > 0 and sell_status != "unavailable" and hasattr(api, "_set_cached"):
-                api._set_cached(snapshot_key, (directors_list, pending_sell, sell_status), ttl=cache_ttl)
+            if cache_ttl > 0 and hasattr(api, "_set_cached"):
+                eff_ttl = negative_cache_ttl if sell_status == "unavailable" else cache_ttl
+                if eff_ttl > 0:
+                    api._set_cached(snapshot_key, (directors_list, pending_sell, sell_status), ttl=eff_ttl)
             return directors_list, pending_sell, sell_status
         finally:
             if _OWNERSHIP_SNAPSHOT_INFLIGHT.get(inflight_key) is task:
