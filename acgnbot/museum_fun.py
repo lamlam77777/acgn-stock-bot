@@ -1219,7 +1219,6 @@ class MuseumStoryView(discord.ui.View):
             return
         self._last_click_ts = now
 
-        await _sync_storyteller_owners(interaction.user.id)
         st = self._storyteller_override if self._storyteller_override is not None else _get_enabled_storyteller()
         if st is None or not getattr(st, "is_enabled", False):
             await interaction.response.send_message(
@@ -1227,17 +1226,26 @@ class MuseumStoryView(discord.ui.View):
                 ephemeral=True,
             )
             return
+
+        owner_only = bool(getattr(st, "owner_only", False))
+        reply_ephemeral = self.ephemeral_reply or owner_only
+        deferred = False
+        if owner_only:
+            await interaction.response.defer(ephemeral=reply_ephemeral)
+            deferred = True
+            await _sync_storyteller_owners(interaction.user.id)
         if not _storyteller_allows_user(st, interaction.user.id):
-            await interaction.response.send_message(
-                "AI 說書人目前僅限 Bot 擁有者使用或暫時停用中。",
-                ephemeral=True,
-            )
+            msg = "AI 說書人目前僅限 Bot 擁有者使用或暫時停用中。"
+            if deferred:
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
             return
 
-        reply_ephemeral = self.ephemeral_reply or bool(getattr(st, "owner_only", False))
         self._generating = True
         try:
-            await interaction.response.defer(ephemeral=reply_ephemeral)
+            if not deferred:
+                await interaction.response.defer(ephemeral=reply_ephemeral)
             result = await st.generate_story(
                 kind=self.kind,
                 subject=self.subject,
@@ -1420,7 +1428,6 @@ class MuseumGachaView(discord.ui.View):
         if not self.last_meta and not self.last_company_name:
             await interaction.response.send_message("尚無可講評的盲盒角色資料。", ephemeral=True)
             return
-        await _sync_storyteller_owners(interaction.user.id)
         st = self._storyteller_override if self._storyteller_override is not None else _get_enabled_storyteller()
         if st is None or not getattr(st, "is_enabled", False):
             await interaction.response.send_message(
@@ -1428,22 +1435,30 @@ class MuseumGachaView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        if not _storyteller_allows_user(st, interaction.user.id):
-            await interaction.response.send_message(
-                "AI 說書人目前僅限 Bot 擁有者使用或暫時停用中。",
-                ephemeral=True,
-            )
-            return
         seq = self._draw_seq
         if self._story_generating_seq == seq:
             await interaction.response.send_message("AI 說書人正在為此角色生成講評中，請稍候片刻！", ephemeral=True)
             return
+        owner_only = bool(getattr(st, "owner_only", False))
+        reply_ephemeral = owner_only
+        deferred = False
+        if owner_only:
+            await interaction.response.defer(ephemeral=reply_ephemeral)
+            deferred = True
+            await _sync_storyteller_owners(interaction.user.id)
+        if not _storyteller_allows_user(st, interaction.user.id):
+            msg = "AI 說書人目前僅限 Bot 擁有者使用或暫時停用中。"
+            if deferred:
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+            return
         meta = dict(self.last_meta) if self.last_meta else {"company_name": self.last_company_name}
         subject = str(meta.get("company_name") or self.last_company_name or "未知角色")
-        reply_ephemeral = bool(getattr(st, "owner_only", False))
         self._story_generating_seq = seq
         try:
-            await interaction.response.defer(ephemeral=reply_ephemeral)
+            if not deferred:
+                await interaction.response.defer(ephemeral=reply_ephemeral)
             result = await st.generate_story(
                 kind="gacha",
                 subject=subject,

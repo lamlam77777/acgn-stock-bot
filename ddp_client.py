@@ -590,6 +590,11 @@ class DDPSubRateLimiter:
 _SHARED_DDP_SUB_LIMITER = DDPSubRateLimiter(max_per_window=18, window_sec=60.0)
 
 
+
+class _MuseumNotFoundError(Exception):
+    """單次博物館 HTTP 請求明確回傳 404 Not Found 時使用（避免共享集合跨並行請求污染）。"""
+
+
 class ACGNStockClient:
     """
     封裝 Meteor DDP 訂閱查詢與簡易 HTTP 端點，內建 TTL 快取與並發限流，
@@ -617,7 +622,6 @@ class ACGNStockClient:
         )
         self._museum_disk_lock = threading.Lock()
         self._museum_disk_generation: int = 0
-        self._museum_not_found_urls: set[str] = set()
         self._log = logging.getLogger("acgn-ddp-client")
 
     async def _get_http(self) -> aiohttp.ClientSession:
@@ -2745,24 +2749,17 @@ class ACGNStockClient:
         max_redirects: int = 5,
         allowed_hosts: tuple[str, ...] = (MUSEUM_ALLOWED_HOST,),
         max_bytes: int = 10 * 1024 * 1024,
+        raise_on_404: bool = False,
     ) -> tuple[str | None, str | None]:
         """僅允許向白名單 HTTPS 主機請求、逐跳驗證 HTTP 重導向目的地並限制最大回應大小。"""
         current = validate_museum_url(url, allowed_hosts=allowed_hosts)
         if not current:
             self._log.warning("拒絕不安全的博物館請求網址: %r", url)
             return (None, None)
-        not_found_urls = getattr(self, "_museum_not_found_urls", None)
-        if not isinstance(not_found_urls, set):
-            not_found_urls = set()
-            self._museum_not_found_urls = not_found_urls
-        not_found_urls.discard(url)
-        not_found_urls.discard(current)
         limit_bytes = max(1024, int(max_bytes))
         for _ in range(max_redirects + 1):
             async with session.get(current, allow_redirects=False) as resp:
                 if resp.status == 200:
-                    not_found_urls.discard(current)
-                    not_found_urls.discard(url)
                     cl_header = resp.headers.get("Content-Length") if hasattr(resp, "headers") else None
                     if cl_header and str(cl_header).strip().isdigit() and int(str(cl_header).strip()) > limit_bytes:
                         self._log.warning("博物館回應標頭大小超過上限 (%s > %d bytes): %s", cl_header, limit_bytes, current)
@@ -2793,11 +2790,8 @@ class ACGNStockClient:
                         return (None, None)
                     current = nxt
                     continue
-                if resp.status == 404:
-                    if len(not_found_urls) >= 2048:
-                        not_found_urls.clear()
-                    not_found_urls.add(current)
-                    not_found_urls.add(url)
+                if resp.status == 404 and raise_on_404:
+                    raise _MuseumNotFoundError(current)
                 return (None, None)
         self._log.warning("博物館請求重導向次數過多，已中止: %s", url)
         return (None, None)
@@ -2979,17 +2973,14 @@ class ACGNStockClient:
         stocks: list[dict[str, Any]] = []
         wealth: dict[str, Any] = {}
         try:
-            page_html, _ = await self._fetch_museum_text_safe(session, url)
+            try:
+                page_html, _ = await self._fetch_museum_text_safe(session, url, raise_on_404=True)
+            except _MuseumNotFoundError:
+                not_found_res: dict[str, Any] = {"stocks": [], "wealth": {}, "not_found": True}
+                if hasattr(self, "_set_cached"):
+                    self._set_cached(cache_key, not_found_res, ttl=21600.0)
+                return not_found_res
             if page_html is None or not page_html.strip():
-                not_found_urls = getattr(self, "_museum_not_found_urls", None)
-                norm_url = validate_museum_url(url)
-                if isinstance(not_found_urls, set) and (
-                    url in not_found_urls or (norm_url and norm_url in not_found_urls)
-                ):
-                    not_found_res: dict[str, Any] = {"stocks": [], "wealth": {}, "not_found": True}
-                    if hasattr(self, "_set_cached"):
-                        self._set_cached(cache_key, not_found_res, ttl=21600.0)
-                    return not_found_res
                 if raise_on_error:
                     raise RuntimeError(f"無法安全讀取博物館玩家詳情頁或回應為空 {round_key}/{user_id}")
                 return empty
