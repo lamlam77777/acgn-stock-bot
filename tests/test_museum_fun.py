@@ -2454,5 +2454,49 @@ class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
             bot_mod.bot.get_verified_museum_rounds = orig_get_rounds
             museum_mod.bot = orig_museum_bot
 
+class TestLegacyMuseumCacheCleanup(unittest.TestCase):
+    def test_prune_legacy_museum_disk_cache_removes_v1_and_keeps_v2_and_companies(self) -> None:
+        import tempfile as _tempfile
+        from pathlib import Path as _Path
+        from ddp_client import ACGNStockClient
+
+        with _tempfile.TemporaryDirectory() as td:
+            base = _Path(td)
+            # 建立舊版 v1 殘留檔
+            for rel in (
+                "users/round36.json.gz",
+                "wealth/round36.json.gz",
+                "player_stocks/round36/u1.json.gz",
+            ):
+                p = base / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"v1")
+            # 建立新版 v2 與 companies 檔（必須完整保留）
+            kept_rels = (
+                "companies/round36.json.gz",
+                "users/v2/round36.json.gz",
+                "wealth/v2/round36.json.gz",
+                "player_stocks/v2/round36/u1.json.gz",
+            )
+            for rel in kept_rels:
+                p = base / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"v2")
+
+            client = ACGNStockClient(cache_ttl=0, museum_cache_dir=base)
+            removed = client.prune_legacy_museum_disk_cache()
+            self.assertEqual(removed, 3)
+            self.assertFalse((base / "users/round36.json.gz").exists())
+            self.assertFalse((base / "wealth/round36.json.gz").exists())
+            self.assertFalse((base / "player_stocks/round36").exists())
+            for rel in kept_rels:
+                self.assertTrue((base / rel).is_file())
+
+            stats = client.get_museum_disk_cache_stats()
+            self.assertEqual(stats["disk_company_rounds"], 1)
+            self.assertEqual(stats["disk_user_rounds"], 1)
+            self.assertEqual(stats["disk_wealth_rounds"], 1)
+            self.assertEqual(stats["disk_player_stocks_count"], 1)
+
 if __name__ == "__main__":
     unittest.main()
