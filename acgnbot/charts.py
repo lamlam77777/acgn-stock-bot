@@ -1199,7 +1199,7 @@ async def collect_museum_player_history(
                 hit_idx = idx
                 hit_row = row
                 break
-        if hit_row is None and name_norm:
+        if hit_row is None and not uid_target and name_norm:
             for idx, row in enumerate(rows, start=1):
                 if not isinstance(row, dict):
                     continue
@@ -1238,8 +1238,9 @@ async def collect_museum_player_history(
             return None
 
         matched_uid = ""
-        if uid_target and uid_target in user_map:
-            matched_uid = uid_target
+        if uid_target:
+            if uid_target in user_map:
+                matched_uid = uid_target
         elif name_norm:
             for u_k, u_v in user_map.items():
                 if str(u_v or "").strip().casefold() == name_norm:
@@ -1827,6 +1828,7 @@ async def _fetch_pending_sell_shares(
                 added_new = 0
                 for o in page:
                     if not isinstance(o, dict):
+                        status = "partial"
                         continue
                     oid = o.get("_id")
                     if oid is not None:

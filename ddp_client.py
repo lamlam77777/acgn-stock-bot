@@ -689,6 +689,12 @@ class ACGNStockClient:
             return base / "rounds.json.gz"
         if len(parts) == 3 and parts[1] in ("companies", "users", "wealth"):
             return base / parts[1] / f"{self._safe_cache_part(parts[2])}.json.gz"
+        if len(parts) == 4 and parts[1] in ("companies", "users", "wealth") and re.fullmatch(r"v\d+", parts[2]):
+            return base / parts[1] / parts[2] / f"{self._safe_cache_part(parts[3])}.json.gz"
+        if len(parts) >= 5 and parts[1] in ("player_stocks", "profile") and re.fullmatch(r"v\d+", parts[2]):
+            rk = self._safe_cache_part(parts[3])
+            item_id = self._safe_cache_part(":".join(parts[4:]))
+            return base / parts[1] / parts[2] / rk / f"{item_id}.json.gz"
         if len(parts) >= 4 and parts[1] in ("player_stocks", "profile"):
             rk = self._safe_cache_part(parts[2])
             item_id = self._safe_cache_part(":".join(parts[3:]))
@@ -789,8 +795,8 @@ class ACGNStockClient:
         results: dict[str, str] = {}
         tasks_spec = (
             ("companies", f"museum:companies:{round_key}", self.get_museum_round_companies),
-            ("users", f"museum:users:{round_key}", self.get_museum_round_users),
-            ("wealth", f"museum:wealth:{round_key}", self.get_museum_round_wealth_rank),
+            ("users", f"museum:users:v2:{round_key}", self.get_museum_round_users),
+            ("wealth", f"museum:wealth:v2:{round_key}", self.get_museum_round_wealth_rank),
         )
         for name, cache_key, fetcher in tasks_spec:
             if self.has_museum_disk_cache(cache_key):
@@ -2621,15 +2627,20 @@ class ACGNStockClient:
         self,
         round_key: str,
         use_cache: bool = True,
+        *,
+        raise_on_error: bool = False,
     ) -> dict[str, str]:
         """
         從 museum.acgn-stock.com/<round>/json/user-data.js 取得該歷史賽季玩家 ID → 名稱對照表。
         官方 JSON 欄位採精簡鍵名：i = _id, n = name。
+        當 raise_on_error=True 時，請求或解析失敗會拋出 RuntimeError 而非回傳空表。
         """
-        cache_key = f"museum:users:{round_key}"
+        cache_key = f"museum:users:v2:{round_key}"
         if use_cache:
             cached = await self._get_museum_cached(cache_key, ttl=21600.0)
-            if cached is not None:
+            if isinstance(cached, dict) and all(
+                isinstance(k, str) and k and isinstance(v, str) and v for k, v in cached.items()
+            ):
                 return cached
 
         session = await self._get_http()
@@ -2637,24 +2648,48 @@ class ACGNStockClient:
         try:
             raw_text, _ = await self._fetch_museum_text_safe(session, url)
             if raw_text is None:
+                if raise_on_error:
+                    raise RuntimeError(f"無法安全讀取博物館賽季玩家名冊 {round_key}")
                 return {}
             raw = raw_text.strip()
             eq_idx = raw.find("=")
             if eq_idx == -1:
+                if raise_on_error:
+                    raise RuntimeError(f"博物館玩家名冊格式異常 ({round_key})")
                 return {}
             payload = raw[eq_idx + 1 :].strip().rstrip(";")
             items = json.loads(payload)
             if not isinstance(items, list):
+                if raise_on_error:
+                    raise RuntimeError(f"博物館玩家名冊非清單格式 ({round_key})")
                 return {}
-            mapping = {
-                str(u.get("i")): str(u.get("n"))
-                for u in items
-                if isinstance(u, dict) and u.get("i") and u.get("n")
-            }
+            mapping: dict[str, str] = {}
+            malformed_count = 0
+            for u in items:
+                if isinstance(u, dict) and u.get("i") and u.get("n"):
+                    mapping[str(u.get("i"))] = str(u.get("n"))
+                else:
+                    malformed_count += 1
+            if malformed_count > 0:
+                if raise_on_error:
+                    raise RuntimeError(
+                        f"博物館玩家名冊包含 {malformed_count} 筆格式異常項目 ({round_key})"
+                    )
+                return mapping
             await self._set_museum_cached(cache_key, mapping, ttl=21600.0)
             return mapping
         except Exception:
+            if raise_on_error:
+                raise
             return {}
+
+    async def get_museum_round_users_strict(
+        self,
+        round_key: str,
+        use_cache: bool = True,
+    ) -> dict[str, str]:
+        """嚴格版賽季玩家名冊查詢：請求或解析失敗時拋出例外，供需區分失敗與空結果的統計使用。"""
+        return await self.get_museum_round_users(round_key, use_cache=use_cache, raise_on_error=True)
 
     async def _fetch_museum_text_safe(
         self,
@@ -2712,15 +2747,25 @@ class ACGNStockClient:
         self,
         round_key: str,
         use_cache: bool = True,
+        *,
+        raise_on_error: bool = False,
     ) -> dict[str, Any]:
         """
         從 museum.acgn-stock.com/<round>/seasonalReport/ 取得該歷史賽季最終季報的玩家財富排行（大富翁榜）。
         回傳 {"seasonId": str, "url": str, "rows": list[dict]}。
+        當 raise_on_error=True 時，請求、重導向或解析失敗會拋出 RuntimeError 而非回傳空哨兵。
         """
-        cache_key = f"museum:wealth:{round_key}"
+        cache_key = f"museum:wealth:v2:{round_key}"
         if use_cache:
             cached = await self._get_museum_cached(cache_key, ttl=21600.0)
-            if cached is not None:
+            if (
+                isinstance(cached, dict)
+                and isinstance(cached.get("rows"), list)
+                and all(
+                    isinstance(r, dict) and bool(str(r.get("userId") or "").strip())
+                    for r in cached["rows"]
+                )
+            ):
                 return cached
 
         base_report_url = f"{MUSEUM_BASE_URL}/{round_key}/seasonalReport/"
@@ -2729,6 +2774,8 @@ class ACGNStockClient:
         try:
             index_html, final_index_url = await self._fetch_museum_text_safe(session, base_report_url)
             if not index_html or not final_index_url:
+                if raise_on_error:
+                    raise RuntimeError(f"無法安全讀取博物館季報索引頁 {round_key}")
                 return empty
 
             m = re.search(r'url=([^"\']+)', index_html, re.IGNORECASE)
@@ -2739,20 +2786,28 @@ class ACGNStockClient:
                     re.IGNORECASE,
                 )
             if not m:
+                if raise_on_error:
+                    raise RuntimeError(f"博物館季報索引頁缺少重導向目標 ({round_key})")
                 return empty
             raw_target = m.group(1).strip()
             target_url = validate_museum_url(raw_target, base_url=final_index_url)
             if not target_url:
                 self._log.warning("略過不安全的博物館重導向目標網址: %r", raw_target)
+                if raise_on_error:
+                    raise RuntimeError(f"博物館季報重導向目標不安全 ({round_key})")
                 return empty
 
             page_html, resolved_target_url = await self._fetch_museum_text_safe(session, target_url)
             if not page_html or not resolved_target_url:
+                if raise_on_error:
+                    raise RuntimeError(f"無法安全讀取博物館季報頁面 {round_key}")
                 return empty
             target_url = resolved_target_url
 
             rows: list[dict[str, Any]] = []
             season_id = ""
+            found_wealth_island = False
+            malformed_rows = 0
             for raw_props in re.findall(r'props="([^"]+)"', page_html):
                 decoded_str = html.unescape(raw_props)
                 if "rankUserWealthData" not in decoded_str:
@@ -2760,41 +2815,100 @@ class ACGNStockClient:
                 obj = _decode_astro_props(json.loads(decoded_str))
                 wealth_list = obj.get("rankUserWealthData")
                 if isinstance(wealth_list, list):
+                    found_wealth_island = True
+
+                    def _is_valid_wealth_row(r: Any) -> bool:
+                        if not isinstance(r, dict):
+                            return False
+                        if not str(r.get("userId") or "").strip():
+                            return False
+                        has_num = False
+                        for fk in ("totalWealth", "money", "stocksValue"):
+                            raw_v = r.get(fk)
+                            if raw_v is None:
+                                continue
+                            if isinstance(raw_v, bool):
+                                return False
+                            try:
+                                fv = float(raw_v)
+                            except (TypeError, ValueError):
+                                return False
+                            if not math.isfinite(fv):
+                                return False
+                            has_num = True
+                        return has_num
+
+                    valid_rows = [r for r in wealth_list if _is_valid_wealth_row(r)]
+                    malformed_rows = len(wealth_list) - len(valid_rows)
+
+                    def _effective_wealth(r: dict[str, Any]) -> float:
+                        if r.get("totalWealth") is not None:
+                            return float(r["totalWealth"])
+                        return float(r.get("money") or 0) + float(r.get("stocksValue") or 0)
+
                     rows = sorted(
-                        [r for r in wealth_list if isinstance(r, dict)],
-                        key=lambda r: float(r.get("totalWealth") or 0),
+                        valid_rows,
+                        key=_effective_wealth,
                         reverse=True,
                     )
                     if rows:
                         season_id = str(rows[0].get("seasonId") or "")
                     break
 
+            if not found_wealth_island:
+                if raise_on_error:
+                    raise RuntimeError(f"博物館季報頁面缺少可辨認的 rankUserWealthData 結構 ({round_key})")
+                return empty
+            if malformed_rows > 0:
+                if raise_on_error:
+                    raise RuntimeError(
+                        f"博物館季報大富翁排行包含 {malformed_rows} 筆格式異常項目 ({round_key})"
+                    )
+                return {"seasonId": season_id, "url": target_url, "rows": rows}
+
             result = {"seasonId": season_id, "url": target_url, "rows": rows}
             await self._set_museum_cached(cache_key, result, ttl=21600.0)
             return result
         except Exception:
+            if raise_on_error:
+                raise
             return empty
+
+    async def get_museum_round_wealth_rank_strict(
+        self,
+        round_key: str,
+        use_cache: bool = True,
+    ) -> dict[str, Any]:
+        """嚴格版賽季大富翁排行查詢：請求、重導向或解析失敗時拋出例外，供需區分失敗與空結果的統計使用。"""
+        return await self.get_museum_round_wealth_rank(round_key, use_cache=use_cache, raise_on_error=True)
 
     async def get_museum_player_detail(
         self,
         round_key: str,
         user_id: str,
         use_cache: bool = True,
+        *,
+        raise_on_error: bool = False,
     ) -> dict[str, Any]:
         """
         從 museum.acgn-stock.com/<round>/accountInfo/<userId>/ 一次解析：
         - wealth: 賽季結算現金餘額、上季度財富統計、渡假狀態（isInVacation / isEndingVacation）等（BasicInfo.astro）
         - stocks: 完整持股清單（StockList Astro island: companyId, companyName, stocks, isSeal）
         共用 museum:player_stocks:{round}:{userId} 快取鍵，若遇舊版純 list 快取會自動重抓升級。
+        當 raise_on_error=True 時，請求或解析失敗會拋出 RuntimeError 而非回傳空哨兵。
         """
-        cache_key = f"museum:player_stocks:{round_key}:{user_id}"
+        cache_key = f"museum:player_stocks:v2:{round_key}:{user_id}"
         if use_cache:
             cached = await self._get_museum_cached(cache_key, ttl=10800.0)
             if (
                 isinstance(cached, dict)
-                and "stocks" in cached
+                and isinstance(cached.get("stocks"), list)
                 and isinstance(cached.get("wealth"), dict)
                 and "isInVacation" in cached["wealth"]
+                and (
+                    cached["wealth"].get("money") is not None
+                    or cached["wealth"].get("lastSeasonTotalWealth") is not None
+                )
             ):
                 return cached
 
@@ -2805,7 +2919,9 @@ class ACGNStockClient:
         wealth: dict[str, Any] = {}
         try:
             page_html, _ = await self._fetch_museum_text_safe(session, url)
-            if page_html is None:
+            if page_html is None or not page_html.strip():
+                if raise_on_error:
+                    raise RuntimeError(f"無法安全讀取博物館玩家詳情頁或回應為空 {round_key}/{user_id}")
                 return empty
 
             # 1. 解析 BasicInfo.astro 的財富統計欄位
@@ -2830,28 +2946,32 @@ class ACGNStockClient:
             wealth["isInVacation"] = "目前正在渡假中" in page_html
             wealth["isEndingVacation"] = "將於本商業季度結束渡假" in page_html
 
-            # 2. 解析 StockList Astro island 持股清單
+            # 2. 解析 StockList Astro island 持股清單（區分合法空清單與缺少結構）
             island_matches = re.findall(
                 r'<astro-island[^>]*component-url="([^"]*)"[^>]*props="([^"]+)"',
                 page_html,
             )
-            candidates: list[str] = [
+            stocklist_props: list[str] = [
                 props_raw for comp_url, props_raw in island_matches if "stocklist" in comp_url.lower()
             ]
-            if not candidates:
-                candidates = re.findall(r'props="([^"]+)"', page_html)
+            has_explicit_stocklist = bool(stocklist_props)
+            candidates: list[str] = stocklist_props if has_explicit_stocklist else re.findall(r'props="([^"]+)"', page_html)
 
+            found_stock_island = False
+            malformed_stocks = 0
             for raw_props in candidates:
                 decoded_str = html.unescape(raw_props)
-                if '"stocks"' not in decoded_str or '"companyId"' not in decoded_str:
+                if not has_explicit_stocklist and ('"stocks"' not in decoded_str or '"companyId"' not in decoded_str):
                     continue
                 obj = _decode_astro_props(json.loads(decoded_str))
-                data_list = obj.get("data")
+                data_list = obj.get("data") if isinstance(obj, dict) else None
                 if not isinstance(data_list, list):
                     continue
+                found_stock_island = True
                 parsed: list[dict[str, Any]] = []
                 for item in data_list:
                     if not isinstance(item, dict) or not item.get("companyId"):
+                        malformed_stocks += 1
                         continue
                     qty = int(item.get("stocks") or 0)
                     if qty <= 0:
@@ -2864,15 +2984,49 @@ class ACGNStockClient:
                             "isSeal": bool(item.get("isSeal", False)),
                         }
                     )
-                if parsed or "stocklist" in (candidates[0] if candidates else "").lower():
-                    stocks = parsed
-                    break
+                stocks = parsed
+                break
+
+            has_basic_wealth = (
+                wealth.get("money") is not None
+                or wealth.get("lastSeasonTotalWealth") is not None
+            )
+            if not found_stock_island:
+                if raise_on_error:
+                    raise RuntimeError(f"博物館玩家詳情頁缺少可辨認的 StockList 結構 ({round_key}/{user_id})")
+                return empty
+            if not has_basic_wealth:
+                if raise_on_error:
+                    raise RuntimeError(f"博物館玩家詳情頁缺少 BasicInfo 財富欄位 ({round_key}/{user_id})")
+                return {"stocks": stocks, "wealth": wealth}
+            if malformed_stocks > 0:
+                if raise_on_error:
+                    raise RuntimeError(
+                        f"博物館玩家持股清單包含 {malformed_stocks} 筆格式異常項目 ({round_key}/{user_id})"
+                    )
+                return {"stocks": stocks, "wealth": wealth}
 
             result: dict[str, Any] = {"stocks": stocks, "wealth": wealth}
             await self._set_museum_cached(cache_key, result, ttl=10800.0)
             return result
         except Exception:
+            if raise_on_error:
+                raise
             return empty
+
+    async def get_museum_player_detail_strict(
+        self,
+        round_key: str,
+        user_id: str,
+        use_cache: bool = True,
+    ) -> dict[str, Any]:
+        """嚴格版玩家詳情查詢：請求或解析失敗時拋出例外，供需區分失敗與空結果的統計使用。"""
+        return await self.get_museum_player_detail(
+            round_key,
+            user_id,
+            use_cache=use_cache,
+            raise_on_error=True,
+        )
 
     async def get_museum_player_stocks(
         self,

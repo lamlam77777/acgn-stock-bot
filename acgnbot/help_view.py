@@ -179,6 +179,9 @@ def build_help_embed(category: str = "overview") -> discord.Embed:
                 "• `/museum_top3` — 查看歷史博物館各賽季前 3 名（總市值／股價／營利／資本額／玩家財富）。\n"
                 "• `/museum_stock` — 跨賽季模糊搜尋歷史博物館公司資料（支援名稱／別名／標籤／錯字或貼網址）。\n"
                 "• `/museum_player` — 跨賽季模糊搜尋歷史博物館玩家資料（財富排行、董事長／經理紀錄）。"
+                "\n• `/museum_history` — 角色「歷屆身價編年史」跨賽季股價／市值走勢圖與名次里程碑。\n"
+                "• `/museum_career` — 玩家「歷屆生涯戰績牆」（財富排名走勢、董監創辦履歷與常駐愛股）。\n"
+                "• `/museum_gacha` — 歷史「傳奇角色盲盒」隨機抽卡（全角色池／三強池切換、稀有度評級與一鍵看走勢）。"
             ),
             inline=False,
         )

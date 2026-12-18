@@ -23,6 +23,9 @@ VIP 加權分紅試算、VIP 產品消費規劃與本季購買明細（含超額
 - /museum_top3 [round]                : 歷史博物館各賽季五榜前三名多卡片（公司四榜＋最終季報玩家財富前 3）
 - /museum_stock <company> [round]     : 歷史博物館公司跨賽季模糊查詢（留空自動跨全賽季搜尋；名稱／別名標籤／跳字／錯字容錯、總覽＋Markdown 角色簡介雙頁、跨賽季多筆切換與貼網址）
 - /museum_player [player] [round]     : 歷史博物館玩家跨賽季模糊查詢（留空自動跨全賽季搜尋；總覽職位＋歷史持股明細雙頁分頁瀏覽，支援跨賽季切換與貼網址）
+- /museum_history <company>           : 歷史博物館角色「歷屆身價編年史」跨賽季股價／市值走勢圖與名次里程碑
+- /museum_career [player]             : 歷史博物館玩家「歷屆生涯戰績牆」（跨賽季財富／大富翁排名走勢、董監創辦履歷與常駐愛股）
+- /museum_gacha [mode]                : 歷史博物館「傳奇角色盲盒」隨機抽卡（支援全角色池／歷屆三強切換、稀有度評級與一鍵看歷屆走勢）
 
 [即時推播與訂閱管理（僅限公會安裝，皆自動 @訂閱者）]
 - /sub_schedule / /unsub_schedule     : 公司定時推播通知（1～1440 分鐘，於 /subscriptions 顯示下次推播時間）
@@ -197,7 +200,21 @@ from acgnbot.museum import (  # noqa: E402
     museum_player_autocomplete,
     museum_round_autocomplete,
     search_museum_companies_across_rounds,
+    fetch_museum_player_detail_checked,
+    fetch_museum_wealth_rank_checked,
     search_museum_players_across_rounds,
+    search_museum_players_across_rounds_with_status,
+)
+import acgnbot.museum_fun as _museum_fun_mod  # noqa: E402
+from acgnbot.museum_fun import (  # noqa: E402
+    GACHA_MODE_ALL,
+    GACHA_MODE_TOP3,
+    MuseumCareerSelectView,
+    MuseumGachaView,
+    build_museum_career_message,
+    build_museum_history_message,
+    draw_museum_gacha,
+    resolve_museum_career_candidates,
 )
 import acgnbot.foundations as _foundations_mod  # noqa: E402
 from acgnbot.foundations import (  # noqa: E402
@@ -1066,8 +1083,8 @@ class ACGNStockBot(discord.Client):
                     continue
                 all_cached = (
                     self.api.has_museum_disk_cache(f"museum:companies:{rkey}")
-                    and self.api.has_museum_disk_cache(f"museum:users:{rkey}")
-                    and self.api.has_museum_disk_cache(f"museum:wealth:{rkey}")
+                    and self.api.has_museum_disk_cache(f"museum:users:v2:{rkey}")
+                    and self.api.has_museum_disk_cache(f"museum:wealth:v2:{rkey}")
                 )
                 if all_cached:
                     done_rounds += 1
@@ -6143,6 +6160,7 @@ _subscriptions_view_mod.install(bot=bot)
 _link_preview_mod.install(bot=bot)
 _bind_view_mod.install(bot=bot)
 _vip_alerts_mod.install(bot=bot)
+_museum_fun_mod.install(bot=bot)
 
 # 全域攔截所有互動元件（按鈕、下拉選單）：黑名單成員即使點擊他人觸發的訊息亦完全無法互動
 _ORIG_VIEW_INTERACTION_CHECK = discord.ui.View.interaction_check
@@ -9193,14 +9211,18 @@ async def cmd_museum_player(
     raw_query = (player or "").strip()
     url_rkey: str | None = None
     bound_fallback_name: str | None = None
+    is_bound_lookup = False
+    from_link_uid = False
     if raw_query:
         parsed_links = extract_acgn_links(raw_query)
         for kind, val in parsed_links:
             if kind == "museum_player":
                 url_rkey, raw_query = val.split(":", 1)
+                from_link_uid = True
                 break
             if kind == "player":
                 raw_query = val
+                from_link_uid = True
                 break
     else:
         bound = await bot._run_db(bot.store.get_bound_account, interaction.user.id)
@@ -9212,6 +9234,7 @@ async def cmd_museum_player(
             return
         raw_query = bound.acgn_user_id
         bound_fallback_name = bound.acgn_user_name
+        is_bound_lookup = True
 
     await interaction.response.defer()
     try:
@@ -9229,30 +9252,49 @@ async def cmd_museum_player(
             if not round_info:
                 await interaction.followup.send(f"找不到歷史賽季 `{target_rkey}`，請從下拉選單選取。")
                 return
-            companies, user_map, wealth_data = await asyncio.gather(
+            async def _fetch_single_round_users(rk: str) -> dict[str, str]:
+                if hasattr(bot.api, "get_museum_round_users_strict"):
+                    return await bot.api.get_museum_round_users_strict(rk, use_cache=True)
+                return await bot.api.get_museum_round_users(rk, use_cache=True)
+
+            try:
+                user_map = await _fetch_single_round_users(round_info["round"])
+                if not isinstance(user_map, dict):
+                    raise RuntimeError("invalid user_map")
+            except Exception:
+                await interaction.followup.send(
+                    f"⚠️ 歷史博物館 **{round_info['title']}** 的玩家名冊讀取失敗，暫無法確認「`{raw_query}`」的紀錄，請稍後重試。"
+                )
+                return
+            companies, (wealth_data, wealth_failed) = await asyncio.gather(
                 bot.api.get_museum_round_companies(round_info["round"], use_cache=True),
-                bot.api.get_museum_round_users(round_info["round"], use_cache=True),
-                bot.api.get_museum_round_wealth_rank(round_info["round"], use_cache=True),
+                fetch_museum_wealth_rank_checked(bot.api, round_info["round"]),
             )
             wealth_rows = (wealth_data or {}).get("rows") or []
+            is_proven_uid = is_bound_lookup or from_link_uid
             if raw_query in user_map:
                 raw_matches = [(raw_query, user_map[raw_query])]
+            elif is_proven_uid:
+                raw_matches = []
             else:
                 raw_matches = search_museum_players_fuzzy(user_map, raw_query, wealth_rows=wealth_rows, limit=25)
-                if not raw_matches and bound_fallback_name:
-                    raw_matches = search_museum_players_fuzzy(
-                        user_map, bound_fallback_name, wealth_rows=wealth_rows, limit=25
-                    )
             if not raw_matches:
-                await interaction.followup.send(
-                    f"在歷史博物館 **{round_info['title']}** 中找不到符合「`{raw_query}`」的玩家。"
-                )
+                if is_bound_lookup:
+                    disp = bound_fallback_name or raw_query
+                    await interaction.followup.send(
+                        f"在歷史博物館 **{round_info['title']}** 中找不到你綁定的帳號「**{disp}**」（`{raw_query}`）的紀錄。"
+                        "若想以名稱搜尋其他同名帳號，請手動輸入 `player` 參數查詢。"
+                    )
+                else:
+                    await interaction.followup.send(
+                        f"在歷史博物館 **{round_info['title']}** 中找不到符合「`{raw_query}`」的玩家。"
+                    )
                 return
 
             matches = [(round_info, uid, uname) for uid, uname in raw_matches]
             first_uid = matches[0][1]
-            player_detail = await bot.api.get_museum_player_detail(
-                round_info["round"], first_uid, use_cache=True
+            player_detail, detail_failed = await fetch_museum_player_detail_checked(
+                bot.api, round_info["round"], first_uid
             )
             player_stocks = player_detail.get("stocks") or []
             player_wealth = player_detail.get("wealth") or {}
@@ -9266,6 +9308,8 @@ async def cmd_museum_player(
                 player_wealth=player_wealth,
                 active_tab="overview",
                 page=0,
+                wealth_fetch_failed=wealth_failed,
+                detail_fetch_failed=detail_failed,
             )
             view = MuseumPlayerView(
                 round_info,
@@ -9280,6 +9324,8 @@ async def cmd_museum_player(
                 active_tab="overview",
                 page=0,
                 total_pages=total_pages,
+                wealth_fetch_failed=wealth_failed,
+                detail_fetch_failed=detail_failed,
             )
             content = (
                 f"共找到 `{len(matches)}` 位相近歷史玩家，已顯示最接近結果（可用下方選單切換）："
@@ -9289,22 +9335,52 @@ async def cmd_museum_player(
             await interaction.followup.send(content=content, embed=embed, view=view)
             return
 
-        # 跨全部歷史賽季模糊搜尋模式
-        matches = await search_museum_players_across_rounds(rounds, raw_query, limit=None)
-        if not matches and bound_fallback_name:
-            matches = await search_museum_players_across_rounds(rounds, bound_fallback_name, limit=None)
+        # 跨全部歷史賽季搜尋模式（已綁定帳號與玩家網址皆僅限精確 UID，並嚴格區分名冊讀取失敗與查無紀錄）
+        is_proven_uid = is_bound_lookup or from_link_uid
+        search_res = await search_museum_players_across_rounds_with_status(
+            rounds,
+            raw_query,
+            limit=None,
+            exact_id_only=is_proven_uid,
+        )
+        matches = search_res["matches"]
+        failed_rounds = search_res["failed_rounds"]
+        total_search_rounds = search_res["total_rounds"]
+        succeeded_search_rounds = search_res["succeeded_rounds"]
         if not matches:
-            await interaction.followup.send(
-                f"在歷史博物館全部 `{len(rounds)}` 個賽季中皆找不到符合「`{raw_query}`」的玩家。"
-            )
+            if failed_rounds:
+                preview = "、".join(failed_rounds[:5])
+                if len(failed_rounds) > 5:
+                    preview += f" 等 {len(failed_rounds)} 屆"
+                if is_bound_lookup:
+                    disp = bound_fallback_name or raw_query
+                    await interaction.followup.send(
+                        f"⚠️ 歷史博物館部分或全部賽季玩家名冊讀取失敗（成功 `{succeeded_search_rounds}/{total_search_rounds}` 屆；失敗：`{preview}`），"
+                        f"暫無法確認你綁定的帳號「**{disp}**」（`{raw_query}`）是否存在紀錄，請稍後重試。"
+                    )
+                else:
+                    await interaction.followup.send(
+                        f"⚠️ 歷史博物館部分或全部賽季玩家名冊讀取失敗（成功 `{succeeded_search_rounds}/{total_search_rounds}` 屆；失敗：`{preview}`），"
+                        f"暫無法確認是否包含「`{raw_query}`」，請稍後重試。"
+                    )
+            elif is_bound_lookup:
+                disp = bound_fallback_name or raw_query
+                await interaction.followup.send(
+                    f"在歷史博物館全部 `{len(rounds)}` 個賽季中皆找不到你綁定的帳號「**{disp}**」（`{raw_query}`）的紀錄。"
+                    "若想以名稱搜尋其他同名帳號，請手動輸入 `player` 參數查詢。"
+                )
+            else:
+                await interaction.followup.send(
+                    f"在歷史博物館全部 `{len(rounds)}` 個賽季中皆找不到符合「`{raw_query}`」的玩家。"
+                )
             return
 
         first_round, first_uid, _ = matches[0]
-        companies, user_map, wealth_data, player_detail = await asyncio.gather(
+        companies, user_map, (wealth_data, wealth_failed), (player_detail, detail_failed) = await asyncio.gather(
             bot.api.get_museum_round_companies(first_round["round"], use_cache=True),
             bot.api.get_museum_round_users(first_round["round"], use_cache=True),
-            bot.api.get_museum_round_wealth_rank(first_round["round"], use_cache=True),
-            bot.api.get_museum_player_detail(first_round["round"], first_uid, use_cache=True),
+            fetch_museum_wealth_rank_checked(bot.api, first_round["round"]),
+            fetch_museum_player_detail_checked(bot.api, first_round["round"], first_uid),
         )
         player_stocks = player_detail.get("stocks") or []
         player_wealth = player_detail.get("wealth") or {}
@@ -9318,6 +9394,8 @@ async def cmd_museum_player(
             player_wealth=player_wealth,
             active_tab="overview",
             page=0,
+            wealth_fetch_failed=wealth_failed,
+            detail_fetch_failed=detail_failed,
         )
         matched_rounds_cnt = len({rinfo["round"] for rinfo, _, _ in matches})
         view = MuseumPlayerView(
@@ -9333,16 +9411,271 @@ async def cmd_museum_player(
             active_tab="overview",
             page=0,
             total_pages=total_pages,
+            wealth_fetch_failed=wealth_failed,
+            detail_fetch_failed=detail_failed,
         )
-        content = (
-            f"跨賽季共找到 `{len(matches)}` 筆相近歷史玩家（涵蓋 `{matched_rounds_cnt}` 個歷史賽季），已顯示最新／最接近結果："
-            if len(matches) > 1
-            else None
-        )
+        content_parts: list[str] = []
+        if len(matches) > 1:
+            content_parts.append(
+                f"跨賽季共找到 `{len(matches)}` 筆相近歷史玩家（涵蓋 `{matched_rounds_cnt}` 個歷史賽季），已顯示最新／最接近結果："
+            )
+        if failed_rounds:
+            preview = "、".join(failed_rounds[:5])
+            if len(failed_rounds) > 5:
+                preview += f" 等 {len(failed_rounds)} 屆"
+            content_parts.append(
+                f"⚠️ 注意：另有 `{len(failed_rounds)}/{total_search_rounds}` 屆玩家名冊讀取失敗（`{preview}`），搜尋結果可能不完整。"
+            )
+        content = "\n".join(content_parts) if content_parts else None
         await interaction.followup.send(content=content, embed=embed, view=view)
     except Exception as exc:
         await interaction.followup.send(_format_safe_error("查詢歷史博物館玩家", exc), ephemeral=True)
         return
+
+
+@bot.tree.command(
+    name="museum_history",
+    description="查看歷史博物館角色的「歷屆身價編年史」跨賽季股價／市值走勢圖與戰績里程碑",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(
+    company="輸入角色／公司名稱、別名標籤、錯字或直接貼上博物館公司網址",
+)
+@app_commands.autocomplete(company=museum_company_autocomplete)
+@app_commands.checks.cooldown(1, 5.0)
+async def cmd_museum_history(
+    interaction: discord.Interaction,
+    company: str,
+) -> None:
+    raw_query = (company or "").strip()
+    if not raw_query:
+        await interaction.response.send_message("請輸入要查詢歷屆身價編年史的角色／公司名稱。", ephemeral=True)
+        return
+
+    url_link = extract_museum_company_link(raw_query)
+    await interaction.response.defer()
+    try:
+        rounds = await bot.get_verified_museum_rounds()
+        if not rounds:
+            await interaction.followup.send("無法取得歷史博物館賽季清單。")
+            return
+
+        canonical_name = raw_query
+        if url_link:
+            u_rkey, u_cid = url_link
+            r_comps = await bot.api.get_museum_round_companies(u_rkey, use_cache=True)
+            hit = next((c for c in (r_comps or []) if str(c.get("_id") or "") == u_cid), None)
+            if hit and hit.get("companyName"):
+                canonical_name = str(hit["companyName"]).strip()
+        else:
+            matches = await search_museum_companies_across_rounds(rounds, raw_query, limit=15)
+            if matches:
+                q_cf = raw_query.casefold()
+                exact = next(
+                    (c for c in matches if str(c.get("companyName") or "").strip().casefold() == q_cf),
+                    None,
+                )
+                picked = exact or matches[0]
+                if picked.get("companyName"):
+                    canonical_name = str(picked["companyName"]).strip()
+
+        embed, file = await build_museum_history_message(bot.api, rounds, canonical_name)
+        await interaction.followup.send(embed=embed, file=file)
+    except Exception as exc:
+        await interaction.followup.send(_format_safe_error("查詢角色歷屆身價編年史", exc), ephemeral=True)
+        return
+
+
+@bot.tree.command(
+    name="museum_career",
+    description="查看玩家在歷史博物館的「歷屆生涯戰績牆」（財富排名走勢、董監履歷與常駐愛股）",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(
+    player="選填：輸入玩家名稱、User ID 或貼上玩家網址（留空則查詢已綁定帳號）",
+)
+@app_commands.autocomplete(player=museum_player_autocomplete)
+@app_commands.checks.cooldown(1, 5.0)
+async def cmd_museum_career(
+    interaction: discord.Interaction,
+    player: str | None = None,
+) -> None:
+    raw_query = (player or "").strip()
+    bound_fallback_name: str | None = None
+    is_bound_lookup = False
+    from_link_uid = False
+    if raw_query:
+        for kind, val in extract_acgn_links(raw_query):
+            if kind == "museum_player":
+                _, raw_query = val.split(":", 1)
+                from_link_uid = True
+                break
+            if kind == "player":
+                raw_query = val
+                from_link_uid = True
+                break
+    else:
+        bound = await bot._run_db(bot.store.get_bound_account, interaction.user.id)
+        if not bound:
+            await interaction.response.send_message(
+                "請輸入歷史玩家名稱／User ID，或先使用 `/bind` 綁定自己的 ACGN 帳號。",
+                ephemeral=True,
+            )
+            return
+        raw_query = bound.acgn_user_id
+        bound_fallback_name = bound.acgn_user_name
+        is_bound_lookup = True
+
+    await interaction.response.defer()
+    try:
+        rounds = await bot.get_verified_museum_rounds()
+        if not rounds:
+            await interaction.followup.send("無法取得歷史博物館賽季清單。")
+            return
+
+        target_uid = raw_query
+        target_name = bound_fallback_name or ""
+        # 僅將已綁定帳號或自玩家網址解析出的 ID 視為明確 UID，全程強制精確 UID 匹配
+        is_proven_uid = is_bound_lookup or from_link_uid
+        search_res = await search_museum_players_across_rounds_with_status(
+            rounds,
+            raw_query,
+            limit=10,
+            exact_id_only=is_proven_uid,
+            dedupe_by_uid=True,
+        )
+        matches = search_res["matches"]
+        search_failed_rounds = search_res["failed_rounds"]
+        # 若為明確 UID 或跨賽季名冊搜尋有部分失敗，不可把非精確 UID 的單一候選自動視為目標身份
+        resolved, candidates = resolve_museum_career_candidates(
+            matches,
+            raw_query,
+            require_exact_uid=(is_proven_uid or bool(search_failed_rounds)),
+        )
+        needs_confirm = (
+            resolved is None
+            and (
+                len(candidates) > 1
+                or (len(candidates) == 1 and bool(search_failed_rounds) and not is_proven_uid)
+            )
+        )
+        if needs_confirm:
+            preview_lines = [
+                f"• **{uname}**（`{uid}`）"
+                for _, uid, uname in candidates[:10]
+            ]
+            partial_note = ""
+            if search_failed_rounds:
+                f_preview = "、".join(search_failed_rounds[:5])
+                if len(search_failed_rounds) > 5:
+                    f_preview += f" 等 {len(search_failed_rounds)} 屆"
+                partial_note = (
+                    f"\n\n⚠️ 另有 `{len(search_failed_rounds)}/{search_res['total_rounds']}` 屆名冊讀取失敗"
+                    f"（`{f_preview}`），候選清單可能不完整（未讀取賽季中可能存在其他同名帳號）。"
+                )
+            if len(candidates) == 1:
+                pick_title = "⚠️ 部分名冊讀取失敗，請確認目標玩家"
+                pick_lead = (
+                    f"關鍵字 `{raw_query}` 在成功讀取的賽季中僅命中以下 1 位帳號，"
+                    "請從下方選單確認是否要查詢此 User ID："
+                )
+            else:
+                pick_title = "🔎 找到多位符合的歷史玩家"
+                pick_lead = f"關鍵字 `{raw_query}` 命中了多位不同帳號，請從下方選單確認要查詢的玩家："
+            pick_embed = discord.Embed(
+                title=pick_title,
+                description=pick_lead + "\n\n" + "\n".join(preview_lines) + partial_note,
+                color=discord.Color.orange() if len(candidates) == 1 else discord.Color.blurple(),
+            )
+            pick_view = MuseumCareerSelectView(
+                owner_id=interaction.user.id,
+                rounds=rounds,
+                candidates=candidates,
+            )
+            await interaction.followup.send(embed=pick_embed, view=pick_view)
+            return
+        if resolved is None and not candidates and search_failed_rounds and not is_proven_uid:
+            f_preview = "、".join(search_failed_rounds[:5])
+            if len(search_failed_rounds) > 5:
+                f_preview += f" 等 {len(search_failed_rounds)} 屆"
+            await interaction.followup.send(
+                f"⚠️ 歷史博物館部分或全部賽季玩家名冊讀取失敗（成功 `{search_res['succeeded_rounds']}/{search_res['total_rounds']}` 屆；失敗：`{f_preview}`），"
+                f"且在成功讀取的賽季中未命中「`{raw_query}`」，暫無法確認是否有跨賽季參賽紀錄，請稍後重試或貼上玩家網址查詢。",
+                ephemeral=True,
+            )
+            return
+        if resolved is not None:
+            target_uid, target_name = resolved
+        elif not target_name:
+            target_name = raw_query
+
+        embed, file = await build_museum_career_message(
+            bot.api,
+            rounds,
+            target_uid,
+            player_name=target_name,
+        )
+        if file is not None:
+            await interaction.followup.send(embed=embed, file=file)
+        else:
+            await interaction.followup.send(embed=embed)
+    except ValueError as exc:
+        msg = str(exc)
+        if is_bound_lookup and "找不到" in msg:
+            disp = bound_fallback_name or raw_query
+            msg = (
+                f"在歷史博物館中找不到你綁定的帳號「**{disp}**」（`{raw_query}`）的跨賽季參賽紀錄。"
+                "若想以名稱搜尋其他同名帳號，請手動輸入 `player` 參數查詢。"
+            )
+        await interaction.followup.send(msg, ephemeral=True)
+        return
+    except Exception as exc:
+        await interaction.followup.send(_format_safe_error("查詢玩家歷屆生涯戰績牆", exc), ephemeral=True)
+        return
+
+
+@bot.tree.command(
+    name="museum_gacha",
+    description="開啟歷史博物館「傳奇角色盲盒」隨機抽卡（全角色池／歷屆三強傳奇）",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(
+    mode="選填：抽卡池模式（預設全歷史角色隨機抽，或切換為僅抽歷屆三強傳奇）",
+)
+@app_commands.choices(
+    mode=[
+        app_commands.Choice(name="🎲 全歷史角色池（隨機探索各屆角色）", value=GACHA_MODE_ALL),
+        app_commands.Choice(name="🏆 僅抽歷屆三強傳奇（市值／股價／營利 Top 3）", value=GACHA_MODE_TOP3),
+    ]
+)
+@app_commands.checks.cooldown(1, 3.0)
+async def cmd_museum_gacha(
+    interaction: discord.Interaction,
+    mode: app_commands.Choice[str] | None = None,
+) -> None:
+    chosen_mode = mode.value if mode is not None else GACHA_MODE_ALL
+    await interaction.response.defer()
+    try:
+        rounds = await bot.get_verified_museum_rounds()
+        if not rounds:
+            await interaction.followup.send("無法取得歷史博物館賽季清單。")
+            return
+
+        embed, meta = await draw_museum_gacha(bot.api, rounds, mode=chosen_mode)
+        view = MuseumGachaView(
+            interaction.user.id,
+            rounds,
+            mode=chosen_mode,
+            last_company_name=str(meta.get("company_name") or ""),
+        )
+        await interaction.followup.send(embed=embed, view=view)
+    except Exception as exc:
+        await interaction.followup.send(_format_safe_error("抽取歷史角色盲盒", exc), ephemeral=True)
+        return
+
 
 @bot.tree.context_menu(name="解析 ACGN 連結")
 @app_commands.allowed_installs(guilds=True, users=True)

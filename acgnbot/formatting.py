@@ -305,7 +305,8 @@ def build_bot_help_embed(bot_user: discord.ClientUser | None = None) -> discord.
         value=(
             "• `/season_report`：最新商業季報五大排行榜與 Top 10 長條圖\n"
             "• `/museum_top3`：各歷史賽季五榜前三名多卡片\n"
-            "• `/museum_stock` `/museum_player`：跨賽季模糊搜尋歷史公司、玩家與跨季走勢圖"
+            "• `/museum_stock` `/museum_player`：跨賽季模糊搜尋歷史公司、玩家與詳情\n"
+            "• `/museum_history` `/museum_career` `/museum_gacha`：角色歷屆身價編年史、玩家生涯戰績牆與傳奇角色盲盒"
         ),
         inline=False,
     )

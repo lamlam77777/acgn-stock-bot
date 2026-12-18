@@ -2217,5 +2217,19 @@ class OwnershipPendingSellTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("掛賣中 50 股", footer3)
         self.assertIn("快取 30 秒", footer3)
 
+    async def test_pending_sell_orders_non_dict_entry_marks_partial(self) -> None:
+        api = SimpleNamespace(
+            get_company_orders=AsyncMock(
+                return_value=[
+                    {"_id": "o_ok_1", "orderType": "賣出", "amount": 40, "done": 10},
+                    "corrupted_non_dict_entry",
+                ]
+            )
+        )
+        total, status = await charts_mod._fetch_pending_sell_shares(api, "c_nondict")
+        self.assertEqual(total, 30)
+        self.assertEqual(status, "partial")
+
+
 if __name__ == "__main__":
     unittest.main()
