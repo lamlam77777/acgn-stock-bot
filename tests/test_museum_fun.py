@@ -1,0 +1,373 @@
+"""歷史博物館趣味功能模組（/museum_history、/museum_career、/museum_gacha）單元測試。"""
+
+from __future__ import annotations
+
+import random
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from tests.test_reliability import _install_minimal_stubs
+
+_install_minimal_stubs()
+
+import acgnbot.museum_fun as museum_fun_mod  # noqa: E402
+from acgnbot.museum_fun import (  # noqa: E402
+    GACHA_MODE_ALL,
+    GACHA_MODE_TOP3,
+    MuseumGachaView,
+    build_museum_career_message,
+    build_museum_history_message,
+    collect_museum_company_chronicle,
+    collect_museum_player_career,
+    draw_museum_gacha,
+)
+
+
+def _make_sample_rounds() -> list[dict]:
+    return [
+        {"round": "round02", "num": 2, "title": "第 2 期（2018）"},
+        {"round": "round01", "num": 1, "title": "第 1 期（2017）"},
+    ]
+
+
+def _make_fake_api() -> SimpleNamespace:
+    companies_by_round = {
+        "round01": [
+            {
+                "_id": "c_miku_1",
+                "companyName": "初音未來",
+                "lastPrice": 2000,
+                "totalRelease": 1000,
+                "totalValue": 2_000_000,
+                "profit": 500_000,
+                "capital": 1_000_000,
+                "chairman": "u_alice",
+                "manager": "u_bob",
+                "founder": "u_alice",
+                "pictureSmall": "https://img.example/miku1.png",
+                "isSeal": False,
+            },
+            {
+                "_id": "c_rem_1",
+                "companyName": "雷姆",
+                "lastPrice": 1500,
+                "totalRelease": 1000,
+                "totalValue": 1_500_000,
+                "profit": 800_000,
+                "capital": 900_000,
+                "chairman": "u_bob",
+                "manager": "u_alice",
+                "founder": "u_bob",
+                "isSeal": False,
+            },
+            {
+                "_id": "c_seal_1",
+                "companyName": "被查封角",
+                "lastPrice": 9999,
+                "totalRelease": 1000,
+                "totalValue": 9_999_000,
+                "profit": 100,
+                "capital": 100,
+                "isSeal": True,
+            },
+            {
+                "_id": "c_c1",
+                "companyName": "路人甲",
+                "lastPrice": 300,
+                "totalRelease": 500,
+                "totalValue": 150_000,
+                "profit": 50_000,
+                "capital": 200_000,
+                "isSeal": False,
+            },
+            {
+                "_id": "c_c2",
+                "companyName": "路人乙",
+                "lastPrice": 100,
+                "totalRelease": 500,
+                "totalValue": 50_000,
+                "profit": 10_000,
+                "capital": 100_000,
+                "isSeal": False,
+            },
+        ],
+        "round02": [
+            {
+                "_id": "c_miku_2",
+                "companyName": "初音未來",
+                "lastPrice": 3500,
+                "totalRelease": 1200,
+                "totalValue": 4_200_000,
+                "profit": 900_000,
+                "capital": 1_500_000,
+                "chairman": "u_alice",
+                "manager": "u_alice",
+                "founder": "u_alice",
+                "pictureBig": "https://img.example/miku2.png",
+                "isSeal": False,
+            },
+            {
+                "_id": "c_rem_2",
+                "companyName": "雷姆",
+                "lastPrice": 1800,
+                "totalRelease": 1000,
+                "totalValue": 1_800_000,
+                "profit": 600_000,
+                "capital": 1_000_000,
+                "chairman": "u_charlie",
+                "manager": "u_bob",
+                "founder": "u_charlie",
+                "isSeal": False,
+            },
+        ],
+    }
+
+    users_by_round = {
+        "round01": {"u_alice": "Alice", "u_bob": "Bob", "u_officer_only": "OfficerOnly"},
+        "round02": {"u_alice": "Alice", "u_bob": "Bob", "u_charlie": "Charlie"},
+    }
+
+    wealth_by_round = {
+        "round01": {
+            "seasonId": "s1",
+            "url": "https://museum.acgn-stock.com/round01/seasonalReport/",
+            "rows": [
+                {"userId": "u_alice", "name": "Alice", "totalWealth": 5_000_000, "stocksValue": 4_000_000, "money": 1_000_000},
+                {"userId": "u_bob", "name": "Bob", "totalWealth": 2_000_000, "stocksValue": 1_500_000, "money": 500_000},
+            ],
+        },
+        "round02": {
+            "seasonId": "s2",
+            "url": "https://museum.acgn-stock.com/round02/seasonalReport/",
+            "rows": [
+                {"userId": "u_bob", "name": "Bob", "totalWealth": 8_000_000, "stocksValue": 6_000_000, "money": 2_000_000},
+                {"userId": "u_alice", "name": "Alice", "totalWealth": 7_200_000, "stocksValue": 6_200_000, "money": 1_000_000},
+            ],
+        },
+    }
+
+    details_by_key = {
+        ("round01", "u_alice"): {
+            "wealth": {"money": 1_000_000, "isInVacation": False},
+            "stocks": [
+                {"companyId": "c_miku_1", "companyName": "初音未來", "stocks": 800, "isSeal": False},
+                {"companyId": "c_rem_1", "companyName": "雷姆", "stocks": 200, "isSeal": False},
+            ],
+        },
+        ("round02", "u_alice"): {
+            "wealth": {"money": 1_000_000, "isInVacation": False},
+            "stocks": [
+                {"companyId": "c_miku_2", "companyName": "初音未來", "stocks": 1200, "isSeal": False},
+            ],
+        },
+    }
+
+    async def get_museum_round_companies(rkey: str, use_cache: bool = True):
+        return companies_by_round.get(rkey, [])
+
+    async def get_museum_round_users(rkey: str, use_cache: bool = True):
+        return users_by_round.get(rkey, {})
+
+    async def get_museum_round_wealth_rank(rkey: str, use_cache: bool = True):
+        return wealth_by_round.get(rkey, {"rows": []})
+
+    async def get_museum_player_detail(rkey: str, uid: str, use_cache: bool = True):
+        return details_by_key.get((rkey, uid), {"wealth": {}, "stocks": []})
+
+    return SimpleNamespace(
+        get_museum_round_companies=get_museum_round_companies,
+        get_museum_round_users=get_museum_round_users,
+        get_museum_round_wealth_rank=get_museum_round_wealth_rank,
+        get_museum_player_detail=get_museum_player_detail,
+    )
+
+
+class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
+    async def test_company_chronicle_collect_and_build(self) -> None:
+        api = _make_fake_api()
+        rounds = _make_sample_rounds()
+
+        hist = await collect_museum_company_chronicle(api, rounds, "初音未來")
+        self.assertEqual([h["round"] for h in hist], ["round01", "round02"])
+        self.assertEqual(hist[0]["value_rank"], 1)
+        self.assertEqual(hist[0]["price_rank"], 1)
+        self.assertEqual(hist[0]["profit_rank"], 2)
+        self.assertEqual(hist[1]["value_rank"], 1)
+
+        embed, file = await build_museum_history_message(api, rounds, "初音未來")
+        self.assertIn("初音未來", embed.title)
+        self.assertIn("歷屆身價編年史", embed.title)
+        self.assertIn("跨季傳奇霸主", embed.description)
+        self.assertEqual(file.filename, "museum_history.png")
+        thumb_url = embed.thumbnail.url if hasattr(embed, "thumbnail") else getattr(embed, "thumbnail_url", None)
+        if thumb_url is not None:
+            self.assertEqual(thumb_url, "https://img.example/miku2.png")
+
+    async def test_company_chronicle_missing_raises(self) -> None:
+        api = _make_fake_api()
+        with self.assertRaises(ValueError):
+            await build_museum_history_message(api, _make_sample_rounds(), "不存在的角色")
+
+    async def test_player_career_collect_and_build(self) -> None:
+        api = _make_fake_api()
+        rounds = _make_sample_rounds()
+
+        career = await collect_museum_player_career(api, rounds, "u_alice", player_name="Alice")
+        self.assertEqual(career["seasons_count"], 2)
+        self.assertEqual(career["ranked_count"], 2)
+        self.assertEqual(career["best_rank"], 1)
+        self.assertEqual(career["top1_count"], 1)
+        self.assertEqual(career["top3_count"], 2)
+        self.assertEqual(career["chairman_count"], 2)
+        self.assertEqual(career["manager_count"], 2)
+        self.assertEqual(career["founder_count"], 2)
+        self.assertEqual(career["favorite_stocks"][0][0], "初音未來")
+        self.assertEqual(career["favorite_stocks"][0][1], 2)
+        self.assertEqual(career["favorite_stocks"][0][2], 1200)
+
+        embed, file = await build_museum_career_message(api, rounds, "u_alice", player_name="Alice")
+        self.assertIn("Alice", embed.title)
+        self.assertIn("歷屆生涯戰績牆", embed.title)
+        self.assertIsNotNone(file)
+        assert file is not None
+        self.assertEqual(file.filename, "museum_career.png")
+        fields_text = "\n".join(
+            f"{f['name']}\n{f['value']}" if isinstance(f, dict) else f"{f.name}\n{f.value}"
+            for f in embed.fields
+        )
+        self.assertIn("初音未來", fields_text)
+        self.assertIn("董事長", fields_text)
+
+    async def test_player_career_officer_only_without_wealth_rank(self) -> None:
+        api = _make_fake_api()
+        rounds = _make_sample_rounds()
+        embed, file = await build_museum_career_message(api, rounds, "u_charlie", player_name="Charlie")
+        self.assertIn("Charlie", embed.title)
+        self.assertIsNone(file)
+
+    async def test_player_career_missing_raises(self) -> None:
+        api = _make_fake_api()
+        with self.assertRaises(ValueError):
+            await build_museum_career_message(api, _make_sample_rounds(), "u_nobody", player_name="Nobody")
+
+    async def test_gacha_draw_all_and_top3_modes(self) -> None:
+        api = _make_fake_api()
+        rounds = _make_sample_rounds()
+
+        # 驗證多次抽卡絕不抽到被查封公司
+        rng = random.Random(42)
+        for _ in range(15):
+            embed, meta = await draw_museum_gacha(api, rounds, mode=GACHA_MODE_ALL, rng=rng)
+            self.assertNotEqual(meta["company_name"], "被查封角")
+            self.assertIn(meta["company_name"], embed.title)
+            self.assertEqual(meta["mode"], GACHA_MODE_ALL)
+
+        # 驗證 top3 模式必為該屆前 3 名（市值／股價／營利任一 <= 3）
+        rng_top3 = random.Random(7)
+        for _ in range(15):
+            embed, meta = await draw_museum_gacha(api, rounds, mode=GACHA_MODE_TOP3, rng=rng_top3)
+            self.assertLessEqual(
+                min(meta["value_rank"], meta["price_rank"], meta["profit_rank"]),
+                3,
+            )
+            self.assertEqual(meta["mode"], GACHA_MODE_TOP3)
+            self.assertIn("僅抽歷屆三強傳奇", embed.description)
+
+    async def test_gacha_view_owner_guard_and_buttons(self) -> None:
+        api = _make_fake_api()
+        fake_bot = SimpleNamespace(api=api)
+        old_bot = museum_fun_mod.bot
+        museum_fun_mod.install(bot=fake_bot)  # type: ignore[arg-type]
+        try:
+            view = MuseumGachaView(
+                owner_id=12345,
+                rounds=_make_sample_rounds(),
+                mode=GACHA_MODE_ALL,
+                last_company_name="初音未來",
+            )
+            self.assertEqual(view.toggle_mode_btn.label, "🏆 切換：僅抽三強")
+
+            # 非發起者被拒絕
+            other_inter = SimpleNamespace(
+                user=SimpleNamespace(id=99999),
+                response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+                edit_original_response=AsyncMock(),
+            )
+            await view.redraw_btn.callback(other_inter)
+            other_inter.response.send_message.assert_awaited_once()
+            self.assertTrue(other_inter.response.send_message.call_args.kwargs.get("ephemeral"))
+
+            # 發起者切換卡池成功
+            owner_inter = SimpleNamespace(
+                user=SimpleNamespace(id=12345),
+                response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+                edit_original_response=AsyncMock(),
+            )
+            await view.toggle_mode_btn.callback(owner_inter)
+            self.assertEqual(view.mode, GACHA_MODE_TOP3)
+            self.assertEqual(view.toggle_mode_btn.label, "🎲 切換：全角色池")
+            owner_inter.edit_original_response.assert_awaited_once()
+
+            # 重設冷卻後點「歷屆身價走勢」會私密送出編年史圖表
+            view._last_click_ts = 0.0
+            view.last_company_name = "初音未來"
+            hist_inter = SimpleNamespace(
+                user=SimpleNamespace(id=12345),
+                response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+            )
+            await view.history_btn.callback(hist_inter)
+            hist_inter.followup.send.assert_awaited_once()
+            sent_kwargs = hist_inter.followup.send.call_args.kwargs
+            self.assertTrue(sent_kwargs.get("ephemeral"))
+            self.assertEqual(sent_kwargs["file"].filename, "museum_history.png")
+        finally:
+            museum_fun_mod.install(bot=old_bot)
+
+
+    async def test_player_career_favorite_stocks_scans_all_seasons(self) -> None:
+        rounds = [{"round": f"round{i:02d}", "num": i, "title": f"第 {i} 期"} for i in range(8, 0, -1)]
+
+        async def get_companies(rkey: str, use_cache: bool = True):
+            return []
+
+        async def get_wealth(rkey: str, use_cache: bool = True):
+            return {
+                "rows": [
+                    {"userId": "u_veteran", "name": "Veteran", "totalWealth": 1_000_000, "stocksValue": 800_000, "money": 200_000}
+                ]
+            }
+
+        async def get_detail(rkey: str, uid: str, use_cache: bool = True):
+            return {
+                "wealth": {"money": 200_000, "isInVacation": False},
+                "stocks": [{"companyId": "c_miku", "companyName": "初音未來", "stocks": 100, "isSeal": False}],
+            }
+
+        api = SimpleNamespace(
+            get_museum_round_companies=get_companies,
+            get_museum_round_wealth_rank=get_wealth,
+            get_museum_player_detail=get_detail,
+        )
+        career = await collect_museum_player_career(api, rounds, "u_veteran", player_name="Veteran")
+        self.assertEqual(career["sampled_stock_rounds"], 8)
+        self.assertEqual(career["favorite_stocks"][0][0], "初音未來")
+        self.assertEqual(career["favorite_stocks"][0][1], 8)
+        embed, _ = await build_museum_career_message(api, rounds, "u_veteran", player_name="Veteran")
+        fields_text = "\n".join(
+            f"{f['name']}\n{f['value']}" if isinstance(f, dict) else f"{f.name}\n{f.value}"
+            for f in embed.fields
+        )
+        self.assertIn("全 8 屆持股統計", fields_text)
+
+if __name__ == "__main__":
+    unittest.main()

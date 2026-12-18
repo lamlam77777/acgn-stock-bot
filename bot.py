@@ -23,6 +23,9 @@ VIP 加權分紅試算、VIP 產品消費規劃與本季購買明細（含超額
 - /museum_top3 [round]                : 歷史博物館各賽季五榜前三名多卡片（公司四榜＋最終季報玩家財富前 3）
 - /museum_stock <company> [round]     : 歷史博物館公司跨賽季模糊查詢（留空自動跨全賽季搜尋；名稱／別名標籤／跳字／錯字容錯、總覽＋Markdown 角色簡介雙頁、跨賽季多筆切換與貼網址）
 - /museum_player [player] [round]     : 歷史博物館玩家跨賽季模糊查詢（留空自動跨全賽季搜尋；總覽職位＋歷史持股明細雙頁分頁瀏覽，支援跨賽季切換與貼網址）
+- /museum_history <company>           : 歷史博物館角色「歷屆身價編年史」跨賽季股價／市值走勢圖與名次里程碑
+- /museum_career [player]             : 歷史博物館玩家「歷屆生涯戰績牆」（跨賽季財富／大富翁排名走勢、董監創辦履歷與常駐愛股）
+- /museum_gacha [mode]                : 歷史博物館「傳奇角色盲盒」隨機抽卡（支援全角色池／歷屆三強切換、稀有度評級與一鍵看歷屆走勢）
 
 [即時推播與訂閱管理（僅限公會安裝，皆自動 @訂閱者）]
 - /sub_schedule / /unsub_schedule     : 公司定時推播通知（1～1440 分鐘，於 /subscriptions 顯示下次推播時間）
@@ -198,6 +201,15 @@ from acgnbot.museum import (  # noqa: E402
     museum_round_autocomplete,
     search_museum_companies_across_rounds,
     search_museum_players_across_rounds,
+)
+import acgnbot.museum_fun as _museum_fun_mod  # noqa: E402
+from acgnbot.museum_fun import (  # noqa: E402
+    GACHA_MODE_ALL,
+    GACHA_MODE_TOP3,
+    MuseumGachaView,
+    build_museum_career_message,
+    build_museum_history_message,
+    draw_museum_gacha,
 )
 import acgnbot.foundations as _foundations_mod  # noqa: E402
 from acgnbot.foundations import (  # noqa: E402
@@ -6143,6 +6155,7 @@ _subscriptions_view_mod.install(bot=bot)
 _link_preview_mod.install(bot=bot)
 _bind_view_mod.install(bot=bot)
 _vip_alerts_mod.install(bot=bot)
+_museum_fun_mod.install(bot=bot)
 
 # 全域攔截所有互動元件（按鈕、下拉選單）：黑名單成員即使點擊他人觸發的訊息亦完全無法互動
 _ORIG_VIEW_INTERACTION_CHECK = discord.ui.View.interaction_check
@@ -9343,6 +9356,170 @@ async def cmd_museum_player(
     except Exception as exc:
         await interaction.followup.send(_format_safe_error("查詢歷史博物館玩家", exc), ephemeral=True)
         return
+
+
+@bot.tree.command(
+    name="museum_history",
+    description="查看歷史博物館角色的「歷屆身價編年史」跨賽季股價／市值走勢圖與戰績里程碑",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(
+    company="輸入角色／公司名稱、別名標籤、錯字或直接貼上博物館公司網址",
+)
+@app_commands.autocomplete(company=museum_company_autocomplete)
+@app_commands.checks.cooldown(1, 5.0)
+async def cmd_museum_history(
+    interaction: discord.Interaction,
+    company: str,
+) -> None:
+    raw_query = (company or "").strip()
+    if not raw_query:
+        await interaction.response.send_message("請輸入要查詢歷屆身價編年史的角色／公司名稱。", ephemeral=True)
+        return
+
+    url_link = extract_museum_company_link(raw_query)
+    await interaction.response.defer()
+    try:
+        rounds = await bot.get_verified_museum_rounds()
+        if not rounds:
+            await interaction.followup.send("無法取得歷史博物館賽季清單。")
+            return
+
+        canonical_name = raw_query
+        if url_link:
+            u_rkey, u_cid = url_link
+            r_comps = await bot.api.get_museum_round_companies(u_rkey, use_cache=True)
+            hit = next((c for c in (r_comps or []) if str(c.get("_id") or "") == u_cid), None)
+            if hit and hit.get("companyName"):
+                canonical_name = str(hit["companyName"]).strip()
+        else:
+            matches = await search_museum_companies_across_rounds(rounds, raw_query, limit=15)
+            if matches:
+                q_cf = raw_query.casefold()
+                exact = next(
+                    (c for c in matches if str(c.get("companyName") or "").strip().casefold() == q_cf),
+                    None,
+                )
+                picked = exact or matches[0]
+                if picked.get("companyName"):
+                    canonical_name = str(picked["companyName"]).strip()
+
+        embed, file = await build_museum_history_message(bot.api, rounds, canonical_name)
+        await interaction.followup.send(embed=embed, file=file)
+    except Exception as exc:
+        await interaction.followup.send(_format_safe_error("查詢角色歷屆身價編年史", exc), ephemeral=True)
+        return
+
+
+@bot.tree.command(
+    name="museum_career",
+    description="查看玩家在歷史博物館的「歷屆生涯戰績牆」（財富排名走勢、董監履歷與常駐愛股）",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(
+    player="選填：輸入玩家名稱、User ID 或貼上玩家網址（留空則查詢已綁定帳號）",
+)
+@app_commands.autocomplete(player=museum_player_autocomplete)
+@app_commands.checks.cooldown(1, 5.0)
+async def cmd_museum_career(
+    interaction: discord.Interaction,
+    player: str | None = None,
+) -> None:
+    raw_query = (player or "").strip()
+    bound_fallback_name: str | None = None
+    if raw_query:
+        for kind, val in extract_acgn_links(raw_query):
+            if kind == "museum_player":
+                _, raw_query = val.split(":", 1)
+                break
+            if kind == "player":
+                raw_query = val
+                break
+    else:
+        bound = await bot._run_db(bot.store.get_bound_account, interaction.user.id)
+        if not bound:
+            await interaction.response.send_message(
+                "請輸入歷史玩家名稱／User ID，或先使用 `/bind` 綁定自己的 ACGN 帳號。",
+                ephemeral=True,
+            )
+            return
+        raw_query = bound.acgn_user_id
+        bound_fallback_name = bound.acgn_user_name
+
+    await interaction.response.defer()
+    try:
+        rounds = await bot.get_verified_museum_rounds()
+        if not rounds:
+            await interaction.followup.send("無法取得歷史博物館賽季清單。")
+            return
+
+        target_uid = raw_query
+        target_name = bound_fallback_name or ""
+        matches = await search_museum_players_across_rounds(rounds, raw_query, limit=10)
+        if not matches and bound_fallback_name:
+            matches = await search_museum_players_across_rounds(rounds, bound_fallback_name, limit=10)
+        if matches:
+            _, target_uid, target_name = matches[0]
+        elif not target_name:
+            target_name = raw_query
+
+        embed, file = await build_museum_career_message(
+            bot.api,
+            rounds,
+            target_uid,
+            player_name=target_name,
+        )
+        if file is not None:
+            await interaction.followup.send(embed=embed, file=file)
+        else:
+            await interaction.followup.send(embed=embed)
+    except Exception as exc:
+        await interaction.followup.send(_format_safe_error("查詢玩家歷屆生涯戰績牆", exc), ephemeral=True)
+        return
+
+
+@bot.tree.command(
+    name="museum_gacha",
+    description="開啟歷史博物館「傳奇角色盲盒」隨機抽卡（全角色池／歷屆三強傳奇）",
+)
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(
+    mode="選填：抽卡池模式（預設全歷史角色隨機抽，或切換為僅抽歷屆三強傳奇）",
+)
+@app_commands.choices(
+    mode=[
+        app_commands.Choice(name="🎲 全歷史角色池（隨機探索各屆角色）", value=GACHA_MODE_ALL),
+        app_commands.Choice(name="🏆 僅抽歷屆三強傳奇（市值／股價／營利 Top 3）", value=GACHA_MODE_TOP3),
+    ]
+)
+@app_commands.checks.cooldown(1, 3.0)
+async def cmd_museum_gacha(
+    interaction: discord.Interaction,
+    mode: app_commands.Choice[str] | None = None,
+) -> None:
+    chosen_mode = mode.value if mode is not None else GACHA_MODE_ALL
+    await interaction.response.defer()
+    try:
+        rounds = await bot.get_verified_museum_rounds()
+        if not rounds:
+            await interaction.followup.send("無法取得歷史博物館賽季清單。")
+            return
+
+        embed, meta = await draw_museum_gacha(bot.api, rounds, mode=chosen_mode)
+        view = MuseumGachaView(
+            interaction.user.id,
+            rounds,
+            mode=chosen_mode,
+            last_company_name=str(meta.get("company_name") or ""),
+        )
+        await interaction.followup.send(embed=embed, view=view)
+    except Exception as exc:
+        await interaction.followup.send(_format_safe_error("抽取歷史角色盲盒", exc), ephemeral=True)
+        return
+
 
 @bot.tree.context_menu(name="解析 ACGN 連結")
 @app_commands.allowed_installs(guilds=True, users=True)

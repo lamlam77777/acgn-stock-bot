@@ -1,0 +1,897 @@
+"""歷史博物館趣味與跨賽季統計模組（編年史、生涯戰績牆、傳奇角色盲盒）。
+
+遵循單向依賴規範（嚴禁執行期 import bot），透過顯式 install(bot=...) 注入執行期相依，
+全部查詢皆建立在本地快取與 museum.acgn-stock.com 靜態資料上，零消耗主站 DDP 額度。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import random
+import time
+from collections import Counter
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any, cast
+
+import discord
+
+from acgnbot.charts import (
+    collect_museum_player_history,
+    render_museum_company_trend_chart,
+    render_museum_player_trend_chart,
+)
+from acgnbot.formatting import (
+    _format_safe_error,
+    _moegirl_search_link,
+    _set_timed_footer,
+    fmt_num,
+    truncate_label,
+)
+from acgnbot.museum import _extract_museum_picture_url, _format_museum_user
+from ddp_client import MUSEUM_BASE_URL
+
+if TYPE_CHECKING:
+    from bot import ACGNStockBot
+
+bot: ACGNStockBot = cast("ACGNStockBot", None)
+
+GACHA_MODE_ALL = "all"
+GACHA_MODE_TOP3 = "top3"
+_GACHA_COOLDOWN_SEC = 2.0
+
+
+def install(*, bot: ACGNStockBot) -> None:
+    """注入主 Bot 實例供互動視圖按鈕回呼使用。"""
+    globals().update(bot=bot)
+
+
+def _fmt_compact_tw(val: float | int) -> str:
+    """精簡金額格式化（供編年史與戰績牆欄位排版）。"""
+    v = float(val or 0)
+    av = abs(v)
+    if av >= 1_000_000_000:
+        return f"${v / 1_000_000_000:.2f}B"
+    if av >= 1_000_000:
+        return f"${v / 1_000_000:.2f}M"
+    if av >= 10_000:
+        return f"${v / 1_000:.1f}K"
+    return f"${int(round(v)):,}"
+
+
+def _rank_medal(rank: int | None) -> str:
+    if rank == 1:
+        return "🥇"
+    if rank == 2:
+        return "🥈"
+    if rank == 3:
+        return "🥉"
+    return ""
+
+
+def _company_chronicle_title(
+    seasons: int,
+    top1_cnt: int,
+    top3_cnt: int,
+    best_value_rank: int | None,
+) -> str:
+    if top1_cnt >= 2:
+        return "👑 跨季傳奇霸主"
+    if top1_cnt == 1:
+        return "🥇 賽季王者"
+    if top3_cnt >= 3:
+        return "🔥 殿堂三強常客"
+    if seasons >= 10 and (best_value_rank is not None and best_value_rank <= 10):
+        return "🏛️ 殿堂級常青樹"
+    if seasons >= 8:
+        return "🌟 歷屆經典人氣股"
+    if top3_cnt >= 1:
+        return "✨ 閃耀三強名角"
+    if best_value_rank is not None and best_value_rank <= 10:
+        return "💎 頂尖藍籌角色"
+    return "📜 歷史典藏角色"
+
+
+def _player_career_title(
+    seasons: int,
+    top1_cnt: int,
+    top3_cnt: int,
+    top10_cnt: int,
+    chairman_cnt: int,
+    founder_cnt: int,
+) -> str:
+    if top1_cnt >= 2:
+        return "👑 歷屆大富翁傳奇"
+    if top1_cnt == 1:
+        return "🥇 賽季首富"
+    if top3_cnt >= 2:
+        return "🏆 跨季資本巨頭"
+    if chairman_cnt >= 5 or founder_cnt >= 5:
+        return "🎩 企業經營教父"
+    if top10_cnt >= 3:
+        return "💎 頂尖十強常客"
+    if top10_cnt >= 1 or seasons >= 8:
+        return "⚔️ 歷屆百強老兵"
+    if seasons >= 3:
+        return "🌟 資深股市旅人"
+    return "🌱 歷史見證者"
+
+
+def _gacha_rarity_and_commentary(
+    *,
+    value_rank: int,
+    price_rank: int,
+    profit_rank: int,
+    total_companies: int,
+    price: float,
+    total_release: float,
+) -> tuple[str, discord.Color, str]:
+    best_rank = min(value_rank, price_rank, profit_rank)
+    pct = (value_rank / max(1, total_companies)) if total_companies > 0 else 1.0
+
+    if best_rank == 1:
+        rarity = "SSR ✦ 殿堂傳奇"
+        color = discord.Color.gold()
+    elif best_rank <= 3 or pct <= 0.05:
+        rarity = "SR ★ 賽季豪強"
+        color = discord.Color.purple()
+    elif pct <= 0.25:
+        rarity = "R ◆ 人氣中堅"
+        color = discord.Color.blue()
+    else:
+        rarity = "N ◇ 歷史遺珠"
+        color = discord.Color.teal()
+
+    if value_rank == 1:
+        comment = "稱霸該屆全服的總市值王者，當之無愧的看板傳奇！"
+    elif price_rank == 1:
+        comment = "該屆單股股價天花板，高不可攀的頂級神股！"
+    elif profit_rank == 1:
+        comment = "該屆最強印鈔機，分紅與營利表現傲視全場！"
+    elif best_rank <= 3:
+        comment = "挺進該屆三強殿堂的話題焦點，當年人人搶著卡位！"
+    elif price >= 5000 and total_release > 0 and total_release <= 2000:
+        comment = "高價低釋股的稀缺精品，籌碼極度集中的收藏標的。"
+    elif pct <= 0.15:
+        comment = "穩居該屆前段班的人氣藍籌，擁有紮實的市場共識。"
+    elif pct <= 0.40:
+        comment = "該屆中堅力量，是不少玩家默默布局的潛力名單。"
+    else:
+        comment = "深藏在歷史博物館角落的時代記憶，值得細細回味。"
+
+    return rarity, color, comment
+
+
+async def collect_museum_company_chronicle(
+    api: Any,
+    rounds: list[dict[str, Any]],
+    company_name: str,
+) -> list[dict[str, Any]]:
+    """跨歷史賽季彙整同名角色的股價、總市值、營利與該屆名次紀錄（由舊到新排序）。"""
+    target_norm = str(company_name or "").strip().casefold()
+    if not target_norm or not rounds:
+        return []
+
+    sem = asyncio.Semaphore(4)
+
+    async def _fetch_round(rinfo: dict[str, Any]) -> dict[str, Any] | None:
+        rkey = str(rinfo.get("round") or "")
+        if not rkey:
+            return None
+        async with sem:
+            try:
+                comps = await api.get_museum_round_companies(rkey, use_cache=True)
+            except Exception:
+                return None
+
+        valid_comps = [c for c in (comps or []) if isinstance(c, dict)]
+        matched = [
+            c
+            for c in valid_comps
+            if str(c.get("companyName") or "").strip().casefold() == target_norm
+        ]
+        if not matched:
+            return None
+
+        matched.sort(
+            key=lambda c: (not bool(c.get("isSeal")), float(c.get("totalValue") or 0)),
+            reverse=True,
+        )
+        best = matched[0]
+        cid = str(best.get("_id") or "")
+        is_seal = bool(best.get("isSeal"))
+        price_raw = best.get("lastPrice") if best.get("lastPrice") is not None else best.get("listPrice")
+        price = float(price_raw or 0)
+        rel = float(best.get("totalRelease") or 0)
+        total_val = float(best.get("totalValue") or 0) or (price * rel)
+        profit = float(best.get("profit") or 0)
+        capital = float(best.get("capital") or 0)
+
+        unsealed = [c for c in valid_comps if not c.get("isSeal")]
+        total_unsealed = len(unsealed)
+        value_rank: int | None = None
+        price_rank: int | None = None
+        profit_rank: int | None = None
+        if not is_seal and cid and unsealed:
+            by_val = sorted(unsealed, key=lambda c: float(c.get("totalValue") or 0), reverse=True)
+            by_price = sorted(
+                unsealed,
+                key=lambda c: float(
+                    c.get("lastPrice") if c.get("lastPrice") is not None else (c.get("listPrice") or 0)
+                ),
+                reverse=True,
+            )
+            by_profit = sorted(unsealed, key=lambda c: float(c.get("profit") or 0), reverse=True)
+            for idx, item in enumerate(by_val, start=1):
+                if str(item.get("_id") or "") == cid:
+                    value_rank = idx
+                    break
+            for idx, item in enumerate(by_price, start=1):
+                if str(item.get("_id") or "") == cid:
+                    price_rank = idx
+                    break
+            for idx, item in enumerate(by_profit, start=1):
+                if str(item.get("_id") or "") == cid:
+                    profit_rank = idx
+                    break
+
+        num = int(rinfo.get("num") or 0)
+        return {
+            "round": rkey,
+            "num": num,
+            "label": f"R{num}" if num > 0 else rkey,
+            "title": str(rinfo.get("title") or rkey),
+            "company_id": cid,
+            "company_name": str(best.get("companyName") or company_name),
+            "price": price,
+            "total_value": total_val,
+            "profit": profit,
+            "capital": capital,
+            "total_release": rel,
+            "is_seal": is_seal,
+            "value_rank": value_rank,
+            "price_rank": price_rank,
+            "profit_rank": profit_rank,
+            "total_companies": total_unsealed,
+            "chairman": best.get("chairman"),
+            "manager": best.get("manager"),
+            "founder": best.get("founder"),
+            "pic_url": _extract_museum_picture_url(best),
+        }
+
+    results = await asyncio.gather(*(_fetch_round(r) for r in rounds))
+    history = [item for item in results if item is not None]
+    history.sort(key=lambda x: (int(x["num"]), str(x["round"])))
+    return history
+
+
+async def build_museum_history_message(
+    api: Any,
+    rounds: list[dict[str, Any]],
+    company_name: str,
+) -> tuple[discord.Embed, discord.File]:
+    """建立角色「歷屆身價編年史」跨賽季走勢圖與統計 Embed。"""
+    history = await collect_museum_company_chronicle(api, rounds, company_name)
+    if not history:
+        raise ValueError(f"歷史博物館中找不到「{company_name}」的跨賽季紀錄。")
+
+    canonical_name = str(history[-1].get("company_name") or company_name).strip()
+    png_bytes = await asyncio.to_thread(
+        render_museum_company_trend_chart,
+        canonical_name,
+        history,
+    )
+    filename = "museum_history.png"
+    file = discord.File(io.BytesIO(png_bytes), filename=filename)
+
+    best_price_rec = max(history, key=lambda h: float(h.get("price") or 0))
+    best_value_rec = max(history, key=lambda h: float(h.get("total_value") or 0))
+    ranked_vals = [h for h in history if h.get("value_rank") is not None]
+    best_rank_rec = min(ranked_vals, key=lambda h: int(h["value_rank"])) if ranked_vals else None
+    top1_cnt = sum(1 for h in ranked_vals if int(h["value_rank"]) == 1)
+    top3_cnt = sum(1 for h in ranked_vals if int(h["value_rank"]) <= 3)
+    seal_cnt = sum(1 for h in history if h.get("is_seal"))
+
+    badge = _company_chronicle_title(
+        seasons=len(history),
+        top1_cnt=top1_cnt,
+        top3_cnt=top3_cnt,
+        best_value_rank=int(best_rank_rec["value_rank"]) if best_rank_rec else None,
+    )
+
+    latest = history[-1]
+    latest_url = (
+        f"{MUSEUM_BASE_URL}/{latest['round']}/company/detail/{latest['company_id']}"
+        if latest.get("company_id")
+        else f"{MUSEUM_BASE_URL}/{latest['round']}/"
+    )
+
+    # 僅查詢最新一屆與巔峰市值屆的用戶名冊（多為快取命中）
+    user_maps: dict[str, dict[str, str]] = {}
+    if hasattr(api, "get_museum_round_users"):
+        rkeys_to_lookup = list(dict.fromkeys([latest["round"], best_value_rec["round"]]))
+        for rk in rkeys_to_lookup:
+            try:
+                umap = await api.get_museum_round_users(rk, use_cache=True)
+                if isinstance(umap, dict):
+                    user_maps[rk] = umap
+            except Exception:
+                user_maps[rk] = {}
+
+    embed = discord.Embed(
+        title=f"📜 {canonical_name} — 歷屆身價編年史",
+        url=latest_url,
+        description=(
+            f"**{badge}**｜橫跨 `{len(history)}` 屆歷史賽季"
+            f"（`{history[0]['label']}` ～ `{history[-1]['label']}`）"
+        ),
+        color=discord.Color.gold() if top3_cnt > 0 else discord.Color.blue(),
+        timestamp=datetime.now(timezone.utc),
+    )
+
+    # 找最新有頭像的賽季作縮圖
+    thumb_url = next((h["pic_url"] for h in reversed(history) if h.get("pic_url")), None)
+    if thumb_url:
+        embed.set_thumbnail(url=thumb_url)
+
+    overview_lines = [
+        f"• 最高結算股價：**`${fmt_num(best_price_rec['price'])}`**（`{best_price_rec['label']}`）",
+        f"• 最高結算市值：**`${fmt_num(best_value_rec['total_value'])}`**（`{best_value_rec['label']}`）",
+    ]
+    if best_rank_rec is not None:
+        medal = _rank_medal(int(best_rank_rec["value_rank"]))
+        overview_lines.append(
+            f"• 最佳市值名次：**`#{best_rank_rec['value_rank']}`** {medal}（`{best_rank_rec['label']}`"
+            f"／共 `{best_rank_rec['total_companies']}` 家）｜市值前 3 名：`{top3_cnt}` 次"
+        )
+    if seal_cnt > 0:
+        overview_lines.append(f"• 歷史查封紀錄：`{seal_cnt}` 屆")
+
+    peak_chair = _format_museum_user(
+        best_value_rec.get("chairman"),
+        best_value_rec["round"],
+        user_maps.get(best_value_rec["round"]),
+    )
+    latest_chair = _format_museum_user(
+        latest.get("chairman"),
+        latest["round"],
+        user_maps.get(latest["round"]),
+    )
+    overview_lines.append(f"• 巔峰屆董事長：{peak_chair}（`{best_value_rec['label']}`）｜最新屆：{latest_chair}")
+    embed.add_field(name="🏆 歷屆生涯總覽", value="\n".join(overview_lines), inline=False)
+
+    # 精選代表賽季時間軸（必含巔峰股價／市值屆 + 最近 5 屆，按賽季由舊到新）
+    selected_rounds: dict[str, dict[str, Any]] = {}
+    for rec in (best_price_rec, best_value_rec):
+        selected_rounds[rec["round"]] = rec
+    for rec in history[-5:]:
+        selected_rounds[rec["round"]] = rec
+    timeline = sorted(selected_rounds.values(), key=lambda h: (int(h["num"]), str(h["round"])))
+
+    tl_lines: list[str] = []
+    for rec in timeline:
+        rk = rec["round"]
+        cid = rec.get("company_id") or ""
+        r_link = f"[{rec['label']}]({MUSEUM_BASE_URL}/{rk}/company/detail/{cid})" if cid else f"`{rec['label']}`"
+        if rec.get("is_seal"):
+            rank_txt = "🚫 已查封"
+        elif rec.get("value_rank") is not None:
+            m = _rank_medal(int(rec["value_rank"]))
+            rank_txt = f"市值 `#{rec['value_rank']}`{(' ' + m) if m else ''}"
+        else:
+            rank_txt = "市值 `—`"
+        tl_lines.append(
+            f"• {r_link}：股價 `{_fmt_compact_tw(rec['price'])}`｜市值 `{_fmt_compact_tw(rec['total_value'])}`｜{rank_txt}"
+        )
+    embed.add_field(
+        name=f"📈 代表與近期賽季（共 {len(history)} 屆）",
+        value="\n".join(tl_lines),
+        inline=False,
+    )
+
+    embed.set_image(url=f"attachment://{filename}")
+    _set_timed_footer(embed, "ACGN 歷史博物館編年史｜資料來源 museum.acgn-stock.com")
+    return embed, file
+
+
+async def collect_museum_player_career(
+    api: Any,
+    rounds: list[dict[str, Any]],
+    user_id: str,
+    player_name: str = "",
+) -> dict[str, Any]:
+    """跨歷史賽季彙整玩家財富排名、經營職位（董事長／經理／創辦人）與常駐愛股。"""
+    uid_target = str(user_id or "").strip()
+    name_target = str(player_name or "").strip()
+    display_name = name_target or uid_target or "未知玩家"
+
+    history = await collect_museum_player_history(api, rounds, uid_target, player_name=name_target)
+
+    # 掃描各屆公司名冊統計董事長／經理／創辦人紀錄（本地快取，零 DDP 消耗）
+    sem = asyncio.Semaphore(4)
+    chairman_counter: Counter[str] = Counter()
+    manager_counter: Counter[str] = Counter()
+    founder_counter: Counter[str] = Counter()
+    officer_rounds: list[dict[str, Any]] = []
+
+    async def _scan_officers(rinfo: dict[str, Any]) -> tuple[dict[str, Any], list[str], list[str], list[str]]:
+        rkey = str(rinfo.get("round") or "")
+        if not rkey or not uid_target or not hasattr(api, "get_museum_round_companies"):
+            return (rinfo, [], [], [])
+        async with sem:
+            try:
+                comps = await api.get_museum_round_companies(rkey, use_cache=True)
+            except Exception:
+                return (rinfo, [], [], [])
+        ch_list: list[str] = []
+        mg_list: list[str] = []
+        fd_list: list[str] = []
+        for c in comps or []:
+            if not isinstance(c, dict):
+                continue
+            cname = str(c.get("companyName") or c.get("_id") or "").strip()
+            if not cname:
+                continue
+            if str(c.get("chairman") or "") == uid_target:
+                ch_list.append(cname)
+            if str(c.get("manager") or "") == uid_target:
+                mg_list.append(cname)
+            if str(c.get("founder") or "") == uid_target:
+                fd_list.append(cname)
+        return (rinfo, ch_list, mg_list, fd_list)
+
+    officer_results = await asyncio.gather(*(_scan_officers(r) for r in rounds))
+    for rinfo, ch_list, mg_list, fd_list in officer_results:
+        if ch_list or mg_list or fd_list:
+            officer_rounds.append(rinfo)
+        chairman_counter.update(ch_list)
+        manager_counter.update(mg_list)
+        founder_counter.update(fd_list)
+
+    # 統計全部參賽賽季的歷屆常駐愛股（透過 Semaphore 控制併發與記憶體上限）
+    participated_rkeys: list[tuple[int, str]] = []
+    seen_rk: set[str] = set()
+    for h in history:
+        rk = str(h.get("round") or "")
+        if rk and rk not in seen_rk:
+            seen_rk.add(rk)
+            participated_rkeys.append((int(h.get("num") or 0), rk))
+    for rinfo in officer_rounds:
+        rk = str(rinfo.get("round") or "")
+        if rk and rk not in seen_rk:
+            seen_rk.add(rk)
+            participated_rkeys.append((int(rinfo.get("num") or 0), rk))
+    participated_rkeys.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    all_participated_rkeys = [rk for _, rk in participated_rkeys]
+
+    stock_round_counts: Counter[str] = Counter()
+    stock_max_shares: dict[str, int] = {}
+    if uid_target and all_participated_rkeys and hasattr(api, "get_museum_player_detail"):
+        stock_sem = asyncio.Semaphore(3)
+
+        async def _fetch_stocks(rkey: str) -> list[dict[str, Any]]:
+            async with stock_sem:
+                try:
+                    detail = await api.get_museum_player_detail(rkey, uid_target, use_cache=True)
+                except Exception:
+                    return []
+            stocks = (detail or {}).get("stocks") if isinstance(detail, dict) else None
+            return stocks if isinstance(stocks, list) else []
+
+        stock_lists = await asyncio.gather(*(_fetch_stocks(rk) for rk in all_participated_rkeys))
+        for slist in stock_lists:
+            seen_in_round: set[str] = set()
+            for s in slist:
+                if not isinstance(s, dict):
+                    continue
+                qty = int(s.get("stocks") or 0)
+                cname = str(s.get("companyName") or "").strip()
+                if qty <= 0 or not cname:
+                    continue
+                if cname not in seen_in_round:
+                    seen_in_round.add(cname)
+                    stock_round_counts[cname] += 1
+                if qty > stock_max_shares.get(cname, 0):
+                    stock_max_shares[cname] = qty
+
+    ranked_entries = [h for h in history if h.get("rank") is not None]
+    best_rank_entry = min(ranked_entries, key=lambda h: int(h["rank"])) if ranked_entries else None
+    peak_wealth_entry = max(history, key=lambda h: float(h.get("total_wealth") or 0)) if history else None
+
+    top1_cnt = sum(1 for h in ranked_entries if int(h["rank"]) == 1)
+    top3_cnt = sum(1 for h in ranked_entries if int(h["rank"]) <= 3)
+    top10_cnt = sum(1 for h in ranked_entries if int(h["rank"]) <= 10)
+    total_acc_wealth = sum(float(h.get("total_wealth") or 0) for h in history)
+
+    favorite_stocks = [
+        (cname, cnt, stock_max_shares.get(cname, 0))
+        for cname, cnt in sorted(
+            stock_round_counts.items(),
+            key=lambda kv: (kv[1], stock_max_shares.get(kv[0], 0)),
+            reverse=True,
+        )[:5]
+    ]
+
+    return {
+        "user_id": uid_target,
+        "display_name": display_name,
+        "history": history,
+        "seasons_count": len(seen_rk),
+        "ranked_count": len(ranked_entries),
+        "top1_count": top1_cnt,
+        "top3_count": top3_cnt,
+        "top10_count": top10_cnt,
+        "best_rank": int(best_rank_entry["rank"]) if best_rank_entry else None,
+        "best_rank_label": str(best_rank_entry["label"]) if best_rank_entry else "",
+        "peak_wealth": float(peak_wealth_entry["total_wealth"]) if peak_wealth_entry else 0.0,
+        "peak_wealth_label": str(peak_wealth_entry["label"]) if peak_wealth_entry else "",
+        "total_accumulated_wealth": total_acc_wealth,
+        "chairman_count": sum(chairman_counter.values()),
+        "chairman_top": chairman_counter.most_common(3),
+        "manager_count": sum(manager_counter.values()),
+        "founder_count": sum(founder_counter.values()),
+        "favorite_stocks": favorite_stocks,
+        "sampled_stock_rounds": len(all_participated_rkeys),
+        "latest_round": participated_rkeys[0][1] if participated_rkeys else "",
+    }
+
+
+async def build_museum_career_message(
+    api: Any,
+    rounds: list[dict[str, Any]],
+    user_id: str,
+    player_name: str = "",
+) -> tuple[discord.Embed, discord.File | None]:
+    """建立玩家「歷屆生涯戰績牆」Embed 與跨賽季財富／排名圖表。"""
+    career = await collect_museum_player_career(api, rounds, user_id, player_name=player_name)
+    history = career["history"]
+    if not history and career["chairman_count"] == 0 and career["manager_count"] == 0 and career["founder_count"] == 0:
+        raise ValueError(f"歷史博物館中找不到「{career['display_name']}」的跨賽季參賽紀錄。")
+
+    display_name = career["display_name"]
+    badge = _player_career_title(
+        seasons=career["seasons_count"],
+        top1_cnt=career["top1_count"],
+        top3_cnt=career["top3_count"],
+        top10_cnt=career["top10_count"],
+        chairman_cnt=career["chairman_count"],
+        founder_cnt=career["founder_count"],
+    )
+
+    latest_rk = career["latest_round"]
+    uid = career["user_id"]
+    profile_url = (
+        f"{MUSEUM_BASE_URL}/{latest_rk}/accountInfo/{uid}"
+        if (latest_rk and uid)
+        else f"{MUSEUM_BASE_URL}/"
+    )
+
+    span_txt = (
+        f"（`{history[0]['label']}` ～ `{history[-1]['label']}`）"
+        if history
+        else ""
+    )
+    embed = discord.Embed(
+        title=f"🎖️ {display_name} — 歷屆生涯戰績牆",
+        url=profile_url,
+        description=f"**{badge}**｜累計活躍 `{career['seasons_count']}` 屆歷史賽季{span_txt}",
+        color=discord.Color.gold() if career["top3_count"] > 0 else discord.Color.teal(),
+        timestamp=datetime.now(timezone.utc),
+    )
+
+    # 1. 財富榜里程碑
+    milestone_lines = [
+        f"• 參賽／入榜：`{career['seasons_count']}` 屆（大富翁前 100 名入榜 **`{career['ranked_count']}`** 屆）",
+    ]
+    if career["best_rank"] is not None:
+        medal = _rank_medal(career["best_rank"])
+        milestone_lines.append(
+            f"• 最佳大富翁名次：**`#{career['best_rank']}`** {medal}（`{career['best_rank_label']}`）"
+            f"｜Top 3：`{career['top3_count']}` 次｜Top 10：`{career['top10_count']}` 次"
+        )
+    else:
+        milestone_lines.append("• 最佳大富翁名次：尚未進入最終季報前 100 名")
+    if history:
+        milestone_lines.append(
+            f"• 歷史巔峰總財富：**`${fmt_num(career['peak_wealth'])}`**（`{career['peak_wealth_label']}`）"
+        )
+        milestone_lines.append(
+            f"• 跨季結算財富總計：`${fmt_num(career['total_accumulated_wealth'])}`"
+        )
+    embed.add_field(name="🏅 財富榜里程碑", value="\n".join(milestone_lines), inline=False)
+
+    # 2. 經營與創辦履歷
+    officer_lines = [
+        f"• 董事長：**`{career['chairman_count']}`** 屆次｜經理：**`{career['manager_count']}`** 屆次｜創辦公司：**`{career['founder_count']}`** 家",
+    ]
+    if career["chairman_top"]:
+        top_ch = "、".join(
+            f"{truncate_label(name, 16)}（{cnt} 屆）" if cnt > 1 else truncate_label(name, 16)
+            for name, cnt in career["chairman_top"]
+        )
+        officer_lines.append(f"• 代表執掌公司：{top_ch}")
+    embed.add_field(name="👔 經營與創辦履歷", value="\n".join(officer_lines), inline=False)
+
+    # 3. 歷屆常駐愛股
+    if career["favorite_stocks"]:
+        fav_lines = [
+            f"• **{truncate_label(cname, 22)}** — 持有 `{cnt}` 屆（最高 `{fmt_num(max_sh)}` 股）"
+            for cname, cnt, max_sh in career["favorite_stocks"]
+        ]
+        embed.add_field(
+            name=f"❤️ 歷屆常駐愛股（全 {career['sampled_stock_rounds']} 屆持股統計）",
+            value="\n".join(fav_lines),
+            inline=False,
+        )
+
+    file: discord.File | None = None
+    if history:
+        png_bytes = await asyncio.to_thread(
+            render_museum_player_trend_chart,
+            display_name,
+            history,
+        )
+        filename = "museum_career.png"
+        file = discord.File(io.BytesIO(png_bytes), filename=filename)
+        embed.set_image(url=f"attachment://{filename}")
+
+    _set_timed_footer(embed, "ACGN 歷史博物館生涯戰績牆｜資料來源 museum.acgn-stock.com")
+    return embed, file
+
+
+async def draw_museum_gacha(
+    api: Any,
+    rounds: list[dict[str, Any]],
+    mode: str = GACHA_MODE_ALL,
+    *,
+    rng: Any | None = None,
+) -> tuple[discord.Embed, dict[str, Any]]:
+    """從歷史博物館隨機抽取一隻角色盲盒，回傳 (Embed, drawn_meta)。"""
+    if not rounds:
+        raise ValueError("無法取得歷史博物館賽季清單。")
+
+    norm_mode = GACHA_MODE_TOP3 if mode == GACHA_MODE_TOP3 else GACHA_MODE_ALL
+    picker = rng if rng is not None else random.SystemRandom()
+
+    candidate_rounds = list(rounds)
+    picker.shuffle(candidate_rounds)
+
+    chosen_round: dict[str, Any] | None = None
+    unsealed: list[dict[str, Any]] = []
+    for rinfo in candidate_rounds[:8]:
+        rkey = str(rinfo.get("round") or "")
+        if not rkey:
+            continue
+        try:
+            comps = await api.get_museum_round_companies(rkey, use_cache=True)
+        except Exception:
+            continue
+        valid = [c for c in (comps or []) if isinstance(c, dict) and not c.get("isSeal")]
+        if valid:
+            chosen_round = rinfo
+            unsealed = valid
+            break
+
+    if chosen_round is None or not unsealed:
+        raise ValueError("歷史博物館目前沒有可抽取的未查封角色資料。")
+
+    rkey = str(chosen_round["round"])
+    rtitle = str(chosen_round.get("title") or rkey)
+    rnum = int(chosen_round.get("num") or 0)
+    rlabel = f"R{rnum}" if rnum > 0 else rkey
+
+    # 計算該屆三榜排名（總市值／結算股價／營利）
+    by_val = sorted(unsealed, key=lambda c: float(c.get("totalValue") or 0), reverse=True)
+    by_price = sorted(
+        unsealed,
+        key=lambda c: float(
+            c.get("lastPrice") if c.get("lastPrice") is not None else (c.get("listPrice") or 0)
+        ),
+        reverse=True,
+    )
+    by_profit = sorted(unsealed, key=lambda c: float(c.get("profit") or 0), reverse=True)
+
+    val_rank_map = {str(c.get("_id") or ""): i for i, c in enumerate(by_val, start=1)}
+    price_rank_map = {str(c.get("_id") or ""): i for i, c in enumerate(by_price, start=1)}
+    profit_rank_map = {str(c.get("_id") or ""): i for i, c in enumerate(by_profit, start=1)}
+
+    if norm_mode == GACHA_MODE_TOP3:
+        pool = [
+            c
+            for c in unsealed
+            if min(
+                val_rank_map.get(str(c.get("_id") or ""), 9999),
+                price_rank_map.get(str(c.get("_id") or ""), 9999),
+                profit_rank_map.get(str(c.get("_id") or ""), 9999),
+            )
+            <= 3
+        ]
+        if not pool:
+            pool = by_val[:3]
+    else:
+        pool = unsealed
+
+    company = picker.choice(pool)
+    cid = str(company.get("_id") or "")
+    cname = str(company.get("companyName") or cid or "未知角色").strip()
+    price_raw = company.get("lastPrice") if company.get("lastPrice") is not None else company.get("listPrice")
+    price = float(price_raw or 0)
+    rel = float(company.get("totalRelease") or 0)
+    total_val = float(company.get("totalValue") or 0) or (price * rel)
+    profit = float(company.get("profit") or 0)
+    capital = float(company.get("capital") or 0)
+
+    v_rank = val_rank_map.get(cid, len(unsealed))
+    p_rank = price_rank_map.get(cid, len(unsealed))
+    pr_rank = profit_rank_map.get(cid, len(unsealed))
+
+    rarity, color, commentary = _gacha_rarity_and_commentary(
+        value_rank=v_rank,
+        price_rank=p_rank,
+        profit_rank=pr_rank,
+        total_companies=len(unsealed),
+        price=price,
+        total_release=rel,
+    )
+
+    user_map: dict[str, str] = {}
+    if hasattr(api, "get_museum_round_users"):
+        try:
+            um = await api.get_museum_round_users(rkey, use_cache=True)
+            if isinstance(um, dict):
+                user_map = um
+        except Exception:
+            user_map = {}
+
+    chairman_txt = _format_museum_user(company.get("chairman"), rkey, user_map)
+    manager_txt = _format_museum_user(company.get("manager"), rkey, user_map)
+    comp_url = f"{MUSEUM_BASE_URL}/{rkey}/company/detail/{cid}" if cid else f"{MUSEUM_BASE_URL}/{rkey}/"
+    mode_label = "🏆 僅抽歷屆三強傳奇" if norm_mode == GACHA_MODE_TOP3 else "🎲 全歷史角色池"
+
+    embed = discord.Embed(
+        title=f"🎁 【{rarity}】{cname}",
+        url=comp_url,
+        description=(
+            f"出場賽季：**{rtitle}**（`{rlabel}`）｜卡池：{mode_label}\n"
+            f"💬 *{commentary}*"
+        ),
+        color=color,
+        timestamp=datetime.now(timezone.utc),
+    )
+
+    pic_url = _extract_museum_picture_url(company)
+    if pic_url:
+        embed.set_thumbnail(url=pic_url)
+
+    embed.add_field(
+        name="📊 賽季結算身價",
+        value=(
+            f"• 結算股價：**`${fmt_num(price)}`**（股價 `#{p_rank}`{_rank_medal(p_rank)}）\n"
+            f"• 總市值：**`${fmt_num(total_val)}`**（市值 `#{v_rank}`{_rank_medal(v_rank)}／共 `{len(unsealed)}` 家）\n"
+            f"• 季營利：`${fmt_num(profit)}`（營利 `#{pr_rank}`{_rank_medal(pr_rank)}）｜資本額：`${fmt_num(capital)}`｜釋股：`{fmt_num(rel)}`"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="🏛️ 經營團隊與典藏連結",
+        value=(
+            f"• 董事長：{chairman_txt}｜經理：{manager_txt}\n"
+            f"• [開啟博物館詳情頁]({comp_url})｜[萌娘百科搜尋]({_moegirl_search_link(cname)})"
+        ),
+        inline=False,
+    )
+
+    _set_timed_footer(embed, "點擊下方按鈕可再抽一隻、切換三強卡池，或查看該角歷屆走勢")
+    meta = {
+        "company_name": cname,
+        "company_id": cid,
+        "round": rkey,
+        "round_label": rlabel,
+        "rarity": rarity,
+        "mode": norm_mode,
+        "value_rank": v_rank,
+        "price_rank": p_rank,
+        "profit_rank": pr_rank,
+    }
+    return embed, meta
+
+
+class MuseumGachaView(discord.ui.View):
+    """歷史博物館「傳奇角色盲盒」互動按鈕視圖（僅呼叫者可操作）。"""
+
+    def __init__(
+        self,
+        owner_id: int,
+        rounds: list[dict[str, Any]],
+        *,
+        mode: str = GACHA_MODE_ALL,
+        last_company_name: str = "",
+    ) -> None:
+        super().__init__(timeout=180)
+        self.owner_id = int(owner_id)
+        self.rounds = list(rounds)
+        self.mode = GACHA_MODE_TOP3 if mode == GACHA_MODE_TOP3 else GACHA_MODE_ALL
+        self.last_company_name = last_company_name
+        self._last_click_ts: float = 0.0
+
+        self.redraw_btn: discord.ui.Button[MuseumGachaView] = discord.ui.Button(
+            label="🎲 再抽一隻",
+            style=discord.ButtonStyle.primary,
+        )
+        self.redraw_btn.callback = self._on_redraw  # type: ignore[method-assign]
+        self.add_item(self.redraw_btn)
+
+        self.toggle_mode_btn: discord.ui.Button[MuseumGachaView] = discord.ui.Button(
+            label=self._toggle_label(),
+            style=discord.ButtonStyle.secondary,
+        )
+        self.toggle_mode_btn.callback = self._on_toggle_mode  # type: ignore[method-assign]
+        self.add_item(self.toggle_mode_btn)
+
+        self.history_btn: discord.ui.Button[MuseumGachaView] = discord.ui.Button(
+            label="📜 歷屆身價走勢",
+            style=discord.ButtonStyle.success,
+        )
+        self.history_btn.callback = self._on_history  # type: ignore[method-assign]
+        self.add_item(self.history_btn)
+
+    def _toggle_label(self) -> str:
+        return "🎲 切換：全角色池" if self.mode == GACHA_MODE_TOP3 else "🏆 切換：僅抽三強"
+
+    def _sync_toggle_button_label(self) -> None:
+        self.toggle_mode_btn.label = self._toggle_label()
+
+    async def _guard_interaction(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "僅限發起抽卡的使用者操作此盲盒按鈕（你也可以自行輸入 `/museum_gacha` 開抽！）。",
+                ephemeral=True,
+            )
+            return False
+        now = time.monotonic()
+        if now - self._last_click_ts < _GACHA_COOLDOWN_SEC:
+            await interaction.response.send_message("抽卡太快囉，請稍候 2 秒再試！", ephemeral=True)
+            return False
+        self._last_click_ts = now
+        return True
+
+    async def _on_redraw(self, interaction: discord.Interaction) -> None:
+        if not await self._guard_interaction(interaction):
+            return
+        await interaction.response.defer()
+        try:
+            embed, meta = await draw_museum_gacha(bot.api, self.rounds, mode=self.mode)
+            self.last_company_name = str(meta.get("company_name") or "")
+            await interaction.edit_original_response(embed=embed, view=self)
+        except Exception as exc:
+            await interaction.followup.send(_format_safe_error("抽取歷史角色盲盒", exc), ephemeral=True)
+
+    async def _on_toggle_mode(self, interaction: discord.Interaction) -> None:
+        if not await self._guard_interaction(interaction):
+            return
+        await interaction.response.defer()
+        self.mode = GACHA_MODE_ALL if self.mode == GACHA_MODE_TOP3 else GACHA_MODE_TOP3
+        self._sync_toggle_button_label()
+        try:
+            embed, meta = await draw_museum_gacha(bot.api, self.rounds, mode=self.mode)
+            self.last_company_name = str(meta.get("company_name") or "")
+            await interaction.edit_original_response(embed=embed, view=self)
+        except Exception as exc:
+            await interaction.followup.send(_format_safe_error("切換歷史角色盲盒卡池", exc), ephemeral=True)
+
+    async def _on_history(self, interaction: discord.Interaction) -> None:
+        if not await self._guard_interaction(interaction):
+            return
+        if not self.last_company_name:
+            await interaction.response.send_message("尚無可查詢的角色名稱。", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            embed, file = await build_museum_history_message(
+                bot.api,
+                self.rounds,
+                self.last_company_name,
+            )
+            await interaction.followup.send(embed=embed, file=file, ephemeral=True)
+        except Exception as exc:
+            await interaction.followup.send(_format_safe_error("查詢角色歷屆身價編年史", exc), ephemeral=True)
