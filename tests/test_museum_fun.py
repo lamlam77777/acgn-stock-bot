@@ -279,7 +279,7 @@ class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
                 3,
             )
             self.assertEqual(meta["mode"], GACHA_MODE_TOP3)
-            self.assertIn("僅抽歷屆三強傳奇", embed.description)
+            self.assertIn("隨機賽季三強池（先抽賽季再抽三強）", embed.description)
 
     async def test_gacha_view_owner_guard_and_buttons(self) -> None:
         api = _make_fake_api()
@@ -543,6 +543,174 @@ class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
         api_fail = SimpleNamespace(get_museum_round_companies=all_fail)
         with self.assertRaisesRegex(ValueError, "資料請求失敗"):
             await draw_museum_gacha(api_fail, rounds, mode=GACHA_MODE_ALL, rng=random.Random(3))
+
+    async def test_real_ddp_client_strict_museum_getters_detect_http_failure(self) -> None:
+        import html as _html
+        import json as _json
+        from ddp_client import ACGNStockClient, MUSEUM_BASE_URL
+
+        client = ACGNStockClient(cache_ttl=0)
+        try:
+            async def fake_get_http():
+                return object()
+
+            client._get_http = fake_get_http  # type: ignore[method-assign]
+
+            wealth_props = _html.escape(
+                _json.dumps(
+                    {
+                        "rankUserWealthData": [
+                            1,
+                            [
+                                [
+                                    0,
+                                    {
+                                        "seasonId": [0, "s1"],
+                                        "userId": [0, "u_alice"],
+                                        "name": [0, "Alice"],
+                                        "totalWealth": [0, 5_000_000],
+                                        "stocksValue": [0, 4_000_000],
+                                        "money": [0, 1_000_000],
+                                    },
+                                ]
+                            ],
+                        ]
+                    }
+                ),
+                quote=True,
+            )
+            detail_html = (
+                "<div>上季度財富統計：$5,000,000</div>"
+                "<div>帳號當前餘額：$1,000,000</div>"
+                f'<astro-island component-url="/_astro/StockList.js" props="{_html.escape(_json.dumps({"data": [1, [[0, {"companyId": [0, "c1"], "companyName": [0, "初音未來"], "stocks": [0, 100], "isSeal": [0, False]}]]]}), quote=True)}"></astro-island>'
+            )
+
+            fail_modes: dict[str, bool] = {"r2_wealth": True, "r2_users": False, "r1_detail": False}
+
+            async def fake_fetch(session, url, **kwargs):
+                if "/round02/seasonalReport/" in url and fail_modes["r2_wealth"]:
+                    return (None, None)
+                if "/round02/json/user-data.js" in url and fail_modes["r2_users"]:
+                    return (None, None)
+                if "/round01/accountInfo/u_alice/" in url and fail_modes["r1_detail"]:
+                    return (None, None)
+                if url.endswith("/round01/seasonalReport/"):
+                    return ('<meta http-equiv="refresh" content="0;url=/round01/seasonalReport/s1/">', url)
+                if url.endswith("/round01/seasonalReport/s1/"):
+                    return (f'<astro-island props="{wealth_props}"></astro-island>', url)
+                if url.endswith("/round02/seasonalReport/"):
+                    return ('<meta http-equiv="refresh" content="0;url=/round02/seasonalReport/s2/">', url)
+                if url.endswith("/round02/seasonalReport/s2/"):
+                    return ('<astro-island props="{}"></astro-island>', url)
+                if "/json/user-data.js" in url:
+                    return ('export const data = [{"i": "u_alice", "n": "Alice"}];', url)
+                if "/json/company-list-data.js" in url:
+                    return ("export const data = [];", url)
+                if "/accountInfo/u_alice/" in url:
+                    return (detail_html, url)
+                return (None, None)
+
+            client._fetch_museum_text_safe = fake_fetch  # type: ignore[method-assign]
+
+            # 1) 預設介面維持向後相容：失敗回傳空哨兵
+            w_empty = await client.get_museum_round_wealth_rank("round02", use_cache=False)
+            self.assertEqual(w_empty["rows"], [])
+            self.assertEqual(w_empty["seasonId"], "")
+            self.assertEqual(w_empty["url"], f"{MUSEUM_BASE_URL}/round02/seasonalReport/")
+
+            # 2) 嚴格介面在 HTTP 失敗（_fetch_museum_text_safe 回傳 None）時拋出 RuntimeError
+            with self.assertRaises(RuntimeError):
+                await client.get_museum_round_wealth_rank_strict("round02", use_cache=False)
+
+            # 3) 玩家生涯透過真實 ACGNStockClient 偵測 R2 財富榜請求失敗，不再靜默回報 complete
+            rounds = _make_sample_rounds()
+            career = await collect_museum_player_career(client, rounds, "u_alice", player_name="Alice")
+            self.assertEqual(career["status"], "partial")
+            self.assertEqual(career["failed_rounds"], ["R2"])
+            self.assertEqual(career["succeeded_rounds"], 1)
+
+            embed, _ = await build_museum_career_message(client, rounds, "u_alice", player_name="Alice")
+            self.assertIn("部分賽季資料請求失敗", embed.description)
+            self.assertIn("R2", embed.description)
+
+            # 4) R2 財富榜無名次時，改查 user-data.js 失敗也要標記 partial
+            fail_modes["r2_wealth"] = False
+            fail_modes["r2_users"] = True
+            client.clear_museum_cache(include_disk=False)
+            self.assertEqual(await client.get_museum_round_users("round02", use_cache=False), {})
+            with self.assertRaises(RuntimeError):
+                await client.get_museum_round_users_strict("round02", use_cache=False)
+            career_u = await collect_museum_player_career(client, rounds, "u_alice", player_name="Alice")
+            self.assertEqual(career_u["status"], "partial")
+            self.assertEqual(career_u["failed_rounds"], ["R2"])
+
+            # 5) 玩家詳情頁在抓取常駐愛股時失敗，也要標記 partial 且記錄 failed_stock_rounds
+            fail_modes["r2_users"] = False
+            fail_modes["r1_detail"] = True
+            client.clear_museum_cache(include_disk=False)
+            self.assertEqual(
+                await client.get_museum_player_detail("round01", "u_alice", use_cache=False),
+                {"stocks": [], "wealth": {}},
+            )
+            with self.assertRaises(RuntimeError):
+                await client.get_museum_player_detail_strict("round01", "u_alice", use_cache=False)
+            career_d = await collect_museum_player_career(client, rounds, "u_alice", player_name="Alice")
+            self.assertEqual(career_d["status"], "partial")
+            self.assertIn("R1", career_d["failed_stock_rounds"])
+            self.assertIn("R1", career_d["failed_rounds"])
+        finally:
+            await client.close()
+
+    async def test_corrupted_non_dict_company_entry_marks_partial(self) -> None:
+        rounds = [{"round": "round01", "num": 1, "title": "第 1 期"}]
+
+        async def corrupted_companies(rkey: str, use_cache: bool = True):
+            return [
+                "corrupted-entry",
+                {
+                    "_id": "c_miku",
+                    "companyName": "初音未來",
+                    "lastPrice": 2000,
+                    "totalRelease": 1000,
+                    "totalValue": 2_000_000,
+                    "profit": 500_000,
+                    "isSeal": False,
+                    "chairman": "u_alice",
+                },
+            ]
+
+        async def ok_wealth(rkey: str, use_cache: bool = True):
+            return {
+                "rows": [
+                    {"userId": "u_alice", "name": "Alice", "totalWealth": 5_000_000, "stocksValue": 4_000_000, "money": 1_000_000}
+                ]
+            }
+
+        async def ok_detail(rkey: str, uid: str, use_cache: bool = True):
+            return {"wealth": {}, "stocks": []}
+
+        api = SimpleNamespace(
+            get_museum_round_companies=corrupted_companies,
+            get_museum_round_wealth_rank=ok_wealth,
+            get_museum_player_detail=ok_detail,
+        )
+        chronicle = await collect_museum_company_chronicle_with_status(api, rounds, "初音未來")
+        self.assertEqual(len(chronicle["history"]), 1)
+        self.assertEqual(chronicle["status"], "partial")
+        self.assertEqual(chronicle["failed_rounds"], ["R1"])
+
+        career = await collect_museum_player_career(api, rounds, "u_alice", player_name="Alice")
+        self.assertEqual(career["chairman_count"], 1)
+        self.assertEqual(career["status"], "partial")
+        self.assertEqual(career["failed_rounds"], ["R1"])
+
+    async def test_gacha_embed_discloses_two_stage_sampling_rule(self) -> None:
+        rounds = _make_sample_rounds()
+        api = _make_fake_api()
+        embed, _ = await draw_museum_gacha(api, rounds, mode=GACHA_MODE_ALL, rng=random.Random(1))
+        self.assertIn("先抽賽季再抽角色", embed.description)
+        footer_text = embed.footer.get("text", "") if isinstance(embed.footer, dict) else (embed.footer.text or "")
+        self.assertIn("先隨機選賽季", footer_text)
 
 if __name__ == "__main__":
     unittest.main()

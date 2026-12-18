@@ -100,7 +100,7 @@ def _format_failed_rounds_notice(failed_labels: list[str], total_rounds: int) ->
 
 
 class _TrackingPlayerHistoryAPI:
-    """包覆 Museum API 以追蹤 collect_museum_player_history 期間失敗的賽季，避免靜默缺漏。"""
+    """包覆 Museum API 以追蹤 collect_museum_player_history 期間失敗的賽季，優先呼叫嚴格版介面避免空哨兵掩蓋錯誤。"""
 
     def __init__(self, api: Any) -> None:
         self._api = api
@@ -108,15 +108,19 @@ class _TrackingPlayerHistoryAPI:
 
     async def get_museum_round_wealth_rank(self, round_key: str, use_cache: bool = True) -> dict[str, Any]:
         try:
+            if hasattr(self._api, "get_museum_round_wealth_rank_strict"):
+                return await self._api.get_museum_round_wealth_rank_strict(round_key, use_cache=use_cache)
             return await self._api.get_museum_round_wealth_rank(round_key, use_cache=use_cache)
         except Exception:
             self.failed_rounds.add(round_key)
             raise
 
     async def get_museum_round_users(self, round_key: str, use_cache: bool = True) -> dict[str, str]:
-        if not hasattr(self._api, "get_museum_round_users"):
+        if not hasattr(self._api, "get_museum_round_users_strict") and not hasattr(self._api, "get_museum_round_users"):
             return {}
         try:
+            if hasattr(self._api, "get_museum_round_users_strict"):
+                return await self._api.get_museum_round_users_strict(round_key, use_cache=use_cache)
             return await self._api.get_museum_round_users(round_key, use_cache=use_cache)
         except Exception:
             self.failed_rounds.add(round_key)
@@ -128,9 +132,11 @@ class _TrackingPlayerHistoryAPI:
         user_id: str,
         use_cache: bool = True,
     ) -> dict[str, Any]:
-        if not hasattr(self._api, "get_museum_player_detail"):
+        if not hasattr(self._api, "get_museum_player_detail_strict") and not hasattr(self._api, "get_museum_player_detail"):
             return {"stocks": [], "wealth": {}}
         try:
+            if hasattr(self._api, "get_museum_player_detail_strict"):
+                return await self._api.get_museum_player_detail_strict(round_key, user_id, use_cache=use_cache)
             return await self._api.get_museum_player_detail(round_key, user_id, use_cache=use_cache)
         except Exception:
             self.failed_rounds.add(round_key)
@@ -258,23 +264,31 @@ async def collect_museum_company_chronicle_with_status(
 
     sem = asyncio.Semaphore(4)
 
-    async def _fetch_round(rinfo: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+    async def _fetch_round(
+        rinfo: dict[str, Any],
+    ) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
         rkey = str(rinfo.get("round") or "")
+        num = int(rinfo.get("num") or 0)
         label = _round_label(rinfo)
+        round_meta = {"round": rkey, "num": num, "label": label}
         async with sem:
             try:
                 comps = await api.get_museum_round_companies(rkey, use_cache=True)
             except Exception:
-                return ("failed", {"round": rkey, "num": int(rinfo.get("num") or 0), "label": label})
+                return ("failed", None, round_meta)
 
-        valid_comps = [c for c in (comps or []) if isinstance(c, dict)]
+        if not isinstance(comps, list):
+            return ("failed", None, round_meta)
+        valid_comps = [c for c in comps if isinstance(c, dict)]
+        has_corrupted = len(valid_comps) < len(comps)
+        degraded_meta = round_meta if has_corrupted else None
         matched = [
             c
             for c in valid_comps
             if str(c.get("companyName") or "").strip().casefold() == target_norm
         ]
         if not matched:
-            return ("missing", None)
+            return ("missing", None, degraded_meta)
 
         matched.sort(
             key=lambda c: (not bool(c.get("isSeal")), _company_effective_total_value(c)),
@@ -311,7 +325,6 @@ async def collect_museum_company_chronicle_with_status(
                     profit_rank = idx
                     break
 
-        num = int(rinfo.get("num") or 0)
         return (
             "ok",
             {
@@ -336,16 +349,17 @@ async def collect_museum_company_chronicle_with_status(
                 "founder": best.get("founder"),
                 "pic_url": _extract_museum_picture_url(best),
             },
+            degraded_meta,
         )
 
     results = await asyncio.gather(*(_fetch_round(r) for r in valid_rounds))
     history: list[dict[str, Any]] = []
     failed_items: list[dict[str, Any]] = []
-    for state, payload in results:
+    for state, payload, degraded in results:
         if state == "ok" and payload is not None:
             history.append(payload)
-        elif state == "failed" and payload is not None:
-            failed_items.append(payload)
+        if degraded is not None:
+            failed_items.append(degraded)
 
     history.sort(key=lambda x: (int(x["num"]), str(x["round"])))
     failed_items.sort(key=lambda x: (int(x["num"]), str(x["round"])))
@@ -551,11 +565,15 @@ async def collect_museum_player_career(
             except Exception:
                 failed_company_rkeys.add(rkey)
                 return (rinfo, [], [], [])
+        if not isinstance(comps, list):
+            failed_company_rkeys.add(rkey)
+            return (rinfo, [], [], [])
         ch_list: list[str] = []
         mg_list: list[str] = []
         fd_list: list[str] = []
-        for c in comps or []:
+        for c in comps:
             if not isinstance(c, dict):
+                failed_company_rkeys.add(rkey)
                 continue
             cname = str(c.get("companyName") or c.get("_id") or "").strip()
             if not cname:
@@ -595,24 +613,32 @@ async def collect_museum_player_career(
     stock_round_counts: Counter[str] = Counter()
     stock_max_shares: dict[str, int] = {}
     failed_stock_rkeys: set[str] = set()
-    if uid_target and all_participated_rkeys and hasattr(api, "get_museum_player_detail"):
+    if uid_target and all_participated_rkeys and (
+        hasattr(api, "get_museum_player_detail_strict") or hasattr(api, "get_museum_player_detail")
+    ):
         stock_sem = asyncio.Semaphore(3)
 
-        async def _fetch_stocks(rkey: str) -> list[dict[str, Any]]:
+        async def _fetch_stocks(rkey: str) -> tuple[str, list[Any]]:
             async with stock_sem:
                 try:
-                    detail = await api.get_museum_player_detail(rkey, uid_target, use_cache=True)
+                    if hasattr(api, "get_museum_player_detail_strict"):
+                        detail = await api.get_museum_player_detail_strict(rkey, uid_target, use_cache=True)
+                    else:
+                        detail = await api.get_museum_player_detail(rkey, uid_target, use_cache=True)
                 except Exception:
                     failed_stock_rkeys.add(rkey)
-                    return []
-            stocks = (detail or {}).get("stocks") if isinstance(detail, dict) else None
-            return stocks if isinstance(stocks, list) else []
+                    return (rkey, [])
+            if not isinstance(detail, dict) or not isinstance(detail.get("stocks"), list):
+                failed_stock_rkeys.add(rkey)
+                return (rkey, [])
+            return (rkey, detail["stocks"])
 
         stock_lists = await asyncio.gather(*(_fetch_stocks(rk) for rk in all_participated_rkeys))
-        for slist in stock_lists:
+        for rk_item, slist in stock_lists:
             seen_in_round: set[str] = set()
             for s in slist:
                 if not isinstance(s, dict):
+                    failed_stock_rkeys.add(rk_item)
                     continue
                 qty = int(s.get("stocks") or 0)
                 cname = str(s.get("companyName") or "").strip()
@@ -839,7 +865,7 @@ async def draw_museum_gacha(
         except Exception:
             failed_attempts += 1
             continue
-        valid = [c for c in (comps or []) if isinstance(c, dict) and not c.get("isSeal")]
+        valid = [c for c in (comps if isinstance(comps, list) else []) if isinstance(c, dict) and not c.get("isSeal")]
         if valid:
             chosen_round = rinfo
             unsealed = valid
@@ -916,7 +942,11 @@ async def draw_museum_gacha(
     chairman_txt = _format_museum_user(company.get("chairman"), rkey, user_map)
     manager_txt = _format_museum_user(company.get("manager"), rkey, user_map)
     comp_url = f"{MUSEUM_BASE_URL}/{rkey}/company/detail/{cid}" if cid else f"{MUSEUM_BASE_URL}/{rkey}/"
-    mode_label = "🏆 僅抽歷屆三強傳奇" if norm_mode == GACHA_MODE_TOP3 else "🎲 全歷史角色池"
+    mode_label = (
+        "🏆 隨機賽季三強池（先抽賽季再抽三強）"
+        if norm_mode == GACHA_MODE_TOP3
+        else "🎲 隨機賽季角色池（先抽賽季再抽角色）"
+    )
 
     embed = discord.Embed(
         title=f"🎁 【{rarity}】{cname}",
@@ -951,7 +981,7 @@ async def draw_museum_gacha(
         inline=False,
     )
 
-    _set_timed_footer(embed, "點擊下方按鈕可再抽一隻、切換三強卡池，或查看該角歷屆走勢")
+    _set_timed_footer(embed, "抽樣規則：先隨機選賽季、再從該屆抽出｜點擊按鈕可再抽、切換三強池或看歷屆走勢")
     meta = {
         "company_name": cname,
         "company_id": cid,

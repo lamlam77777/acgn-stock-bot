@@ -2621,10 +2621,13 @@ class ACGNStockClient:
         self,
         round_key: str,
         use_cache: bool = True,
+        *,
+        raise_on_error: bool = False,
     ) -> dict[str, str]:
         """
         從 museum.acgn-stock.com/<round>/json/user-data.js 取得該歷史賽季玩家 ID → 名稱對照表。
         官方 JSON 欄位採精簡鍵名：i = _id, n = name。
+        當 raise_on_error=True 時，請求或解析失敗會拋出 RuntimeError 而非回傳空表。
         """
         cache_key = f"museum:users:{round_key}"
         if use_cache:
@@ -2637,14 +2640,20 @@ class ACGNStockClient:
         try:
             raw_text, _ = await self._fetch_museum_text_safe(session, url)
             if raw_text is None:
+                if raise_on_error:
+                    raise RuntimeError(f"無法安全讀取博物館賽季玩家名冊 {round_key}")
                 return {}
             raw = raw_text.strip()
             eq_idx = raw.find("=")
             if eq_idx == -1:
+                if raise_on_error:
+                    raise RuntimeError(f"博物館玩家名冊格式異常 ({round_key})")
                 return {}
             payload = raw[eq_idx + 1 :].strip().rstrip(";")
             items = json.loads(payload)
             if not isinstance(items, list):
+                if raise_on_error:
+                    raise RuntimeError(f"博物館玩家名冊非清單格式 ({round_key})")
                 return {}
             mapping = {
                 str(u.get("i")): str(u.get("n"))
@@ -2654,7 +2663,17 @@ class ACGNStockClient:
             await self._set_museum_cached(cache_key, mapping, ttl=21600.0)
             return mapping
         except Exception:
+            if raise_on_error:
+                raise
             return {}
+
+    async def get_museum_round_users_strict(
+        self,
+        round_key: str,
+        use_cache: bool = True,
+    ) -> dict[str, str]:
+        """嚴格版賽季玩家名冊查詢：請求或解析失敗時拋出例外，供需區分失敗與空結果的統計使用。"""
+        return await self.get_museum_round_users(round_key, use_cache=use_cache, raise_on_error=True)
 
     async def _fetch_museum_text_safe(
         self,
@@ -2712,10 +2731,13 @@ class ACGNStockClient:
         self,
         round_key: str,
         use_cache: bool = True,
+        *,
+        raise_on_error: bool = False,
     ) -> dict[str, Any]:
         """
         從 museum.acgn-stock.com/<round>/seasonalReport/ 取得該歷史賽季最終季報的玩家財富排行（大富翁榜）。
         回傳 {"seasonId": str, "url": str, "rows": list[dict]}。
+        當 raise_on_error=True 時，請求、重導向或解析失敗會拋出 RuntimeError 而非回傳空哨兵。
         """
         cache_key = f"museum:wealth:{round_key}"
         if use_cache:
@@ -2729,6 +2751,8 @@ class ACGNStockClient:
         try:
             index_html, final_index_url = await self._fetch_museum_text_safe(session, base_report_url)
             if not index_html or not final_index_url:
+                if raise_on_error:
+                    raise RuntimeError(f"無法安全讀取博物館季報索引頁 {round_key}")
                 return empty
 
             m = re.search(r'url=([^"\']+)', index_html, re.IGNORECASE)
@@ -2739,15 +2763,21 @@ class ACGNStockClient:
                     re.IGNORECASE,
                 )
             if not m:
+                if raise_on_error:
+                    raise RuntimeError(f"博物館季報索引頁缺少重導向目標 ({round_key})")
                 return empty
             raw_target = m.group(1).strip()
             target_url = validate_museum_url(raw_target, base_url=final_index_url)
             if not target_url:
                 self._log.warning("略過不安全的博物館重導向目標網址: %r", raw_target)
+                if raise_on_error:
+                    raise RuntimeError(f"博物館季報重導向目標不安全 ({round_key})")
                 return empty
 
             page_html, resolved_target_url = await self._fetch_museum_text_safe(session, target_url)
             if not page_html or not resolved_target_url:
+                if raise_on_error:
+                    raise RuntimeError(f"無法安全讀取博物館季報頁面 {round_key}")
                 return empty
             target_url = resolved_target_url
 
@@ -2773,19 +2803,32 @@ class ACGNStockClient:
             await self._set_museum_cached(cache_key, result, ttl=21600.0)
             return result
         except Exception:
+            if raise_on_error:
+                raise
             return empty
+
+    async def get_museum_round_wealth_rank_strict(
+        self,
+        round_key: str,
+        use_cache: bool = True,
+    ) -> dict[str, Any]:
+        """嚴格版賽季大富翁排行查詢：請求、重導向或解析失敗時拋出例外，供需區分失敗與空結果的統計使用。"""
+        return await self.get_museum_round_wealth_rank(round_key, use_cache=use_cache, raise_on_error=True)
 
     async def get_museum_player_detail(
         self,
         round_key: str,
         user_id: str,
         use_cache: bool = True,
+        *,
+        raise_on_error: bool = False,
     ) -> dict[str, Any]:
         """
         從 museum.acgn-stock.com/<round>/accountInfo/<userId>/ 一次解析：
         - wealth: 賽季結算現金餘額、上季度財富統計、渡假狀態（isInVacation / isEndingVacation）等（BasicInfo.astro）
         - stocks: 完整持股清單（StockList Astro island: companyId, companyName, stocks, isSeal）
         共用 museum:player_stocks:{round}:{userId} 快取鍵，若遇舊版純 list 快取會自動重抓升級。
+        當 raise_on_error=True 時，請求或解析失敗會拋出 RuntimeError 而非回傳空哨兵。
         """
         cache_key = f"museum:player_stocks:{round_key}:{user_id}"
         if use_cache:
@@ -2806,6 +2849,8 @@ class ACGNStockClient:
         try:
             page_html, _ = await self._fetch_museum_text_safe(session, url)
             if page_html is None:
+                if raise_on_error:
+                    raise RuntimeError(f"無法安全讀取博物館玩家詳情頁 {round_key}/{user_id}")
                 return empty
 
             # 1. 解析 BasicInfo.astro 的財富統計欄位
@@ -2872,7 +2917,23 @@ class ACGNStockClient:
             await self._set_museum_cached(cache_key, result, ttl=10800.0)
             return result
         except Exception:
+            if raise_on_error:
+                raise
             return empty
+
+    async def get_museum_player_detail_strict(
+        self,
+        round_key: str,
+        user_id: str,
+        use_cache: bool = True,
+    ) -> dict[str, Any]:
+        """嚴格版玩家詳情查詢：請求或解析失敗時拋出例外，供需區分失敗與空結果的統計使用。"""
+        return await self.get_museum_player_detail(
+            round_key,
+            user_id,
+            use_cache=use_cache,
+            raise_on_error=True,
+        )
 
     async def get_museum_player_stocks(
         self,
