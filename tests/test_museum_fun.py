@@ -2729,5 +2729,110 @@ class TestMuseumHotfix404AndAutocomplete(unittest.IsolatedAsyncioTestCase):
         finally:
             museum_mod.bot = orig_bot
 
+    async def test_concurrent_same_url_404_and_500_do_not_cross_contaminate(self) -> None:
+        import asyncio
+        from ddp_client import ACGNStockClient
+
+        both_started = asyncio.Event()
+        a_done = asyncio.Event()
+        req_count = 0
+
+        class _InterleavedResp:
+            def __init__(self, req_id: int) -> None:
+                self._req_id = req_id
+                self.status = 404 if req_id == 1 else 500
+                self.headers: dict[str, str] = {}
+                self.content = None
+
+            async def text(self) -> str:
+                return ""
+
+            async def __aenter__(self):
+                if self._req_id == 2:
+                    both_started.set()
+                    await a_done.wait()
+                else:
+                    await both_started.wait()
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                if self._req_id == 1:
+                    a_done.set()
+                return False
+
+        class _InterleavedSession:
+            def get(self, url: str, allow_redirects: bool = False):
+                nonlocal req_count
+                req_count += 1
+                return _InterleavedResp(req_count)
+
+        client = ACGNStockClient(cache_ttl=60.0)
+        try:
+            async def fake_get_http():
+                return _InterleavedSession()
+
+            client._get_http = fake_get_http  # type: ignore[method-assign]
+
+            res_a, res_b = await asyncio.gather(
+                client.get_museum_player_detail_strict("round36", "u_race", use_cache=False),
+                client.get_museum_player_detail_strict("round36", "u_race", use_cache=False),
+                return_exceptions=True,
+            )
+            self.assertIsInstance(res_a, dict)
+            self.assertTrue(res_a.get("not_found"))
+            self.assertIsInstance(res_b, RuntimeError)
+        finally:
+            await client.close()
+
+    async def test_autocomplete_bounded_concurrency_falls_back_to_ram_when_disk_workers_busy(self) -> None:
+        import acgnbot.museum as museum_mod
+
+        rounds = [
+            {"round": "round36", "num": 36, "title": "第 36 期"},
+            {"round": "round10", "num": 10, "title": "第 10 期"},
+        ]
+        disk_called = False
+
+        class _BusyAPI:
+            def _get_cached(self, key: str):
+                if key == "museum:companies:round10":
+                    return [{"_id": "c1", "companyName": "黑貓", "lastPrice": 64, "totalValue": 1000}]
+                if key == "museum:users:v2:round10":
+                    return {"u1": "Billy"}
+                return None
+
+            def _read_museum_disk_sync(self, key: str):
+                nonlocal disk_called
+                disk_called = True
+                return []
+
+        class _BusyBot:
+            api = _BusyAPI()
+
+            def is_blacklisted(self, uid: int) -> bool:
+                return False
+
+            async def get_verified_museum_rounds(self, *, timeout: float | None = None):
+                return rounds
+
+        inter = SimpleNamespace(
+            user=SimpleNamespace(id=1),
+            namespace=SimpleNamespace(round=None),
+        )
+        orig_bot = museum_mod.bot
+        orig_active = museum_mod._MUSEUM_AC_ACTIVE_SCANS
+        try:
+            museum_mod.bot = _BusyBot()
+            # 模擬背景磁碟掃描執行緒池已滿載：必須直接走 RAM 回退，不堆積新執行緒也不觸發磁碟讀取
+            museum_mod._MUSEUM_AC_ACTIVE_SCANS = museum_mod._MUSEUM_AC_MAX_CONCURRENT_SCANS
+            comp_choices = await museum_mod.museum_company_autocomplete(inter, "黑貓")
+            pl_choices = await museum_mod.museum_player_autocomplete(inter, "bil")
+            self.assertEqual(len(comp_choices), 1)
+            self.assertEqual(len(pl_choices), 1)
+            self.assertFalse(disk_called)
+        finally:
+            museum_mod._MUSEUM_AC_ACTIVE_SCANS = orig_active
+            museum_mod.bot = orig_bot
+
 if __name__ == "__main__":
     unittest.main()

@@ -88,6 +88,15 @@ jobs:
     permissions: {}
 
     steps:
+      - name: Verify SSH host fingerprint secret is configured
+        env:
+          GCP_SSH_FINGERPRINT: ${{ secrets.GCP_SSH_FINGERPRINT }}
+        run: |
+          if [ -z "${GCP_SSH_FINGERPRINT}" ]; then
+            echo "::error::Missing required GitHub secret GCP_SSH_FINGERPRINT"
+            exit 1
+          fi
+
       - name: Run DB restore on GCP VM via SSH
         uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
         env:
@@ -98,6 +107,7 @@ jobs:
           host: ${{ secrets.GCP_HOST }}
           username: ${{ secrets.GCP_USER }}
           key: ${{ secrets.GCP_SSH_KEY }}
+          fingerprint: ${{ secrets.GCP_SSH_FINGERPRINT }}
           port: 22
           envs: MODE,BACKUP_FILE,GCS_BUCKET_INPUT
           script: |

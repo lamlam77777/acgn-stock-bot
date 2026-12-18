@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import threading
 import math
 import re
 import time
@@ -891,6 +893,32 @@ class MuseumStockView(discord.ui.View):
         await interaction.response.edit_message(view=new_view)
 
 
+_MUSEUM_AC_MAX_CONCURRENT_SCANS = 2
+_MUSEUM_AC_SCAN_LOCK = threading.Lock()
+_MUSEUM_AC_ACTIVE_SCANS = 0
+_MUSEUM_AC_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=_MUSEUM_AC_MAX_CONCURRENT_SCANS,
+    thread_name_prefix="museum-ac",
+)
+
+
+def _try_acquire_museum_ac_slot() -> bool:
+    """嘗試取得背景磁碟掃描名額（達上限時回傳 False 改走零 I/O 記憶體回退）。"""
+    global _MUSEUM_AC_ACTIVE_SCANS
+    with _MUSEUM_AC_SCAN_LOCK:
+        if _MUSEUM_AC_ACTIVE_SCANS >= _MUSEUM_AC_MAX_CONCURRENT_SCANS:
+            return False
+        _MUSEUM_AC_ACTIVE_SCANS += 1
+        return True
+
+
+def _release_museum_ac_slot() -> None:
+    """歸還背景磁碟掃描名額。"""
+    global _MUSEUM_AC_ACTIVE_SCANS
+    with _MUSEUM_AC_SCAN_LOCK:
+        _MUSEUM_AC_ACTIVE_SCANS = max(0, _MUSEUM_AC_ACTIVE_SCANS - 1)
+
+
 async def museum_company_autocomplete(
     interaction: discord.Interaction,
     current: str,
@@ -1003,13 +1031,56 @@ async def museum_company_autocomplete(
                         break
             return hits, any_loaded
 
-        try:
-            scored, any_loaded = await asyncio.wait_for(
-                asyncio.to_thread(_scan_company_caches_sync),
-                timeout=scan_timeout,
-            )
-        except Exception:
-            return []
+        def _scan_company_ram_only() -> tuple[list[tuple[float, int, float, dict, dict]], bool]:
+            hits_r: list[tuple[float, int, float, dict, dict]] = []
+            loaded_r = False
+            total_r = len(rounds)
+            for idx_r, rinfo in enumerate(rounds):
+                cos = bot.api._get_cached(f"museum:companies:{rinfo['round']}")
+                if not cos:
+                    continue
+                loaded_r = True
+                rec = total_r - idx_r
+                for c in cos:
+                    if not kw:
+                        hits_r.append((1.0, rec, float(c.get("totalValue") or 0), rinfo, c))
+                        if len(hits_r) >= 25:
+                            return hits_r, loaded_r
+                        continue
+                    cname_l = str(c.get("companyName") or "").lower()
+                    cid_l = str(c.get("_id") or "").lower()
+                    if kw == cid_l or kw == cname_l:
+                        sc = 100.0
+                    elif cname_l.startswith(kw):
+                        sc = 90.0
+                    elif kw in cname_l or kw in cid_l:
+                        sc = 80.0
+                    elif any(kw in str(t).lower() for t in (c.get("tags") or [])):
+                        sc = 70.0
+                    else:
+                        continue
+                    hits_r.append((sc, rec, float(c.get("totalValue") or 0), rinfo, c))
+                    if len(hits_r) >= 25:
+                        return hits_r, loaded_r
+            return hits_r, loaded_r
+
+        if not _try_acquire_museum_ac_slot():
+            scored, any_loaded = _scan_company_ram_only()
+        else:
+            def _run_comp_scan() -> tuple[list[tuple[float, int, float, dict, dict]], bool]:
+                try:
+                    return _scan_company_caches_sync()
+                finally:
+                    _release_museum_ac_slot()
+
+            try:
+                loop = asyncio.get_running_loop()
+                scored, any_loaded = await asyncio.wait_for(
+                    loop.run_in_executor(_MUSEUM_AC_EXECUTOR, _run_comp_scan),
+                    timeout=scan_timeout,
+                )
+            except Exception:
+                return []
 
         if not any_loaded:
             fallback_timeout = _remaining(1.0)
@@ -1957,13 +2028,51 @@ async def museum_player_autocomplete(
                     break
             return hits, any_loaded
 
-        try:
-            scored, any_loaded = await asyncio.wait_for(
-                asyncio.to_thread(_scan_player_caches_sync),
-                timeout=scan_timeout,
-            )
-        except Exception:
-            return []
+        def _scan_player_ram_only() -> tuple[list[tuple[float, int, dict, str, str]], bool]:
+            hits_r: list[tuple[float, int, dict, str, str]] = []
+            seen_r: set[str] = set()
+            loaded_r = False
+            total_r = len(rounds)
+            for idx_r, rinfo in enumerate(rounds):
+                umap = bot.api._get_cached(f"museum:users:v2:{rinfo['round']}")
+                if not umap:
+                    continue
+                loaded_r = True
+                rec = total_r - idx_r
+                for uid, uname in umap.items():
+                    if uid in seen_r:
+                        continue
+                    if not kw:
+                        seen_r.add(uid)
+                        hits_r.append((1.0, rec, rinfo, uid, uname))
+                        if len(hits_r) >= 25:
+                            return hits_r, loaded_r
+                        continue
+                    sc = _score_museum_player_match(uid, uname, kw, allow_fuzzy=False)
+                    if sc > 0:
+                        seen_r.add(uid)
+                        hits_r.append((sc, rec, rinfo, uid, uname))
+                        if len(hits_r) >= 25:
+                            return hits_r, loaded_r
+            return hits_r, loaded_r
+
+        if not _try_acquire_museum_ac_slot():
+            scored, any_loaded = _scan_player_ram_only()
+        else:
+            def _run_pl_scan() -> tuple[list[tuple[float, int, dict, str, str]], bool]:
+                try:
+                    return _scan_player_caches_sync()
+                finally:
+                    _release_museum_ac_slot()
+
+            try:
+                loop = asyncio.get_running_loop()
+                scored, any_loaded = await asyncio.wait_for(
+                    loop.run_in_executor(_MUSEUM_AC_EXECUTOR, _run_pl_scan),
+                    timeout=scan_timeout,
+                )
+            except Exception:
+                return []
 
         if not any_loaded:
             fallback_timeout = _remaining(1.0)

@@ -1091,17 +1091,25 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
 
         def _make_inter(uid: int):
             sent: list[dict] = []
+            events: list[str] = []
+
+            async def _defer(**kwargs):
+                events.append("defer")
 
             async def _send_message(content="", **kwargs):
+                sent.append({"content": content, **kwargs})
+
+            async def _followup_send(content="", **kwargs):
                 sent.append({"content": content, **kwargs})
 
             inter = types.SimpleNamespace(
                 user=types.SimpleNamespace(id=uid),
                 response=types.SimpleNamespace(
                     send_message=_send_message,
-                    defer=AsyncMock(),
+                    defer=_defer,
                 ),
-                followup=types.SimpleNamespace(send=AsyncMock()),
+                followup=types.SimpleNamespace(send=_followup_send),
+                _events=events,
             )
             return inter, sent
 
@@ -1133,12 +1141,14 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
                 now[0] += 120.0
                 inter_story, sent_story = _make_inter(888)
                 await story_view._on_story(inter_story)
+                self.assertEqual(inter_story._events, ["defer"])
                 self.assertEqual(len(sent_story), 1)
                 self.assertTrue(sent_story[0].get("ephemeral"))
                 self.assertIn("僅限 Bot 擁有者", sent_story[0]["content"])
 
                 inter_gacha, sent_gacha = _make_inter(888)
                 await gacha_view._on_story(inter_gacha)
+                self.assertEqual(inter_gacha._events, ["defer"])
                 self.assertEqual(len(sent_gacha), 1)
                 self.assertTrue(sent_gacha[0].get("ephemeral"))
                 self.assertIn("僅限 Bot 擁有者", sent_gacha[0]["content"])
@@ -1172,20 +1182,29 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
             side_effect=AssertionError("逾時且超過寬限期後不應呼叫 generate_story")
         )
 
+        call_order: list[str] = []
+
         async def _slow_app_info():
+            call_order.append("app_info")
             await asyncio.sleep(5.0)
 
         fake_bot.application_info = _slow_app_info
 
         sent: list[dict] = []
 
+        async def _defer(**kwargs):
+            call_order.append("defer")
+
         async def _send_message(content="", **kwargs):
+            sent.append({"content": content, **kwargs})
+
+        async def _followup_send(content="", **kwargs):
             sent.append({"content": content, **kwargs})
 
         inter = types.SimpleNamespace(
             user=types.SimpleNamespace(id=888),
-            response=types.SimpleNamespace(send_message=_send_message, defer=AsyncMock()),
-            followup=types.SimpleNamespace(send=AsyncMock()),
+            response=types.SimpleNamespace(send_message=_send_message, defer=_defer),
+            followup=types.SimpleNamespace(send=_followup_send),
         )
 
         orig_bot = museum_fun_mod.bot
@@ -1200,6 +1219,7 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
             # 真實經過超過 max_stale（0.03s > 0.02s，不受新開機 CI VM uptime 過短影響）且 application_info() 掛起：應在 ~0.05s 內逾時並 fail-closed 拒絕 888
             await asyncio.sleep(0.03)
             await asyncio.wait_for(story_view._on_story(inter), timeout=1.0)
+            self.assertEqual(call_order[:2], ["defer", "app_info"])
             self.assertEqual(len(sent), 1)
             self.assertTrue(sent[0].get("ephemeral"))
             self.assertIn("僅限 Bot 擁有者", sent[0]["content"])
