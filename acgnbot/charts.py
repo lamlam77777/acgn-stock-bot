@@ -1922,6 +1922,60 @@ def render_ownership_donut_chart(
     )
 
 
+_OWNERSHIP_SNAPSHOT_INFLIGHT: dict[
+    tuple[int, str, int],
+    asyncio.Task[tuple[list[dict[str, Any]], int, str]],
+] = {}
+
+
+async def _fetch_ownership_snapshot(
+    api: Any,
+    company_id: str,
+    *,
+    max_pages: int = 3,
+    cache_ttl: float = 30.0,
+) -> tuple[list[dict[str, Any]], int, str]:
+    """同步拉取大股東名單與未成交賣單並共用單一 TTL 快取，避免兩組資料命中不同時間點的舊快取。"""
+    snapshot_key = f"ownershipSnapshot:{company_id}:{max_pages}"
+    if cache_ttl > 0 and hasattr(api, "_get_cached"):
+        cached = api._get_cached(snapshot_key)
+        if isinstance(cached, tuple) and len(cached) == 3:
+            return list(cached[0]), int(cached[1]), str(cached[2])
+
+    inflight_key = (id(api), company_id, max_pages)
+    existing_task = _OWNERSHIP_SNAPSHOT_INFLIGHT.get(inflight_key)
+    if existing_task is not None and not existing_task.done():
+        dirs, sells, status = await asyncio.shield(existing_task)
+        return list(dirs), sells, status
+
+    async def _fetch_directors_fresh() -> Any:
+        try:
+            return await api.get_company_directors(company_id, offset=0, use_cache=False)
+        except TypeError as exc:
+            if "use_cache" not in str(exc):
+                raise
+            return await api.get_company_directors(company_id, offset=0)
+
+    async def _run_snapshot() -> tuple[list[dict[str, Any]], int, str]:
+        try:
+            raw_directors, (pending_sell, sell_status) = await asyncio.gather(
+                _fetch_directors_fresh(),
+                _fetch_pending_sell_shares(api, company_id, max_pages=max_pages, cache_ttl=0.0),
+            )
+            directors_list = list(raw_directors or [])
+            if cache_ttl > 0 and sell_status != "unavailable" and hasattr(api, "_set_cached"):
+                api._set_cached(snapshot_key, (directors_list, pending_sell, sell_status), ttl=cache_ttl)
+            return directors_list, pending_sell, sell_status
+        finally:
+            if _OWNERSHIP_SNAPSHOT_INFLIGHT.get(inflight_key) is task:
+                _OWNERSHIP_SNAPSHOT_INFLIGHT.pop(inflight_key, None)
+
+    task = asyncio.create_task(_run_snapshot())
+    _OWNERSHIP_SNAPSHOT_INFLIGHT[inflight_key] = task
+    dirs, sells, status = await asyncio.shield(task)
+    return list(dirs), sells, status
+
+
 async def build_ownership_donut_message(
     api: Any,
     company: dict[str, Any],
@@ -1931,11 +1985,7 @@ async def build_ownership_donut_message(
     """抓取公司大股東清單與市場未成交賣單並繪製股權集中度甜甜圈圖，回傳 (Embed, File)。"""
     cid = str(company.get("_id") or "")
     cname = str(company.get("companyName") or cid)
-    directors, (pending_sell_shares, sell_status) = await asyncio.gather(
-        api.get_company_directors(cid, offset=0),
-        _fetch_pending_sell_shares(api, cid),
-    )
-    directors = list(directors or [])
+    directors, pending_sell_shares, sell_status = await _fetch_ownership_snapshot(api, cid)
     if not directors and pending_sell_shares <= 0:
         raise ValueError(f"**{cname}** 查無股東持股名單。")
 
@@ -1979,15 +2029,15 @@ async def build_ownership_donut_message(
     embed.set_image(url=f"attachment://{filename}")
     if sell_status == "unavailable":
         embed.set_footer(
-            text=f"總釋股 {effective_total:,} 股 ｜ 掛賣資料暫不可用 ｜ 顯示前 {len(holders)} 大股東與其餘持股比例"
+            text=f"總釋股 {effective_total:,} 股 ｜ 掛賣資料暫不可用 ｜ 顯示前 {len(holders)} 大股東與其餘持股比例（即時估算）"
         )
     elif pending_sell_shares > 0 or sell_status == "partial":
-        suffix = "（以上）" if sell_status == "partial" else ""
+        suffix = "（部分資料）" if sell_status == "partial" else ""
         embed.set_footer(
-            text=f"總釋股 {effective_total:,} 股 ｜ 掛賣中 {pending_sell_shares:,} 股{suffix} ｜ 顯示前 {len(holders)} 大股東與其餘持股比例"
+            text=f"總釋股 {effective_total:,} 股 ｜ 掛賣中 {pending_sell_shares:,} 股{suffix} ｜ 顯示前 {len(holders)} 大股東與其餘持股比例（即時估算）"
         )
     else:
-        embed.set_footer(text=f"總釋股 {effective_total:,} 股 ｜ 顯示前 {len(holders)} 大股東與其餘持股比例")
+        embed.set_footer(text=f"總釋股 {effective_total:,} 股 ｜ 顯示前 {len(holders)} 大股東與其餘持股比例（即時估算）")
     return embed, file
 
 

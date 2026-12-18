@@ -1903,7 +1903,7 @@ class OwnershipPendingSellTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(slice_map["其他股東"], 265)
         self.assertIn("掛賣中：13.5%", str(captured["subtitle"]))
         footer_txt = emb.footer.get("text", "") if isinstance(emb.footer, dict) else (getattr(emb.footer, "text", "") or "")
-        self.assertIn("掛賣中 135 股（以上）", footer_txt)
+        self.assertIn("掛賣中 135 股（部分資料）", footer_txt)
 
     async def test_ownership_donut_first_page_error_shows_unavailable_and_all_sell_edge(self):
         # 1) Page 0 fetch fails -> still renders chart, and footer explicitly marks pending sell data unavailable
@@ -1948,7 +1948,7 @@ class OwnershipPendingSellTests(unittest.IsolatedAsyncioTestCase):
         )
         f.close()
         footer_txt = emb.footer.get("text", "") if isinstance(emb.footer, dict) else (getattr(emb.footer, "text", "") or "")
-        self.assertIn("掛賣中 150 股（以上）", footer_txt)
+        self.assertIn("掛賣中 150 股（部分資料）", footer_txt)
 
         # 2) Error on page 1 (after page 0 succeeds) returns partial status while keeping page 0 total
         async def fail_on_page1(cid, side, offset=0):
@@ -2008,7 +2008,7 @@ class OwnershipPendingSellTests(unittest.IsolatedAsyncioTestCase):
         )
         f_rep.close()
         footer_rep = emb_rep.footer.get("text", "") if isinstance(emb_rep.footer, dict) else (getattr(emb_rep.footer, "text", "") or "")
-        self.assertIn("掛賣中 110 股（以上）", footer_rep)
+        self.assertIn("掛賣中 110 股（部分資料）", footer_rep)
 
         # Reordered/overlapping non-identical page with 0 new records also marks status as "partial"
         page1_reordered = list(reversed(page0))
@@ -2084,6 +2084,55 @@ class OwnershipPendingSellTests(unittest.IsolatedAsyncioTestCase):
         # 5 concurrent callers share a single 3-page scan instead of firing 15 DDP calls
         self.assertEqual(calls, [0, 10, 20])
         self.assertEqual(charts_mod._PENDING_SELL_INFLIGHT, {})
+
+    async def test_ownership_donut_syncs_directors_and_sells_without_stale_cache_mismatch(self):
+        import acgnbot.charts as charts_mod
+
+        dir_calls: list[object] = []
+        order_calls: list[tuple[int, object]] = []
+        # Pre-populate stale per-endpoint caches to ensure build_ownership_donut_message bypasses both
+        cache_store: dict[str, object] = {
+            "companyDirector:c_sync:0": [{"userId": "u1", "stocks": 400}],
+            "ownershipPendingSell:c_sync:3": (0, "complete"),
+        }
+
+        async def fake_directors(cid, offset=0, use_cache=True):
+            dir_calls.append(use_cache)
+            if use_cache:
+                return cache_store["companyDirector:c_sync:0"]
+            # Fresh state after u1 placed a 100-share sell order
+            return [{"userId": "u1", "stocks": 300}]
+
+        async def fake_orders(cid, side, offset=0, use_cache=True):
+            order_calls.append((offset, use_cache))
+            if offset == 0:
+                return [{"_id": "o1", "userId": "u1", "orderType": "賣出", "amount": 100, "done": 0}]
+            return []
+
+        api_sync = SimpleNamespace(
+            get_company_directors=AsyncMock(side_effect=fake_directors),
+            get_company_orders=AsyncMock(side_effect=fake_orders),
+            get_user_info_http=AsyncMock(return_value={"name": "股東甲"}),
+            _get_cached=lambda k: cache_store.get(k),
+            _set_cached=lambda k, v, ttl=30.0: cache_store.__setitem__(k, v),
+        )
+        comp = {"_id": "c_sync", "companyName": "同步快照公司", "totalRelease": 1000}
+
+        emb1, f1 = await build_ownership_donut_message(api_sync, comp)
+        f1.close()
+        self.assertEqual(dir_calls, [False])
+        self.assertEqual(order_calls, [(0, False)])
+        footer1 = emb1.footer.get("text", "") if isinstance(emb1.footer, dict) else (getattr(emb1.footer, "text", "") or "")
+        self.assertIn("掛賣中 100 股", footer1)
+        self.assertIn("即時估算", footer1)
+        self.assertNotIn("（以上）", footer1)
+
+        # Second call within TTL hits unified snapshot cache -> 0 extra DDP fetches for either endpoint
+        emb2, f2 = await build_ownership_donut_message(api_sync, comp)
+        f2.close()
+        self.assertEqual(len(dir_calls), 1)
+        self.assertEqual(len(order_calls), 1)
+        self.assertEqual(charts_mod._OWNERSHIP_SNAPSHOT_INFLIGHT, {})
 
 if __name__ == "__main__":
     unittest.main()
