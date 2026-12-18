@@ -1536,5 +1536,96 @@ class TestSubscriptionStore(unittest.TestCase):
                 self.assertTrue(fresh_sha.exists())
 
 
+    def test_prune_manual_and_pre_round_capped_at_30_days_regardless_of_retention_days(self):
+        import os, time
+        from pathlib import Path
+        now = time.time()
+        for ret_days in (1, 7, 30, 90):
+            with tempfile.TemporaryDirectory() as td:
+                bdir = Path(td) / "db_backups"
+                bdir.mkdir()
+                for prefix in ("manual", "pre_round"):
+                    old_gz = bdir / f"{prefix}_20260101_000000_000.db.gz"
+                    old_sha = bdir / f"{prefix}_20260101_000000_000.db.gz.sha256"
+                    fresh_gz = bdir / f"{prefix}_20261210_000000_000.db.gz"
+                    fresh_sha = bdir / f"{prefix}_20261210_000000_000.db.gz.sha256"
+                    for fp in (old_gz, old_sha, fresh_gz, fresh_sha):
+                        fp.write_bytes(b"stub")
+                    old_ts = now - 35 * 86400.0
+                    fresh_ts = now - 10 * 86400.0
+                    os.utime(old_gz, (old_ts, old_ts))
+                    os.utime(old_sha, (old_ts, old_ts))
+                    os.utime(fresh_gz, (fresh_ts, fresh_ts))
+                    os.utime(fresh_sha, (fresh_ts, fresh_ts))
+                pruned = SubscriptionStore.prune_all_backups(bdir, retention_days=ret_days)
+                self.assertEqual(len(pruned), 2, f"ret_days={ret_days} should prune both 35-day manual & pre_round")
+                for prefix in ("manual", "pre_round"):
+                    self.assertFalse((bdir / f"{prefix}_20260101_000000_000.db.gz").exists())
+                    self.assertFalse((bdir / f"{prefix}_20260101_000000_000.db.gz.sha256").exists())
+                    self.assertTrue((bdir / f"{prefix}_20261210_000000_000.db.gz").exists())
+
+    def test_daily_hot_backup_prunes_expired_manual_and_pre_round_across_prefixes(self):
+        import os, time
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "bot.db"
+            bdir = Path(td) / "backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            bdir.mkdir(exist_ok=True)
+            now = time.time()
+            old_manual = bdir / "manual_20260101_000000_000.db.gz"
+            old_pre = bdir / "pre_round_20260101_000000_000.db.gz"
+            for fp in (old_manual, old_pre):
+                fp.write_bytes(b"old")
+                os.utime(fp, (now - 40 * 86400.0, now - 40 * 86400.0))
+            info = store.create_hot_backup(prefix="daily", retention_days=90)
+            self.assertEqual(info["pruned"], 2)
+            self.assertFalse(old_manual.exists())
+            self.assertFalse(old_pre.exists())
+
+    def test_select_expired_remote_backups_pairs_and_strict_30_day_cap(self):
+        from datetime import datetime, timezone
+        now_ts = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc).timestamp()
+        uris = [
+            # daily: 1 fresh (keep), 1 old (expire when retention_days=7)
+            "gs://my-bucket/daily_20261217_000000_001.db.gz",
+            "gs://my-bucket/daily_20261217_000000_001.db.gz.sha256",
+            "gs://my-bucket/daily_20261201_000000_001.db.gz",
+            "gs://my-bucket/daily_20261201_000000_001.db.gz.sha256",
+            # manual: 1 fresh (10 days old, keep), 1 expired (40 days old, expire even if retention_days=90)
+            "gs://my-bucket/manual_20261208_000000_001.db.gz",
+            "gs://my-bucket/manual_20261208_000000_001.db.gz.sha256",
+            "gs://my-bucket/manual_20261105_000000_001.db.gz",
+            "gs://my-bucket/manual_20261105_000000_001.db.gz.sha256",
+            # pre_round: 1 expired (45 days old)
+            "gs://my-bucket/pre_round_20261101_000000_001.db.gz",
+            "gs://my-bucket/pre_round_20261101_000000_001.db.gz.sha256",
+            # unrelated file must be ignored
+            "gs://my-bucket/README.txt",
+        ]
+        expired_7 = set(SubscriptionStore.select_expired_remote_backups(uris, now=now_ts, retention_days=7))
+        self.assertEqual(
+            expired_7,
+            {
+                "gs://my-bucket/daily_20261201_000000_001.db.gz",
+                "gs://my-bucket/daily_20261201_000000_001.db.gz.sha256",
+                "gs://my-bucket/manual_20261105_000000_001.db.gz",
+                "gs://my-bucket/manual_20261105_000000_001.db.gz.sha256",
+                "gs://my-bucket/pre_round_20261101_000000_001.db.gz",
+                "gs://my-bucket/pre_round_20261101_000000_001.db.gz.sha256",
+            },
+        )
+        # Even with retention_days=90, manual_ & pre_round_ > 30 days still expire
+        expired_90 = set(SubscriptionStore.select_expired_remote_backups(uris, now=now_ts, retention_days=90))
+        self.assertEqual(
+            expired_90,
+            {
+                "gs://my-bucket/manual_20261105_000000_001.db.gz",
+                "gs://my-bucket/manual_20261105_000000_001.db.gz.sha256",
+                "gs://my-bucket/pre_round_20261101_000000_001.db.gz",
+                "gs://my-bucket/pre_round_20261101_000000_001.db.gz.sha256",
+            },
+        )
+
 if __name__ == "__main__":
     unittest.main()

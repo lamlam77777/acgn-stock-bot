@@ -25,7 +25,10 @@
 
 1. 本機器人透過 Discord API 接收您主動觸發的斜線指令（Slash Commands）、右鍵選單與按鈕互動，並發送回覆訊息。
 2. 本機器人向 [acgn-stock.com](https://acgn-stock.com/) 與 [museum.acgn-stock.com](https://museum.acgn-stock.com/) 讀取公開的遊戲市場與玩家統計資料。
-3. **可選 AI 博物館說書人（Google Gemini API）**：若管理員於伺服器啟用 `GEMINI_API_KEY`，且您主動點擊 `/museum_history`、`/museum_career` 或 `/museum_gacha` 卡片下方之「🎙️ AI 說書人講評」按鈕時，本機器人會將該卡片對應之**公開歷史博物館統計摘要**（角色／玩家公開顯示名稱、公開歷屆股價、市值、財富排名與公開持股彙整）傳送至 Google Gemini Developer API（`generativelanguage.googleapis.com`）以生成娛樂講評；本流程**不會**傳送您的 Discord User ID、ACGN User ID、私訊內容或帳號綁定紀錄。免費方案之資料處理適用 [Google Gemini API 服務條款](https://ai.google.dev/gemini-api/terms)。
+3. **可選 AI 博物館說書人（Google Gemini API）**：若管理員於伺服器啟用 `GEMINI_API_KEY`，且您主動點擊 `/museum_history`、`/museum_career` 或 `/museum_gacha` 卡片下方之「🎙️ AI 說書人講評」按鈕時，本機器人會將該卡片對應之**公開歷史博物館統計摘要**（角色／玩家公開顯示名稱、公開歷屆股價、市值、財富排名與公開持股彙整）傳送至 Google Gemini Developer API（`generativelanguage.googleapis.com`）以生成娛樂講評；本流程**不會**傳送您的 Discord User ID、ACGN User ID、私訊內容或帳號綁定紀錄（僅於本機 SQLite 暫存滾動 24 小時全域計數與有效使用者冷卻時間戳，期滿自動覆寫清除）。依 [Google Gemini API Additional Terms](https://ai.google.dev/gemini-api/terms)：
+   - 若管理員使用**免費方案（Unpaid Services，未啟用 Cloud Billing 之 Google AI Studio 金鑰）**，Google 可能使用所傳送之提示內容與生成輸出以改善其產品與機器學習技術，並可能由人工審閱者檢視（因此本機器人嚴格僅傳送上述公開遊戲統計，請勿期望免費方案輸出具備機密性）。
+   - 若管理員改用已啟用帳單之**付費方案（Paid Services）**，則適用付費服務之資料處理條款。
+   - 依 Google Gemini API 條款，此選配 AI 功能僅供 **年滿 18 歲** 之使用者使用。
 4. 本機器人**不會**將您儲存於資料庫的資料出售、出租或提供給任何第三方廣告商或資料仲介。
 
 ## 3. 資料安全
@@ -34,8 +37,8 @@
 
 **資料庫備份副本、保存期限與刪除例外**：為防範磁碟異常或資料損毀，系統會建立 SQLite 線上熱備份（`.db.gz` 與 `.sha256`，包含當下之帳號綁定、顯示名稱、訂閱與系統紀錄），並依下列規則輪替與同步：
 - **每日自動備份（`daily_`）**：預設保留 **7 天**（至少保留最新 1 份）。
-- **手動備份（`manual_`）與換季前快照（`pre_round_`）**：各保留最新 **10 份**且最長保存 **30 天**，到期自動清理。
-- **異地備份（GCS）**：可同步至受權限控管之私有 Google Cloud Storage 儲存貯體（僅限伺服器服務帳號與受授權之開發者存取），遵循上述備份生命週期。
+- **手動備份（`manual_`）與換季前快照（`pre_round_`）**：各保留最新 **10 份**且最長保存 **30 天**（不受較長的每日備份天數設定放寬），每次備份或每日排程均會跨前綴自動清理到期檔案。
+- **異地備份（GCS）**：若設定 `GCS_BACKUP_BUCKET`，系統會透過 `gcloud storage cp` 同步至受權限控管之私有 Google Cloud Storage 儲存貯體（僅限伺服器服務帳號與受授權之開發者存取），並於每次備份與每日排程中透過 `gcloud storage ls`／`gcloud storage rm` 依上述相同期限自動刪除過期遠端副本（若因權限或網路暫時失敗，將於後續排程重試）。
 - **管理員手動下載附件**：Bot 擁有者執行 `/db_backup` 時預設**不**透過 Discord 傳送檔案（`attach_file=False`）；僅於擁有者明確指定 `attach_file=True` 且檔案不超過 8 MiB 時，該次備份壓縮檔才會透過 Discord 私密訊息（ephemeral）附件傳送供下載。
 - **備份副本刪除說明**：當您執行 `/unbind`、`/unsubscribe`、`/user_remove` 或申請人工刪除時，系統會立即自**線上 SQLite 資料庫**移除該筆資料；但既有之歷史備份壓縮檔與 GCS 備份副本不會逐檔改寫，該資料將於上述備份輪替期滿（每日備份 7 天、手動／換季備份最長 30 天）後隨舊備份自動淘汰。
 

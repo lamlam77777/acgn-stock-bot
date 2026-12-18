@@ -57,6 +57,10 @@ _DEFAULT_5XX_BACKOFF_SEC = 15.0
 _MENTION_RE = re.compile(r"<(?:@[!&]?|#)\d+>")
 _EVERYONE_RE = re.compile(r"@(everyone|here)\b", re.IGNORECASE)
 _MULTI_BLANK_RE = re.compile(r"\n{3,}")
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+_META_KEY_DAY_TS = "ai_story_day_ts_json"
+_META_KEY_USER_CD = "ai_story_user_cd_json"
 
 _SYSTEM_INSTRUCTION = (
     "你是「ACGN 股市歷史博物館」的繁體中文專業說書人，擅長把虛擬二次元股市的歷史數據講成生動、有趣、"
@@ -255,8 +259,22 @@ def build_gacha_story_payload(meta: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _sanitize_prompt_value(val: Any) -> Any:
+    """遞迴移除不可信欄位中的控制字元，避免干擾結構化資料區塊。"""
+    if isinstance(val, str):
+        return _CTRL_CHAR_RE.sub(" ", val).strip()
+    if isinstance(val, dict):
+        return {str(k): _sanitize_prompt_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_prompt_value(v) for v in val]
+    return val
+
+
 def _build_user_prompt(kind: str, payload: dict[str, Any]) -> str:
-    data_json = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    cleaned_payload = _sanitize_prompt_value(payload)
+    data_json = json.dumps(cleaned_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    # 將 < 與 > 轉為標準 JSON Unicode 跳脫字元，防止資料欄位內含 </museum_data> 突破標籤邊界
+    data_json = data_json.replace("<", "\\u003c").replace(">", "\\u003e")
     if kind == "history":
         lead = "請為以下「角色歷屆身價編年史」撰寫一段歷史說書講評，點出它的高低起伏、巔峰賽季與市場定位："
     elif kind == "career":
@@ -335,7 +353,9 @@ class MuseumAIStoryteller:
         cache_ttl_sec: int = AI_STORY_CACHE_TTL_SEC,
         max_concurrent: int = AI_STORY_MAX_CONCURRENT,
         max_cache_entries: int = _MAX_CACHE_ENTRIES,
+        store: Any = None,
         clock: Callable[[], float] | None = None,
+        wall_clock: Callable[[], float] | None = None,
         http_post: Callable[[str, dict[str, str], dict[str, Any], float], Awaitable[tuple[int, dict[str, str], bytes]]]
         | None = None,
     ) -> None:
@@ -348,9 +368,12 @@ class MuseumAIStoryteller:
         self.cache_ttl_sec: int = max(60, int(cache_ttl_sec))
         self.max_concurrent: int = max(1, int(max_concurrent))
         self.max_cache_entries: int = max(8, int(max_cache_entries))
+        self._store: Any = store
 
         if clock is not None:
             self._now = clock  # type: ignore[method-assign]
+        if wall_clock is not None:
+            self._wall_now = wall_clock  # type: ignore[method-assign]
         if http_post is not None:
             self._post_json = http_post  # type: ignore[method-assign]
         self._session: Any = None
@@ -362,6 +385,7 @@ class MuseumAIStoryteller:
         self._day_ts: deque[float] = deque()
         self._user_last_ts: dict[int, float] = {}
         self._upstream_backoff_until: float = 0.0
+        self._restore_persisted_state()
 
     @property
     def is_enabled(self) -> bool:
@@ -369,6 +393,84 @@ class MuseumAIStoryteller:
 
     def _now(self) -> float:
         return time.monotonic()
+
+    def _wall_now(self) -> float:
+        return time.time()
+
+    def _restore_persisted_state(self) -> None:
+        """啟動時自 SQLite bot_meta 載入過去 24 小時配額紀錄與仍在效期內的使用者冷卻時間。"""
+        if self._store is None:
+            return
+        now_mono = self._now()
+        now_wall = self._wall_now()
+        try:
+            raw_day = self._store.get_meta(_META_KEY_DAY_TS)
+            if raw_day:
+                parsed_day = json.loads(raw_day)
+                if isinstance(parsed_day, list):
+                    restored_day: list[float] = []
+                    for item in parsed_day:
+                        try:
+                            uts = float(item)
+                        except (TypeError, ValueError):
+                            continue
+                        if not math.isfinite(uts) or uts > now_wall + 300.0:
+                            continue
+                        age = max(0.0, now_wall - uts)
+                        if age < 86400.0:
+                            restored_day.append(now_mono - age)
+                    restored_day.sort()
+                    for ts in restored_day[-max(self.daily_limit * 2, 1000) :]:
+                        self._day_ts.append(ts)
+        except Exception as exc:
+            log.warning("載入 AI 說書人 24 小時額度紀錄失敗: %s", exc)
+
+        try:
+            raw_cd = self._store.get_meta(_META_KEY_USER_CD)
+            if raw_cd:
+                parsed_cd = json.loads(raw_cd)
+                if isinstance(parsed_cd, dict):
+                    for k, v in parsed_cd.items():
+                        try:
+                            uid = int(k)
+                            uts = float(v)
+                        except (TypeError, ValueError):
+                            continue
+                        if not math.isfinite(uts) or uts > now_wall + 300.0:
+                            continue
+                        age = max(0.0, now_wall - uts)
+                        if age < self.user_cooldown_sec:
+                            self._user_last_ts[uid] = now_mono - age
+        except Exception as exc:
+            log.warning("載入 AI 說書人使用者冷卻紀錄失敗: %s", exc)
+
+    def _write_persisted_state_sync(self, day_unix: list[float], user_unix: dict[str, float]) -> None:
+        if self._store is None:
+            return
+        self._store.set_meta(_META_KEY_DAY_TS, json.dumps(day_unix, separators=(",", ":")))
+        self._store.set_meta(_META_KEY_USER_CD, json.dumps(user_unix, separators=(",", ":")))
+
+    async def _persist_state(self) -> None:
+        """將 24 小時配額與有效使用者冷卻非同步寫入 SQLite（offload 至背景執行緒）。"""
+        if self._store is None:
+            return
+        now_mono = self._now()
+        now_wall = self._wall_now()
+        self._prune_windows(now_mono)
+        day_unix = [
+            round(now_wall - max(0.0, now_mono - ts), 3)
+            for ts in self._day_ts
+            if (now_mono - ts) < 86400.0
+        ]
+        user_unix = {
+            str(uid): round(now_wall - max(0.0, now_mono - ts), 3)
+            for uid, ts in self._user_last_ts.items()
+            if (now_mono - ts) < self.user_cooldown_sec
+        }
+        try:
+            await asyncio.to_thread(self._write_persisted_state_sync, day_unix, user_unix)
+        except Exception as exc:
+            log.warning("持久化 AI 說書人額度狀態失敗: %s", exc)
 
     def _get_semaphore(self) -> asyncio.Semaphore:
         if self._semaphore is None:
@@ -619,6 +721,7 @@ class MuseumAIStoryteller:
         self._inflight[cache_key] = fut
 
         try:
+            await self._persist_state()
             async with sem:
                 text = await self._request_gemini(kind, payload)
             self._set_cached(cache_key, text, self._now())
@@ -640,6 +743,8 @@ class MuseumAIStoryteller:
                         self._user_last_ts[uid] = prev_user_ts
                     else:
                         self._user_last_ts.pop(uid, None)
+                    if not isinstance(exc, asyncio.CancelledError):
+                        await self._persist_state()
             if not fut.done():
                 if isinstance(exc, asyncio.CancelledError):
                     fut.cancel()

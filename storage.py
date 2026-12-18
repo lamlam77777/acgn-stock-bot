@@ -26,9 +26,10 @@ import re
 import shutil
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -584,27 +585,46 @@ class SubscriptionStore:
                 sentinel.write_text("1\n", encoding="utf-8")
         except OSError:
             pass
-        pruned = self._prune_old_backups(bdir, prefix=safe_prefix, retention_days=retention_days)
+        pruned_files = self.prune_all_backups(
+            bdir,
+            retention_days=retention_days,
+            extra_prefixes=(safe_prefix,),
+        )
         return {
             "path": str(final_gz),
             "sha256_path": str(final_sha),
             "filename": final_gz.name,
             "sha256": digest,
             "size_bytes": size_bytes,
-            "pruned": pruned,
+            "pruned": len(pruned_files),
+            "pruned_files": pruned_files,
             "prefix": safe_prefix,
         }
 
-    @staticmethod
-    def _prune_old_backups(bdir: Path, *, prefix: str, retention_days: int) -> int:
-        """清理過期備份：daily_* 依天數保留（至少保留最新 1 份）；manual_/pre_round_ 保留最新 10 份且最長保留 30 天。"""
+    NON_DAILY_BACKUP_MAX_DAYS = 30
+    _REMOTE_BACKUP_NAME_RE = re.compile(
+        r"^(daily|manual|pre_round)_(\d{8})_(\d{6})(?:_\d+)?\.db\.gz(?:\.sha256)?$"
+    )
+
+    @classmethod
+    def _prune_prefix_backups(
+        cls,
+        bdir: Path,
+        *,
+        prefix: str,
+        retention_days: int,
+        non_daily_max_days: int = NON_DAILY_BACKUP_MAX_DAYS,
+    ) -> list[str]:
+        """清理單一前綴的過期備份並回傳已刪除的 .db.gz 檔名清單。"""
+        if not bdir.exists():
+            return []
         now = time.time()
         matched = sorted(
             [p for p in bdir.iterdir() if p.is_file() and p.name.startswith(f"{prefix}_") and p.name.endswith(".db.gz")],
             key=lambda p: (p.stat().st_mtime, p.name),
             reverse=True,
         )
-        pruned = 0
+        pruned_files: list[str] = []
         if prefix == "daily":
             cutoff = now - max(1, int(retention_days)) * 86400.0
             for idx, p in enumerate(matched):
@@ -616,11 +636,12 @@ class SubscriptionStore:
                         sha_p = p.parent / f"{p.name}.sha256"
                         if sha_p.exists():
                             sha_p.unlink()
-                        pruned += 1
+                        pruned_files.append(p.name)
                 except OSError:
                     pass
         else:
-            max_age_cutoff = now - max(30, int(retention_days)) * 86400.0
+            # manual_ / pre_round_ 嚴格受限於最新 10 份且最長保存 30 天（不受較長的 daily retention_days 放寬）
+            max_age_cutoff = now - max(1, int(non_daily_max_days)) * 86400.0
             for idx, p in enumerate(matched):
                 try:
                     expired = p.stat().st_mtime < max_age_cutoff
@@ -629,10 +650,128 @@ class SubscriptionStore:
                         sha_p = p.parent / f"{p.name}.sha256"
                         if sha_p.exists():
                             sha_p.unlink()
-                        pruned += 1
+                        pruned_files.append(p.name)
                 except OSError:
                     pass
-        return pruned
+        return pruned_files
+
+    @classmethod
+    def _prune_old_backups(
+        cls,
+        bdir: Path,
+        *,
+        prefix: str,
+        retention_days: int,
+        non_daily_max_days: int = NON_DAILY_BACKUP_MAX_DAYS,
+    ) -> int:
+        """清理單一前綴的過期備份（向後相容介面）：daily_* 依天數保留（至少保留最新 1 份）；manual_/pre_round_ 保留最新 10 份且最長保留 30 天。"""
+        return len(
+            cls._prune_prefix_backups(
+                bdir,
+                prefix=prefix,
+                retention_days=retention_days,
+                non_daily_max_days=non_daily_max_days,
+            )
+        )
+
+    @classmethod
+    def prune_all_backups(
+        cls,
+        bdir: Path,
+        *,
+        retention_days: int = 7,
+        extra_prefixes: Iterable[str] = (),
+        non_daily_max_days: int = NON_DAILY_BACKUP_MAX_DAYS,
+    ) -> list[str]:
+        """跨前綴清理所有過期備份（daily / manual / pre_round 及額外指定前綴），避免低頻前綴未觸發而逾期殘留。"""
+        prefixes: list[str] = ["daily", "manual", "pre_round"]
+        for extra in extra_prefixes:
+            ep = str(extra or "").strip()
+            if ep and ep not in prefixes:
+                prefixes.append(ep)
+        pruned_files: list[str] = []
+        for pref in prefixes:
+            pruned_files.extend(
+                cls._prune_prefix_backups(
+                    bdir,
+                    prefix=pref,
+                    retention_days=retention_days,
+                    non_daily_max_days=non_daily_max_days,
+                )
+            )
+        return pruned_files
+
+    def prune_expired_backups(
+        self,
+        *,
+        retention_days: int = 7,
+        non_daily_max_days: int = NON_DAILY_BACKUP_MAX_DAYS,
+        backup_dir: str | Path | None = None,
+    ) -> list[str]:
+        """實例方法：立即清理本機備份目錄中所有過期的 daily/manual/pre_round 備份。"""
+        bdir = Path(backup_dir) if backup_dir is not None else self.backup_dir
+        return self.prune_all_backups(
+            bdir,
+            retention_days=retention_days,
+            non_daily_max_days=non_daily_max_days,
+        )
+
+    @classmethod
+    def select_expired_remote_backups(
+        cls,
+        uris: Iterable[str],
+        *,
+        now: float | None = None,
+        retention_days: int = 7,
+        non_daily_max_days: int = NON_DAILY_BACKUP_MAX_DAYS,
+    ) -> list[str]:
+        """依檔名內 UTC 時間戳篩選應清理的遠端（GCS）過期備份 URI（成對處理 .db.gz 與 .sha256）。"""
+        now_ts = time.time() if now is None else float(now)
+        groups: dict[str, dict[str, tuple[float, list[str]]]] = {
+            "daily": {},
+            "manual": {},
+            "pre_round": {},
+        }
+        for raw_uri in uris:
+            uri = str(raw_uri or "").strip()
+            if not uri or uri.endswith("/"):
+                continue
+            fname = uri.rsplit("/", 1)[-1]
+            m = cls._REMOTE_BACKUP_NAME_RE.match(fname)
+            if not m:
+                continue
+            prefix, ymd, hms = m.group(1), m.group(2), m.group(3)
+            try:
+                ts = datetime.strptime(f"{ymd}_{hms}", "%Y%m%d_%H%M%S").replace(tzinfo=timezone.utc).timestamp()
+            except ValueError:
+                continue
+            base_gz = fname[:-7] if fname.endswith(".sha256") else fname
+            bucket_map = groups[prefix]
+            if base_gz not in bucket_map:
+                bucket_map[base_gz] = (ts, [uri])
+            else:
+                bucket_map[base_gz][1].append(uri)
+
+        expired_uris: list[str] = []
+        daily_cutoff = now_ts - max(1, int(retention_days)) * 86400.0
+        non_daily_cutoff = now_ts - max(1, int(non_daily_max_days)) * 86400.0
+
+        for prefix, bucket_map in groups.items():
+            ranked = sorted(
+                bucket_map.items(),
+                key=lambda item: (item[1][0], item[0]),
+                reverse=True,
+            )
+            for idx, (_base_gz, (ts, item_uris)) in enumerate(ranked):
+                if prefix == "daily":
+                    if idx == 0:
+                        continue  # 至少保留最新 1 份
+                    if ts < daily_cutoff:
+                        expired_uris.extend(item_uris)
+                else:
+                    if idx >= 10 or ts < non_daily_cutoff:
+                        expired_uris.extend(item_uris)
+        return expired_uris
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:

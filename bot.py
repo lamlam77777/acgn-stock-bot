@@ -368,13 +368,13 @@ class ACGNStockBot(discord.Client):
             museum_cache_dir=museum_cache_dir,
             on_rate_limited=self._on_rate_limited,
         )
-        self.storyteller = MuseumAIStoryteller()
         self.store = SubscriptionStore(
             db_path,
             backup_dir=DB_BACKUP_DIR or None,
             auto_restore_on_startup=DB_AUTO_RESTORE_ON_STARTUP,
             require_existing_db=DB_REQUIRE_EXISTING_ON_STARTUP,
         )
+        self.storyteller = MuseumAIStoryteller(store=self.store)
         self.blacklisted_user_ids: set[int] = self.store.list_blacklisted_user_ids()
         self._channel_guild_cache: dict[int, int] = {}
         self.company_catalog: list[dict] = self._load_json_meta("cache_company_catalog")
@@ -1360,8 +1360,69 @@ class ACGNStockBot(discord.Client):
         except Exception as exc:
             return (False, str(exc)[:300])
 
+    async def _prune_gcs_backups(
+        self,
+        *,
+        retention_days: int = DB_BACKUP_RETENTION_DAYS,
+        non_daily_max_days: int = SubscriptionStore.NON_DAILY_BACKUP_MAX_DAYS,
+    ) -> tuple[int, str | None]:
+        """若設定 GCS_BACKUP_BUCKET，列出遠端備份並依相同保留期限以 gcloud storage rm 清理過期副本。"""
+        bucket = str(GCS_BACKUP_BUCKET or "").strip().rstrip("/")
+        if not bucket:
+            return (0, None)
+        dest = f"{bucket}/" if bucket.startswith("gs://") else f"gs://{bucket}/"
+        try:
+            ls_proc = await asyncio.create_subprocess_exec(
+                "gcloud",
+                "storage",
+                "ls",
+                dest,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_b, stderr_b = await asyncio.wait_for(ls_proc.communicate(), timeout=60.0)
+            if ls_proc.returncode != 0:
+                err_txt = (stderr_b or b"").decode("utf-8", errors="replace").strip()[:300]
+                return (0, err_txt or f"gcloud storage ls exit code {ls_proc.returncode}")
+            uris = [
+                line.strip()
+                for line in (stdout_b or b"").decode("utf-8", errors="replace").splitlines()
+                if line.strip().startswith("gs://")
+            ]
+            expired_uris = SubscriptionStore.select_expired_remote_backups(
+                uris,
+                retention_days=retention_days,
+                non_daily_max_days=non_daily_max_days,
+            )
+            if not expired_uris:
+                return (0, None)
+            deleted = 0
+            for idx in range(0, len(expired_uris), 50):
+                chunk = expired_uris[idx : idx + 50]
+                rm_proc = await asyncio.create_subprocess_exec(
+                    "gcloud",
+                    "storage",
+                    "rm",
+                    "--",
+                    *chunk,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, rm_err_b = await asyncio.wait_for(rm_proc.communicate(), timeout=60.0)
+                if rm_proc.returncode != 0:
+                    err_txt = (rm_err_b or b"").decode("utf-8", errors="replace").strip()[:300]
+                    return (deleted, err_txt or f"gcloud storage rm exit code {rm_proc.returncode}")
+                deleted += len(chunk)
+            return (deleted, None)
+        except FileNotFoundError:
+            return (0, "gcloud CLI 未安裝")
+        except asyncio.TimeoutError:
+            return (0, "gcloud storage 過期清理超時 (60s)")
+        except Exception as exc:
+            return (0, str(exc)[:300])
+
     async def run_db_backup(self, *, prefix: str = "daily") -> dict[str, Any]:
-        """背景執行 SQLite 線上熱備份，並視設定同步至 GCS。"""
+        """背景執行 SQLite 線上熱備份，並視設定同步至 GCS 與清理過期遠端副本。"""
         info = await asyncio.to_thread(
             self.store.create_hot_backup,
             prefix=prefix,
@@ -1370,6 +1431,8 @@ class ACGNStockBot(discord.Client):
         gcs_enabled = bool(str(GCS_BACKUP_BUCKET or "").strip())
         gcs_synced = False
         gcs_error: str | None = None
+        gcs_pruned = 0
+        gcs_prune_error: str | None = None
         if gcs_enabled:
             gcs_synced, gcs_error = await self._sync_backup_to_gcs(
                 str(info["path"]),
@@ -1377,9 +1440,16 @@ class ACGNStockBot(discord.Client):
             )
             if not gcs_synced and gcs_error:
                 log.warning("SQLite 熱備份異地同步 GCS 失敗 (%s): %s", info["filename"], gcs_error)
+            gcs_pruned, gcs_prune_error = await self._prune_gcs_backups(
+                retention_days=DB_BACKUP_RETENTION_DAYS,
+            )
+            if gcs_prune_error:
+                log.warning("GCS 過期備份清理失敗: %s", gcs_prune_error)
         info["gcs_enabled"] = gcs_enabled
         info["gcs_synced"] = gcs_synced
         info["gcs_error"] = gcs_error
+        info["gcs_pruned"] = gcs_pruned
+        info["gcs_prune_error"] = gcs_prune_error
         return info
 
     @tasks.loop(hours=DB_BACKUP_INTERVAL_HOURS)
@@ -1393,14 +1463,32 @@ class ACGNStockBot(discord.Client):
                 and (now - float(b.get("mtime") or 0.0)) < max(3600.0, DB_BACKUP_INTERVAL_HOURS * 1800.0)
             ]
             if recent_daily:
+                pruned_local = await self._run_db(
+                    self.store.prune_expired_backups,
+                    retention_days=DB_BACKUP_RETENTION_DAYS,
+                )
+                gcs_pruned = 0
+                if str(GCS_BACKUP_BUCKET or "").strip():
+                    gcs_pruned, gcs_prune_err = await self._prune_gcs_backups(
+                        retention_days=DB_BACKUP_RETENTION_DAYS,
+                    )
+                    if gcs_prune_err:
+                        log.warning("排程跳過新備份後清理 GCS 過期備份失敗: %s", gcs_prune_err)
+                if pruned_local or gcs_pruned:
+                    log.info(
+                        "排程跳過重複每日備份，已完成過期備份清理 (local_pruned=%d, gcs_pruned=%d)",
+                        len(pruned_local),
+                        gcs_pruned,
+                    )
                 return
             info = await self.run_db_backup(prefix="daily")
             log.info(
-                "每日 SQLite 熱備份完成：%s (%.1f KB, pruned=%d, gcs=%s)",
+                "每日 SQLite 熱備份完成：%s (%.1f KB, pruned=%d, gcs=%s, gcs_pruned=%d)",
                 info["filename"],
                 float(info["size_bytes"]) / 1024.0,
                 int(info["pruned"]),
                 "ok" if info.get("gcs_synced") else ("disabled" if not info.get("gcs_enabled") else "failed"),
+                int(info.get("gcs_pruned") or 0),
             )
         except Exception as exc:
             log.warning("每日 SQLite 熱備份排程失敗: %s", exc)
