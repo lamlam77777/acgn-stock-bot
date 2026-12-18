@@ -9589,19 +9589,15 @@ async def cmd_museum_career(
             )
             await interaction.followup.send(embed=pick_embed, view=pick_view)
             return
-        is_explicit_uid = (
-            is_bound_lookup
-            or from_link_uid
-            or (len(raw_query) == 17 and raw_query.isalnum())
-            or raw_query.startswith("!")
-        )
-        if resolved is None and not candidates and search_failed_rounds and not is_explicit_uid:
+        # 僅將已綁定帳號或自玩家網址解析出的 ID 視為明確 UID，避免 17 碼英數或 ! 開頭的玩家名稱被誤判為 UID
+        is_proven_uid = is_bound_lookup or from_link_uid
+        if resolved is None and not candidates and search_failed_rounds and not is_proven_uid:
             f_preview = "、".join(search_failed_rounds[:5])
             if len(search_failed_rounds) > 5:
                 f_preview += f" 等 {len(search_failed_rounds)} 屆"
             await interaction.followup.send(
                 f"⚠️ 歷史博物館部分或全部賽季玩家名冊讀取失敗（成功 `{search_res['succeeded_rounds']}/{search_res['total_rounds']}` 屆；失敗：`{f_preview}`），"
-                f"且在成功讀取的賽季中未命中「`{raw_query}`」，暫無法確認是否有跨賽季參賽紀錄，請稍後重試。",
+                f"且在成功讀取的賽季中未命中「`{raw_query}`」，暫無法確認是否有跨賽季參賽紀錄，請稍後重試或貼上玩家網址查詢。",
                 ephemeral=True,
             )
             return

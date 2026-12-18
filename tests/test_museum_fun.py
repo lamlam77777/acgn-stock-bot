@@ -2312,13 +2312,26 @@ class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
             self.assertIn("暫無法確認", sent_name[0]["content"])
             self.assertNotIn("找不到「Alice」", sent_name[0]["content"])
 
-            # 2. 手動輸入 17 碼精確 Meteor UID 時，即使搜尋階段 R1 失敗，仍允許直接以精確 UID 重試建牆
+            # 2. 17 碼純英數玩家名稱（非明確 UID 連結）在零候選＋R1 失敗時，不可被猜測成 UID 而誤報找不到
             r1_user_calls["n"] = 0
-            inter_uid, sent_uid = _make_interaction()
-            await cmd_career_fn(inter_uid, player="aBcDeFgHiJkLmNoPq")
-            self.assertEqual(len(sent_uid), 1)
-            self.assertIsNotNone(sent_uid[0].get("embed"))
-            self.assertIn("歷屆生涯戰績牆", sent_uid[0]["embed"].title)
+            inter_17name, sent_17name = _make_interaction()
+            await cmd_career_fn(inter_17name, player="PlayerName1234567")
+            self.assertEqual(len(sent_17name), 1)
+            self.assertIsNone(sent_17name[0].get("embed"))
+            self.assertTrue(sent_17name[0].get("ephemeral"))
+            self.assertIn("名冊讀取失敗", sent_17name[0]["content"])
+            self.assertIn("暫無法確認", sent_17name[0]["content"])
+
+            # 3. 貼上明確玩家網址（from_link_uid=True）時，即使搜尋階段 R1 失敗，仍允許直接以明確 UID 重試建牆
+            r1_user_calls["n"] = 0
+            inter_url, sent_url = _make_interaction()
+            await cmd_career_fn(
+                inter_url,
+                player="https://museum.acgn-stock.com/round01/accountInfo/aBcDeFgHiJkLmNoPq",
+            )
+            self.assertEqual(len(sent_url), 1)
+            self.assertIsNotNone(sent_url[0].get("embed"))
+            self.assertIn("歷屆生涯戰績牆", sent_url[0]["embed"].title)
         finally:
             bot_mod.bot.api = orig_api
             bot_mod.bot.get_verified_museum_rounds = orig_get_rounds
