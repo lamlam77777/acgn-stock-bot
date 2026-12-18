@@ -689,6 +689,12 @@ class ACGNStockClient:
             return base / "rounds.json.gz"
         if len(parts) == 3 and parts[1] in ("companies", "users", "wealth"):
             return base / parts[1] / f"{self._safe_cache_part(parts[2])}.json.gz"
+        if len(parts) == 4 and parts[1] in ("companies", "users", "wealth") and re.fullmatch(r"v\d+", parts[2]):
+            return base / parts[1] / parts[2] / f"{self._safe_cache_part(parts[3])}.json.gz"
+        if len(parts) >= 5 and parts[1] in ("player_stocks", "profile") and re.fullmatch(r"v\d+", parts[2]):
+            rk = self._safe_cache_part(parts[3])
+            item_id = self._safe_cache_part(":".join(parts[4:]))
+            return base / parts[1] / parts[2] / rk / f"{item_id}.json.gz"
         if len(parts) >= 4 and parts[1] in ("player_stocks", "profile"):
             rk = self._safe_cache_part(parts[2])
             item_id = self._safe_cache_part(":".join(parts[3:]))
@@ -2834,9 +2840,15 @@ class ACGNStockClient:
 
                     valid_rows = [r for r in wealth_list if _is_valid_wealth_row(r)]
                     malformed_rows = len(wealth_list) - len(valid_rows)
+
+                    def _effective_wealth(r: dict[str, Any]) -> float:
+                        if r.get("totalWealth") is not None:
+                            return float(r["totalWealth"])
+                        return float(r.get("money") or 0) + float(r.get("stocksValue") or 0)
+
                     rows = sorted(
                         valid_rows,
-                        key=lambda r: float(r.get("totalWealth") or 0),
+                        key=_effective_wealth,
                         reverse=True,
                     )
                     if rows:

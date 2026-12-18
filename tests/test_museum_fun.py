@@ -1137,5 +1137,196 @@ class TestMuseumFunFeatures(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_v2_users_wealth_and_detail_persist_and_reload_from_disk_cache(self) -> None:
+        import html as _html
+        import json as _json
+        import tempfile
+        from pathlib import Path as _Path
+        from ddp_client import ACGNStockClient
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wealth_props = _html.escape(
+                _json.dumps(
+                    {
+                        "rankUserWealthData": [
+                            1,
+                            [[0, {"seasonId": [0, "s1"], "userId": [0, "u_alice"], "name": [0, "Alice"], "totalWealth": [0, 4_000_000]}]],
+                        ]
+                    }
+                ),
+                quote=True,
+            )
+            detail_props = _html.escape(
+                _json.dumps(
+                    {
+                        "data": [
+                            1,
+                            [[0, {"companyId": [0, "c1"], "companyName": [0, "初音未來"], "stocks": [0, 20], "isSeal": [0, False]}]],
+                        ]
+                    }
+                ),
+                quote=True,
+            )
+
+            # 1) 第一個 client 抓資料並寫入 v2 磁碟快取
+            c1 = ACGNStockClient(cache_ttl=0, museum_cache_dir=tmpdir)
+            try:
+                async def fake_get_http():
+                    return object()
+
+                c1._get_http = fake_get_http  # type: ignore[method-assign]
+
+                async def fake_fetch(session, url, **kwargs):
+                    if "/json/user-data.js" in url:
+                        return ('export const data = [{"i": "u_alice", "n": "Alice"}];', url)
+                    if url.endswith("/round01/seasonalReport/"):
+                        return ('<meta http-equiv="refresh" content="0;url=/round01/seasonalReport/s1/">', url)
+                    if url.endswith("/round01/seasonalReport/s1/"):
+                        return (f'<astro-island props="{wealth_props}"></astro-island>', url)
+                    if "/accountInfo/u_alice/" in url:
+                        return (
+                            f'<div>帳號當前餘額：$100,000</div><astro-island component-url="/_astro/StockList.js" props="{detail_props}"></astro-island>',
+                            url,
+                        )
+                    return (None, None)
+
+                c1._fetch_museum_text_safe = fake_fetch  # type: ignore[method-assign]
+                self.assertEqual(await c1.get_museum_round_users_strict("round01", use_cache=True), {"u_alice": "Alice"})
+                self.assertEqual(len((await c1.get_museum_round_wealth_rank_strict("round01", use_cache=True))["rows"]), 1)
+                self.assertEqual((await c1.get_museum_player_detail_strict("round01", "u_alice", use_cache=True))["wealth"]["money"], 100_000)
+
+                # 確認實體 .json.gz 檔已寫入 v2 目錄
+                self.assertTrue((_Path(tmpdir) / "users" / "v2" / "round01.json.gz").is_file())
+                self.assertTrue((_Path(tmpdir) / "wealth" / "v2" / "round01.json.gz").is_file())
+                self.assertTrue((_Path(tmpdir) / "player_stocks" / "v2" / "round01" / "u_alice.json.gz").is_file())
+                self.assertTrue(c1.has_museum_disk_cache("museum:users:v2:round01"))
+                self.assertTrue(c1.has_museum_disk_cache("museum:wealth:v2:round01"))
+            finally:
+                await c1.close()
+
+            # 2) 全新 client 從同一磁碟目錄讀回 v2 資料，不觸發任何 HTTP 請求
+            c2 = ACGNStockClient(cache_ttl=0, museum_cache_dir=tmpdir)
+            try:
+                async def fail_if_called(*args, **kwargs):
+                    raise AssertionError("不應重新發起 HTTP 請求，應命中 v2 磁碟快取")
+
+                c2._fetch_museum_text_safe = fail_if_called  # type: ignore[method-assign]
+                self.assertEqual(await c2.get_museum_round_users_strict("round01", use_cache=True), {"u_alice": "Alice"})
+                w2 = await c2.get_museum_round_wealth_rank_strict("round01", use_cache=True)
+                self.assertEqual(w2["rows"][0]["userId"], "u_alice")
+                d2 = await c2.get_museum_player_detail_strict("round01", "u_alice", use_cache=True)
+                self.assertEqual(d2["wealth"]["money"], 100_000)
+                self.assertEqual(d2["stocks"][0]["companyId"], "c1")
+            finally:
+                await c2.close()
+
+    async def test_wealth_rank_sorting_uses_money_plus_stocks_fallback_when_total_wealth_missing(self) -> None:
+        import html as _html
+        import json as _json
+        from ddp_client import ACGNStockClient
+
+        client = ACGNStockClient(cache_ttl=0)
+        try:
+            async def fake_get_http():
+                return object()
+
+            client._get_http = fake_get_http  # type: ignore[method-assign]
+
+            # u_fallback 沒有 totalWealth，但 money + stocksValue = 5,000；u_explicit 的 totalWealth = 1,000
+            wealth_props = _html.escape(
+                _json.dumps(
+                    {
+                        "rankUserWealthData": [
+                            1,
+                            [
+                                [0, {"seasonId": [0, "s1"], "userId": [0, "u_explicit"], "name": [0, "Bob"], "totalWealth": [0, 1000]}],
+                                [0, {"seasonId": [0, "s1"], "userId": [0, "u_fallback"], "name": [0, "Alice"], "money": [0, 2000], "stocksValue": [0, 3000]}],
+                            ],
+                        ]
+                    }
+                ),
+                quote=True,
+            )
+            detail_props = _html.escape(_json.dumps({"data": [1, []]}), quote=True)
+
+            async def fake_fetch(session, url, **kwargs):
+                if url.endswith("/round01/seasonalReport/"):
+                    return ('<meta http-equiv="refresh" content="0;url=/round01/seasonalReport/s1/">', url)
+                if url.endswith("/round01/seasonalReport/s1/"):
+                    return (f'<astro-island props="{wealth_props}"></astro-island>', url)
+                if "/json/company-list-data.js" in url:
+                    return ("export const data = [];", url)
+                if "/accountInfo/u_fallback/" in url:
+                    return (
+                        f'<div>帳號當前餘額：$2,000</div><astro-island component-url="/_astro/StockList.js" props="{detail_props}"></astro-island>',
+                        url,
+                    )
+                return (None, None)
+
+            client._fetch_museum_text_safe = fake_fetch  # type: ignore[method-assign]
+            ranked = await client.get_museum_round_wealth_rank_strict("round01", use_cache=False)
+            self.assertEqual([r["userId"] for r in ranked["rows"]], ["u_fallback", "u_explicit"])
+
+            career = await collect_museum_player_career(
+                client,
+                [{"round": "round01", "num": 1, "title": "第 1 期"}],
+                "u_fallback",
+                player_name="Alice",
+            )
+            self.assertEqual(career["status"], "complete")
+            self.assertEqual(career["best_rank"], 1)
+            self.assertEqual(career["top1_count"], 1)
+        finally:
+            await client.close()
+
+    async def test_company_schema_requires_core_metric_and_bool_is_seal(self) -> None:
+        rounds = [{"round": "round01", "num": 1, "title": "第 1 期"}]
+
+        async def incomplete_companies(rkey: str, use_cache: bool = True):
+            return [
+                {"_id": "c_shell", "companyName": "無數值空殼"},
+                {"_id": "c_badseal", "companyName": "壞封存型別", "lastPrice": 500, "isSeal": "false"},
+                {
+                    "_id": "c_ok",
+                    "companyName": "正常公司",
+                    "lastPrice": 1000,
+                    "totalRelease": 1000,
+                    "totalValue": 1_000_000,
+                    "profit": 100_000,
+                    "isSeal": False,
+                },
+            ]
+
+        api = SimpleNamespace(get_museum_round_companies=incomplete_companies)
+        chron = await collect_museum_company_chronicle_with_status(api, rounds, "正常公司")
+        self.assertEqual(chron["status"], "partial")
+        self.assertEqual(chron["failed_rounds"], ["R1"])
+
+        _, g_meta = await draw_museum_gacha(api, rounds, mode=GACHA_MODE_ALL, rng=random.Random(1))
+        self.assertEqual(g_meta["status"], "partial")
+        self.assertEqual(g_meta["malformed_entries"], 2)
+
+    async def test_same_round_more_than_five_same_name_distinct_uids_preserved(self) -> None:
+        import acgnbot.museum as museum_mod
+
+        rounds = [{"round": "round01", "num": 1, "title": "第 1 期"}]
+
+        async def fake_users(rkey: str, use_cache: bool = True):
+            return {f"u_{i}": "Alice" for i in range(1, 8)}
+
+        prev_bot = museum_mod.bot
+        try:
+            museum_mod.bot = SimpleNamespace(api=SimpleNamespace(get_museum_round_users=fake_users))  # type: ignore[assignment]
+            matches = await museum_mod.search_museum_players_across_rounds(
+                rounds,
+                "Alice",
+                limit=10,
+                dedupe_by_uid=True,
+            )
+            self.assertEqual(len(matches), 7)
+            self.assertEqual(len({uid for _, uid, _ in matches}), 7)
+        finally:
+            museum_mod.bot = prev_bot
+
 if __name__ == "__main__":
     unittest.main()

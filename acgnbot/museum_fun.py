@@ -77,13 +77,17 @@ def _round_label(rinfo: dict[str, Any]) -> str:
 
 
 def _is_valid_museum_company(item: Any) -> bool:
-    """驗證博物館公司項目是否具備必要識別欄位與合法數值型別。"""
+    """驗證博物館公司項目是否具備必要識別欄位、至少一項價格／市值指標與合法欄位型別。"""
     if not isinstance(item, dict):
         return False
     if not str(item.get("_id") or "").strip():
         return False
     if not str(item.get("companyName") or "").strip():
         return False
+    raw_seal = item.get("isSeal")
+    if raw_seal is not None and not isinstance(raw_seal, bool):
+        return False
+    has_core_metric = False
     for fk in ("lastPrice", "listPrice", "totalRelease", "totalValue", "profit", "capital"):
         raw_v = item.get(fk)
         if raw_v is None:
@@ -96,7 +100,9 @@ def _is_valid_museum_company(item: Any) -> bool:
             return False
         if not math.isfinite(fv):
             return False
-    return True
+        if fk in ("lastPrice", "listPrice", "totalValue"):
+            has_core_metric = True
+    return has_core_metric
 
 
 def _company_effective_price(company: dict[str, Any]) -> float:

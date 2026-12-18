@@ -1230,9 +1230,10 @@ async def search_museum_players_across_rounds(
                 fast_hits.append((90.0, recency, rinfo, uid, uname))
             elif kw_l in uname_l:
                 fast_hits.append((80.0, recency, rinfo, uid, uname))
+        per_round_fast_cap = (max(5, int(limit)) if limit is not None else None) if dedupe_by_uid else 5
         if fast_hits:
             fast_hits.sort(key=lambda x: x[0], reverse=True)
-            return fast_hits[:5]
+            return fast_hits[:per_round_fast_cap] if per_round_fast_cap is not None else fast_hits
         return []
 
     def _scan_fuzzy_sync(rinfo: dict, recency: int, umap: dict[str, str]) -> list[tuple[float, int, dict, str, str]]:
@@ -1242,7 +1243,8 @@ async def search_museum_players_across_rounds(
             if sc > 0:
                 fuzzy_hits.append((sc, recency, rinfo, uid, uname))
         fuzzy_hits.sort(key=lambda x: x[0], reverse=True)
-        return fuzzy_hits[:3]
+        per_round_fuzzy_cap = (max(3, int(limit)) if limit is not None else None) if dedupe_by_uid else 3
+        return fuzzy_hits[:per_round_fuzzy_cap] if per_round_fuzzy_cap is not None else fuzzy_hits
 
     # 第一階段：控制在 Semaphore(2) 內逐批讀取與快速比對，兼顧速度與 1 GB RAM／0.25 vCPU 穩定度
     sem = asyncio.Semaphore(2)
