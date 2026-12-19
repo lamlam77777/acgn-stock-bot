@@ -1951,5 +1951,69 @@ class TestSubscriptionStore(unittest.TestCase):
             self.assertFalse(Path(b2["path"]).exists())
             self.assertTrue(Path(b3["path"]).exists())
 
+    def test_partial_core_data_loss_1000_to_1_and_per_table_drop_triggers_hold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "acgn_bot.db"
+            bdir = Path(tmp) / "db_backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+
+            # 寫入 1,000 筆 price_alerts 與 20 筆 user_bindings
+            with sqlite3.connect(db_path) as conn:
+                conn.executemany(
+                    """
+                    INSERT INTO price_alerts (
+                        channel_id, user_id, company_id, company_name,
+                        last_price, list_price
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    [(1001, 2000 + i, f"c{i}", f"Comp{i}", 100, 100) for i in range(1000)],
+                )
+                conn.commit()
+            for i in range(20):
+                store.bind_account(3000 + i, f"uid_{i}", f"User{i}")
+
+            healthy_1 = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNone(healthy_1["prune_skipped_reason"])
+            self.assertEqual(healthy_1["core_records"], 1020)
+
+            old_healthy = bdir / "daily_20261101_000000_000_old1000.db.gz"
+            old_healthy.write_bytes(Path(healthy_1["path"]).read_bytes())
+            old_ts = time.time() - 15 * 86400.0
+            os.utime(old_healthy, (old_ts, old_ts))
+
+            # 1. 模擬 1,000 筆驟降至 1 筆（未執行 VACUUM，SQLite 檔大小幾乎不變）
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("DELETE FROM price_alerts WHERE company_id != 'c0'")
+                conn.execute("DELETE FROM user_bindings")
+                conn.commit()
+            anom_partial = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertEqual(anom_partial["core_records"], 1)
+            self.assertIsNotNone(anom_partial["prune_skipped_reason"])
+            self.assertIn("驟降", anom_partial["prune_skipped_reason"])
+            self.assertIsNotNone(store.is_backup_prune_held())
+            self.assertTrue(old_healthy.exists())
+            # 健康基準不可被這份殘缺備份覆蓋
+            base_after = SubscriptionStore._read_backup_healthy_baseline(bdir)
+            self.assertEqual(base_after["filename"], healthy_1["filename"])
+            self.assertEqual(base_after["core_records"], 1020)
+
+            # 2. 模擬單一核心表（user_bindings）由 20 歸零，但總筆數仍有 1,000 筆 -> 逐表檢查仍須攔截
+            with sqlite3.connect(db_path) as conn:
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO price_alerts (
+                        channel_id, user_id, company_id, company_name,
+                        last_price, list_price
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    [(1001, 2000 + i, f"c{i}", f"Comp{i}", 100, 100) for i in range(1000)],
+                )
+                conn.commit()
+            anom_single_tbl = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertEqual(anom_single_tbl["core_records"], 1000)
+            self.assertIsNotNone(anom_single_tbl["prune_skipped_reason"])
+            self.assertIn("user_bindings", anom_single_tbl["prune_skipped_reason"])
+            self.assertTrue(old_healthy.exists())
+
 if __name__ == "__main__":
     unittest.main()

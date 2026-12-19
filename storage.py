@@ -593,6 +593,7 @@ class SubscriptionStore:
         src_conn: sqlite3.Connection | None = None
         dst_conn: sqlite3.Connection | None = None
         core_records = 0
+        core_table_counts: dict[str, int] = {}
         try:
             src_conn = sqlite3.connect(self.db_path, timeout=30.0)
             dst_conn = sqlite3.connect(str(tmp_db), timeout=30.0)
@@ -602,7 +603,8 @@ class SubscriptionStore:
             src_conn = None
 
             check_rows = dst_conn.execute("PRAGMA integrity_check").fetchall()
-            core_records = self._count_core_records_conn(dst_conn)
+            core_table_counts = self._count_core_records_by_table_conn(dst_conn)
+            core_records = sum(core_table_counts.values())
             dst_conn.close()
             dst_conn = None
             if not (check_rows and len(check_rows) == 1 and str(check_rows[0][0]).strip().lower() == "ok"):
@@ -667,6 +669,7 @@ class SubscriptionStore:
             newest_path=final_gz,
             newest_size=size_bytes,
             core_records=core_records,
+            core_table_counts=core_table_counts,
         )
         if prune_skipped_reason:
             self._set_backup_prune_hold(
@@ -686,6 +689,7 @@ class SubscriptionStore:
                 filename=final_gz.name,
                 size_bytes=size_bytes,
                 core_records=core_records,
+                core_table_counts=core_table_counts,
             )
             pruned_files = self.prune_all_backups(
                 bdir,
@@ -789,15 +793,20 @@ class SubscriptionStore:
         filename: str,
         size_bytes: int,
         core_records: int,
+        core_table_counts: dict[str, int] | None = None,
     ) -> None:
         base_path = bdir / cls._HEALTHY_BASELINE_FILENAME
         tmp_path = bdir / f".{cls._HEALTHY_BASELINE_FILENAME}.tmp"
-        payload = {
+        payload: dict[str, Any] = {
             "filename": filename,
             "size_bytes": int(size_bytes),
             "core_records": int(core_records),
             "updated_at": time.time(),
         }
+        if core_table_counts is not None:
+            payload["core_table_counts"] = {
+                str(k): int(v) for k, v in core_table_counts.items()
+            }
         try:
             tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             os.replace(str(tmp_path), str(base_path))
@@ -844,22 +853,28 @@ class SubscriptionStore:
                 pass
 
     @classmethod
-    def _count_core_records_conn(cls, conn: sqlite3.Connection) -> int:
-        """統計關鍵使用者資料表（綁定與各類訂閱）總筆數，用於清理前防空庫異常檢查。"""
+    def _count_core_records_by_table_conn(cls, conn: sqlite3.Connection) -> dict[str, int]:
+        """逐表統計關鍵使用者資料表（綁定與各類訂閱）筆數，用於清理前防空庫與部分流失異常檢查。"""
         existing_tables = {
             str(r[0])
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
-        total = 0
+        counts: dict[str, int] = {}
         for tbl in cls._CORE_RECORD_TABLES:
             if tbl not in existing_tables:
+                counts[tbl] = 0
                 continue
             try:
                 row = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()
-                total += int(row[0] or 0) if row else 0
+                counts[tbl] = int(row[0] or 0) if row else 0
             except sqlite3.DatabaseError:
-                continue
-        return total
+                counts[tbl] = 0
+        return counts
+
+    @classmethod
+    def _count_core_records_conn(cls, conn: sqlite3.Connection) -> int:
+        """統計關鍵使用者資料表（綁定與各類訂閱）總筆數，用於清理前防空庫異常檢查。"""
+        return sum(cls._count_core_records_by_table_conn(conn).values())
 
     @classmethod
     def _check_backup_prune_anomaly(
@@ -869,8 +884,9 @@ class SubscriptionStore:
         newest_path: Path,
         newest_size: int,
         core_records: int,
+        core_table_counts: dict[str, int] | None = None,
     ) -> str | None:
-        """與持久化健康基準（或前份健康備份）比對；若體積驟降或關鍵表異常歸零，回傳異常原因。"""
+        """與持久化健康基準（或前份健康備份）比對；若體積驟降、關鍵表歸零或筆數大幅流失，回傳異常原因。"""
         if not bdir.is_dir():
             return None
         baseline = cls._read_backup_healthy_baseline(bdir)
@@ -886,10 +902,18 @@ class SubscriptionStore:
         prev_size = 0
         prev_name = ""
         prev_core = 0
+        prev_table_counts: dict[str, int] = {}
         if baseline and str(baseline.get("filename") or "") != newest_path.name:
             prev_size = int(baseline.get("size_bytes") or 0)
             prev_name = str(baseline.get("filename") or "healthy_baseline")
             prev_core = int(baseline.get("core_records") or 0)
+            raw_tc = baseline.get("core_table_counts")
+            if isinstance(raw_tc, dict):
+                prev_table_counts = {
+                    str(k): int(v)
+                    for k, v in raw_tc.items()
+                    if isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                }
         else:
             prev_candidates: list[tuple[float, int, Path]] = []
             for p in bdir.iterdir():
@@ -916,7 +940,8 @@ class SubscriptionStore:
                         continue
                     pconn = sqlite3.connect(str(tmp_probe), timeout=10.0)
                     try:
-                        prev_core = cls._count_core_records_conn(pconn)
+                        prev_table_counts = cls._count_core_records_by_table_conn(pconn)
+                        prev_core = sum(prev_table_counts.values())
                     finally:
                         pconn.close()
                     prev_size = cand_size
@@ -934,9 +959,21 @@ class SubscriptionStore:
             if not probed:
                 return "缺少健康基準且無法驗證既有舊備份以建立可信基準，已暫停自動清理"
 
-        # 規則 1：先前健康基準有實際使用者資料（core_records > 0），但新備份全部歸零
+        # 規則 1a：先前健康基準有實際使用者資料（core_records > 0），但新備份全部歸零
         if prev_core > 0 and core_records == 0:
             return f"關鍵資料表筆數由 {prev_core} 異常歸零（前基準 {prev_name}）"
+        # 規則 1b：總核心資料筆數大幅驟降（未歸零但流失超過 50%，例如 1000 筆驟降至 1 筆）
+        if prev_core >= 10 and core_records < int(prev_core * 0.5):
+            return f"關鍵資料表總筆數驟降 ({core_records} < 健康基準 {prev_name} {prev_core} 的 50%)"
+        # 規則 1c：逐表比對核心資料表是否發生大幅流失或整表歸零
+        if prev_table_counts and core_table_counts is not None:
+            for tbl in cls._CORE_RECORD_TABLES:
+                prev_cnt = int(prev_table_counts.get(tbl, 0))
+                curr_cnt = int(core_table_counts.get(tbl, 0))
+                if prev_cnt >= 5 and curr_cnt == 0:
+                    return f"核心資料表 {tbl} 筆數由 {prev_cnt} 異常歸零（前基準 {prev_name}）"
+                if prev_cnt >= 10 and curr_cnt < int(prev_cnt * 0.5):
+                    return f"核心資料表 {tbl} 筆數驟降 ({curr_cnt} < 健康基準 {prev_name} {prev_cnt} 的 50%)"
         # 規則 2：先前健康基準 >= 4 KiB 時進行體積驟降防呆比對
         if prev_size >= 4096:
             if newest_size < int(prev_size * 0.4):
@@ -1682,6 +1719,228 @@ class SubscriptionStore:
                 """,
                 [(str(k), str(v)) for k, v in items.items()],
             )
+
+    _GCS_QUEUE_LOCK = threading.RLock()
+    _META_PENDING_GCS_UPLOADS = "pending_gcs_backup_uploads"
+    _META_CORRUPT_GCS_UPLOADS = "pending_gcs_backup_uploads_corrupt"
+    _META_MISSING_GCS_UPLOADS = "missing_gcs_backup_uploads"
+
+    @staticmethod
+    def _parse_pending_gcs_raw(raw: str | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """解析 GCS 待補傳佇列並隔離任何損壞 JSON 或缺少必要欄位的項目。"""
+        if not raw:
+            return ([], [])
+        now_i = int(time.time())
+        try:
+            parsed = json.loads(raw)
+        except Exception as exc:
+            return (
+                [],
+                [{"reason": f"corrupt_json:{type(exc).__name__}", "raw": str(raw)[:2000], "detected_at": now_i}],
+            )
+        if not isinstance(parsed, list):
+            return (
+                [],
+                [{"reason": "non_list_payload", "raw": str(raw)[:2000], "detected_at": now_i}],
+            )
+        valid: list[dict[str, Any]] = []
+        corrupt: list[dict[str, Any]] = []
+        for elem in parsed:
+            if (
+                isinstance(elem, dict)
+                and isinstance(elem.get("filename"), str)
+                and elem["filename"].strip()
+                and isinstance(elem.get("gz_path"), str)
+                and elem["gz_path"].strip()
+                and isinstance(elem.get("sha256_path"), str)
+                and elem["sha256_path"].strip()
+            ):
+                valid.append(elem)
+            else:
+                corrupt.append({"reason": "invalid_queue_entry", "entry": elem, "detected_at": now_i})
+        return (valid, corrupt)
+
+    @classmethod
+    def _quarantine_corrupt_gcs_entries_conn(
+        cls,
+        conn: sqlite3.Connection,
+        corrupt_entries: list[dict[str, Any]],
+    ) -> None:
+        if not corrupt_entries:
+            return
+        row = conn.execute(
+            "SELECT value FROM bot_meta WHERE key = ?",
+            (cls._META_CORRUPT_GCS_UPLOADS,),
+        ).fetchone()
+        existing: list[Any] = []
+        if row and row[0]:
+            try:
+                loaded = json.loads(row[0])
+                if isinstance(loaded, list):
+                    existing = loaded
+            except Exception:
+                existing = [{"reason": "previous_corrupt_quarantine", "raw": str(row[0])[:1000]}]
+        existing.extend(corrupt_entries)
+        conn.execute(
+            """
+            INSERT INTO bot_meta (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (
+                cls._META_CORRUPT_GCS_UPLOADS,
+                json.dumps(existing[-100:], ensure_ascii=False, separators=(",", ":")),
+            ),
+        )
+
+    def load_pending_gcs_uploads(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """在 SQLite 交易內讀取待補傳佇列；若發現損壞或殘缺項目則隔離至專屬鍵而非靜默丟棄。"""
+        with self._GCS_QUEUE_LOCK:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT value FROM bot_meta WHERE key = ?",
+                    (self._META_PENDING_GCS_UPLOADS,),
+                ).fetchone()
+                raw = str(row[0]) if row and row[0] is not None else None
+                valid, corrupt = self._parse_pending_gcs_raw(raw)
+                if corrupt:
+                    self._quarantine_corrupt_gcs_entries_conn(conn, corrupt)
+                    conn.execute(
+                        """
+                        INSERT INTO bot_meta (key, value) VALUES (?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                        """,
+                        (
+                            self._META_PENDING_GCS_UPLOADS,
+                            json.dumps(valid, ensure_ascii=False, separators=(",", ":")),
+                        ),
+                    )
+                return (valid, corrupt)
+
+    def enqueue_pending_gcs_upload(
+        self,
+        *,
+        filename: str,
+        gz_path: str,
+        sha256_path: str,
+        prefix: str = "daily",
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """在 SQLite BEGIN IMMEDIATE 交易內原子加入待補傳項目，避免並發讀改寫覆蓋。"""
+        with self._GCS_QUEUE_LOCK:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT value FROM bot_meta WHERE key = ?",
+                    (self._META_PENDING_GCS_UPLOADS,),
+                ).fetchone()
+                raw = str(row[0]) if row and row[0] is not None else None
+                valid, corrupt = self._parse_pending_gcs_raw(raw)
+                if corrupt:
+                    self._quarantine_corrupt_gcs_entries_conn(conn, corrupt)
+                valid = [it for it in valid if str(it.get("filename") or "") != filename]
+                valid.append(
+                    {
+                        "filename": str(filename),
+                        "gz_path": str(gz_path),
+                        "sha256_path": str(sha256_path),
+                        "prefix": str(prefix or "daily"),
+                        "queued_at": int(time.time()),
+                    }
+                )
+                conn.execute(
+                    """
+                    INSERT INTO bot_meta (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (
+                        self._META_PENDING_GCS_UPLOADS,
+                        json.dumps(valid, ensure_ascii=False, separators=(",", ":")),
+                    ),
+                )
+                return (len(valid), corrupt)
+
+    def remove_pending_gcs_upload(self, filename: str) -> tuple[bool, list[dict[str, Any]]]:
+        """在 SQLite BEGIN IMMEDIATE 交易內原子移除單一已完成補傳項目，避免覆蓋並發新增項目。"""
+        with self._GCS_QUEUE_LOCK:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT value FROM bot_meta WHERE key = ?",
+                    (self._META_PENDING_GCS_UPLOADS,),
+                ).fetchone()
+                raw = str(row[0]) if row and row[0] is not None else None
+                valid, corrupt = self._parse_pending_gcs_raw(raw)
+                if corrupt:
+                    self._quarantine_corrupt_gcs_entries_conn(conn, corrupt)
+                new_valid = [it for it in valid if str(it.get("filename") or "") != filename]
+                removed = len(new_valid) != len(valid)
+                if removed or corrupt:
+                    conn.execute(
+                        """
+                        INSERT INTO bot_meta (key, value) VALUES (?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                        """,
+                        (
+                            self._META_PENDING_GCS_UPLOADS,
+                            json.dumps(new_valid, ensure_ascii=False, separators=(",", ":")),
+                        ),
+                    )
+                return (removed, corrupt)
+
+    def record_missing_gcs_upload(self, item: dict[str, Any]) -> None:
+        """在單一 SQLite 交易內將本機遺失之待補傳項目移至遺失紀錄清單。"""
+        fname = str(item.get("filename") or "")
+        with self._GCS_QUEUE_LOCK:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT value FROM bot_meta WHERE key = ?",
+                    (self._META_PENDING_GCS_UPLOADS,),
+                ).fetchone()
+                raw = str(row[0]) if row and row[0] is not None else None
+                valid, corrupt = self._parse_pending_gcs_raw(raw)
+                if corrupt:
+                    self._quarantine_corrupt_gcs_entries_conn(conn, corrupt)
+                new_valid = [it for it in valid if str(it.get("filename") or "") != fname]
+                conn.execute(
+                    """
+                    INSERT INTO bot_meta (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (
+                        self._META_PENDING_GCS_UPLOADS,
+                        json.dumps(new_valid, ensure_ascii=False, separators=(",", ":")),
+                    ),
+                )
+                mrow = conn.execute(
+                    "SELECT value FROM bot_meta WHERE key = ?",
+                    (self._META_MISSING_GCS_UPLOADS,),
+                ).fetchone()
+                missing_list: list[Any] = []
+                if mrow and mrow[0]:
+                    try:
+                        loaded = json.loads(mrow[0])
+                        if isinstance(loaded, list):
+                            missing_list = loaded
+                    except Exception:
+                        missing_list = []
+                entry = dict(item)
+                entry["missing_detected_at"] = int(time.time())
+                missing_list = [
+                    m for m in missing_list
+                    if isinstance(m, dict) and str(m.get("filename") or "") != fname
+                ]
+                missing_list.append(entry)
+                conn.execute(
+                    """
+                    INSERT INTO bot_meta (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (
+                        self._META_MISSING_GCS_UPLOADS,
+                        json.dumps(missing_list[-50:], ensure_ascii=False, separators=(",", ":")),
+                    ),
+                )
 
     _META_PENDING_NEW_ROUND_UNSUB = "pending_new_round_unsub_notice"
 

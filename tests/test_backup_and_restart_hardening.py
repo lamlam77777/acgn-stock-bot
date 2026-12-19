@@ -32,6 +32,7 @@ class _FakeBotForHardening:
     _prune_gcs_backups = bot_mod.ACGNStockBot._prune_gcs_backups
     _record_backup_health = bot_mod.ACGNStockBot._record_backup_health
     _get_db_backup_lock = bot_mod.ACGNStockBot._get_db_backup_lock
+    _handle_corrupt_gcs_queue = bot_mod.ACGNStockBot._handle_corrupt_gcs_queue
     _load_pending_gcs_uploads = bot_mod.ACGNStockBot._load_pending_gcs_uploads
     _get_pending_gcs_upload_filenames = bot_mod.ACGNStockBot._get_pending_gcs_upload_filenames
     _save_pending_gcs_uploads = bot_mod.ACGNStockBot._save_pending_gcs_uploads
@@ -553,6 +554,78 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any(m.get("filename") == old_b["filename"] for m in missing_log))
             self.assertEqual(store.get_meta("db_backup_fail_streak"), "2")
             self.assertGreaterEqual(len(fake.sent_owner_dms), 1)
+
+    async def test_gcs_queue_handles_db_write_failure_corrupt_json_missing_fields_and_concurrency(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+            fake = _FakeBotForHardening(store, str(Path(tmp) / ".restart_reason.json"))
+
+            # 1. DB 寫入失敗必須回傳 False、更新健康失敗計數並私訊通知擁有者
+            with patch.object(store, "enqueue_pending_gcs_upload", side_effect=sqlite3.OperationalError("disk full")):
+                ok_enq = await fake._enqueue_pending_gcs_upload(
+                    filename="pre_round_fail.db.gz",
+                    gz_path=str(bdir / "pre_round_fail.db.gz"),
+                    sha256_path=str(bdir / "pre_round_fail.db.gz.sha256"),
+                    prefix="pre_round",
+                )
+            self.assertFalse(ok_enq)
+            self.assertEqual(store.get_meta("db_backup_fail_streak"), "1")
+            self.assertGreaterEqual(len(fake.sent_owner_dms), 1)
+
+            # 2. 損壞 JSON 必須隔離至 pending_gcs_backup_uploads_corrupt 並告警，不可靜默丟棄
+            fake.sent_owner_dms.clear()
+            store.set_meta_many({"pending_gcs_backup_uploads": "{broken-json"})
+            loaded_corrupt = await fake._load_pending_gcs_uploads()
+            self.assertEqual(loaded_corrupt, [])
+            quarantined = json.loads(store.get_meta("pending_gcs_backup_uploads_corrupt") or "[]")
+            self.assertTrue(any("corrupt_json" in str(q.get("reason", "")) for q in quarantined))
+            self.assertGreaterEqual(len(fake.sent_owner_dms), 1)
+
+            # 3. 缺少必要欄位的項目必須隔離並告警，有效項目仍須保留
+            fake.sent_owner_dms.clear()
+            store.set_meta_many({
+                "pending_gcs_backup_uploads": json.dumps([
+                    {"filename": "missing_paths.db.gz"},
+                    {"filename": "good.db.gz", "gz_path": "/tmp/good.db.gz", "sha256_path": "/tmp/good.db.gz.sha256"},
+                ])
+            })
+            loaded_mixed = await fake._load_pending_gcs_uploads()
+            self.assertEqual([it["filename"] for it in loaded_mixed], ["good.db.gz"])
+            quarantined2 = json.loads(store.get_meta("pending_gcs_backup_uploads_corrupt") or "[]")
+            self.assertTrue(any(q.get("reason") == "invalid_queue_entry" for q in quarantined2))
+            self.assertGreaterEqual(len(fake.sent_owner_dms), 1)
+            await fake._remove_pending_gcs_upload("good.db.gz")
+
+            # 4. 並發情境：補傳備份 A 進行中時，另一任務同時 enqueue 備份 B；A 完成移除後 B 絕不可被覆蓋遺失
+            b_a = store.create_hot_backup(prefix="pre_round", retention_days=7)
+            b_b = store.create_hot_backup(prefix="pre_round", retention_days=7)
+            self.assertTrue(await fake._enqueue_pending_gcs_upload(
+                filename=b_a["filename"],
+                gz_path=b_a["path"],
+                sha256_path=b_a["sha256_path"],
+                prefix="pre_round",
+            ))
+
+            async def _sync_with_concurrent_enqueue(gz_p, sha_p):
+                await fake._enqueue_pending_gcs_upload(
+                    filename=b_b["filename"],
+                    gz_path=b_b["path"],
+                    sha256_path=b_b["sha256_path"],
+                    prefix="pre_round",
+                )
+                return (True, None)
+
+            with (
+                patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://demo-bucket"),
+                patch.object(fake, "_sync_backup_to_gcs", side_effect=_sync_with_concurrent_enqueue),
+            ):
+                ok_c, fail_c = await fake._retry_pending_gcs_uploads()
+            self.assertEqual((ok_c, fail_c), (1, 0))
+            remaining_after = await fake._load_pending_gcs_uploads()
+            self.assertEqual([it["filename"] for it in remaining_after], [b_b["filename"]])
 
 if __name__ == "__main__":
     unittest.main()
