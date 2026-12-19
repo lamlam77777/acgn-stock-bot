@@ -1334,5 +1334,83 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             finally:
                 bind_view_mod.install(bot=orig_bot)
 
+    def test_bind_account_already_bound_same_self_heals_missing_roster(self):
+        import sqlite3
+        from contextlib import contextmanager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+
+            # 1. 模擬舊版半提交狀態：user_bindings 已存在，但 saved_users 缺失
+            status0, _ = store.bind_account(
+                discord_user_id=778899,
+                acgn_user_id="acgn_legacy_u1",
+                acgn_user_name="舊版玩家",
+                sync_roster=False,
+            )
+            self.assertEqual(status0, "ok")
+            with store._connect() as conn:
+                self.assertIsNone(
+                    conn.execute("SELECT name FROM saved_users WHERE user_id = ?", ("acgn_legacy_u1",)).fetchone()
+                )
+
+            # 再次以 sync_roster=True 綁定同帳號 -> 回傳 already_bound_same 且自動補寫 saved_users
+            status1, existing1 = store.bind_account(
+                discord_user_id=778899,
+                acgn_user_id="acgn_legacy_u1",
+                acgn_user_name="舊版玩家新名",
+                sync_roster=True,
+            )
+            self.assertEqual(status1, "already_bound_same")
+            self.assertIsNotNone(existing1)
+            self.assertEqual(existing1.acgn_user_id, "acgn_legacy_u1")
+            with store._connect() as conn:
+                row1 = conn.execute("SELECT name FROM saved_users WHERE user_id = ?", ("acgn_legacy_u1",)).fetchone()
+            self.assertIsNotNone(row1)
+            self.assertEqual(row1["name"], "舊版玩家新名")
+
+            # 2. 模擬競態衝突（IntegrityError -> already_bound_same）且 saved_users 缺失：仍須補寫名冊
+            orig_connect = store._connect
+
+            class _RaceConnProxy:
+                def __init__(self, real_conn):
+                    self._real = real_conn
+                    self._injected = False
+
+                def execute(self, sql, params=()):
+                    if not self._injected and "INSERT INTO user_bindings" in sql:
+                        self._injected = True
+                        # 模擬另一個並發交易搶先寫入同一個 (discord_user_id, acgn_user_id) 但尚未寫名冊
+                        self._real.execute(
+                            "INSERT INTO user_bindings (discord_user_id, acgn_user_id, acgn_user_name, updated_at) VALUES (?, ?, ?, ?)",
+                            (778900, "acgn_race_u2", "競態玩家", 1700000000.0),
+                        )
+                        raise sqlite3.IntegrityError("UNIQUE constraint failed: user_bindings.discord_user_id")
+                    return self._real.execute(sql, params)
+
+                def __getattr__(self, name):
+                    return getattr(self._real, name)
+
+            @contextmanager
+            def _racy_connect():
+                with orig_connect() as real_conn:
+                    yield _RaceConnProxy(real_conn)
+
+            with patch.object(store, "_connect", side_effect=_racy_connect):
+                status2, existing2 = store.bind_account(
+                    discord_user_id=778900,
+                    acgn_user_id="acgn_race_u2",
+                    acgn_user_name="競態玩家",
+                    sync_roster=True,
+                )
+
+            self.assertEqual(status2, "already_bound_same")
+            self.assertIsNotNone(existing2)
+            self.assertEqual(existing2.acgn_user_id, "acgn_race_u2")
+            with store._connect() as conn:
+                row2 = conn.execute("SELECT name FROM saved_users WHERE user_id = ?", ("acgn_race_u2",)).fetchone()
+            self.assertIsNotNone(row2)
+            self.assertEqual(row2["name"], "競態玩家")
+
 if __name__ == "__main__":
     unittest.main()

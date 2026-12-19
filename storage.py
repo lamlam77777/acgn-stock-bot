@@ -2943,6 +2943,13 @@ class SubscriptionStore:
             if self_row:
                 existing = BoundAccount(**dict(self_row))
                 if existing.acgn_user_id == acgn_user_id:
+                    if sync_roster:
+                        self._upsert_user_conn(
+                            conn,
+                            user_id=acgn_user_id,
+                            name=acgn_user_name or existing.acgn_user_name,
+                            now=now,
+                        )
                     return ("already_bound_same", existing)
                 return ("already_bound_other", existing)
 
@@ -2973,7 +2980,16 @@ class SubscriptionStore:
                 ).fetchone()
                 if conflict_self:
                     existing = BoundAccount(**dict(conflict_self))
-                    return ("already_bound_same" if existing.acgn_user_id == acgn_user_id else "already_bound_other", existing)
+                    if existing.acgn_user_id == acgn_user_id:
+                        if sync_roster:
+                            self._upsert_user_conn(
+                                conn,
+                                user_id=acgn_user_id,
+                                name=acgn_user_name or existing.acgn_user_name,
+                                now=now,
+                            )
+                        return ("already_bound_same", existing)
+                    return ("already_bound_other", existing)
                 conflict_other = conn.execute(
                     "SELECT discord_user_id, acgn_user_id, acgn_user_name, updated_at FROM user_bindings WHERE acgn_user_id = ? LIMIT 1",
                     (acgn_user_id,),
