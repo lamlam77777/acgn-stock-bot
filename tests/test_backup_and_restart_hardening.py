@@ -813,16 +813,16 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(post_loss_bk["prune_skipped_reason"])
             self.assertIsNotNone(store.is_backup_prune_held())
 
-            # 4. 驗證有限重試恢復：第 1 次失敗、第 2 次成功時應回傳 True 且建立新基準
+            # 4. 驗證有限重試恢復：新一次正常換季清理後，第 1 次快照失敗、第 2 次成功時應回傳 True 且建立新基準
             store.clear_backup_prune_hold(bdir)
-            self.assertTrue(
-                store._write_backup_round_reset(
-                    bdir,
-                    old_round_id="r1",
-                    new_round_id="r2",
-                    deleted_counts={"price_alerts": 50},
+            with store._connect() as conn:
+                conn.executemany(
+                    "INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(100, 9500 + i, f"rc_{i}", f"RC {i}", 100, 100) for i in range(50)],
                 )
-            )
+            pre_b2 = store.create_hot_backup(prefix="pre_round", retention_days=7)
+            self.assertIsNone(pre_b2["prune_skipped_reason"])
+            store.cleanup_for_new_round("r2", "r3", "第三賽季")
             call_n = {"count": 0}
             orig_run = fake.run_db_backup
 
@@ -893,6 +893,150 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             watcher._emit_connection_state("synced", None, 0.5)
             await asyncio.gather(*list(watcher._bg_tasks))
             self.assertEqual(seen_states, ["synced"])
+
+
+    async def test_post_round_new_season_loss_before_snapshot_caught_and_not_reported_healthy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+            fake = _FakeBotForHardening(store, str(Path(tmp) / ".restart_reason.json"))
+
+            # 1. 舊賽季資料 + pre_round 基準 + 換季清理
+            for i in range(10):
+                store.bind_account(8100 + i, f"u_{i}", f"U {i}")
+            with store._connect() as conn:
+                conn.executemany(
+                    "INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(100, 8100 + i, f"c_{i}", f"C {i}", 100, 100) for i in range(50)],
+                )
+            self.assertIsNone(store.create_hot_backup(prefix="pre_round", retention_days=7)["prune_skipped_reason"])
+            store.cleanup_for_new_round("r1", "r2", "新賽季")
+
+            # 2. 在換季後快照建立前，新賽季已寫入 20 筆訂閱隨即意外歸零
+            with store._connect() as conn:
+                conn.executemany(
+                    "INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(100, 9100 + i, f"nc_{i}", f"NC {i}", 100, 100) for i in range(20)],
+                )
+                conn.execute("DELETE FROM price_alerts")
+
+            # 3. 換季後立即快照雖建立備份檔，但必須偵測到基準快照前流失、回傳 False、不得宣稱已建立新賽季健康基準
+            with (
+                patch.object(bot_mod, "GCS_BACKUP_BUCKET", ""),
+                self.assertLogs(bot_mod.log, level="INFO") as log_cm,
+            ):
+                ok_post = await fake._establish_post_round_baseline_backup(
+                    old_round_id="r1",
+                    new_round_id="r2",
+                    max_attempts=3,
+                    retry_delay_sec=0.0,
+                )
+            self.assertFalse(ok_post)
+            self.assertIsNotNone(store.is_backup_prune_held())
+            self.assertIn("基準快照前流失", str(store.is_backup_prune_held().get("reason", "")))
+            joined = "\n".join(log_cm.output)
+            self.assertNotIn("已建立新賽季基準快照", joined)
+            self.assertIn("未更新新賽季健康基準", joined)
+
+    async def test_round_reset_marker_clear_failure_degrades_honestly_and_enforces_db_invalidation(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+            fake = _FakeBotForHardening(store, str(Path(tmp) / ".restart_reason.json"))
+
+            for i in range(10):
+                store.bind_account(8200 + i, f"u_{i}", f"U {i}")
+            with store._connect() as conn:
+                conn.executemany(
+                    "INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(100, 8200 + i, f"c_{i}", f"C {i}", 100, 100) for i in range(50)],
+                )
+            store.create_hot_backup(prefix="pre_round", retention_days=7)
+            store.cleanup_for_new_round("r1", "r2", "新賽季")
+
+            # A. 無法刪除 .backup_round_reset.json，但 SQLite 失效鍵成功寫入：不可宣稱已刪除標記，且後續備份仍須採 fail-closed
+            with (
+                patch.object(fake, "run_db_backup", new=AsyncMock(side_effect=RuntimeError("disk ro"))),
+                patch.object(store, "_clear_backup_round_reset", return_value=False),
+            ):
+                ok_a = await fake._establish_post_round_baseline_backup(
+                    old_round_id="r1",
+                    new_round_id="r2",
+                    max_attempts=1,
+                    retry_delay_sec=0.0,
+                )
+            self.assertFalse(ok_a)
+            self.assertTrue(any("標記檔無法刪除" in str(e.title or "") for e in fake.sent_owner_dms))
+            self.assertFalse(any("已清除 `.backup_round_reset.json`" in str(e.description or "") for e in fake.sent_owner_dms))
+            # 即使殘留 .backup_round_reset.json 在磁碟上，後續備份也因 SQLite 失效鍵而拒絕套用換季豁免
+            self.assertIsNotNone(store._read_backup_round_reset(bdir))
+            bk_after_degraded = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(bk_after_degraded["prune_skipped_reason"])
+
+            # B. 標記檔無法刪除且 SQLite 失效鍵亦寫入失敗：必須誠實通報 fail-closed 未能成功建立
+            fake.sent_owner_dms.clear()
+            with (
+                patch.object(fake, "run_db_backup", new=AsyncMock(side_effect=RuntimeError("disk ro"))),
+                patch.object(store, "_clear_backup_round_reset", return_value=False),
+                patch.object(store, "set_meta", side_effect=sqlite3.OperationalError("readonly db")),
+            ):
+                ok_b = await fake._establish_post_round_baseline_backup(
+                    old_round_id="r1",
+                    new_round_id="r2",
+                    max_attempts=1,
+                    retry_delay_sec=0.0,
+                )
+            self.assertFalse(ok_b)
+            self.assertTrue(any("fail-closed 未能成功建立" in str(e.title or "") for e in fake.sent_owner_dms))
+
+    async def test_ddp_sync_progress_does_not_suppress_valid_partial_failure_alert(self):
+        from ddp_client import DDPRealtimeWatcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+            fake = _FakeBotForHardening(store, str(Path(tmp) / ".restart_reason.json"))
+            fake._sys_notify_cfg = {"channel_id": 123456}
+            fake._last_ddp_partial_failure_notice_ts = 0.0
+            watcher = DDPRealtimeWatcher()
+            watcher._failed_subs = {"companies:c1": "permanent nosub"}
+            fake.realtime = watcher
+
+            # A. partial_failure 在讀取通知設定 await 期間收到 sync_progress：不得抑制仍有效的部分失敗告警
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def _slow_run_db(fn, *args, **kwargs):
+                if fn == fake.get_system_notify_config:
+                    started.set()
+                    await release.wait()
+                return fn(*args, **kwargs)
+
+            fake._run_db = _slow_run_db
+            pf_task = asyncio.create_task(
+                fake._on_realtime_connection_state("partial_failure", "nosub", 0.0)
+            )
+            await started.wait()
+            watcher._emit_connection_state("sync_progress", None, 0.0)
+            await fake._on_realtime_connection_state("sync_progress", None, 0.0)
+            release.set()
+            await pf_task
+            self.assertEqual(len(fake.sent_channel_embeds), 1)
+            self.assertGreater(fake._last_ddp_partial_failure_notice_ts, 0.0)
+
+            # B. DDPRealtimeWatcher 連續送出 partial_failure 與 sync_progress 時，partial_failure 回呼不得被略過
+            seen_states: list[str] = []
+
+            async def _on_state(st, reason, metric):
+                seen_states.append(st)
+
+            watcher2 = DDPRealtimeWatcher(on_connection_state=_on_state)
+            watcher2._emit_connection_state("partial_failure", "nosub", 0.0)
+            watcher2._emit_connection_state("sync_progress", None, 0.0)
+            await asyncio.gather(*list(watcher2._bg_tasks))
+            self.assertIn("partial_failure", seen_states)
+            self.assertIn("sync_progress", seen_states)
 
 if __name__ == "__main__":
     unittest.main()

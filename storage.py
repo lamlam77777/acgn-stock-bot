@@ -594,6 +594,8 @@ class SubscriptionStore:
         dst_conn: sqlite3.Connection | None = None
         core_records = 0
         core_table_counts: dict[str, int] = {}
+        seasonal_inserts_since_reset: dict[str, int] = {}
+        invalidated_reset_token = ""
         try:
             src_conn = sqlite3.connect(self.db_path, timeout=30.0)
             dst_conn = sqlite3.connect(str(tmp_db), timeout=30.0)
@@ -605,6 +607,8 @@ class SubscriptionStore:
             check_rows = dst_conn.execute("PRAGMA integrity_check").fetchall()
             core_table_counts = self._count_core_records_by_table_conn(dst_conn)
             core_records = sum(core_table_counts.values())
+            seasonal_inserts_since_reset = self._read_seasonal_insert_counts_conn(dst_conn)
+            invalidated_reset_token = self._read_round_reset_invalidated_token_conn(dst_conn)
             dst_conn.close()
             dst_conn = None
             if not (check_rows and len(check_rows) == 1 and str(check_rows[0][0]).strip().lower() == "ok"):
@@ -670,6 +674,8 @@ class SubscriptionStore:
             newest_size=size_bytes,
             core_records=core_records,
             core_table_counts=core_table_counts,
+            seasonal_inserts_since_reset=seasonal_inserts_since_reset,
+            invalidated_reset_token=invalidated_reset_token,
         )
         if prune_skipped_reason:
             self._set_backup_prune_hold(
@@ -732,6 +738,8 @@ class SubscriptionStore:
     _ROUND_RESET_MARKER_FILENAME = ".backup_round_reset.json"
     _PENDING_GCS_FALLBACK_FILENAME = ".pending_gcs_uploads_fallback.json"
     _PENDING_GCS_FALLBACK_CORRUPT_FILENAME = ".pending_gcs_uploads_fallback_corrupt.json"
+    _META_SEASONAL_INSERT_PREFIX = "seasonal_insert_epoch_"
+    _META_ROUND_RESET_INVALIDATED_TOKEN = "backup_round_reset_invalidated_token"
 
     @classmethod
     def get_backup_prune_hold(cls, bdir: str | Path) -> dict[str, Any] | None:
@@ -787,13 +795,15 @@ class SubscriptionStore:
         old_round_id: str = "",
         new_round_id: str = "",
         deleted_counts: dict[str, int] | None = None,
+        reset_token: str = "",
     ) -> bool:
-        """於換季正常清理賽季訂閱表後寫入單次有效標記並記錄各表預期刪除筆數；回傳是否寫入成功。"""
+        """於換季正常清理賽季訂閱表後寫入單次有效標記並記錄各表預期刪除筆數與唯一權杖；回傳是否寫入成功。"""
         marker_path = bdir / cls._ROUND_RESET_MARKER_FILENAME
         tmp_path = bdir / f".{cls._ROUND_RESET_MARKER_FILENAME}.tmp"
         payload: dict[str, Any] = {
             "old_round_id": str(old_round_id or ""),
             "new_round_id": str(new_round_id or ""),
+            "reset_token": str(reset_token or uuid.uuid4().hex),
             "ts": time.time(),
         }
         if deleted_counts is not None:
@@ -815,14 +825,64 @@ class SubscriptionStore:
 
     @classmethod
     def _clear_backup_round_reset(cls, bdir: Path) -> bool:
+        """刪除換季備份標記檔；檔案不存在或成功刪除回傳 True，刪除失敗且檔案仍存在時回傳 False。"""
         marker_path = bdir / cls._ROUND_RESET_MARKER_FILENAME
         if not marker_path.exists():
-            return False
+            return True
         try:
             marker_path.unlink()
-            return True
-        except OSError:
+            return not marker_path.exists()
+        except OSError as exc:
+            _storage_log.warning("清除換季備份基準標記失敗 (%s): %s", marker_path, exc)
             return False
+
+    def invalidate_backup_round_reset(self, bdir: str | Path | None = None) -> tuple[bool, bool]:
+        """嘗試清除換季標記檔；若檔案系統無法刪除，則將該標記權杖寫入 SQLite 失效鍵以維持降級 fail-closed。"""
+        target_dir = Path(bdir) if bdir is not None else self.backup_dir
+        marker_info = self._read_backup_round_reset(target_dir)
+        token = str((marker_info or {}).get("reset_token") or "__all__")
+        file_cleared = self._clear_backup_round_reset(target_dir)
+        if file_cleared:
+            return (True, True)
+        db_invalidated = False
+        try:
+            self.set_meta(self._META_ROUND_RESET_INVALIDATED_TOKEN, token)
+            db_invalidated = True
+        except Exception as exc:
+            _storage_log.error("寫入 SQLite 換季標記失效鍵失敗（fail-closed 降級亦失敗）: %s", exc)
+        return (False, db_invalidated)
+
+    @classmethod
+    def _read_seasonal_insert_counts_conn(cls, conn: sqlite3.Connection) -> dict[str, int]:
+        """讀取同一 SQLite 快照內自上次換季清理後各賽季表的累計寫入筆數。"""
+        counts: dict[str, int] = {tbl: 0 for tbl in cls._SEASONAL_CORE_TABLES}
+        try:
+            rows = conn.execute(
+                "SELECT key, value FROM bot_meta WHERE key LIKE ?",
+                (f"{cls._META_SEASONAL_INSERT_PREFIX}%",),
+            ).fetchall()
+            prefix_len = len(cls._META_SEASONAL_INSERT_PREFIX)
+            for row in rows:
+                tbl = str(row[0])[prefix_len:]
+                if tbl in counts:
+                    try:
+                        counts[tbl] = max(0, int(row[1] or 0))
+                    except (TypeError, ValueError):
+                        counts[tbl] = 0
+        except sqlite3.DatabaseError:
+            pass
+        return counts
+
+    @classmethod
+    def _read_round_reset_invalidated_token_conn(cls, conn: sqlite3.Connection) -> str:
+        try:
+            row = conn.execute(
+                "SELECT value FROM bot_meta WHERE key = ?",
+                (cls._META_ROUND_RESET_INVALIDATED_TOKEN,),
+            ).fetchone()
+            return str(row[0] or "") if row else ""
+        except sqlite3.DatabaseError:
+            return ""
 
     @classmethod
     def _read_backup_healthy_baseline(cls, bdir: Path) -> dict[str, Any] | None:
@@ -951,6 +1011,8 @@ class SubscriptionStore:
         newest_size: int,
         core_records: int,
         core_table_counts: dict[str, int] | None = None,
+        seasonal_inserts_since_reset: dict[str, int] | None = None,
+        invalidated_reset_token: str = "",
     ) -> str | None:
         """與持久化健康基準（或前份健康備份）比對；若體積驟降、關鍵表歸零或筆數大幅流失，回傳異常原因。"""
         if not bdir.is_dir():
@@ -1026,8 +1088,12 @@ class SubscriptionStore:
                 return "缺少健康基準且無法驗證既有舊備份以建立可信基準，已暫停自動清理"
 
         # 若剛完成正常換季清理且先前未處於異常保護鎖：
-        # 僅豁免換季清理已知刪除的賽季訂閱表差異，跨賽季核心資料表與未預期刪除之差異仍必須嚴格檢查
+        # 僅豁免換季清理已知刪除的賽季訂閱表差異，跨賽季核心資料表、未預期刪除差異與換季後新寫入之流失均須嚴格檢查
         round_reset = cls._read_backup_round_reset(bdir) if hold_info is None else None
+        if round_reset is not None and invalidated_reset_token:
+            rr_token = str(round_reset.get("reset_token") or "")
+            if invalidated_reset_token == "__all__" or (rr_token and invalidated_reset_token == rr_token):
+                round_reset = None
         if round_reset is not None:
             if prev_table_counts and core_table_counts is not None:
                 prev_persistent = sum(int(prev_table_counts.get(t, 0)) for t in cls._PERSISTENT_CORE_TABLES)
@@ -1054,6 +1120,14 @@ class SubscriptionStore:
                             return f"換季後賽季表 {tbl} 非預期歸零（預期保留 {expected_cnt} 筆，前基準 {prev_name}）"
                         if expected_cnt >= 10 and curr_cnt < int(expected_cnt * 0.5):
                             return f"換季後賽季表 {tbl} 筆數低於預期 ({curr_cnt} < 預期 {expected_cnt} 的 50%)"
+            if seasonal_inserts_since_reset and core_table_counts is not None:
+                for tbl in cls._SEASONAL_CORE_TABLES:
+                    inserted_cnt = max(0, int(seasonal_inserts_since_reset.get(tbl, 0) or 0))
+                    curr_cnt = int(core_table_counts.get(tbl, 0))
+                    if inserted_cnt >= 5 and curr_cnt == 0:
+                        return f"換季後新賽季表 {tbl} 曾寫入 {inserted_cnt} 筆卻異常歸零（基準快照前流失）"
+                    if inserted_cnt >= 10 and curr_cnt < int(inserted_cnt * 0.5):
+                        return f"換季後新賽季表 {tbl} 筆數驟降 ({curr_cnt} < 換季後累計寫入 {inserted_cnt} 的 50%)"
             return None
 
         # 規則 1a：先前健康基準有實際使用者資料（core_records > 0），但新備份全部歸零
@@ -1787,6 +1861,23 @@ class SubscriptionStore:
                 conn.execute("DROP INDEX idx_user_bindings_acgn_user_id")
 
             self._ensure_indexes(conn)
+            self._ensure_seasonal_insert_triggers(conn)
+
+    def _ensure_seasonal_insert_triggers(self, conn: sqlite3.Connection) -> None:
+        """為賽季訂閱表建立輕量級 AFTER INSERT 觸發器，原子追蹤換季後新賽季寫入筆數以消除快照前流失盲區。"""
+        for tbl in self._SEASONAL_CORE_TABLES:
+            key_name = f"{self._META_SEASONAL_INSERT_PREFIX}{tbl}"
+            conn.execute(
+                f"""
+                CREATE TRIGGER IF NOT EXISTS trg_seasonal_insert_{tbl}
+                AFTER INSERT ON {tbl}
+                BEGIN
+                    INSERT INTO bot_meta (key, value)
+                    VALUES ('{key_name}', '1')
+                    ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT);
+                END
+                """
+            )
 
     # ---------- 系統狀態與賽季自動清理 ----------
     def get_meta(self, key: str) -> str | None:
@@ -2312,6 +2403,19 @@ class SubscriptionStore:
                         ),
                     )
 
+            # 同交易歸零新賽季寫入追蹤計數並清除舊的失效標記鍵，確保換季後任何新寫入皆可被追蹤
+            for tbl in self._SEASONAL_CORE_TABLES:
+                conn.execute(
+                    """
+                    INSERT INTO bot_meta (key, value) VALUES (?, '0')
+                    ON CONFLICT(key) DO UPDATE SET value = '0'
+                    """,
+                    (f"{self._META_SEASONAL_INSERT_PREFIX}{tbl}",),
+                )
+            conn.execute(
+                "DELETE FROM bot_meta WHERE key = ?",
+                (self._META_ROUND_RESET_INVALIDATED_TOKEN,),
+            )
             kept_bindings = conn.execute("SELECT COUNT(*) AS c FROM user_bindings").fetchone()["c"]
             kept_users = conn.execute("SELECT COUNT(*) AS c FROM saved_users").fetchone()["c"]
 
@@ -2321,6 +2425,7 @@ class SubscriptionStore:
                 self.backup_dir,
                 old_round_id=old_rid,
                 new_round_id=new_rid,
+                reset_token=uuid.uuid4().hex,
                 deleted_counts={
                     "scheduled_subs": int(del_sched),
                     "price_alerts": int(del_price),

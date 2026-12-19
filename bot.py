@@ -3616,12 +3616,38 @@ class ACGNStockBot(discord.Client):
         max_attempts: int = 3,
         retry_delay_sec: float = 5.0,
     ) -> bool:
-        """換季清理完成後立即建立新賽季基準快照；含有限重試，全失敗時清除換季標記採 fail-closed 並通知擁有者。"""
+        """換季清理完成後立即建立新賽季基準快照；含有限重試，異常或全失敗時驗證清除／降級鎖定並誠實告警。"""
         attempts = max(1, int(max_attempts))
         last_exc: Exception | None = None
         for attempt in range(attempts):
             try:
                 post_info = await self.run_db_backup(prefix="daily", sync_gcs_in_background=True)
+                prune_skipped = post_info.get("prune_skipped_reason")
+                if prune_skipped:
+                    log.warning(
+                        "換季清理後備份檔已建立（%s），但異常檢查未通過（%s），未更新新賽季健康基準",
+                        post_info["filename"],
+                        prune_skipped,
+                    )
+                    file_cleared, db_invalidated = await asyncio.to_thread(
+                        self.store.invalidate_backup_round_reset,
+                        self.store.backup_dir,
+                    )
+                    await self._record_backup_health(
+                        ok=False,
+                        detail=f"換季後基準快照觸發異常偵測 ({old_round_id} -> {new_round_id}): {prune_skipped}",
+                        scope="local",
+                    )
+                    if not file_cleared and not db_invalidated:
+                        crit_embed = discord.Embed(
+                            title="🚨 [系統警報] 換季後基準快照異常且 fail-closed 標記清除失敗",
+                            color=discord.Color.red(),
+                            description="換季後備份觸發異常偵測未建立新基準，且無法刪除 `.backup_round_reset.json` 或寫入 SQLite 失效鍵，請立即人工處理。",
+                        )
+                        crit_embed.add_field(name="異常原因", value=f"`{str(prune_skipped)[:250]}`", inline=False)
+                        _set_timed_footer(crit_embed, "ACGN Stock Bot 資料庫防護")
+                        await self._notify_owners_dm(crit_embed)
+                    return False
                 log.info(
                     "換季清理後已建立新賽季基準快照：%s (%.1f KB)",
                     post_info["filename"],
@@ -3642,26 +3668,61 @@ class ACGNStockBot(discord.Client):
                         await asyncio.sleep(float(retry_delay_sec))
 
         err_txt = str(last_exc or "unknown error")
-        log.warning(
-            "換季清理後建立新賽季基準快照連續失敗 %d 次（%s -> %s），已清除換季標記改採 fail-closed 保護: %s",
-            attempts,
-            old_round_id,
-            new_round_id,
-            err_txt,
+        file_cleared, db_invalidated = await asyncio.to_thread(
+            self.store.invalidate_backup_round_reset,
+            self.store.backup_dir,
         )
-        await asyncio.to_thread(self.store._clear_backup_round_reset, self.store.backup_dir)
         await self._record_backup_health(
             ok=False,
             detail=f"換季後基準快照建立連續失敗 ({old_round_id} -> {new_round_id}): {err_txt}",
             scope="local",
         )
-        fail_embed = discord.Embed(
-            title="⚠️ [系統警報] 換季後基準快照建立失敗（已採 fail-closed 保護）",
-            color=discord.Color.orange(),
-            description=(
+        if file_cleared:
+            log.warning(
+                "換季清理後建立新賽季基準快照連續失敗 %d 次（%s -> %s），已清除換季標記改採 fail-closed 保護: %s",
+                attempts,
+                old_round_id,
+                new_round_id,
+                err_txt,
+            )
+            alert_title = "⚠️ [系統警報] 換季後基準快照建立失敗（已採 fail-closed 保護）"
+            alert_color = discord.Color.orange()
+            alert_desc = (
                 f"換季清理（`{old_round_id}` → `{new_round_id}`）已完成，但連續 `{attempts}` 次建立新賽季基準快照皆失敗。\n"
                 "為避免後續新賽季資料流失逃過異常偵測，系統已清除 `.backup_round_reset.json` 標記（fail-closed），請檢查磁碟／SQLite 狀態並手動執行 `/db_backup`。"
-            ),
+            )
+        elif db_invalidated:
+            log.error(
+                "換季清理後基準快照連續失敗 %d 次（%s -> %s），且無法刪除 .backup_round_reset.json；已改由 SQLite 失效鍵啟用降級 fail-closed 保護: %s",
+                attempts,
+                old_round_id,
+                new_round_id,
+                err_txt,
+            )
+            alert_title = "🚨 [系統警報] 換季後基準快照失敗且標記檔無法刪除（已降級鎖定）"
+            alert_color = discord.Color.red()
+            alert_desc = (
+                f"換季清理（`{old_round_id}` → `{new_round_id}`）已完成，但連續 `{attempts}` 次建立新賽季基準快照皆失敗，且無法刪除 `.backup_round_reset.json` 標記檔。\n"
+                "系統已改由 SQLite 失效鍵啟用降級 fail-closed 保護，請人工檢查備份目錄權限並移除標記檔後執行 `/db_backup`。"
+            )
+        else:
+            log.error(
+                "換季清理後基準快照連續失敗 %d 次（%s -> %s），且無法刪除 .backup_round_reset.json 或寫入 SQLite 失效鍵，fail-closed 未能成功建立: %s",
+                attempts,
+                old_round_id,
+                new_round_id,
+                err_txt,
+            )
+            alert_title = "🚨 [系統警報] 換季後基準快照失敗且 fail-closed 未能成功建立"
+            alert_color = discord.Color.red()
+            alert_desc = (
+                f"換季清理（`{old_round_id}` → `{new_round_id}`）已完成，但連續 `{attempts}` 次建立新賽季基準快照皆失敗，且 `.backup_round_reset.json` 無法刪除、SQLite 降級鎖定亦寫入失敗（fail-closed 未能成功建立）。\n"
+                "請立即人工檢查磁碟與資料庫狀態，並手動移除殘留標記檔。"
+            )
+        fail_embed = discord.Embed(
+            title=alert_title,
+            color=alert_color,
+            description=alert_desc,
         )
         fail_embed.add_field(name="最近錯誤", value=f"`{err_txt[:250]}`", inline=False)
         _set_timed_footer(fail_embed, "ACGN Stock Bot 資料庫防護")

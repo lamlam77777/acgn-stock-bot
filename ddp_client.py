@@ -3987,9 +3987,12 @@ class DDPRealtimeWatcher:
         elif mtype == "removed":
             self.docs[col].pop(doc_id, None)
 
+    _PF_INVALIDATING_STATES = frozenset({"synced", "connected", "reconnected", "disconnected"})
+
     def _emit_connection_state(self, state: str, reason: str | None, metric_sec: float) -> None:
-        self._state_event_seq = int(getattr(self, "_state_event_seq", 0)) + 1
-        event_seq = self._state_event_seq
+        if state in self._PF_INVALIDATING_STATES:
+            self._state_event_seq = int(getattr(self, "_state_event_seq", 0)) + 1
+        event_seq = int(getattr(self, "_state_event_seq", 0))
         if not self.on_connection_state:
             return
         cb = self.on_connection_state
