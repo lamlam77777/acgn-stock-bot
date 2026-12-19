@@ -33,6 +33,7 @@ class _FakeBotForHardening:
     _record_backup_health = bot_mod.ACGNStockBot._record_backup_health
     _get_db_backup_lock = bot_mod.ACGNStockBot._get_db_backup_lock
     _load_pending_gcs_uploads = bot_mod.ACGNStockBot._load_pending_gcs_uploads
+    _get_pending_gcs_upload_filenames = bot_mod.ACGNStockBot._get_pending_gcs_upload_filenames
     _save_pending_gcs_uploads = bot_mod.ACGNStockBot._save_pending_gcs_uploads
     _enqueue_pending_gcs_upload = bot_mod.ACGNStockBot._enqueue_pending_gcs_upload
     _remove_pending_gcs_upload = bot_mod.ACGNStockBot._remove_pending_gcs_upload
@@ -439,10 +440,17 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             shim.storyteller = SimpleNamespace(close=AsyncMock())
             shim.api = SimpleNamespace(close=AsyncMock())
 
-            with patch.object(bot_mod.ACGNStockBot.__mro__[1], "close", new=AsyncMock(), create=True):
+            seen_clean_during_super_close = None
+
+            async def _fake_super_close(_self):
+                nonlocal seen_clean_during_super_close
+                seen_clean_during_super_close = store.get_meta("last_shutdown_clean")
+
+            with patch.object(bot_mod.ACGNStockBot.__mro__[1], "close", new=_fake_super_close, create=True):
                 await shim.close()
 
             self.assertEqual(seen_clean_during_stop, "0")
+            self.assertEqual(seen_clean_during_super_close, "0")
             self.assertEqual(store.get_meta("last_shutdown_clean"), "1")
 
     async def test_restart_reason_marker_handles_invalid_ts_safely(self):
@@ -486,6 +494,65 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
         tw.add_done_callback(watcher._bg_tasks.discard)
         await watcher.stop()
         self.assertTrue(done_watcher)
+
+    async def test_pending_gcs_queue_no_truncation_protects_local_and_alerts_on_missing_or_retry_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+            fake = _FakeBotForHardening(store, str(Path(tmp) / ".restart_reason.json"))
+
+            # 1. 佇列超過 20 項不得靜默截斷
+            many_items = [
+                {
+                    "filename": f"daily_{i:02d}.db.gz",
+                    "gz_path": str(bdir / f"daily_{i:02d}.db.gz"),
+                    "sha256_path": str(bdir / f"daily_{i:02d}.db.gz.sha256"),
+                    "prefix": "daily",
+                    "queued_at": int(time.time()),
+                }
+                for i in range(25)
+            ]
+            await fake._save_pending_gcs_uploads(many_items)
+            self.assertEqual(len(await fake._load_pending_gcs_uploads()), 25)
+            await fake._save_pending_gcs_uploads([])
+
+            # 2. 建立一份 15 天前舊備份並加入待補傳佇列 + 一份近期有效 daily 備份
+            old_b = store.create_hot_backup(prefix="daily", retention_days=7)
+            fresh_b = store.create_hot_backup(prefix="daily", retention_days=7)
+            old_ts = time.time() - 15 * 86400.0
+            os.utime(old_b["path"], (old_ts, old_ts))
+            await fake._enqueue_pending_gcs_upload(
+                filename=old_b["filename"],
+                gz_path=old_b["path"],
+                sha256_path=old_b["sha256_path"],
+                prefix="daily",
+            )
+
+            # GCS 持續失敗時執行 daily_db_backup_loop（走 verified_recent_daily 分支）：
+            # 不可刪掉待補傳的舊備份，且重試失敗必須更新 db_backup_fail_streak
+            with (
+                patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://demo-bucket"),
+                patch.object(fake, "_sync_backup_to_gcs", new=AsyncMock(return_value=(False, "gcs down"))),
+                patch.object(fake, "_prune_gcs_backups", new=AsyncMock(return_value=(0, None))),
+            ):
+                await getattr(
+                    bot_mod.ACGNStockBot.daily_db_backup_loop,
+                    "coro",
+                    getattr(bot_mod.ACGNStockBot.daily_db_backup_loop, "fn", bot_mod.ACGNStockBot.daily_db_backup_loop),
+                )(fake)
+            self.assertTrue(Path(old_b["path"]).exists())
+            self.assertTrue(Path(fresh_b["path"]).exists())
+            self.assertEqual(store.get_meta("db_backup_fail_streak"), "1")
+
+            # 3. 本機待補傳檔遺失時，必須記錄失敗歷史、更新健康狀態並通知擁有者
+            Path(old_b["path"]).unlink()
+            with patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://demo-bucket"):
+                ok_c, fail_c = await fake._retry_pending_gcs_uploads()
+            self.assertEqual((ok_c, fail_c), (0, 1))
+            missing_log = json.loads(store.get_meta("missing_gcs_backup_uploads") or "[]")
+            self.assertTrue(any(m.get("filename") == old_b["filename"] for m in missing_log))
+            self.assertEqual(store.get_meta("db_backup_fail_streak"), "2")
+            self.assertGreaterEqual(len(fake.sent_owner_dms), 1)
 
 if __name__ == "__main__":
     unittest.main()

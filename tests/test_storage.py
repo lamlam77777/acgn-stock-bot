@@ -1573,10 +1573,11 @@ class TestSubscriptionStore(unittest.TestCase):
             store = SubscriptionStore(db_path, backup_dir=bdir)
             bdir.mkdir(exist_ok=True)
             now = time.time()
-            old_manual = bdir / "manual_20260101_000000_000.db.gz"
-            old_pre = bdir / "pre_round_20260101_000000_000.db.gz"
+            m_info = store.create_hot_backup(prefix="manual", retention_days=90)
+            p_info = store.create_hot_backup(prefix="pre_round", retention_days=90)
+            old_manual = Path(m_info["path"])
+            old_pre = Path(p_info["path"])
             for fp in (old_manual, old_pre):
-                fp.write_bytes(b"old")
                 os.utime(fp, (now - 40 * 86400.0, now - 40 * 86400.0))
             info = store.create_hot_backup(prefix="daily", retention_days=90)
             self.assertEqual(info["pruned"], 2)
@@ -1901,6 +1902,54 @@ class TestSubscriptionStore(unittest.TestCase):
             self.assertIsNotNone(info_bad_base["prune_skipped_reason"])
             self.assertIsNotNone(store.is_backup_prune_held())
             self.assertTrue(old_healthy.exists())
+
+    def test_first_baseline_migration_probes_previous_backup_core_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "acgn_bot.db"
+            bdir = Path(tmp) / "db_backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            store.bind_account(1001, "uid_1", "Alice")
+            store.upsert_price_alert(1001, 2001, "c1", "Comp1", 100.0, 5.0)
+            prev = store.create_hot_backup(prefix="daily", retention_days=7)
+
+            # 模擬從舊版升級：尚無 .backup_healthy_baseline.json，但目錄有舊健康備份
+            base_file = bdir / SubscriptionStore._HEALTHY_BASELINE_FILENAME
+            base_file.unlink(missing_ok=True)
+            self.assertFalse(base_file.exists())
+
+            # 刪除關鍵資料列（SQLite 檔案大小未必大幅縮水），首次建基準必須探查舊備份 core_records 並攔截
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("DELETE FROM user_bindings")
+                conn.execute("DELETE FROM price_alerts")
+                conn.commit()
+            anom = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(anom["prune_skipped_reason"])
+            self.assertIn("異常歸零", anom["prune_skipped_reason"])
+            self.assertFalse(base_file.exists())
+            self.assertIsNotNone(store.is_backup_prune_held())
+            self.assertTrue(Path(prev["path"]).exists())
+
+    def test_protected_filenames_exempt_from_local_rotation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "acgn_bot.db"
+            bdir = Path(tmp) / "db_backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            b1 = store.create_hot_backup(prefix="daily", retention_days=7)
+            b2 = store.create_hot_backup(prefix="daily", retention_days=7)
+            b3 = store.create_hot_backup(prefix="daily", retention_days=7)
+            old_ts = time.time() - 15 * 86400.0
+            os.utime(b1["path"], (old_ts, old_ts))
+            os.utime(b2["path"], (old_ts - 60, old_ts - 60))
+
+            pruned = store.prune_expired_backups(
+                retention_days=7,
+                protected_filenames={b1["filename"]},
+            )
+            self.assertIn(b2["filename"], pruned)
+            self.assertNotIn(b1["filename"], pruned)
+            self.assertTrue(Path(b1["path"]).exists())
+            self.assertFalse(Path(b2["path"]).exists())
+            self.assertTrue(Path(b3["path"]).exists())
 
 if __name__ == "__main__":
     unittest.main()

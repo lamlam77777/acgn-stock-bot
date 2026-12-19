@@ -1793,11 +1793,16 @@ class ACGNStockBot(discord.Client):
             pass
         return []
 
+    async def _get_pending_gcs_upload_filenames(self) -> set[str]:
+        items = await self._load_pending_gcs_uploads()
+        return {str(it.get("filename") or "") for it in items if it.get("filename")}
+
     async def _save_pending_gcs_uploads(self, items: list[dict[str, Any]]) -> None:
-        trimmed = items[-20:]
+        if len(items) > 50:
+            log.warning("GCS 待補傳佇列已累積 %d 份備份，請儘速檢查異地備份連線或權限", len(items))
         await self._run_db(
             self.store.set_meta_many,
-            {"pending_gcs_backup_uploads": json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))},
+            {"pending_gcs_backup_uploads": json.dumps(items, ensure_ascii=False, separators=(",", ":"))},
         )
 
     async def _enqueue_pending_gcs_upload(
@@ -1850,7 +1855,36 @@ class ACGNStockBot(discord.Client):
             if not fname or not gz_path or not sha_path:
                 continue
             if not (os.path.isfile(gz_path) and os.path.isfile(sha_path)):
-                log.info("略過 GCS 待補傳項目 %s（本機備份或 .sha256 檔案已不存在）", fname)
+                failed += 1
+                log.warning("GCS 待補傳備份本機檔案遺失，無法補傳：%s", fname)
+                try:
+                    raw_missing = await self._run_db(self.store.get_meta, "missing_gcs_backup_uploads")
+                    missing_list = json.loads(raw_missing) if raw_missing else []
+                    if not isinstance(missing_list, list):
+                        missing_list = []
+                except Exception:
+                    missing_list = []
+                missing_entry = dict(item)
+                missing_entry["missing_detected_at"] = int(time.time())
+                missing_list = [m for m in missing_list if isinstance(m, dict) and str(m.get("filename") or "") != fname]
+                missing_list.append(missing_entry)
+                await self._run_db(
+                    self.store.set_meta_many,
+                    {"missing_gcs_backup_uploads": json.dumps(missing_list[-50:], ensure_ascii=False, separators=(",", ":"))},
+                )
+                await self._record_backup_health(
+                    ok=False,
+                    detail=f"GCS 待補傳備份本機檔案遺失: {fname}",
+                    scope="gcs",
+                )
+                miss_embed = discord.Embed(
+                    title="⚠️ [系統警報] GCS 待補傳備份的本機檔案已遺失",
+                    color=discord.Color.orange(),
+                    description="系統嘗試補傳未完成同步的 SQLite 備份至 GCS 時，發現本機備份或 `.sha256` 檔案已不存在，請人工確認異地備份完整性。",
+                )
+                miss_embed.add_field(name="遺失檔名", value=f"`{fname}`", inline=False)
+                _set_timed_footer(miss_embed, "ACGN Stock Bot 資料庫防護")
+                await self._notify_owners_dm(miss_embed)
                 continue
             ok_s, err_s = await self._sync_backup_to_gcs(gz_path, sha_path)
             if ok_s:
@@ -1860,7 +1894,13 @@ class ACGNStockBot(discord.Client):
             else:
                 failed += 1
                 remaining.append(item)
-                log.warning("GCS 異地備份補傳失敗 (%s): %s", fname, err_s or "unknown error")
+                err_msg = err_s or "unknown error"
+                log.warning("GCS 異地備份補傳失敗 (%s): %s", fname, err_msg)
+                await self._record_backup_health(
+                    ok=False,
+                    detail=f"GCS 補傳失敗 ({fname}): {err_msg}",
+                    scope="gcs",
+                )
         await self._save_pending_gcs_uploads(remaining)
         return (succeeded, failed)
 
@@ -1873,10 +1913,12 @@ class ACGNStockBot(discord.Client):
     ) -> dict[str, Any]:
         """受並發鎖保護地執行 SQLite 線上熱備份，並視設定同步至 GCS 與清理過期遠端副本。"""
         async with self._get_db_backup_lock():
+            protected_pending = await self._get_pending_gcs_upload_filenames()
             info = await asyncio.to_thread(
                 self.store.create_hot_backup,
                 prefix=prefix,
                 retention_days=DB_BACKUP_RETENTION_DAYS,
+                protected_filenames=protected_pending,
             )
             prune_skipped = info.get("prune_skipped_reason")
             if prune_skipped:
@@ -1984,9 +2026,11 @@ class ACGNStockBot(discord.Client):
                     break
             if verified_recent_daily is not None:
                 async with self._get_db_backup_lock():
+                    protected_pending = await self._get_pending_gcs_upload_filenames()
                     pruned_local = await self._run_db(
                         self.store.prune_expired_backups,
                         retention_days=DB_BACKUP_RETENTION_DAYS,
+                        protected_filenames=protected_pending,
                     )
                     gcs_pruned = 0
                     if str(GCS_BACKUP_BUCKET or "").strip():
@@ -2755,6 +2799,7 @@ class ACGNStockBot(discord.Client):
                         t.cancel()
         await self.storyteller.close()
         await self.api.close()
+        await super().close()
         try:
             await self._run_db(
                 self.store.set_meta_many,
@@ -2766,7 +2811,6 @@ class ACGNStockBot(discord.Client):
             )
         except Exception:
             pass
-        await super().close()
 
     # ---------- 背景任務 0A：定期更新公司選單快取（提前結束分頁＋寫入 SQLite 秒開） ----------
     async def _refresh_company_catalog_once(self) -> int:

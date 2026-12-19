@@ -426,7 +426,8 @@ class SubscriptionStore:
             _storage_log.info("已清理 %d 個殘留的備份暫存檔: %s", len(removed), ", ".join(removed[:5]))
         return removed
 
-    def _verify_and_extract_backup(self, gz_path: Path, tmp_out: Path) -> tuple[bool, str]:
+    @classmethod
+    def _verify_and_extract_backup(cls, gz_path: Path, tmp_out: Path) -> tuple[bool, str]:
         """驗證 .sha256（若存在）、受上限保護地解壓至 tmp_out 並執行完整 PRAGMA integrity_check。"""
         sha_file = gz_path.parent / f"{gz_path.name}.sha256"
         if sha_file.is_file():
@@ -434,7 +435,7 @@ class SubscriptionStore:
                 expected = sha_file.read_text(encoding="utf-8").strip().split()[0].lower()
             except Exception as exc:
                 return (False, f"cannot read sha256: {exc}")
-            actual = self._sha256_file(gz_path).lower()
+            actual = cls._sha256_file(gz_path).lower()
             if actual != expected:
                 return (False, f"sha256 mismatch ({actual[:12]} != {expected[:12]})")
         else:
@@ -447,12 +448,12 @@ class SubscriptionStore:
                     if not chunk:
                         break
                     total_written += len(chunk)
-                    if total_written > self._MAX_BACKUP_EXTRACT_BYTES:
-                        return (False, f"gzip extract exceeded size limit ({self._MAX_BACKUP_EXTRACT_BYTES} bytes)")
+                    if total_written > cls._MAX_BACKUP_EXTRACT_BYTES:
+                        return (False, f"gzip extract exceeded size limit ({cls._MAX_BACKUP_EXTRACT_BYTES} bytes)")
                     out_fp.write(chunk)
         except Exception as exc:
             return (False, f"gzip extract failed: {exc}")
-        status, detail = self._verify_sqlite_file(tmp_out, quick=False)
+        status, detail = cls._verify_sqlite_file(tmp_out, quick=False)
         if status != "ok":
             return (False, f"integrity_check failed ({status}): {detail}")
         return (True, "ok")
@@ -570,6 +571,7 @@ class SubscriptionStore:
         prefix: str = "daily",
         retention_days: int = 7,
         backup_dir: str | Path | None = None,
+        protected_filenames: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         """以 SQLite Online Backup API 建立 WAL 安全的熱備份（.db.gz + .sha256）並執行保留天數清理。"""
         safe_prefix = re.sub(r"[^A-Za-z0-9_-]+", "_", str(prefix or "daily").strip())[:32] or "daily"
@@ -689,6 +691,7 @@ class SubscriptionStore:
                 bdir,
                 retention_days=retention_days,
                 extra_prefixes=(safe_prefix,),
+                protected_filenames=protected_filenames,
             )
         return {
             "path": str(final_gz),
@@ -888,7 +891,7 @@ class SubscriptionStore:
             prev_name = str(baseline.get("filename") or "healthy_baseline")
             prev_core = int(baseline.get("core_records") or 0)
         else:
-            prev_sizes: list[tuple[float, int, str]] = []
+            prev_candidates: list[tuple[float, int, Path]] = []
             for p in bdir.iterdir():
                 if not p.is_file() or not p.name.endswith(".db.gz") or p == newest_path:
                     continue
@@ -898,13 +901,38 @@ class SubscriptionStore:
                     continue
                 try:
                     st = p.stat()
-                    prev_sizes.append((st.st_mtime, int(st.st_size), p.name))
+                    prev_candidates.append((st.st_mtime, int(st.st_size), p))
                 except OSError:
                     continue
-            if not prev_sizes:
+            if not prev_candidates:
                 return None
-            prev_sizes.sort(key=lambda x: x[0], reverse=True)
-            _, prev_size, prev_name = prev_sizes[0]
+            prev_candidates.sort(key=lambda x: (x[0], x[2].name), reverse=True)
+            probed = False
+            for _, cand_size, cand_path in prev_candidates[:5]:
+                tmp_probe = bdir / f".baseline_probe_{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp"
+                try:
+                    ok_p, _ = cls._verify_and_extract_backup(cand_path, tmp_probe)
+                    if not ok_p:
+                        continue
+                    pconn = sqlite3.connect(str(tmp_probe), timeout=10.0)
+                    try:
+                        prev_core = cls._count_core_records_conn(pconn)
+                    finally:
+                        pconn.close()
+                    prev_size = cand_size
+                    prev_name = cand_path.name
+                    probed = True
+                    break
+                except Exception:
+                    continue
+                finally:
+                    try:
+                        if tmp_probe.exists():
+                            tmp_probe.unlink()
+                    except OSError:
+                        pass
+            if not probed:
+                return "缺少健康基準且無法驗證既有舊備份以建立可信基準，已暫停自動清理"
 
         # 規則 1：先前健康基準有實際使用者資料（core_records > 0），但新備份全部歸零
         if prev_core > 0 and core_records == 0:
@@ -931,10 +959,12 @@ class SubscriptionStore:
         prefix: str,
         retention_days: int,
         non_daily_max_days: int = NON_DAILY_BACKUP_MAX_DAYS,
+        protected_filenames: Iterable[str] | None = None,
     ) -> list[str]:
-        """清理單一前綴的過期備份並回傳已刪除的 .db.gz 檔名清單。"""
+        """清理單一前綴的過期備份並回傳已刪除的 .db.gz 檔名清單（protected_filenames 內的檔案免於刪除）。"""
         if not bdir.exists():
             return []
+        protected = {str(x) for x in (protected_filenames or ()) if x}
         now = time.time()
         matched_with_key: list[tuple[Path, float, str]] = []
         for p in bdir.iterdir():
@@ -949,8 +979,8 @@ class SubscriptionStore:
         if prefix == "daily":
             cutoff = now - max(1, int(retention_days)) * 86400.0
             for idx, p in enumerate(matched):
-                if idx == 0:
-                    continue  # 至少保留最新 1 份
+                if idx == 0 or p.name in protected:
+                    continue  # 至少保留最新 1 份，且保護待補傳備份免受刪除
                 try:
                     if p.stat().st_mtime < cutoff:
                         p.unlink()
@@ -964,6 +994,8 @@ class SubscriptionStore:
             # manual_ / pre_round_ 嚴格受限於最新 10 份且最長保存 30 天（不受較長的 daily retention_days 放寬）
             max_age_cutoff = now - max(1, int(non_daily_max_days)) * 86400.0
             for idx, p in enumerate(matched):
+                if p.name in protected:
+                    continue
                 try:
                     expired = p.stat().st_mtime < max_age_cutoff
                     if idx >= 10 or expired:
@@ -1003,6 +1035,7 @@ class SubscriptionStore:
         retention_days: int = 7,
         extra_prefixes: Iterable[str] = (),
         non_daily_max_days: int = NON_DAILY_BACKUP_MAX_DAYS,
+        protected_filenames: Iterable[str] | None = None,
     ) -> list[str]:
         """跨前綴清理所有過期備份（daily / manual / pre_round 及額外指定前綴），避免低頻前綴未觸發而逾期殘留。"""
         prefixes: list[str] = ["daily", "manual", "pre_round"]
@@ -1026,6 +1059,7 @@ class SubscriptionStore:
                         prefix=pref,
                         retention_days=retention_days,
                         non_daily_max_days=non_daily_max_days,
+                        protected_filenames=protected_filenames,
                     )
                 )
             pruned_files.extend(cls._prune_pre_restore_dirs(bdir))
@@ -1099,6 +1133,7 @@ class SubscriptionStore:
         retention_days: int = 7,
         non_daily_max_days: int = NON_DAILY_BACKUP_MAX_DAYS,
         backup_dir: str | Path | None = None,
+        protected_filenames: Iterable[str] | None = None,
     ) -> list[str]:
         """實例方法：立即清理本機備份目錄中所有過期的 daily/manual/pre_round 備份。"""
         bdir = Path(backup_dir) if backup_dir is not None else self.backup_dir
@@ -1106,6 +1141,7 @@ class SubscriptionStore:
             bdir,
             retention_days=retention_days,
             non_daily_max_days=non_daily_max_days,
+            protected_filenames=protected_filenames,
         )
 
     @classmethod

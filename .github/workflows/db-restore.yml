@@ -179,7 +179,7 @@ jobs:
                 SHA_ERR="$(cat "$SHA_ERR_FILE" 2>/dev/null || true)"
                 rm -f "$SHA_ERR_FILE"
                 [ -n "$SHA_ERR" ] && printf '%s\n' "$SHA_ERR" >&2
-                if [ "${ALLOW_MISSING_SHA256:-false}" = "true" ] && printf '%s' "$SHA_ERR" | grep -Eiq 'matched no objects|NotFound|HTTPError 404|404|does not exist|No URLs matched'; then
+                if [ "${ALLOW_MISSING_SHA256:-false}" = "true" ] && printf '%s' "$SHA_ERR" | grep -Eiq 'matched no objects|NotFound|HTTPError 404|status[=: ]+404|code[=: ]+404|does not exist|No URLs matched'; then
                   rm -f "$TARGET_SHA"
                   echo "Warning: .sha256 object not found in GCS, and allow_missing_sha256=true; continuing."
                 else
