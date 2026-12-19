@@ -32,6 +32,11 @@ class _FakeBotForHardening:
     _prune_gcs_backups = bot_mod.ACGNStockBot._prune_gcs_backups
     _record_backup_health = bot_mod.ACGNStockBot._record_backup_health
     _get_db_backup_lock = bot_mod.ACGNStockBot._get_db_backup_lock
+    _load_pending_gcs_uploads = bot_mod.ACGNStockBot._load_pending_gcs_uploads
+    _save_pending_gcs_uploads = bot_mod.ACGNStockBot._save_pending_gcs_uploads
+    _enqueue_pending_gcs_upload = bot_mod.ACGNStockBot._enqueue_pending_gcs_upload
+    _remove_pending_gcs_upload = bot_mod.ACGNStockBot._remove_pending_gcs_upload
+    _retry_pending_gcs_uploads = bot_mod.ACGNStockBot._retry_pending_gcs_uploads
     run_db_backup = bot_mod.ACGNStockBot.run_db_backup
 
     def __init__(self, store: SubscriptionStore, marker_path: str) -> None:
@@ -361,6 +366,126 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             with patch.object(bot_mod.ACGNStockBot.__mro__[1], "close", new=AsyncMock(), create=True):
                 await shim.close()
             self.assertTrue(drained)
+
+    async def test_cancelled_bg_gcs_sync_persists_retry_queue_and_retries_on_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+            fake = _FakeBotForHardening(store, str(Path(tmp) / ".restart_reason.json"))
+
+            started = asyncio.Event()
+
+            async def _hanging_sync(gz_path, sha_path):
+                started.set()
+                await asyncio.sleep(30.0)
+                return (True, None)
+
+            with (
+                patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://demo-bucket"),
+                patch.object(fake, "_sync_backup_to_gcs", side_effect=_hanging_sync),
+            ):
+                info = await fake.run_db_backup(prefix="pre_round", sync_gcs=True, sync_gcs_in_background=True)
+                await asyncio.wait_for(started.wait(), timeout=2.0)
+                # 模擬關機超時取消背景上傳任務
+                for t in list(fake._bg_tasks):
+                    t.cancel()
+                await asyncio.gather(*list(fake._bg_tasks), return_exceptions=True)
+
+            # 取消後應仍保留在持久化待補傳佇列中
+            queued = await fake._load_pending_gcs_uploads()
+            self.assertEqual(len(queued), 1)
+            self.assertEqual(queued[0]["filename"], info["filename"])
+
+            # 模擬重啟後補傳成功並清空佇列
+            retry_mock = AsyncMock(return_value=(True, None))
+            with (
+                patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://demo-bucket"),
+                patch.object(fake, "_sync_backup_to_gcs", new=retry_mock),
+            ):
+                ok_cnt, fail_cnt = await fake._retry_pending_gcs_uploads()
+            self.assertEqual((ok_cnt, fail_cnt), (1, 0))
+            retry_mock.assert_awaited_once_with(str(info["path"]), str(info["sha256_path"]))
+            self.assertEqual(await fake._load_pending_gcs_uploads(), [])
+
+    async def test_close_marks_shutdown_clean_only_after_cleanup_completes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+            fake = _FakeBotForHardening(store, str(Path(tmp) / ".restart_reason.json"))
+            seen_clean_during_stop = None
+
+            async def _check_during_stop():
+                nonlocal seen_clean_during_stop
+                seen_clean_during_stop = store.get_meta("last_shutdown_clean")
+
+            shim = object.__new__(bot_mod.ACGNStockBot)
+            shim.__dict__.update(fake.__dict__)
+            shim._detect_shutdown_reason = AsyncMock(return_value="test_stop")
+            shim._run_db = fake._run_db
+            shim._shutdown_notified = True
+            shim.is_closed = lambda: True
+            shim.realtime = SimpleNamespace(stop=_check_during_stop)
+            shim.refresh_company_catalog_loop = SimpleNamespace(cancel=lambda: None)
+            shim.refresh_rank_users_loop = SimpleNamespace(cancel=lambda: None)
+            shim._round_scheduler_task = None
+            shim._museum_prefetch_task = None
+            shim._cancel_ddp_disconnect_grace_task = lambda: None
+            shim._ddp_recovery_tasks = set()
+            shim._foundation_end_tasks = {}
+            shim._market_window_tasks = {}
+            shim.scheduled_push_loop = SimpleNamespace(cancel=lambda: None)
+            shim.ddp_sync_watchdog_loop = SimpleNamespace(cancel=lambda: None)
+            shim.vip_watch_loop = SimpleNamespace(cancel=lambda: None)
+            shim.daily_db_backup_loop = SimpleNamespace(cancel=lambda: None)
+            shim.storyteller = SimpleNamespace(close=AsyncMock())
+            shim.api = SimpleNamespace(close=AsyncMock())
+
+            with patch.object(bot_mod.ACGNStockBot.__mro__[1], "close", new=AsyncMock(), create=True):
+                await shim.close()
+
+            self.assertEqual(seen_clean_during_stop, "0")
+            self.assertEqual(store.get_meta("last_shutdown_clean"), "1")
+
+    async def test_restart_reason_marker_handles_invalid_ts_safely(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker_p = Path(tmp) / ".restart_reason.json"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+            fake = _FakeBotForHardening(store, str(marker_p))
+
+            for bad_ts in ("not-a-number", True, -10, ["bad"]):
+                marker_p.write_text(json.dumps({"reason": "auto_deploy", "ts": bad_ts}), encoding="utf-8")
+                self.assertIsNone(fake._read_restart_reason_marker(consume=True))
+                self.assertFalse(marker_p.exists())
+
+    async def test_ddp_client_and_watcher_drain_bg_tasks(self):
+        import ddp_client
+
+        client = ddp_client.ACGNStockClient()
+        done_client = False
+
+        async def _c_bg():
+            nonlocal done_client
+            await asyncio.sleep(0.02)
+            done_client = True
+
+        tc = asyncio.create_task(_c_bg())
+        client._bg_tasks.add(tc)
+        tc.add_done_callback(client._bg_tasks.discard)
+        await client.close()
+        self.assertTrue(done_client)
+
+        watcher = ddp_client.DDPRealtimeWatcher()
+        done_watcher = False
+
+        async def _w_bg():
+            nonlocal done_watcher
+            await asyncio.sleep(0.02)
+            done_watcher = True
+
+        tw = asyncio.create_task(_w_bg())
+        watcher._bg_tasks.add(tw)
+        tw.add_done_callback(watcher._bg_tasks.discard)
+        await watcher.stop()
+        self.assertTrue(done_watcher)
 
 if __name__ == "__main__":
     unittest.main()

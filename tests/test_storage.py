@@ -1863,5 +1863,44 @@ class TestSubscriptionStore(unittest.TestCase):
             self.assertIsNone(restarted_store.is_backup_prune_held())
             self.assertFalse(old_healthy.exists())
 
+    def test_prune_hold_fail_closed_on_invalid_metadata_or_missing_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "acgn_bot.db"
+            bdir = Path(tmp) / "db_backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            store.bind_account(1001, "uid_1", "Alice")
+            healthy_1 = store.create_hot_backup(prefix="daily", retention_days=7)
+
+            old_healthy = bdir / "daily_20261101_000000_000_old00002.db.gz"
+            old_healthy.write_bytes(Path(healthy_1["path"]).read_bytes())
+            old_ts = time.time() - 15 * 86400
+            os.utime(old_healthy, (old_ts, old_ts))
+
+            hold_file = bdir / SubscriptionStore._PRUNE_HOLD_FILENAME
+            # 合法 JSON 但缺少有效 reason / 非 dict 皆必須 fail-closed
+            for bad_payload in ("{}", '{"reason": "   "}', '["not-a-dict"]', "{broken-json"):
+                hold_file.write_text(bad_payload, encoding="utf-8")
+                self.assertIsNotNone(SubscriptionStore.get_backup_prune_hold(bdir))
+                self.assertEqual(store.prune_expired_backups(retention_days=7), [])
+                self.assertTrue(old_healthy.exists())
+
+            # 保護鎖存在但健康基準檔遺失或損壞時，即使新備份體積未低於 70% 也不可自動解除保護鎖
+            base_file = bdir / SubscriptionStore._HEALTHY_BASELINE_FILENAME
+            base_file.unlink(missing_ok=True)
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("DELETE FROM user_bindings")
+                conn.commit()
+            info_missing_base = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(info_missing_base["prune_skipped_reason"])
+            self.assertIsNotNone(store.is_backup_prune_held())
+            self.assertTrue(old_healthy.exists())
+
+            # 健康基準檔為損壞/無效數值時亦禁止解除保護鎖
+            base_file.write_text('{"filename": "", "size_bytes": 0, "core_records": -1}', encoding="utf-8")
+            info_bad_base = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(info_bad_base["prune_skipped_reason"])
+            self.assertIsNotNone(store.is_backup_prune_held())
+            self.assertTrue(old_healthy.exists())
+
 if __name__ == "__main__":
     unittest.main()

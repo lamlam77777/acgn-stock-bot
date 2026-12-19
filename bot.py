@@ -1401,7 +1401,18 @@ class ACGNStockBot(discord.Client):
                 pass
         if not isinstance(raw, dict):
             return None
-        ts = float(raw.get("ts") or 0.0)
+        raw_ts = raw.get("ts")
+        if raw_ts is None or raw_ts == "":
+            ts = 0.0
+        elif isinstance(raw_ts, bool):
+            return None
+        else:
+            try:
+                ts = float(raw_ts)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(ts) or ts < 0.0:
+                return None
         if ts > 0.0 and (time.time() - ts) > max_age_sec:
             return None
         return raw
@@ -1770,6 +1781,89 @@ class ACGNStockBot(discord.Client):
         except Exception as exc:
             log.debug("更新備份健康狀態失敗: %s", exc)
 
+    async def _load_pending_gcs_uploads(self) -> list[dict[str, Any]]:
+        raw = await self._run_db(self.store.get_meta, "pending_gcs_backup_uploads")
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [item for item in parsed if isinstance(item, dict) and item.get("filename")]
+        except Exception:
+            pass
+        return []
+
+    async def _save_pending_gcs_uploads(self, items: list[dict[str, Any]]) -> None:
+        trimmed = items[-20:]
+        await self._run_db(
+            self.store.set_meta_many,
+            {"pending_gcs_backup_uploads": json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))},
+        )
+
+    async def _enqueue_pending_gcs_upload(
+        self,
+        *,
+        filename: str,
+        gz_path: str,
+        sha256_path: str,
+        prefix: str = "daily",
+    ) -> None:
+        try:
+            items = await self._load_pending_gcs_uploads()
+            items = [it for it in items if str(it.get("filename") or "") != filename]
+            items.append(
+                {
+                    "filename": filename,
+                    "gz_path": gz_path,
+                    "sha256_path": sha256_path,
+                    "prefix": prefix,
+                    "queued_at": int(time.time()),
+                }
+            )
+            await self._save_pending_gcs_uploads(items)
+        except Exception as exc:
+            log.debug("寫入 GCS 待補傳佇列失敗 (%s): %s", filename, exc)
+
+    async def _remove_pending_gcs_upload(self, filename: str) -> None:
+        try:
+            items = await self._load_pending_gcs_uploads()
+            new_items = [it for it in items if str(it.get("filename") or "") != filename]
+            if len(new_items) != len(items):
+                await self._save_pending_gcs_uploads(new_items)
+        except Exception as exc:
+            log.debug("移除 GCS 待補傳項目失敗 (%s): %s", filename, exc)
+
+    async def _retry_pending_gcs_uploads(self) -> tuple[int, int]:
+        """重試先前因關機中斷或暫時錯誤而未完成的 GCS 異地備份上傳。"""
+        if not str(GCS_BACKUP_BUCKET or "").strip():
+            return (0, 0)
+        items = await self._load_pending_gcs_uploads()
+        if not items:
+            return (0, 0)
+        succeeded = 0
+        failed = 0
+        remaining: list[dict[str, Any]] = []
+        for item in items:
+            fname = str(item.get("filename") or "")
+            gz_path = str(item.get("gz_path") or "")
+            sha_path = str(item.get("sha256_path") or "")
+            if not fname or not gz_path or not sha_path:
+                continue
+            if not (os.path.isfile(gz_path) and os.path.isfile(sha_path)):
+                log.info("略過 GCS 待補傳項目 %s（本機備份或 .sha256 檔案已不存在）", fname)
+                continue
+            ok_s, err_s = await self._sync_backup_to_gcs(gz_path, sha_path)
+            if ok_s:
+                succeeded += 1
+                await self._record_backup_health(ok=True, scope="gcs")
+                log.info("已完成 GCS 異地備份補傳：%s", fname)
+            else:
+                failed += 1
+                remaining.append(item)
+                log.warning("GCS 異地備份補傳失敗 (%s): %s", fname, err_s or "unknown error")
+        await self._save_pending_gcs_uploads(remaining)
+        return (succeeded, failed)
+
     async def run_db_backup(
         self,
         *,
@@ -1804,14 +1898,25 @@ class ACGNStockBot(discord.Client):
             gcs_prune_error: str | None = None
             if gcs_enabled and sync_gcs_in_background:
                 gcs_sync_pending = True
+                await self._enqueue_pending_gcs_upload(
+                    filename=str(info["filename"]),
+                    gz_path=str(info["path"]),
+                    sha256_path=str(info["sha256_path"]),
+                    prefix=prefix,
+                )
 
                 async def _bg_gcs_sync() -> None:
-                    ok_s, err_s = await self._sync_backup_to_gcs(str(info["path"]), str(info["sha256_path"]))
+                    try:
+                        ok_s, err_s = await self._sync_backup_to_gcs(str(info["path"]), str(info["sha256_path"]))
+                    except asyncio.CancelledError:
+                        log.warning("背景 SQLite 熱備份異地同步 GCS 被取消 (%s)，已保留於待補傳佇列", info["filename"])
+                        raise
                     if not ok_s:
                         err_msg = err_s or "unknown error"
-                        log.warning("背景 SQLite 熱備份異地同步 GCS 失敗 (%s): %s", info["filename"], err_msg)
+                        log.warning("背景 SQLite 熱備份異地同步 GCS 失敗 (%s): %s（已保留於待補傳佇列）", info["filename"], err_msg)
                         await self._record_backup_health(ok=False, detail=f"GCS 同步失敗: {err_msg}", scope="gcs")
                         return
+                    await self._remove_pending_gcs_upload(str(info["filename"]))
                     await self._record_backup_health(ok=True, scope="gcs")
                     if not prune_skipped:
                         _, err_p = await self._prune_gcs_backups(retention_days=DB_BACKUP_RETENTION_DAYS)
@@ -1826,8 +1931,17 @@ class ACGNStockBot(discord.Client):
                     str(info["path"]),
                     str(info["sha256_path"]),
                 )
-                if not gcs_synced and gcs_error:
-                    log.warning("SQLite 熱備份異地同步 GCS 失敗 (%s): %s", info["filename"], gcs_error)
+                if gcs_synced:
+                    await self._remove_pending_gcs_upload(str(info["filename"]))
+                else:
+                    await self._enqueue_pending_gcs_upload(
+                        filename=str(info["filename"]),
+                        gz_path=str(info["path"]),
+                        sha256_path=str(info["sha256_path"]),
+                        prefix=prefix,
+                    )
+                    if gcs_error:
+                        log.warning("SQLite 熱備份異地同步 GCS 失敗 (%s): %s（已寫入待補傳佇列）", info["filename"], gcs_error)
                 if not prune_skipped:
                     gcs_pruned, gcs_prune_error = await self._prune_gcs_backups(
                         retention_days=DB_BACKUP_RETENTION_DAYS,
@@ -1852,6 +1966,9 @@ class ACGNStockBot(discord.Client):
     @tasks.loop(hours=min(24, DB_BACKUP_INTERVAL_HOURS))
     async def daily_db_backup_loop(self) -> None:
         try:
+            if str(GCS_BACKUP_BUCKET or "").strip():
+                async with self._get_db_backup_lock():
+                    await self._retry_pending_gcs_uploads()
             existing = await self._run_db(self.store.list_backups)
             now = time.time()
             recent_daily_candidates = [
@@ -2576,13 +2693,14 @@ class ACGNStockBot(discord.Client):
         await self._send_system_status_notice(embed)
 
     async def close(self) -> None:
+        shutdown_reason = "未知原因"
         try:
             shutdown_reason = await self._detect_shutdown_reason()
             await self._run_db(
                 self.store.set_meta_many,
                 {
                     "last_alive_ts": str(int(time.time())),
-                    "last_shutdown_clean": "1",
+                    "last_shutdown_clean": "0",
                     "last_shutdown_reason": shutdown_reason,
                 },
             )
@@ -2637,6 +2755,17 @@ class ACGNStockBot(discord.Client):
                         t.cancel()
         await self.storyteller.close()
         await self.api.close()
+        try:
+            await self._run_db(
+                self.store.set_meta_many,
+                {
+                    "last_alive_ts": str(int(time.time())),
+                    "last_shutdown_clean": "1",
+                    "last_shutdown_reason": shutdown_reason,
+                },
+            )
+        except Exception:
+            pass
         await super().close()
 
     # ---------- 背景任務 0A：定期更新公司選單快取（提前結束分頁＋寫入 SQLite 秒開） ----------

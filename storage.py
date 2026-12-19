@@ -727,12 +727,13 @@ class SubscriptionStore:
             return None
         try:
             raw = json.loads(hold_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and raw.get("reason"):
+            if isinstance(raw, dict) and isinstance(raw.get("reason"), str) and raw["reason"].strip():
                 return raw
+            # 保護鎖檔存在但格式不符預期（例如合法 JSON 但缺少有效 reason）時採 fail-closed
+            return {"reason": "invalid_prune_hold_metadata", "corrupted": True}
         except Exception:
             # 暫停檔損毀時採 fail-closed，仍視為處於暫停清理狀態
-            return {"reason": "corrupted_prune_hold_file"}
-        return None
+            return {"reason": "corrupted_prune_hold_file", "corrupted": True}
 
     def is_backup_prune_held(self, *, backup_dir: str | Path | None = None) -> dict[str, Any] | None:
         bdir = Path(backup_dir) if backup_dir is not None else self.backup_dir
@@ -757,7 +758,21 @@ class SubscriptionStore:
             return None
         try:
             raw = json.loads(base_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and int(raw.get("size_bytes") or 0) > 0:
+            if not isinstance(raw, dict):
+                return None
+            fname = raw.get("filename")
+            sz = raw.get("size_bytes")
+            core = raw.get("core_records")
+            if (
+                isinstance(fname, str)
+                and fname.strip()
+                and isinstance(sz, int)
+                and not isinstance(sz, bool)
+                and sz > 0
+                and isinstance(core, int)
+                and not isinstance(core, bool)
+                and core >= 0
+            ):
                 return raw
         except Exception:
             pass
@@ -858,6 +873,12 @@ class SubscriptionStore:
         baseline = cls._read_backup_healthy_baseline(bdir)
         hold_info = cls.get_backup_prune_hold(bdir)
         unhealthy_set = set((hold_info or {}).get("unhealthy_files") or ())
+
+        # 若保護鎖已生效但健康基準檔遺失或無效，禁止自動解除保護鎖（fail-closed）
+        if hold_info is not None and (
+            baseline is None or str(baseline.get("filename") or "") == newest_path.name
+        ):
+            return "保護鎖生效中但健康基準檔遺失或無效，禁止自動解除保護鎖（請人工確認或明確清除）"
 
         prev_size = 0
         prev_name = ""

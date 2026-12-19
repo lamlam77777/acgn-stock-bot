@@ -633,6 +633,18 @@ class ACGNStockClient:
         return self._http_session
 
     async def close(self) -> None:
+        pending_bg = [t for t in list(getattr(self, "_bg_tasks", set())) if not t.done()]
+        if pending_bg:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending_bg, return_exceptions=True),
+                    timeout=3.0,
+                )
+            except asyncio.TimeoutError:
+                for t in pending_bg:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*pending_bg, return_exceptions=True)
         if self._http_session and not self._http_session.closed:
             await self._http_session.close()
 
@@ -3455,6 +3467,18 @@ class DDPRealtimeWatcher:
                 self._callback_queue.task_done()
             except asyncio.QueueEmpty:
                 break
+        pending_bg = [t for t in list(getattr(self, "_bg_tasks", set())) if not t.done()]
+        if pending_bg:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending_bg, return_exceptions=True),
+                    timeout=3.0,
+                )
+            except asyncio.TimeoutError:
+                for t in pending_bg:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*pending_bg, return_exceptions=True)
 
     async def _enqueue_callback(self, coro: Any) -> None:
         """將事件回呼排入有界佇列（上限 256）由固定 10 個 Worker 消費；佇列滿時自然背壓等待而不丟棄事件。"""
