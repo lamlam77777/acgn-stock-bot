@@ -843,7 +843,9 @@ class SubscriptionStore:
         if hold is not None:
             return (False, str(hold.get("reason") or "prune_hold_active"))
         baseline = self._read_backup_healthy_baseline(bdir)
-        if baseline is not None and str(baseline.get("filename") or "") != str(filename or ""):
+        if baseline is None:
+            return (False, f"missing_or_corrupt_healthy_baseline:{filename}")
+        if str(baseline.get("filename") or "") != str(filename or ""):
             return (False, f"recent_backup_not_healthy_baseline:{filename}")
         return (True, None)
 

@@ -1586,5 +1586,87 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("還原重啟", label)
 
 
+
+    async def test_daily_shortcut_fails_closed_when_healthy_baseline_missing_or_corrupt(self) -> None:
+        """保護鎖雙重寫入失敗並重啟後，若健康基準檔不存在或 JSON 損毀，每日捷徑必須 fail-closed 禁止清理。"""
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / "backups"
+            store = SubscriptionStore(Path(td) / "test.db", backup_dir=bdir, auto_restore_on_startup=False)
+            for i in range(10):
+                store.bind_account(2000 + i, f"acgn_u_{i}", f"Player{i}")
+            healthy = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNone(healthy["prune_skipped_reason"])
+            old_ts = time.time() - 30 * 86400.0
+            os.utime(healthy["path"], (old_ts, old_ts))
+
+            # 清空核心資料觸發異常，並同時模擬檔案保護鎖與 SQLite bot_meta 備援皆寫入失敗
+            with store._connect() as conn:
+                conn.execute("DELETE FROM user_bindings")
+
+            orig_replace = os.replace
+
+            def _fail_hold_replace(src, dst):
+                if str(dst).endswith(SubscriptionStore._PRUNE_HOLD_FILENAME):
+                    raise OSError("disk read-only")
+                return orig_replace(src, dst)
+
+            with patch("storage.os.replace", side_effect=_fail_hold_replace), patch.object(
+                store, "_set_db_backup_prune_hold", return_value=False
+            ):
+                anomalous = store.create_hot_backup(prefix="daily", retention_days=7)
+
+            self.assertIsNotNone(anomalous["prune_skipped_reason"])
+            self.assertFalse(anomalous["prune_hold_persisted"])
+            self.assertFalse((bdir / SubscriptionStore._PRUNE_HOLD_FILENAME).exists())
+
+            # 模擬程序重啟（記憶體保護鎖歸零）
+            restarted_store = SubscriptionStore(Path(td) / "test.db", backup_dir=bdir, auto_restore_on_startup=False)
+            self.assertIsNone(restarted_store.is_backup_prune_held())
+
+            fake = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+            fake.store = restarted_store
+            fake._db_backup_lock = asyncio.Lock()
+            gcs_prune_called = []
+
+            async def _fake_run_db(fn, *args, **kwargs):
+                return fn(*args, **kwargs)
+
+            async def _fake_retry_pending():
+                return (0, 0)
+
+            async def _fake_prune_gcs(*, retention_days: int):
+                gcs_prune_called.append(retention_days)
+                return (0, None)
+
+            fake._run_db = _fake_run_db
+            fake._retry_pending_gcs_uploads = _fake_retry_pending
+            fake._prune_gcs_backups = _fake_prune_gcs
+            fake.run_db_backup = AsyncMock()
+            fake._record_backup_health = AsyncMock()
+
+            baseline_path = bdir / SubscriptionStore._HEALTHY_BASELINE_FILENAME
+            self.assertTrue(baseline_path.exists())
+
+            # 情境 A：健康基準檔遺失
+            baseline_path.unlink()
+            ok_missing, reason_missing = restarted_store.is_recent_backup_healthy_for_prune(anomalous["filename"])
+            self.assertFalse(ok_missing)
+            self.assertIn("missing_or_corrupt_healthy_baseline", reason_missing or "")
+            with patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://test-bucket"):
+                await getattr(bot_mod.ACGNStockBot.daily_db_backup_loop, "coro", getattr(bot_mod.ACGNStockBot.daily_db_backup_loop, "fn", bot_mod.ACGNStockBot.daily_db_backup_loop))(fake)
+            self.assertTrue(Path(healthy["path"]).exists())
+            self.assertEqual(gcs_prune_called, [])
+
+            # 情境 B：健康基準檔 JSON 損毀
+            baseline_path.write_text("{corrupt_json", encoding="utf-8")
+            ok_corrupt, reason_corrupt = restarted_store.is_recent_backup_healthy_for_prune(anomalous["filename"])
+            self.assertFalse(ok_corrupt)
+            self.assertIn("missing_or_corrupt_healthy_baseline", reason_corrupt or "")
+            with patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://test-bucket"):
+                await getattr(bot_mod.ACGNStockBot.daily_db_backup_loop, "coro", getattr(bot_mod.ACGNStockBot.daily_db_backup_loop, "fn", bot_mod.ACGNStockBot.daily_db_backup_loop))(fake)
+            self.assertTrue(Path(healthy["path"]).exists())
+            self.assertEqual(gcs_prune_called, [])
+
+
 if __name__ == "__main__":
     unittest.main()
