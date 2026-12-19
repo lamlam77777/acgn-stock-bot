@@ -1702,6 +1702,10 @@ class ACGNStockBot(discord.Client):
                 return (0, None)
             deleted = 0
             for idx in range(0, len(expired_uris), 50):
+                prune_hold_now = await self._run_db(self.store.is_backup_prune_held)
+                if prune_hold_now is not None:
+                    log.warning("備份異常保護鎖已於清理中途生效，立即中止剩餘 GCS 過期備份刪除: %s", prune_hold_now)
+                    return (deleted, None)
                 chunk = expired_uris[idx : idx + 50]
                 rc_rm, _, err_rm = await self._run_gcloud_subprocess(
                     "storage",
@@ -1999,7 +2003,8 @@ class ACGNStockBot(discord.Client):
                         await self._remove_pending_gcs_upload(str(info["filename"]))
                         await self._record_backup_health(ok=True, scope="gcs")
                         if not prune_skipped:
-                            _, err_p = await self._prune_gcs_backups(retention_days=DB_BACKUP_RETENTION_DAYS)
+                            async with self._get_db_backup_lock():
+                                _, err_p = await self._prune_gcs_backups(retention_days=DB_BACKUP_RETENTION_DAYS)
                             if err_p:
                                 log.warning("背景 GCS 過期備份清理失敗: %s", err_p)
 

@@ -2595,7 +2595,12 @@ class TestMuseumHotfix404AndAutocomplete(unittest.IsolatedAsyncioTestCase):
 
             def _read_museum_disk_sync(self, key: str):
                 disk_reads.append(key)
-                return {"u_bill": "Billy", "u_bil2": "Bilbo"}
+                if key == "museum:users:v2:round36":
+                    # 首個磁碟季度已湊滿 25 筆精確匹配，應停止不繼續讀取更舊季度 round35
+                    out = {f"u_exact_{i}": "bil" for i in range(25)}
+                    out["u_bill"] = "Billy"
+                    return out
+                return {"u_old": "bil"}
 
         class _FakeBot:
             api = _FakeAPI()
@@ -2614,12 +2619,12 @@ class TestMuseumHotfix404AndAutocomplete(unittest.IsolatedAsyncioTestCase):
         try:
             museum_mod.bot = _FakeBot()
             choices = await museum_mod.museum_player_autocomplete(inter, "bil")
-            self.assertEqual(len(choices), 2)
-            # 磁碟回退最多只讀 1 期（最新未快取期 round36），不會遍歷全部期別
+            self.assertEqual(len(choices), 25)
+            # 首個磁碟季度 round36 已湊滿 25 筆精確匹配，應立即停止不讀取更舊季度 round35
             self.assertEqual(disk_reads, ["museum:users:v2:round36"])
             # 同一 uid 應去重不重複出現
-            vals = [c.value for c in choices]
-            self.assertEqual(len(set(vals)), 2)
+            uids = [c.value.rsplit("/", 1)[-1] for c in choices]
+            self.assertEqual(len(set(uids)), len(uids))
         finally:
             museum_mod.bot = orig_bot
 
@@ -3279,6 +3284,56 @@ class TestMuseumHotfix404AndAutocomplete(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Alice (u_alice)", choices[0].name)
         finally:
             museum_mod._MUSEUM_AC_ACTIVE_SCANS = orig_active
+            museum_mod.bot = orig_bot
+
+    async def test_player_autocomplete_disk_fallback_scans_multiple_disk_rounds_for_exact_match(self):
+        """磁碟回退有多個可讀季度時，在時間預算內應繼續掃描直到湊滿精確匹配，不得讀完第 1 個磁碟季度就提早中斷。"""
+        import acgnbot.museum as museum_mod
+
+        disk_reads: list[str] = []
+        rounds = [
+            {"round": "round36", "num": 36, "title": "第 36 期"},
+            {"round": "round20", "num": 20, "title": "第 20 期"},
+            {"round": "round10", "num": 10, "title": "第 10 期"},
+        ]
+
+        class _FakeAPI:
+            def _get_cached(self, key: str):
+                if key == "museum:users:v2:round36":
+                    return {"u_alice": "Alice Smith"}
+                return None
+
+            def _read_museum_disk_sync(self, key: str):
+                disk_reads.append(key)
+                if key == "museum:users:v2:round20":
+                    return {"u_alice": "Alice Wonder", "u_other": "Alice Two"}
+                if key == "museum:users:v2:round10":
+                    return {"u_alice": "Alice"}
+                return None
+
+        class _FakeBot:
+            api = _FakeAPI()
+
+            def is_blacklisted(self, uid: int) -> bool:
+                return False
+
+            async def get_verified_museum_rounds(self, *, timeout: float | None = None):
+                return rounds
+
+        inter = SimpleNamespace(
+            user=SimpleNamespace(id=1),
+            namespace=SimpleNamespace(round=None),
+        )
+        orig_bot = museum_mod.bot
+        try:
+            museum_mod.bot = _FakeBot()
+            choices = await museum_mod.museum_player_autocomplete(inter, "Alice")
+            self.assertEqual(disk_reads, ["museum:users:v2:round20", "museum:users:v2:round10"])
+            self.assertEqual(len(choices), 2)
+            # 第二個磁碟季度 round10 的精確匹配(100)應覆蓋前面 RAM/磁碟的部分匹配(90)並排第一
+            self.assertTrue(choices[0].value.endswith("/round10/accountInfo/u_alice"), choices[0].value)
+            self.assertIn("Alice (u_alice)", choices[0].name)
+        finally:
             museum_mod.bot = orig_bot
 
 if __name__ == "__main__":

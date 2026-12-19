@@ -1412,5 +1412,94 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(row2)
             self.assertEqual(row2["name"], "競態玩家")
 
+    async def test_prune_gcs_backups_rechecks_prune_hold_before_rm_after_ls(self):
+        """GCS 清理在取得 ls 清單後、執行 rm 前若異常保護鎖已生效，必須立即中止刪除。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+            fake = _FakeBotForHardening(store, str(Path(tmp) / "restart_reason.json"))
+            gcloud_cmds: list[tuple] = []
+
+            async def _fake_gcloud(*args, timeout=60.0):
+                gcloud_cmds.append(args)
+                if len(args) >= 2 and args[1] == "ls":
+                    # 模擬取得遠端清單後、送出 rm 前，另一備份偵測到異常並建立保護鎖
+                    store._set_backup_prune_hold(
+                        store.backup_dir,
+                        reason="mid-prune anomaly detected",
+                        unhealthy_filename="daily_20261219_000000_000_bad00001.db.gz",
+                        newest_size=123,
+                        core_records=0,
+                    )
+                    return (
+                        0,
+                        "gs://test-bucket/backups/daily_20200101_000000_000_aaaa1111.db.gz#1\n"
+                        "gs://test-bucket/backups/daily_20200101_000000_000_aaaa1111.db.gz.sha256#1\n",
+                        "",
+                    )
+                return (0, "", "")
+
+            with (
+                patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://test-bucket/backups"),
+                patch.object(bot_mod, "GCS_BACKUP_PRUNE_ENABLED", True),
+                patch.object(fake, "_run_gcloud_subprocess", side_effect=_fake_gcloud),
+            ):
+                deleted, err = await fake._prune_gcs_backups(retention_days=7)
+
+            self.assertEqual(deleted, 0)
+            self.assertIsNone(err)
+            # 僅執行 ls，絕不執行 rm
+            self.assertEqual(len(gcloud_cmds), 1)
+            self.assertEqual(gcloud_cmds[0][1], "ls")
+
+    async def test_bg_gcs_sync_serializes_prune_with_backup_lock_and_aborts_on_new_prune_hold(self):
+        """背景 GCS 清理必須與 _db_backup_lock 序列化；若另一備份觸發保護鎖，背景清理不得刪除遠端備份。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+            for i in range(20):
+                store.bind_account(10000 + i, f"u_{i}", f"Player_{i}")
+            fake = _FakeBotForHardening(store, str(Path(tmp) / "restart_reason.json"))
+
+            sync_started = asyncio.Event()
+            allow_sync_finish = asyncio.Event()
+            gcloud_cmds: list[tuple] = []
+
+            async def _controlled_sync(gz_path: str, sha_path: str):
+                sync_started.set()
+                await allow_sync_finish.wait()
+                return (True, None)
+
+            async def _fake_gcloud(*args, timeout=60.0):
+                gcloud_cmds.append(args)
+                return (
+                    0,
+                    "gs://test-bucket/backups/daily_20200101_000000_000_aaaa1111.db.gz#1\n",
+                    "",
+                )
+
+            with (
+                patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://test-bucket/backups"),
+                patch.object(bot_mod, "GCS_BACKUP_PRUNE_ENABLED", True),
+                patch.object(fake, "_sync_backup_to_gcs", side_effect=_controlled_sync),
+                patch.object(fake, "_run_gcloud_subprocess", side_effect=_fake_gcloud),
+            ):
+                # 1. 執行正常背景備份（釋放 _db_backup_lock 後背景上傳卡在 sync_started）
+                await fake.run_db_backup(prefix="pre_round", sync_gcs=True, sync_gcs_in_background=True)
+                await asyncio.wait_for(sync_started.wait(), timeout=2.0)
+
+                # 2. 在背景上傳完成前，模擬資料異常歸零並執行第二次備份觸發保護鎖
+                with store._connect() as conn:
+                    conn.execute("DELETE FROM user_bindings")
+                info2 = await fake.run_db_backup(prefix="daily", sync_gcs=False)
+                self.assertTrue(info2.get("prune_skipped_reason"))
+                self.assertIsNotNone(store.is_backup_prune_held())
+
+                # 3. 放行背景上傳並等待背景任務結束：背景清理取得 _db_backup_lock 後應見到保護鎖而跳過
+                allow_sync_finish.set()
+                if fake._bg_tasks:
+                    await asyncio.gather(*list(fake._bg_tasks))
+
+            # 保護鎖已生效，連 gcloud storage ls / rm 都不應執行
+            self.assertEqual(gcloud_cmds, [])
+
 if __name__ == "__main__":
     unittest.main()

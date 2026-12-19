@@ -2096,7 +2096,8 @@ async def museum_player_autocomplete(
                     if not umap:
                         continue
                     _scan_one(idx_r, rinfo, umap)
-                    break
+                    if (not kw and len(best_by_uid) >= 25) or (kw and len(exact_uids) >= 25):
+                        break
             return list(best_by_uid.values()), any_loaded
 
         async def _scan_player_ram_only() -> tuple[list[tuple[float, int, dict, str, str]], bool]:
