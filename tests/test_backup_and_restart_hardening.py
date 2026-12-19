@@ -1038,5 +1038,156 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             self.assertIn("partial_failure", seen_states)
             self.assertIn("sync_progress", seen_states)
 
+    def test_round_reset_invalidation_survives_next_round_marker_write_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+
+            # 1. 建立舊賽季健康基準並完成第一次換季清理，但模擬標記檔無法刪除 -> 寫入 SQLite 失效鍵
+            for i in range(10):
+                store.bind_account(7100 + i, f"u_{i}", f"U {i}")
+            with store._connect() as conn:
+                conn.executemany(
+                    "INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(100, 7100 + i, f"c_{i}", f"C {i}", 100, 100) for i in range(50)],
+                )
+            pre_b = store.create_hot_backup(prefix="pre_round", retention_days=7)
+            self.assertIsNone(pre_b["prune_skipped_reason"])
+            stats1 = store.cleanup_for_new_round("r1", "r2", "賽季二")
+            self.assertTrue(stats1["round_reset_marker_written"])
+            old_marker = store._read_backup_round_reset(bdir)
+            self.assertIsNotNone(old_marker)
+
+            with patch.object(SubscriptionStore, "_clear_backup_round_reset", return_value=False):
+                file_cleared, db_invalidated = store.invalidate_backup_round_reset(bdir)
+            self.assertFalse(file_cleared)
+            self.assertTrue(db_invalidated)
+            self.assertIsNotNone(store.get_meta(SubscriptionStore._META_ROUND_RESET_INVALIDATED_TOKEN))
+
+            # 2. 下一次換季時新標記檔寫入失敗（舊檔案仍留磁碟）：SQLite 失效鍵絕不可被提前清除，殘留舊標記不得復活
+            with patch.object(SubscriptionStore, "_write_backup_round_reset", return_value=False):
+                stats2 = store.cleanup_for_new_round("r2", "r3", "賽季三")
+            self.assertFalse(stats2["round_reset_marker_written"])
+            self.assertEqual(
+                store.get_meta(SubscriptionStore._META_ROUND_RESET_INVALIDATED_TOKEN),
+                str(old_marker.get("reset_token") or ""),
+            )
+            self.assertIsNone(store.get_meta(SubscriptionStore._META_ROUND_RESET_ACTIVE_TOKEN))
+            self.assertIsNotNone(store._read_backup_round_reset(bdir))
+
+            # 後續備份讀到磁碟上的殘留舊標記時，必須維持 fail-closed 觸發保護鎖而非套用舊豁免
+            bk_after = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(bk_after["prune_skipped_reason"])
+            self.assertIsNotNone(store.is_backup_prune_held())
+
+    def test_clear_backup_round_reset_does_not_treat_exists_false_oserror_as_cleared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+
+            for i in range(10):
+                store.bind_account(7200 + i, f"u_{i}", f"U {i}")
+            with store._connect() as conn:
+                conn.executemany(
+                    "INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(100, 7200 + i, f"c_{i}", f"C {i}", 100, 100) for i in range(50)],
+                )
+            pre_b = store.create_hot_backup(prefix="pre_round", retention_days=7)
+            self.assertIsNone(pre_b["prune_skipped_reason"])
+            store.cleanup_for_new_round("r1", "r2", "賽季二")
+            marker_path = bdir / SubscriptionStore._ROUND_RESET_MARKER_FILENAME
+            self.assertTrue(marker_path.exists())
+
+            # 模擬檔案系統權限錯誤導致 Path.exists() 回傳 False 且 unlink() 丟出 PermissionError
+            orig_exists = Path.exists
+            orig_unlink = Path.unlink
+
+            def _fake_exists(self_path):
+                if self_path.name == SubscriptionStore._ROUND_RESET_MARKER_FILENAME:
+                    return False
+                return orig_exists(self_path)
+
+            def _fake_unlink(self_path, *args, **kwargs):
+                if self_path.name == SubscriptionStore._ROUND_RESET_MARKER_FILENAME:
+                    raise PermissionError("EACCES")
+                return orig_unlink(self_path, *args, **kwargs)
+
+            with (
+                patch.object(Path, "exists", _fake_exists),
+                patch.object(Path, "unlink", _fake_unlink),
+            ):
+                self.assertFalse(SubscriptionStore._clear_backup_round_reset(bdir))
+                file_cleared, db_invalidated = store.invalidate_backup_round_reset(bdir)
+            self.assertFalse(file_cleared)
+            self.assertTrue(db_invalidated)
+            self.assertTrue(marker_path.exists())
+            self.assertIsNotNone(store.get_meta(SubscriptionStore._META_ROUND_RESET_INVALIDATED_TOKEN))
+
+            # 權限恢復後殘留標記檔再次可讀，仍必須因 SQLite 失效鍵而維持 fail-closed
+            bk = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(bk["prune_skipped_reason"])
+            self.assertIsNotNone(store.is_backup_prune_held())
+
+    def test_post_round_low_count_and_partial_loss_detected_while_legit_delete_allowed(self):
+        # 驗證 1->0、4->0、5->3 部分流失、10->5 恰好 50% 流失全數被偵測，同時合法退訂不誤報
+        loss_cases = [
+            (1, 1),   # 1 筆全數流失 -> 0
+            (4, 4),   # 4 筆全數流失 -> 0
+            (5, 2),   # 5 筆部分流失 -> 3
+            (10, 5),  # 10 筆流失恰好 50% -> 5
+        ]
+        for inserted_n, dropped_n in loss_cases:
+            with self.subTest(inserted=inserted_n, dropped=dropped_n):
+                with tempfile.TemporaryDirectory() as tmp:
+                    bdir = Path(tmp) / "backups"
+                    store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+                    for i in range(10):
+                        store.bind_account(7300 + i, f"u_{i}", f"U {i}")
+                    with store._connect() as conn:
+                        conn.executemany(
+                            "INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price) VALUES (?, ?, ?, ?, ?, ?)",
+                            [(100, 7300 + i, f"old_{i}", f"Old {i}", 100, 100) for i in range(50)],
+                        )
+                    pre_b = store.create_hot_backup(prefix="pre_round", retention_days=7)
+                    self.assertIsNone(pre_b["prune_skipped_reason"])
+                    store.cleanup_for_new_round("r1", "r2", "新賽季")
+
+                    for i in range(inserted_n):
+                        store.upsert_price_alert(100, 7400 + i, f"new_{i}", f"New {i}", 100, 100)
+                    # 模擬非業務路徑之異常資料流失
+                    with store._connect() as conn:
+                        conn.execute(
+                            "DELETE FROM price_alerts WHERE rowid IN (SELECT rowid FROM price_alerts LIMIT ?)",
+                            (dropped_n,),
+                        )
+                    post_bk = store.create_hot_backup(prefix="daily", retention_days=7)
+                    self.assertIsNotNone(post_bk["prune_skipped_reason"])
+                    self.assertIn("基準快照前流失", str(post_bk["prune_skipped_reason"]))
+                    self.assertIsNotNone(store.is_backup_prune_held())
+
+        # 驗證合法退訂（5 筆寫入後經 remove_price_alert 退訂 2 筆，剩餘 3 筆）不應誤報異常
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+            for i in range(10):
+                store.bind_account(7500 + i, f"u_{i}", f"U {i}")
+            with store._connect() as conn:
+                conn.executemany(
+                    "INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(100, 7500 + i, f"old_{i}", f"Old {i}", 100, 100) for i in range(50)],
+                )
+            pre_b = store.create_hot_backup(prefix="pre_round", retention_days=7)
+            self.assertIsNone(pre_b["prune_skipped_reason"])
+            store.cleanup_for_new_round("r1", "r2", "新賽季")
+
+            for i in range(5):
+                store.upsert_price_alert(100, 7600 + i, f"legit_{i}", f"Legit {i}", 100, 100)
+            self.assertTrue(store.remove_price_alert(100, 7600, "legit_0"))
+            self.assertTrue(store.remove_price_alert(100, 7601, "legit_1"))
+
+            post_ok = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNone(post_ok["prune_skipped_reason"])
+            self.assertIsNone(store.is_backup_prune_held())
+
 if __name__ == "__main__":
     unittest.main()
