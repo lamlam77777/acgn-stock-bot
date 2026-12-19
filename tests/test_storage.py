@@ -2015,5 +2015,73 @@ class TestSubscriptionStore(unittest.TestCase):
             self.assertIn("user_bindings", anom_single_tbl["prune_skipped_reason"])
             self.assertTrue(old_healthy.exists())
 
+
+    def test_round_cleanup_after_pre_round_backup_does_not_trigger_false_prune_hold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+
+            # 1. 賽季中：建立跨賽季核心資料（user_bindings=20）與大量賽季訂閱（price_alerts=200、scheduled_subs=30）
+            for i in range(20):
+                store.bind_account(5000 + i, f"acgn_u_{i}", f"User {i}")
+            with store._connect() as conn:
+                conn.executemany(
+                    "INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(100, 1000 + i, f"comp_{i}", f"Comp {i}", 100, 100) for i in range(200)],
+                )
+                conn.executemany(
+                    "INSERT INTO scheduled_subs (channel_id, user_id, company_id, company_name, interval_minutes) VALUES (?, ?, ?, ?, ?)",
+                    [(100, 1000 + i, f"scomp_{i}", f"SComp {i}", 60) for i in range(30)],
+                )
+
+            # 2. 換季前建立 pre_round 備份成為舊賽季健康基準
+            pre_b = store.create_hot_backup(prefix="pre_round", retention_days=7)
+            self.assertIsNone(pre_b["prune_skipped_reason"])
+            self.assertIsNone(store.is_backup_prune_held())
+
+            # 3. 執行正常換季清理（清空所有賽季訂閱表，保留 user_bindings）
+            cleanup_stats = store.cleanup_for_new_round("round_old", "round_new", "新賽季")
+            self.assertEqual(cleanup_stats["deleted_price_alerts"], 200)
+            self.assertEqual(cleanup_stats["deleted_scheduled"], 30)
+            self.assertEqual(cleanup_stats["kept_bindings"], 20)
+
+            # 4. 換季後首次日備份不應誤觸發保護鎖，且應更新健康基準並消費換季標記
+            daily_b = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNone(daily_b["prune_skipped_reason"])
+            self.assertIsNone(store.is_backup_prune_held())
+            self.assertIsNone(store._read_backup_round_reset(bdir))
+
+            # 5. 新賽季累積訂閱後，若非換季情境下無故清空 price_alerts，仍必須觸發保護鎖
+            with store._connect() as conn:
+                conn.executemany(
+                    "INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(100, 2000 + i, f"ncomp_{i}", f"NComp {i}", 100, 100) for i in range(20)],
+                )
+            mid_b = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNone(mid_b["prune_skipped_reason"])
+            with store._connect() as conn:
+                conn.execute("DELETE FROM price_alerts")
+            bad_mid_b = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(bad_mid_b["prune_skipped_reason"])
+            self.assertIn("price_alerts", str(bad_mid_b["prune_skipped_reason"]))
+            self.assertIsNotNone(store.is_backup_prune_held())
+
+            # 6. 若換季清理後跨賽季核心表 user_bindings 異常歸零，仍必須觸發保護鎖
+            with store._connect() as conn:
+                conn.executemany(
+                    "INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(100, 3000 + i, f"rcomp_{i}", f"RComp {i}", 100, 100) for i in range(20)],
+                )
+            store.clear_backup_prune_hold(bdir)
+            pre_b2 = store.create_hot_backup(prefix="pre_round", retention_days=7)
+            self.assertIsNone(pre_b2["prune_skipped_reason"])
+            store.cleanup_for_new_round("round_new", "round_3", "第三賽季")
+            with store._connect() as conn:
+                conn.execute("DELETE FROM user_bindings")
+            bad_post_round = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(bad_post_round["prune_skipped_reason"])
+            self.assertIn("跨賽季核心資料表", str(bad_post_round["prune_skipped_reason"]))
+            self.assertIsNotNone(store.is_backup_prune_held())
+
 if __name__ == "__main__":
     unittest.main()

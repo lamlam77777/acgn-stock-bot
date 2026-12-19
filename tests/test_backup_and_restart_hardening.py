@@ -627,5 +627,72 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             remaining_after = await fake._load_pending_gcs_uploads()
             self.assertEqual([it["filename"] for it in remaining_after], [b_b["filename"]])
 
+
+    async def test_bg_gcs_sync_falls_back_to_sync_and_file_protection_when_db_queue_write_fails(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+            fake = _FakeBotForHardening(store, str(Path(tmp) / ".restart_reason.json"))
+
+            # A. DB 佇列寫入失敗但同步上傳成功：不應啟動背景任務，改同步完成上傳
+            with (
+                patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://demo-bucket"),
+                patch.object(store, "enqueue_pending_gcs_upload", side_effect=sqlite3.OperationalError("disk full")),
+                patch.object(fake, "_sync_backup_to_gcs", new=AsyncMock(return_value=(True, None))),
+                patch.object(fake, "_prune_gcs_backups", new=AsyncMock(return_value=(0, None))),
+            ):
+                info_a = await fake.run_db_backup(prefix="pre_round", sync_gcs_in_background=True)
+            self.assertEqual(len(fake._bg_tasks), 0)
+            self.assertFalse(info_a["gcs_sync_pending"])
+            self.assertFalse(info_a["gcs_queue_persisted"])
+            self.assertTrue(info_a["gcs_synced"])
+
+            # B. DB 佇列寫入失敗且同步上傳也失敗：不應啟動背景任務，改寫入本機備援檔保護並於重啟補傳
+            fake.sent_owner_dms.clear()
+            with (
+                patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://demo-bucket"),
+                patch.object(store, "enqueue_pending_gcs_upload", side_effect=sqlite3.OperationalError("disk full")),
+                patch.object(fake, "_sync_backup_to_gcs", new=AsyncMock(return_value=(False, "gcs timeout"))),
+                patch.object(fake, "_prune_gcs_backups", new=AsyncMock(return_value=(0, None))),
+            ):
+                info_b = await fake.run_db_backup(prefix="pre_round", sync_gcs_in_background=True)
+            self.assertEqual(len(fake._bg_tasks), 0)
+            self.assertFalse(info_b["gcs_sync_pending"])
+            self.assertFalse(info_b["gcs_queue_persisted"])
+            self.assertFalse(info_b["gcs_synced"])
+            self.assertTrue(info_b["gcs_fallback_persisted"])
+            # 本機保護清單應包含該 pre_round 備份，且重啟補傳成功後應清除備援檔
+            protected = await fake._get_pending_gcs_upload_filenames()
+            self.assertIn(info_b["filename"], protected)
+            with (
+                patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://demo-bucket"),
+                patch.object(fake, "_sync_backup_to_gcs", new=AsyncMock(return_value=(True, None))),
+            ):
+                ok_r, fail_r = await fake._retry_pending_gcs_uploads()
+            self.assertEqual((ok_r, fail_r), (1, 0))
+            self.assertEqual(store.load_pending_gcs_fallback(), [])
+
+            # C. DB 與本機備援檔皆寫入失敗且上傳失敗：不可宣稱已排入待補傳佇列，必須發出緊急告警
+            fake.sent_owner_dms.clear()
+            with (
+                patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://demo-bucket"),
+                patch.object(store, "enqueue_pending_gcs_upload", side_effect=sqlite3.OperationalError("disk full")),
+                patch.object(store, "enqueue_pending_gcs_fallback", return_value=False),
+                patch.object(fake, "_sync_backup_to_gcs", new=AsyncMock(return_value=(False, "gcs 503"))),
+                patch.object(fake, "_prune_gcs_backups", new=AsyncMock(return_value=(0, None))),
+                self.assertLogs(bot_mod.log, level="WARNING") as log_cm,
+            ):
+                info_c = await fake.run_db_backup(prefix="pre_round", sync_gcs_in_background=True)
+            self.assertEqual(len(fake._bg_tasks), 0)
+            self.assertFalse(info_c["gcs_queue_persisted"])
+            self.assertFalse(info_c["gcs_fallback_persisted"])
+            joined_logs = "\n".join(log_cm.output)
+            self.assertNotIn("已保留於待補傳佇列", joined_logs)
+            self.assertNotIn("已寫入待補傳佇列", joined_logs)
+            self.assertIn("不會自動補傳", joined_logs)
+            self.assertTrue(any("均無法持久化" in str(e.title or "") for e in fake.sent_owner_dms))
+
 if __name__ == "__main__":
     unittest.main()

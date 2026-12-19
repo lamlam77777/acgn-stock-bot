@@ -1802,9 +1802,22 @@ class ACGNStockBot(discord.Client):
         await self._notify_owners_dm(corrupt_embed)
 
     async def _load_pending_gcs_uploads(self) -> list[dict[str, Any]]:
-        items, corrupt = await self._run_db(self.store.load_pending_gcs_uploads)
+        items: list[dict[str, Any]] = []
+        corrupt: list[dict[str, Any]] = []
+        try:
+            items, corrupt = await self._run_db(self.store.load_pending_gcs_uploads)
+        except Exception as exc:
+            log.warning("讀取 SQLite GCS 待補傳佇列失敗，將僅讀取檔案系統備援清單: %s", exc)
         if corrupt:
             await self._handle_corrupt_gcs_queue(corrupt)
+        fb_items = await asyncio.to_thread(self.store.load_pending_gcs_fallback)
+        if fb_items:
+            seen = {str(it.get("filename") or "") for it in items}
+            for fb in fb_items:
+                fn = str(fb.get("filename") or "")
+                if fn and fn not in seen:
+                    items.append(fb)
+                    seen.add(fn)
         return items
 
     async def _get_pending_gcs_upload_filenames(self) -> set[str]:
@@ -1859,11 +1872,11 @@ class ACGNStockBot(discord.Client):
             return False
 
     async def _remove_pending_gcs_upload(self, filename: str) -> bool:
+        db_removed = False
         try:
-            removed, corrupt = await self._run_db(self.store.remove_pending_gcs_upload, filename)
+            db_removed, corrupt = await self._run_db(self.store.remove_pending_gcs_upload, filename)
             if corrupt:
                 await self._handle_corrupt_gcs_queue(corrupt)
-            return removed
         except Exception as exc:
             log.warning("移除 GCS 待補傳項目失敗 (%s): %s", filename, exc)
             await self._record_backup_health(
@@ -1871,7 +1884,8 @@ class ACGNStockBot(discord.Client):
                 detail=f"移除 GCS 待補傳項目失敗 ({filename}): {exc}",
                 scope="gcs",
             )
-            return False
+        fb_removed = await asyncio.to_thread(self.store.remove_pending_gcs_fallback, filename)
+        return bool(db_removed or fb_removed)
 
     async def _retry_pending_gcs_uploads(self) -> tuple[int, int]:
         """重試先前因關機中斷或暫時錯誤而未完成的 GCS 異地備份上傳（單項原子移除，不覆蓋並發新增）。"""
@@ -1956,36 +1970,82 @@ class ACGNStockBot(discord.Client):
             gcs_pruned = 0
             gcs_prune_error: str | None = None
             gcs_queue_persisted = True
+            gcs_fallback_persisted = False
             if gcs_enabled and sync_gcs_in_background:
-                gcs_sync_pending = True
                 gcs_queue_persisted = await self._enqueue_pending_gcs_upload(
                     filename=str(info["filename"]),
                     gz_path=str(info["path"]),
                     sha256_path=str(info["sha256_path"]),
                     prefix=prefix,
                 )
+                if gcs_queue_persisted:
+                    gcs_sync_pending = True
 
-                async def _bg_gcs_sync() -> None:
-                    try:
-                        ok_s, err_s = await self._sync_backup_to_gcs(str(info["path"]), str(info["sha256_path"]))
-                    except asyncio.CancelledError:
-                        log.warning("背景 SQLite 熱備份異地同步 GCS 被取消 (%s)，已保留於待補傳佇列", info["filename"])
-                        raise
-                    if not ok_s:
-                        err_msg = err_s or "unknown error"
-                        log.warning("背景 SQLite 熱備份異地同步 GCS 失敗 (%s): %s（已保留於待補傳佇列）", info["filename"], err_msg)
-                        await self._record_backup_health(ok=False, detail=f"GCS 同步失敗: {err_msg}", scope="gcs")
-                        return
-                    await self._remove_pending_gcs_upload(str(info["filename"]))
-                    await self._record_backup_health(ok=True, scope="gcs")
+                    async def _bg_gcs_sync() -> None:
+                        try:
+                            ok_s, err_s = await self._sync_backup_to_gcs(str(info["path"]), str(info["sha256_path"]))
+                        except asyncio.CancelledError:
+                            log.warning("背景 SQLite 熱備份異地同步 GCS 被取消 (%s)，已保留於待補傳佇列", info["filename"])
+                            raise
+                        if not ok_s:
+                            err_msg = err_s or "unknown error"
+                            log.warning("背景 SQLite 熱備份異地同步 GCS 失敗 (%s): %s（已保留於待補傳佇列）", info["filename"], err_msg)
+                            await self._record_backup_health(ok=False, detail=f"GCS 同步失敗: {err_msg}", scope="gcs")
+                            return
+                        await self._remove_pending_gcs_upload(str(info["filename"]))
+                        await self._record_backup_health(ok=True, scope="gcs")
+                        if not prune_skipped:
+                            _, err_p = await self._prune_gcs_backups(retention_days=DB_BACKUP_RETENTION_DAYS)
+                            if err_p:
+                                log.warning("背景 GCS 過期備份清理失敗: %s", err_p)
+
+                    _t = asyncio.create_task(_bg_gcs_sync())
+                    self._bg_tasks.add(_t)
+                    _t.add_done_callback(self._bg_tasks.discard)
+                else:
+                    # 待補傳佇列無法寫入 SQLite：不可啟動無持久化保障的背景任務，改為同步上傳並視需要寫入檔案系統備援保護
+                    log.warning("GCS 待補傳佇列寫入失敗 (%s)，改為同步執行異地備份上傳以確保完成", info["filename"])
+                    gcs_synced, gcs_error = await self._sync_backup_to_gcs(
+                        str(info["path"]),
+                        str(info["sha256_path"]),
+                    )
+                    if gcs_synced:
+                        await self._remove_pending_gcs_upload(str(info["filename"]))
+                    else:
+                        gcs_fallback_persisted = await asyncio.to_thread(
+                            self.store.enqueue_pending_gcs_fallback,
+                            filename=str(info["filename"]),
+                            gz_path=str(info["path"]),
+                            sha256_path=str(info["sha256_path"]),
+                            prefix=prefix,
+                        )
+                        if gcs_fallback_persisted:
+                            log.warning(
+                                "SQLite 熱備份同步 GCS 失敗 (%s): %s（DB 佇列不可用，已寫入本機備援保護檔待下次補傳）",
+                                info["filename"],
+                                gcs_error or "unknown error",
+                            )
+                        else:
+                            log.error(
+                                "SQLite 熱備份同步 GCS 失敗且無法寫入任何待補傳佇列 (%s): %s（下次啟動不會自動補傳）",
+                                info["filename"],
+                                gcs_error or "unknown error",
+                            )
+                            unpersisted_embed = discord.Embed(
+                                title="🚨 [系統警報] GCS 同步失敗且待補傳佇列均無法持久化",
+                                color=discord.Color.red(),
+                                description="本次異地備份上傳失敗，且 SQLite 與本機備援保護檔皆無法寫入，下次啟動將**不會**自動補傳，請立即人工處理。",
+                            )
+                            unpersisted_embed.add_field(name="備份檔名", value=f"`{info['filename']}`", inline=False)
+                            unpersisted_embed.add_field(name="同步錯誤", value=f"`{str(gcs_error or 'unknown error')[:250]}`", inline=False)
+                            _set_timed_footer(unpersisted_embed, "ACGN Stock Bot 資料庫防護")
+                            await self._notify_owners_dm(unpersisted_embed)
                     if not prune_skipped:
-                        _, err_p = await self._prune_gcs_backups(retention_days=DB_BACKUP_RETENTION_DAYS)
-                        if err_p:
-                            log.warning("背景 GCS 過期備份清理失敗: %s", err_p)
-
-                _t = asyncio.create_task(_bg_gcs_sync())
-                self._bg_tasks.add(_t)
-                _t.add_done_callback(self._bg_tasks.discard)
+                        gcs_pruned, gcs_prune_error = await self._prune_gcs_backups(
+                            retention_days=DB_BACKUP_RETENTION_DAYS,
+                        )
+                        if gcs_prune_error:
+                            log.warning("GCS 過期備份清理失敗: %s", gcs_prune_error)
             elif gcs_enabled:
                 gcs_synced, gcs_error = await self._sync_backup_to_gcs(
                     str(info["path"]),
@@ -2000,8 +2060,29 @@ class ACGNStockBot(discord.Client):
                         sha256_path=str(info["sha256_path"]),
                         prefix=prefix,
                     )
-                    if gcs_error:
-                        log.warning("SQLite 熱備份異地同步 GCS 失敗 (%s): %s（已寫入待補傳佇列）", info["filename"], gcs_error)
+                    if gcs_queue_persisted:
+                        if gcs_error:
+                            log.warning("SQLite 熱備份異地同步 GCS 失敗 (%s): %s（已寫入待補傳佇列）", info["filename"], gcs_error)
+                    else:
+                        gcs_fallback_persisted = await asyncio.to_thread(
+                            self.store.enqueue_pending_gcs_fallback,
+                            filename=str(info["filename"]),
+                            gz_path=str(info["path"]),
+                            sha256_path=str(info["sha256_path"]),
+                            prefix=prefix,
+                        )
+                        if gcs_fallback_persisted:
+                            log.warning(
+                                "SQLite 熱備份異地同步 GCS 失敗 (%s): %s（DB 佇列不可用，已寫入本機備援保護檔待下次補傳）",
+                                info["filename"],
+                                gcs_error or "unknown error",
+                            )
+                        else:
+                            log.error(
+                                "SQLite 熱備份異地同步 GCS 失敗且無法寫入任何待補傳佇列 (%s): %s（下次啟動不會自動補傳）",
+                                info["filename"],
+                                gcs_error or "unknown error",
+                            )
                 if not prune_skipped:
                     gcs_pruned, gcs_prune_error = await self._prune_gcs_backups(
                         retention_days=DB_BACKUP_RETENTION_DAYS,
@@ -2012,10 +2093,11 @@ class ACGNStockBot(discord.Client):
             info["gcs_synced"] = gcs_synced
             info["gcs_sync_pending"] = gcs_sync_pending
             info["gcs_queue_persisted"] = gcs_queue_persisted
+            info["gcs_fallback_persisted"] = gcs_fallback_persisted
             info["gcs_error"] = gcs_error
             info["gcs_pruned"] = gcs_pruned
             info["gcs_prune_error"] = gcs_prune_error
-            if gcs_enabled and sync_gcs_in_background:
+            if gcs_enabled and gcs_sync_pending:
                 await self._record_backup_health(ok=True, scope="local")
             elif gcs_enabled and not gcs_synced:
                 await self._record_backup_health(ok=True, scope="local")
