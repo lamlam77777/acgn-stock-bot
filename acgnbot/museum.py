@@ -1022,8 +1022,10 @@ async def museum_company_autocomplete(
                 else:
                     disk_rounds.append((idx_r, rinfo, key))
 
+            exact_hits = 0
+
             def _scan_one(idx_r: int, rinfo: dict, cos: list) -> None:
-                nonlocal any_loaded
+                nonlocal any_loaded, exact_hits
                 any_loaded = True
                 rec = total_r - idx_r
                 for idx_c, c in enumerate(cos):
@@ -1047,17 +1049,19 @@ async def museum_company_autocomplete(
                     else:
                         continue
                     hits.append((sc, rec, float(c.get("totalValue") or 0), rinfo, c))
-                    if len(hits) >= 50:
-                        break
+                    if sc >= 100.0:
+                        exact_hits += 1
+                        if exact_hits >= 25:
+                            break
 
             for idx_r, rinfo, cos in ram_rounds:
                 if time.monotonic() >= deadline:
                     break
                 _scan_one(idx_r, rinfo, cos)
-                if (not kw and len(hits) >= 25) or len(hits) >= 50:
+                if (not kw and len(hits) >= 25) or (kw and exact_hits >= 25):
                     return hits, any_loaded
 
-            if (not kw and len(hits) < 25) or (kw and len(hits) < 25):
+            if ((not kw and len(hits) < 25) or (kw and exact_hits < 25)) and time.monotonic() < deadline:
                 for idx_r, rinfo, key in disk_rounds:
                     if time.monotonic() >= deadline:
                         break
@@ -1065,7 +1069,7 @@ async def museum_company_autocomplete(
                     if not cos:
                         continue
                     _scan_one(idx_r, rinfo, cos)
-                    if (not kw and len(hits) >= 25) or len(hits) >= 50:
+                    if (not kw and len(hits) >= 25) or (kw and exact_hits >= 25):
                         break
             return hits, any_loaded
 
@@ -2052,8 +2056,10 @@ async def museum_player_autocomplete(
                 else:
                     disk_rounds.append((idx_r, rinfo, key))
 
+            exact_hits = 0
+
             def _scan_one(idx_r: int, rinfo: dict, umap: dict) -> None:
-                nonlocal any_loaded
+                nonlocal any_loaded, exact_hits
                 any_loaded = True
                 rec = total_r - idx_r
                 for idx_u, (uid, uname) in enumerate(umap.items()):
@@ -2071,17 +2077,19 @@ async def museum_player_autocomplete(
                     if sc > 0:
                         seen_uids.add(uid)
                         hits.append((sc, rec, rinfo, uid, uname))
-                        if len(hits) >= 40:
-                            break
+                        if sc >= 100.0:
+                            exact_hits += 1
+                            if exact_hits >= 25:
+                                break
 
             for idx_r, rinfo, umap in ram_rounds:
                 if time.monotonic() >= deadline:
                     break
                 _scan_one(idx_r, rinfo, umap)
-                if (not kw and len(hits) >= 25) or len(hits) >= 40:
+                if (not kw and len(hits) >= 25) or (kw and exact_hits >= 25):
                     return hits, any_loaded
 
-            if (not any_loaded or len(hits) < 25) and time.monotonic() < deadline:
+            if (not any_loaded or (not kw and len(hits) < 25) or (kw and exact_hits < 25)) and time.monotonic() < deadline:
                 for idx_r, rinfo, key in disk_rounds:
                     if time.monotonic() >= deadline:
                         break

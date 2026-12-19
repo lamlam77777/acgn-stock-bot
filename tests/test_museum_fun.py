@@ -2632,7 +2632,7 @@ class TestMuseumHotfix404AndAutocomplete(unittest.IsolatedAsyncioTestCase):
             {"round": "round10", "num": 10, "title": "第 10 期"},
         ]
         ram_companies = [
-            {"_id": f"c_{i}", "companyName": f"黑貓_{i}", "lastPrice": 100 + i, "totalValue": 1000 * i}
+            {"_id": f"c_{i}", "companyName": "黑貓", "lastPrice": 100 + i, "totalValue": 1000 * i}
             for i in range(30)
         ]
 
@@ -3058,6 +3058,128 @@ class TestMuseumHotfix404AndAutocomplete(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(museum_mod._MUSEUM_AC_ACTIVE_SCANS, 0)
         finally:
             museum_mod._MUSEUM_AC_ACTIVE_SCANS = orig_active
+            museum_mod.bot = orig_bot
+
+    async def test_autocomplete_main_scan_preserves_exact_match_past_partial_hits_in_later_ram_round(self):
+        """主掃描（背景執行緒）累積超過 50 筆公司／40 筆玩家部分匹配後，不得提前中斷而漏掉後續賽季的精確匹配。"""
+        import acgnbot.museum as museum_mod
+
+        rounds = [
+            {"round": "round36", "num": 36, "title": "第 36 期"},
+            {"round": "round10", "num": 10, "title": "第 10 期"},
+        ]
+        comp_r36 = [
+            {"_id": f"c_part_{i}", "companyName": f"測試_{i}", "lastPrice": 100, "totalValue": 1000 + i}
+            for i in range(60)
+        ]
+        comp_r10 = [
+            {"_id": "c_exact", "companyName": "測試", "lastPrice": 500, "totalValue": 999999}
+        ]
+        pl_r36 = {f"u_part_{i}": f"Alice_{i}" for i in range(50)}
+        pl_r10 = {"u_exact": "Alice"}
+
+        class _FakeAPI:
+            def _get_cached(self, key: str):
+                if key == "museum:companies:round36":
+                    return comp_r36
+                if key == "museum:companies:round10":
+                    return comp_r10
+                if key == "museum:users:v2:round36":
+                    return pl_r36
+                if key == "museum:users:v2:round10":
+                    return pl_r10
+                return None
+
+            def _read_museum_disk_sync(self, key: str):
+                return None
+
+        class _FakeBot:
+            api = _FakeAPI()
+
+            def is_blacklisted(self, uid: int) -> bool:
+                return False
+
+            async def get_verified_museum_rounds(self, *, timeout: float | None = None):
+                return rounds
+
+        inter = SimpleNamespace(
+            user=SimpleNamespace(id=1),
+            namespace=SimpleNamespace(round=None),
+        )
+        orig_bot = museum_mod.bot
+        try:
+            museum_mod.bot = _FakeBot()
+            comp_choices = await museum_mod.museum_company_autocomplete(inter, "測試")
+            pl_choices = await museum_mod.museum_player_autocomplete(inter, "Alice")
+
+            self.assertTrue(comp_choices)
+            self.assertTrue(comp_choices[0].value.endswith("/round10/company/detail/c_exact"), comp_choices[0].value)
+            self.assertTrue(pl_choices)
+            self.assertTrue(pl_choices[0].value.endswith("/round10/accountInfo/u_exact"), pl_choices[0].value)
+        finally:
+            museum_mod.bot = orig_bot
+
+    async def test_autocomplete_main_scan_checks_disk_cache_for_exact_match_when_ram_only_has_partials(self):
+        """RAM 僅有大量部分匹配（>50 公司／>40 玩家）且無精確匹配時，主掃描仍應檢查磁碟快取找回精確匹配。"""
+        import acgnbot.museum as museum_mod
+
+        disk_reads: list[str] = []
+        rounds = [
+            {"round": "round36", "num": 36, "title": "第 36 期"},
+            {"round": "round10", "num": 10, "title": "第 10 期"},
+        ]
+        comp_r36_ram = [
+            {"_id": f"c_part_{i}", "companyName": f"測試_{i}", "lastPrice": 100, "totalValue": 1000 + i}
+            for i in range(60)
+        ]
+        comp_r10_disk = [
+            {"_id": "c_disk_exact", "companyName": "測試", "lastPrice": 500, "totalValue": 999999}
+        ]
+        pl_r36_ram = {f"u_part_{i}": f"Alice_{i}" for i in range(50)}
+        pl_r10_disk = {"u_disk_exact": "Alice"}
+
+        class _FakeAPI:
+            def _get_cached(self, key: str):
+                if key == "museum:companies:round36":
+                    return comp_r36_ram
+                if key == "museum:users:v2:round36":
+                    return pl_r36_ram
+                return None
+
+            def _read_museum_disk_sync(self, key: str):
+                disk_reads.append(key)
+                if key == "museum:companies:round10":
+                    return comp_r10_disk
+                if key == "museum:users:v2:round10":
+                    return pl_r10_disk
+                return None
+
+        class _FakeBot:
+            api = _FakeAPI()
+
+            def is_blacklisted(self, uid: int) -> bool:
+                return False
+
+            async def get_verified_museum_rounds(self, *, timeout: float | None = None):
+                return rounds
+
+        inter = SimpleNamespace(
+            user=SimpleNamespace(id=1),
+            namespace=SimpleNamespace(round=None),
+        )
+        orig_bot = museum_mod.bot
+        try:
+            museum_mod.bot = _FakeBot()
+            comp_choices = await museum_mod.museum_company_autocomplete(inter, "測試")
+            pl_choices = await museum_mod.museum_player_autocomplete(inter, "Alice")
+
+            self.assertIn("museum:companies:round10", disk_reads)
+            self.assertIn("museum:users:v2:round10", disk_reads)
+            self.assertTrue(comp_choices)
+            self.assertTrue(comp_choices[0].value.endswith("/round10/company/detail/c_disk_exact"), comp_choices[0].value)
+            self.assertTrue(pl_choices)
+            self.assertTrue(pl_choices[0].value.endswith("/round10/accountInfo/u_disk_exact"), pl_choices[0].value)
+        finally:
             museum_mod.bot = orig_bot
 
 if __name__ == "__main__":
