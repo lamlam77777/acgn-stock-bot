@@ -1501,5 +1501,90 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             # 保護鎖已生效，連 gcloud storage ls / rm 都不應執行
             self.assertEqual(gcloud_cmds, [])
 
+
+    async def test_prune_hold_write_failure_falls_back_and_blocks_daily_shortcut_prune(self) -> None:
+        """保護鎖檔寫入失敗時，應回報失敗並改以 SQLite/記憶體備援落鎖，且每日備份捷徑不可清理本機或 GCS 備份。"""
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / "backups"
+            store = SubscriptionStore(Path(td) / "test.db", backup_dir=bdir, auto_restore_on_startup=False)
+            for i in range(10):
+                store.bind_account(1000 + i, f"acgn_{i}", f"User{i}")
+            healthy = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNone(healthy["prune_skipped_reason"])
+            # 將舊健康備份 mtime 調舊，模擬已超過保留天數
+            old_ts = time.time() - 30 * 86400.0
+            os.utime(healthy["path"], (old_ts, old_ts))
+
+            # 清空所有核心資料觸發異常
+            with store._connect() as conn:
+                conn.execute("DELETE FROM user_bindings")
+
+            # 模擬 .backup_prune_hold.json 寫入失敗 (OSError)
+            orig_replace = os.replace
+
+            def _fail_hold_replace(src, dst):
+                if str(dst).endswith(SubscriptionStore._PRUNE_HOLD_FILENAME):
+                    raise OSError("read-only backup dir")
+                return orig_replace(src, dst)
+
+            with patch("storage.os.replace", side_effect=_fail_hold_replace):
+                anomalous = store.create_hot_backup(prefix="daily", retention_days=7)
+
+            self.assertIsNotNone(anomalous["prune_skipped_reason"])
+            self.assertFalse((bdir / SubscriptionStore._PRUNE_HOLD_FILENAME).exists())
+            # SQLite bot_meta 備援已持久化保護鎖
+            self.assertTrue(anomalous["prune_hold_persisted"])
+            self.assertIsNotNone(store.is_backup_prune_held())
+
+            # 模擬 daily_db_backup_loop 走近期 daily 備份捷徑（SHA-256 驗證通過）
+            fake = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+            fake.store = store
+            fake._db_backup_lock = asyncio.Lock()
+            gcs_prune_called = []
+
+            async def _fake_run_db(fn, *args, **kwargs):
+                return fn(*args, **kwargs)
+
+            async def _fake_retry_pending():
+                return (0, 0)
+
+            async def _fake_prune_gcs(*, retention_days: int):
+                gcs_prune_called.append(retention_days)
+                return (0, None)
+
+            fake._run_db = _fake_run_db
+            fake._retry_pending_gcs_uploads = _fake_retry_pending
+            fake._prune_gcs_backups = _fake_prune_gcs
+            fake.run_db_backup = AsyncMock()
+            fake._record_backup_health = AsyncMock()
+
+            with patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://test-bucket"):
+                await getattr(bot_mod.ACGNStockBot.daily_db_backup_loop, "coro", getattr(bot_mod.ACGNStockBot.daily_db_backup_loop, "fn", bot_mod.ACGNStockBot.daily_db_backup_loop))(fake)
+
+            # 舊健康備份未被本機清理，且未呼叫 GCS 清理
+            self.assertTrue(Path(healthy["path"]).exists())
+            self.assertEqual(gcs_prune_called, [])
+
+            # 即使 SQLite 備援與檔案保護鎖都遺失（例如雙重寫入失敗後重啟），近期異常備份因不符健康基準仍不得觸發捷徑清理
+            store._clear_db_backup_prune_hold()
+            restarted_store = SubscriptionStore(Path(td) / "test.db", backup_dir=bdir, auto_restore_on_startup=False)
+            self.assertIsNone(restarted_store.is_backup_prune_held())
+            fake.store = restarted_store
+            with patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://test-bucket"):
+                await getattr(bot_mod.ACGNStockBot.daily_db_backup_loop, "coro", getattr(bot_mod.ACGNStockBot.daily_db_backup_loop, "fn", bot_mod.ACGNStockBot.daily_db_backup_loop))(fake)
+
+            self.assertTrue(Path(healthy["path"]).exists())
+            self.assertEqual(gcs_prune_called, [])
+
+    def test_format_restart_marker_distinguishes_restore_rollback(self) -> None:
+        """restore_rollback 標記應顯示為還原失敗回滾，而非誤報還原成功。"""
+        label = bot_mod.ACGNStockBot._format_restart_marker(
+            {"reason": "restore_rollback", "backup_file": "daily_20261219_000000_000_abcd1234.db.gz"}
+        )
+        self.assertIn("回滾", label)
+        self.assertIn("daily_20261219_000000_000_abcd1234.db.gz", label)
+        self.assertNotIn("還原重啟", label)
+
+
 if __name__ == "__main__":
     unittest.main()

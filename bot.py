@@ -1375,6 +1375,8 @@ class ACGNStockBot(discord.Client):
             return f"自動部署失敗回滾（deploy.yml，回退至 `{sha}`）" if sha else "自動部署失敗回滾（deploy.yml）"
         if reason == "db_restore":
             return f"資料庫還原重啟（db-restore.yml，備份 `{bfile}`）" if bfile else "資料庫還原重啟（db-restore.yml）"
+        if reason == "restore_rollback":
+            return f"資料庫還原失敗回滾（db-restore.yml，備份 `{bfile}`）" if bfile else "資料庫還原失敗回滾（db-restore.yml）"
         if detail:
             return detail
         return f"外部維護作業（{reason}）" if reason else ""
@@ -2140,6 +2142,17 @@ class ACGNStockBot(discord.Client):
                     break
             if verified_recent_daily is not None:
                 async with self._get_db_backup_lock():
+                    can_prune, skip_reason = await self._run_db(
+                        self.store.is_recent_backup_healthy_for_prune,
+                        str(verified_recent_daily["filename"]),
+                    )
+                    if not can_prune:
+                        log.warning(
+                            "近期每日備份 %s 未通過健康基準或保護鎖生效中（%s），已跳過本機與 GCS 過期備份清理。",
+                            verified_recent_daily["filename"],
+                            skip_reason,
+                        )
+                        return
                     protected_pending = await self._get_pending_gcs_upload_filenames()
                     pruned_local = await self._run_db(
                         self.store.prune_expired_backups,

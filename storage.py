@@ -242,6 +242,7 @@ class SubscriptionStore:
             self.backup_dir = Path(self.db_path).resolve().parent / "db_backups"
         self.require_existing_db = bool(require_existing_db)
         self.last_restore_info: dict[str, Any] | None = None
+        self._in_memory_prune_hold: dict[str, Any] | None = None
         if self.db_path != ":memory:":
             if auto_restore_on_startup:
                 self._maybe_auto_restore_on_startup()
@@ -670,6 +671,7 @@ class SubscriptionStore:
         except OSError:
             pass
 
+        existing_hold = self.is_backup_prune_held(backup_dir=bdir)
         prune_skipped_reason = self._check_backup_prune_anomaly(
             bdir,
             newest_path=final_gz,
@@ -680,20 +682,42 @@ class SubscriptionStore:
             seasonal_legit_deletes_since_reset=seasonal_legit_deletes_since_reset,
             active_reset_token=active_reset_token,
             invalidated_reset_token=invalidated_reset_token,
+            active_hold=existing_hold,
         )
+        prune_hold_persisted = True
         if prune_skipped_reason:
-            self._set_backup_prune_hold(
+            hold_payload = self._build_backup_prune_hold_payload(
+                bdir,
+                reason=prune_skipped_reason,
+                unhealthy_filename=final_gz.name,
+                newest_size=size_bytes,
+                core_records=core_records,
+                existing_hold=existing_hold,
+            )
+            self._in_memory_prune_hold = dict(hold_payload)
+            hold_file_ok = self._set_backup_prune_hold(
                 bdir,
                 reason=prune_skipped_reason,
                 unhealthy_filename=final_gz.name,
                 newest_size=size_bytes,
                 core_records=core_records,
             )
-            _storage_log.warning("偵測到異常備份（%s），已持久化暫停所有本機與遠端備份清理直到恢復健康備份。", prune_skipped_reason)
+            hold_db_ok = False
+            if not hold_file_ok:
+                hold_db_ok = self._set_db_backup_prune_hold(hold_payload)
+            prune_hold_persisted = bool(hold_file_ok or hold_db_ok)
+            if hold_file_ok:
+                _storage_log.warning("偵測到異常備份（%s），已持久化暫停所有本機與遠端備份清理直到恢復健康備份。", prune_skipped_reason)
+            elif hold_db_ok:
+                _storage_log.warning("偵測到異常備份（%s），保護鎖檔寫入失敗，已改由 SQLite bot_meta 持久化暫停所有備份清理。", prune_skipped_reason)
+            else:
+                _storage_log.error("偵測到異常備份（%s），保護鎖檔與 SQLite 備援皆無法寫入，僅維持本程序記憶體保護鎖，請立即檢查磁碟與資料庫權限。", prune_skipped_reason)
             pruned_files: list[str] = []
         else:
-            # 確認本次為健康備份：解除先前的異常暫停旗標、消費換季基準旗標（若刪檔失敗亦以 SQLite 失效鍵落鎖）並更新健康基準
+            # 確認本次為健康備份：解除先前的異常暫停旗標（檔案、SQLite 備援與記憶體）、消費換季基準旗標並更新健康基準
             self.clear_backup_prune_hold(bdir)
+            self._clear_db_backup_prune_hold()
+            self._in_memory_prune_hold = None
             self.invalidate_backup_round_reset(bdir)
             self._write_backup_healthy_baseline(
                 bdir,
@@ -717,6 +741,7 @@ class SubscriptionStore:
             "duration_sec": duration_sec,
             "core_records": core_records,
             "prune_skipped_reason": prune_skipped_reason,
+            "prune_hold_persisted": prune_hold_persisted,
             "pruned": len(pruned_files),
             "pruned_files": pruned_files,
             "prefix": safe_prefix,
@@ -746,6 +771,7 @@ class SubscriptionStore:
     _META_SEASONAL_LEGIT_DELETE_PREFIX = "seasonal_legit_delete_epoch_"
     _META_ROUND_RESET_ACTIVE_TOKEN = "backup_round_reset_active_token"
     _META_ROUND_RESET_INVALIDATED_TOKEN = "backup_round_reset_invalidated_token"
+    _META_BACKUP_PRUNE_HOLD = "backup_prune_hold_fallback"
 
     @classmethod
     def get_backup_prune_hold(cls, bdir: str | Path) -> dict[str, Any] | None:
@@ -763,9 +789,63 @@ class SubscriptionStore:
             # 暫停檔損毀時採 fail-closed，仍視為處於暫停清理狀態
             return {"reason": "corrupted_prune_hold_file", "corrupted": True}
 
+    def _get_db_backup_prune_hold(self) -> dict[str, Any] | None:
+        try:
+            raw_txt = self.get_meta(self._META_BACKUP_PRUNE_HOLD)
+        except Exception:
+            return None
+        if raw_txt is None or not str(raw_txt).strip():
+            return None
+        try:
+            raw = json.loads(raw_txt)
+            if isinstance(raw, dict) and isinstance(raw.get("reason"), str) and raw["reason"].strip():
+                return raw
+            return {"reason": "invalid_db_prune_hold_metadata", "corrupted": True}
+        except Exception:
+            return {"reason": "corrupted_db_prune_hold_metadata", "corrupted": True}
+
+    def _set_db_backup_prune_hold(self, payload: dict[str, Any]) -> bool:
+        try:
+            self.set_meta(self._META_BACKUP_PRUNE_HOLD, json.dumps(payload, ensure_ascii=False))
+            return True
+        except Exception as exc:
+            _storage_log.warning("寫入 SQLite bot_meta 備份保護鎖備援失敗: %s", exc)
+            return False
+
+    def _clear_db_backup_prune_hold(self) -> None:
+        try:
+            with self._connect() as conn:
+                conn.execute("DELETE FROM bot_meta WHERE key = ?", (self._META_BACKUP_PRUNE_HOLD,))
+        except Exception:
+            pass
+
     def is_backup_prune_held(self, *, backup_dir: str | Path | None = None) -> dict[str, Any] | None:
         bdir = Path(backup_dir) if backup_dir is not None else self.backup_dir
-        return self.get_backup_prune_hold(bdir)
+        hold = self.get_backup_prune_hold(bdir)
+        if hold is not None:
+            return hold
+        db_hold = self._get_db_backup_prune_hold()
+        if db_hold is not None:
+            return db_hold
+        if self._in_memory_prune_hold is not None:
+            return dict(self._in_memory_prune_hold)
+        return None
+
+    def is_recent_backup_healthy_for_prune(
+        self,
+        filename: str,
+        *,
+        backup_dir: str | Path | None = None,
+    ) -> tuple[bool, str | None]:
+        """排程跳過重複備份前，確認無生效保護鎖且該近期備份符合最新健康基準（fail-closed）。"""
+        bdir = Path(backup_dir) if backup_dir is not None else self.backup_dir
+        hold = self.is_backup_prune_held(backup_dir=bdir)
+        if hold is not None:
+            return (False, str(hold.get("reason") or "prune_hold_active"))
+        baseline = self._read_backup_healthy_baseline(bdir)
+        if baseline is not None and str(baseline.get("filename") or "") != str(filename or ""):
+            return (False, f"recent_backup_not_healthy_baseline:{filename}")
+        return (True, None)
 
     @classmethod
     def clear_backup_prune_hold(cls, bdir: str | Path) -> bool:
@@ -1015,7 +1095,7 @@ class SubscriptionStore:
                 pass
 
     @classmethod
-    def _set_backup_prune_hold(
+    def _build_backup_prune_hold_payload(
         cls,
         bdir: Path,
         *,
@@ -1023,14 +1103,13 @@ class SubscriptionStore:
         unhealthy_filename: str,
         newest_size: int,
         core_records: int,
-    ) -> None:
-        hold_path = bdir / cls._PRUNE_HOLD_FILENAME
-        tmp_path = bdir / f".{cls._PRUNE_HOLD_FILENAME}.tmp"
-        existing = cls.get_backup_prune_hold(bdir) or {}
+        existing_hold: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        existing = existing_hold if existing_hold is not None else (cls.get_backup_prune_hold(bdir) or {})
         unhealthy_files = list(existing.get("unhealthy_files") or [])
         if unhealthy_filename and unhealthy_filename not in unhealthy_files:
             unhealthy_files.append(unhealthy_filename)
-        payload = {
+        return {
             "reason": str(reason),
             "triggered_at": float(existing.get("triggered_at") or time.time()),
             "updated_at": time.time(),
@@ -1039,15 +1118,38 @@ class SubscriptionStore:
             "last_core_records": int(core_records),
             "unhealthy_files": unhealthy_files[-20:],
         }
+
+    @classmethod
+    def _set_backup_prune_hold(
+        cls,
+        bdir: Path,
+        *,
+        reason: str,
+        unhealthy_filename: str,
+        newest_size: int,
+        core_records: int,
+    ) -> bool:
+        hold_path = bdir / cls._PRUNE_HOLD_FILENAME
+        tmp_path = bdir / f".{cls._PRUNE_HOLD_FILENAME}.tmp"
+        payload = cls._build_backup_prune_hold_payload(
+            bdir,
+            reason=reason,
+            unhealthy_filename=unhealthy_filename,
+            newest_size=newest_size,
+            core_records=core_records,
+        )
         try:
             tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             os.replace(str(tmp_path), str(hold_path))
-        except OSError:
+            return True
+        except OSError as exc:
+            _storage_log.warning("寫入備份異常保護鎖檔失敗 (%s): %s", hold_path, exc)
             try:
                 if tmp_path.exists():
                     tmp_path.unlink()
             except OSError:
                 pass
+            return False
 
     @classmethod
     def _count_core_records_by_table_conn(cls, conn: sqlite3.Connection) -> dict[str, int]:
@@ -1086,12 +1188,13 @@ class SubscriptionStore:
         seasonal_legit_deletes_since_reset: dict[str, int] | None = None,
         active_reset_token: str = "",
         invalidated_reset_token: str = "",
+        active_hold: dict[str, Any] | None = None,
     ) -> str | None:
         """與持久化健康基準（或前份健康備份）比對；若體積驟降、關鍵表歸零或筆數大幅流失，回傳異常原因。"""
         if not bdir.is_dir():
             return None
         baseline = cls._read_backup_healthy_baseline(bdir)
-        hold_info = cls.get_backup_prune_hold(bdir)
+        hold_info = active_hold if active_hold is not None else cls.get_backup_prune_hold(bdir)
         unhealthy_set = set((hold_info or {}).get("unhealthy_files") or ())
 
         # 若保護鎖已生效但健康基準檔遺失或無效，禁止自動解除保護鎖（fail-closed）
@@ -1440,6 +1543,13 @@ class SubscriptionStore:
     ) -> list[str]:
         """實例方法：立即清理本機備份目錄中所有過期的 daily/manual/pre_round 備份。"""
         bdir = Path(backup_dir) if backup_dir is not None else self.backup_dir
+        hold = self.is_backup_prune_held(backup_dir=bdir)
+        if hold is not None:
+            _storage_log.warning(
+                "備份異常暫停清理狀態生效中（%s），已略過所有本機備份清理。",
+                hold.get("reason"),
+            )
+            return []
         return self.prune_all_backups(
             bdir,
             retention_days=retention_days,
