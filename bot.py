@@ -2376,6 +2376,7 @@ class ACGNStockBot(discord.Client):
     ) -> None:
         self._write_health_status()
         if state == "synced":
+            self._ddp_partial_failure_generation = int(getattr(self, "_ddp_partial_failure_generation", 0)) + 1
             self._last_ddp_partial_failure_notice_ts = 0.0
             if getattr(self, "_ddp_sync_stalled_alerted", False):
                 await self._check_ddp_sync_watchdog()
@@ -2383,6 +2384,7 @@ class ACGNStockBot(discord.Client):
                 self._ddp_sync_pending_since_mono = 0.0
             return
         if state == "connected":
+            self._ddp_partial_failure_generation = int(getattr(self, "_ddp_partial_failure_generation", 0)) + 1
             self._cancel_ddp_disconnect_grace_task()
             if self._ddp_recovery_tasks:
                 for rt in list(self._ddp_recovery_tasks):
@@ -2399,6 +2401,7 @@ class ACGNStockBot(discord.Client):
         if state == "sync_progress":
             return
         if state == "reconnected":
+            self._ddp_partial_failure_generation = int(getattr(self, "_ddp_partial_failure_generation", 0)) + 1
             prev_gen = int(getattr(self, "_ddp_disconnect_generation", 0))
             already_alerted = float(getattr(self, "_last_ddp_disconnect_notice_ts", 0.0)) > 0.0
             in_flight_fut = (
@@ -2439,6 +2442,7 @@ class ACGNStockBot(discord.Client):
                 task.add_done_callback(self._ddp_recovery_tasks.discard)
             return
         if state == "disconnected":
+            self._ddp_partial_failure_generation = int(getattr(self, "_ddp_partial_failure_generation", 0)) + 1
             if self._ddp_recovery_tasks:
                 for rt in list(self._ddp_recovery_tasks):
                     if not rt.done():
@@ -2480,9 +2484,16 @@ class ACGNStockBot(discord.Client):
                 return
             await self._dispatch_ddp_disconnect_alert(gen)
             return
+        pf_gen = int(getattr(self, "_ddp_partial_failure_generation", 0))
+        rt_seq = int(getattr(getattr(self, "realtime", None), "_state_event_seq", 0))
         if not (await self._run_db(self.get_system_notify_config)):
             return
-        elif state == "partial_failure":
+        if (
+            int(getattr(self, "_ddp_partial_failure_generation", 0)) != pf_gen
+            or int(getattr(getattr(self, "realtime", None), "_state_event_seq", 0)) != rt_seq
+        ):
+            return
+        if state == "partial_failure":
             now = time.time()
             last_pf = float(getattr(self, "_last_ddp_partial_failure_notice_ts", 0.0))
             if (now - last_pf) < 300.0:
@@ -3597,6 +3608,66 @@ class ACGNStockBot(discord.Client):
 
         return min(candidates, key=lambda item: item[0])
 
+    async def _establish_post_round_baseline_backup(
+        self,
+        *,
+        old_round_id: str,
+        new_round_id: str,
+        max_attempts: int = 3,
+        retry_delay_sec: float = 5.0,
+    ) -> bool:
+        """換季清理完成後立即建立新賽季基準快照；含有限重試，全失敗時清除換季標記採 fail-closed 並通知擁有者。"""
+        attempts = max(1, int(max_attempts))
+        last_exc: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                post_info = await self.run_db_backup(prefix="daily", sync_gcs_in_background=True)
+                log.info(
+                    "換季清理後已建立新賽季基準快照：%s (%.1f KB)",
+                    post_info["filename"],
+                    float(post_info["size_bytes"]) / 1024.0,
+                )
+                return True
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < attempts:
+                    log.warning(
+                        "換季清理後建立新賽季基準快照失敗（第 %d/%d 次），%.1f 秒後重試: %s",
+                        attempt + 1,
+                        attempts,
+                        float(retry_delay_sec),
+                        exc,
+                    )
+                    if retry_delay_sec > 0:
+                        await asyncio.sleep(float(retry_delay_sec))
+
+        err_txt = str(last_exc or "unknown error")
+        log.warning(
+            "換季清理後建立新賽季基準快照連續失敗 %d 次（%s -> %s），已清除換季標記改採 fail-closed 保護: %s",
+            attempts,
+            old_round_id,
+            new_round_id,
+            err_txt,
+        )
+        await asyncio.to_thread(self.store._clear_backup_round_reset, self.store.backup_dir)
+        await self._record_backup_health(
+            ok=False,
+            detail=f"換季後基準快照建立連續失敗 ({old_round_id} -> {new_round_id}): {err_txt}",
+            scope="local",
+        )
+        fail_embed = discord.Embed(
+            title="⚠️ [系統警報] 換季後基準快照建立失敗（已採 fail-closed 保護）",
+            color=discord.Color.orange(),
+            description=(
+                f"換季清理（`{old_round_id}` → `{new_round_id}`）已完成，但連續 `{attempts}` 次建立新賽季基準快照皆失敗。\n"
+                "為避免後續新賽季資料流失逃過異常偵測，系統已清除 `.backup_round_reset.json` 標記（fail-closed），請檢查磁碟／SQLite 狀態並手動執行 `/db_backup`。"
+            ),
+        )
+        fail_embed.add_field(name="最近錯誤", value=f"`{err_txt[:250]}`", inline=False)
+        _set_timed_footer(fail_embed, "ACGN Stock Bot 資料庫防護")
+        await self._notify_owners_dm(fail_embed)
+        return False
+
     async def _sync_round_state_once(self) -> tuple[int | None, int | None]:
         """向官方伺服器查詢一次當前賽季，同步起訖時間、檢查博物館 sites.ts 更新與換季自動清理。"""
         # 1) 檢查博物館 sites.ts 是否有新賽季上線，以及補發未完成的換季訂閱解除通知
@@ -3680,16 +3751,11 @@ class ACGNStockBot(discord.Client):
             _set_timed_footer(rr_alert, "ACGN Stock Bot 資料庫防護")
             await self._notify_owners_dm(rr_alert)
         else:
-            # 換季清理完成後立即建立新賽季基準快照，消除換季後至首次日備份間的資料流失偵測盲區
-            try:
-                post_info = await self.run_db_backup(prefix="daily", sync_gcs_in_background=True)
-                log.info(
-                    "換季清理後已建立新賽季基準快照：%s (%.1f KB)",
-                    post_info["filename"],
-                    float(post_info["size_bytes"]) / 1024.0,
-                )
-            except Exception as post_bk_exc:
-                log.warning("換季清理後建立新賽季基準快照失敗（後續首次備份將沿用換季標記）: %s", post_bk_exc)
+            # 換季清理完成後立即建立新賽季基準快照（含有限重試；全失敗時清除換季標記改採 fail-closed 並告警）
+            await self._establish_post_round_baseline_backup(
+                old_round_id=saved_round_id,
+                new_round_id=new_round_id,
+            )
         self.company_catalog = []
         self._settled_foundation_ids.clear()
         if await self._run_db(self._save_json_meta, "cache_company_catalog", []):

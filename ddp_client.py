@@ -3291,6 +3291,7 @@ class DDPRealtimeWatcher:
         self._compensation_task: asyncio.Task[None] | None = None
         self._running: bool = False
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._state_event_seq: int = 0
         self._task: asyncio.Task | None = None
         self._send_lock = asyncio.Lock()
         self._callback_worker_count: int = 10
@@ -3987,11 +3988,15 @@ class DDPRealtimeWatcher:
             self.docs[col].pop(doc_id, None)
 
     def _emit_connection_state(self, state: str, reason: str | None, metric_sec: float) -> None:
+        self._state_event_seq = int(getattr(self, "_state_event_seq", 0)) + 1
+        event_seq = self._state_event_seq
         if not self.on_connection_state:
             return
         cb = self.on_connection_state
 
         async def _runner() -> None:
+            if state == "partial_failure" and int(getattr(self, "_state_event_seq", 0)) != event_seq:
+                return
             try:
                 await cb(state, reason, metric_sec)
             except Exception as cb_exc:
