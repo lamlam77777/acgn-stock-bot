@@ -2042,8 +2042,8 @@ async def museum_player_autocomplete(
 
         def _scan_player_caches_sync() -> tuple[list[tuple[float, int, dict, str, str]], bool]:
             deadline = scan_deadline
-            hits: list[tuple[float, int, dict, str, str]] = []
-            seen_uids: set[str] = set()
+            best_by_uid: dict[str, tuple[float, int, dict, str, str]] = {}
+            exact_uids: set[str] = set()
             any_loaded = False
             total_r = len(rounds)
             ram_rounds: list[tuple[int, dict, dict]] = []
@@ -2056,40 +2056,39 @@ async def museum_player_autocomplete(
                 else:
                     disk_rounds.append((idx_r, rinfo, key))
 
-            exact_hits = 0
-
             def _scan_one(idx_r: int, rinfo: dict, umap: dict) -> None:
-                nonlocal any_loaded, exact_hits
+                nonlocal any_loaded
                 any_loaded = True
                 rec = total_r - idx_r
                 for idx_u, (uid, uname) in enumerate(umap.items()):
                     if (idx_u & 255) == 0 and time.monotonic() >= deadline:
                         break
-                    if uid in seen_uids:
-                        continue
+                    prev = best_by_uid.get(uid)
                     if not kw:
-                        seen_uids.add(uid)
-                        hits.append((1.0, rec, rinfo, uid, uname))
-                        if len(hits) >= 25:
+                        if prev is None or rec > prev[1]:
+                            best_by_uid[uid] = (1.0, rec, rinfo, uid, uname)
+                        if len(best_by_uid) >= 25:
                             break
+                        continue
+                    if prev is not None and prev[0] >= 100.0 and rec <= prev[1]:
                         continue
                     sc = _score_museum_player_match(uid, uname, kw, allow_fuzzy=False)
                     if sc > 0:
-                        seen_uids.add(uid)
-                        hits.append((sc, rec, rinfo, uid, uname))
+                        if prev is None or (sc, rec) > (prev[0], prev[1]):
+                            best_by_uid[uid] = (sc, rec, rinfo, uid, uname)
                         if sc >= 100.0:
-                            exact_hits += 1
-                            if exact_hits >= 25:
+                            exact_uids.add(uid)
+                            if len(exact_uids) >= 25:
                                 break
 
             for idx_r, rinfo, umap in ram_rounds:
                 if time.monotonic() >= deadline:
                     break
                 _scan_one(idx_r, rinfo, umap)
-                if (not kw and len(hits) >= 25) or (kw and exact_hits >= 25):
-                    return hits, any_loaded
+                if (not kw and len(best_by_uid) >= 25) or (kw and len(exact_uids) >= 25):
+                    return list(best_by_uid.values()), any_loaded
 
-            if (not any_loaded or (not kw and len(hits) < 25) or (kw and exact_hits < 25)) and time.monotonic() < deadline:
+            if (not any_loaded or (not kw and len(best_by_uid) < 25) or (kw and len(exact_uids) < 25)) and time.monotonic() < deadline:
                 for idx_r, rinfo, key in disk_rounds:
                     if time.monotonic() >= deadline:
                         break
@@ -2098,11 +2097,11 @@ async def museum_player_autocomplete(
                         continue
                     _scan_one(idx_r, rinfo, umap)
                     break
-            return hits, any_loaded
+            return list(best_by_uid.values()), any_loaded
 
         async def _scan_player_ram_only() -> tuple[list[tuple[float, int, dict, str, str]], bool]:
-            hits_r: list[tuple[float, int, dict, str, str]] = []
-            seen_r: set[str] = set()
+            best_by_uid: dict[str, tuple[float, int, dict, str, str]] = {}
+            exact_uids: set[str] = set()
             loaded_r = False
             total_r = len(rounds)
             ram_deadline = min(
@@ -2110,7 +2109,6 @@ async def museum_player_autocomplete(
                 overall_deadline - 0.15,
             )
             scanned = 0
-            exact_hits = 0
             for idx_r, rinfo in enumerate(rounds):
                 if time.monotonic() >= ram_deadline or scanned >= _MUSEUM_AC_RAM_FALLBACK_PLAYER_MAX_ITEMS:
                     break
@@ -2122,30 +2120,31 @@ async def museum_player_autocomplete(
                 for uid, uname in umap.items():
                     scanned += 1
                     if scanned > _MUSEUM_AC_RAM_FALLBACK_PLAYER_MAX_ITEMS:
-                        return hits_r, loaded_r
+                        return list(best_by_uid.values()), loaded_r
                     if scanned % _MUSEUM_AC_RAM_FALLBACK_YIELD_EVERY == 0:
                         if time.monotonic() >= ram_deadline:
-                            return hits_r, loaded_r
+                            return list(best_by_uid.values()), loaded_r
                         await asyncio.sleep(0)
                         if time.monotonic() >= ram_deadline:
-                            return hits_r, loaded_r
-                    if uid in seen_r:
-                        continue
+                            return list(best_by_uid.values()), loaded_r
+                    prev = best_by_uid.get(uid)
                     if not kw:
-                        seen_r.add(uid)
-                        hits_r.append((1.0, rec, rinfo, uid, uname))
-                        if len(hits_r) >= 25:
-                            return hits_r, loaded_r
+                        if prev is None or rec > prev[1]:
+                            best_by_uid[uid] = (1.0, rec, rinfo, uid, uname)
+                        if len(best_by_uid) >= 25:
+                            return list(best_by_uid.values()), loaded_r
+                        continue
+                    if prev is not None and prev[0] >= 100.0 and rec <= prev[1]:
                         continue
                     sc = _score_museum_player_match(uid, uname, kw, allow_fuzzy=False)
                     if sc > 0:
-                        seen_r.add(uid)
-                        hits_r.append((sc, rec, rinfo, uid, uname))
+                        if prev is None or (sc, rec) > (prev[0], prev[1]):
+                            best_by_uid[uid] = (sc, rec, rinfo, uid, uname)
                         if sc >= 100.0:
-                            exact_hits += 1
-                            if exact_hits >= 25:
-                                return hits_r, loaded_r
-            return hits_r, loaded_r
+                            exact_uids.add(uid)
+                            if len(exact_uids) >= 25:
+                                return list(best_by_uid.values()), loaded_r
+            return list(best_by_uid.values()), loaded_r
 
         if not _try_acquire_museum_ac_slot():
             scored, any_loaded = await _scan_player_ram_only()

@@ -3182,5 +3182,104 @@ class TestMuseumHotfix404AndAutocomplete(unittest.IsolatedAsyncioTestCase):
         finally:
             museum_mod.bot = orig_bot
 
+    async def test_player_autocomplete_main_scan_keeps_best_score_for_same_uid_across_rounds(self):
+        """同一玩家 UID 跨賽季改名時，主掃描不得因較新賽季先命中部分匹配而丟棄較舊賽季的精確匹配。"""
+        import acgnbot.museum as museum_mod
+
+        rounds = [
+            {"round": "round36", "num": 36, "title": "第 36 期"},
+            {"round": "round20", "num": 20, "title": "第 20 期"},
+            {"round": "round10", "num": 10, "title": "第 10 期"},
+        ]
+
+        class _FakeAPI:
+            def _get_cached(self, key: str):
+                if key == "museum:users:v2:round36":
+                    return {"u_alice": "Alice Smith", "u_other": "Alice Wonder"}
+                if key == "museum:users:v2:round20":
+                    return {"u_alice": "Alice"}
+                return None
+
+            def _read_museum_disk_sync(self, key: str):
+                if key == "museum:users:v2:round10":
+                    return {"u_alice": "Alice", "u_other": "Alice"}
+                return None
+
+        class _FakeBot:
+            api = _FakeAPI()
+
+            def is_blacklisted(self, uid: int) -> bool:
+                return False
+
+            async def get_verified_museum_rounds(self, *, timeout: float | None = None):
+                return rounds
+
+        inter = SimpleNamespace(
+            user=SimpleNamespace(id=1),
+            namespace=SimpleNamespace(round=None),
+        )
+        orig_bot = museum_mod.bot
+        try:
+            museum_mod.bot = _FakeBot()
+            choices = await museum_mod.museum_player_autocomplete(inter, "Alice")
+            self.assertEqual(len(choices), 2)
+            # u_alice 在 round20 精確匹配(100)勝過 round36 部分匹配(90)，且同為 100 分時 round20 勝過 round10
+            by_uid = {c.value.rsplit("/", 1)[-1]: c for c in choices}
+            self.assertIn("u_alice", by_uid)
+            self.assertTrue(by_uid["u_alice"].value.endswith("/round20/accountInfo/u_alice"), by_uid["u_alice"].value)
+            self.assertIn("Alice (u_alice)", by_uid["u_alice"].name)
+            # u_other 在磁碟 round10 精確匹配(100)勝過 RAM round36 部分匹配(90)
+            self.assertIn("u_other", by_uid)
+            self.assertTrue(by_uid["u_other"].value.endswith("/round10/accountInfo/u_other"), by_uid["u_other"].value)
+            self.assertIn("Alice (u_other)", by_uid["u_other"].name)
+        finally:
+            museum_mod.bot = orig_bot
+
+    async def test_player_autocomplete_ram_fallback_keeps_best_score_for_same_uid_across_rounds(self):
+        """背景工作槽滿載改走 RAM 備援掃描時，同一 UID 跨賽季改名仍應保留較高分的精確匹配。"""
+        import acgnbot.museum as museum_mod
+
+        rounds = [
+            {"round": "round36", "num": 36, "title": "第 36 期"},
+            {"round": "round10", "num": 10, "title": "第 10 期"},
+        ]
+
+        class _FakeAPI:
+            def _get_cached(self, key: str):
+                if key == "museum:users:v2:round36":
+                    return {"u_alice": "Alice Smith", "u_bob": "Alice Bob"}
+                if key == "museum:users:v2:round10":
+                    return {"u_alice": "Alice"}
+                return None
+
+            def _read_museum_disk_sync(self, key: str):
+                raise AssertionError("RAM fallback should not read disk")
+
+        class _FakeBot:
+            api = _FakeAPI()
+
+            def is_blacklisted(self, uid: int) -> bool:
+                return False
+
+            async def get_verified_museum_rounds(self, *, timeout: float | None = None):
+                return rounds
+
+        inter = SimpleNamespace(
+            user=SimpleNamespace(id=1),
+            namespace=SimpleNamespace(round=None),
+        )
+        orig_bot = museum_mod.bot
+        orig_active = museum_mod._MUSEUM_AC_ACTIVE_SCANS
+        try:
+            museum_mod.bot = _FakeBot()
+            museum_mod._MUSEUM_AC_ACTIVE_SCANS = museum_mod._MUSEUM_AC_MAX_CONCURRENT_SCANS
+            choices = await museum_mod.museum_player_autocomplete(inter, "Alice")
+            self.assertEqual(len(choices), 2)
+            self.assertTrue(choices[0].value.endswith("/round10/accountInfo/u_alice"), choices[0].value)
+            self.assertIn("Alice (u_alice)", choices[0].name)
+        finally:
+            museum_mod._MUSEUM_AC_ACTIVE_SCANS = orig_active
+            museum_mod.bot = orig_bot
+
 if __name__ == "__main__":
     unittest.main()
