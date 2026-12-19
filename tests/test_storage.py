@@ -2083,5 +2083,39 @@ class TestSubscriptionStore(unittest.TestCase):
             self.assertIn("跨賽季核心資料表", str(bad_post_round["prune_skipped_reason"]))
             self.assertIsNotNone(store.is_backup_prune_held())
 
+
+    def test_round_reset_marker_write_failure_is_reported_and_expected_floor_enforced(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+            for i in range(10):
+                store.bind_account(7000 + i, f"u_{i}", f"U {i}")
+            with store._connect() as conn:
+                conn.executemany(
+                    "INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(100, 7000 + i, f"c_{i}", f"C {i}", 100, 100) for i in range(50)],
+                )
+            pre_b = store.create_hot_backup(prefix="pre_round", retention_days=7)
+            self.assertIsNone(pre_b["prune_skipped_reason"])
+
+            # 1. 換季標記寫入失敗必須明確回報 round_reset_marker_written=False（不可靜默忽略）
+            with patch.object(store, "_write_backup_round_reset", return_value=False):
+                stats_fail = store.cleanup_for_new_round("r1", "r2", "新賽季")
+            self.assertFalse(stats_fail["round_reset_marker_written"])
+
+            # 2. 若標記中的 deleted_counts 只記錄刪除 10 筆（前基準有 50 筆），實際卻歸零，仍必須觸發異常
+            self.assertTrue(
+                store._write_backup_round_reset(
+                    bdir,
+                    old_round_id="r1",
+                    new_round_id="r2",
+                    deleted_counts={"price_alerts": 10},
+                )
+            )
+            bad_b = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(bad_b["prune_skipped_reason"])
+            self.assertIn("price_alerts", str(bad_b["prune_skipped_reason"]))
+
 if __name__ == "__main__":
     unittest.main()

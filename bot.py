@@ -1810,7 +1810,9 @@ class ACGNStockBot(discord.Client):
             log.warning("讀取 SQLite GCS 待補傳佇列失敗，將僅讀取檔案系統備援清單: %s", exc)
         if corrupt:
             await self._handle_corrupt_gcs_queue(corrupt)
-        fb_items = await asyncio.to_thread(self.store.load_pending_gcs_fallback)
+        fb_items, fb_corrupt = await asyncio.to_thread(self.store.load_pending_gcs_fallback)
+        if fb_corrupt:
+            await self._handle_corrupt_gcs_queue(fb_corrupt)
         if fb_items:
             seen = {str(it.get("filename") or "") for it in items}
             for fb in fb_items:
@@ -1884,7 +1886,9 @@ class ACGNStockBot(discord.Client):
                 detail=f"移除 GCS 待補傳項目失敗 ({filename}): {exc}",
                 scope="gcs",
             )
-        fb_removed = await asyncio.to_thread(self.store.remove_pending_gcs_fallback, filename)
+        fb_removed, fb_corrupt = await asyncio.to_thread(self.store.remove_pending_gcs_fallback, filename)
+        if fb_corrupt:
+            await self._handle_corrupt_gcs_queue(fb_corrupt)
         return bool(db_removed or fb_removed)
 
     async def _retry_pending_gcs_uploads(self) -> tuple[int, int]:
@@ -2012,13 +2016,15 @@ class ACGNStockBot(discord.Client):
                     if gcs_synced:
                         await self._remove_pending_gcs_upload(str(info["filename"]))
                     else:
-                        gcs_fallback_persisted = await asyncio.to_thread(
+                        gcs_fallback_persisted, fb_corrupt = await asyncio.to_thread(
                             self.store.enqueue_pending_gcs_fallback,
                             filename=str(info["filename"]),
                             gz_path=str(info["path"]),
                             sha256_path=str(info["sha256_path"]),
                             prefix=prefix,
                         )
+                        if fb_corrupt:
+                            await self._handle_corrupt_gcs_queue(fb_corrupt)
                         if gcs_fallback_persisted:
                             log.warning(
                                 "SQLite 熱備份同步 GCS 失敗 (%s): %s（DB 佇列不可用，已寫入本機備援保護檔待下次補傳）",
@@ -2064,13 +2070,15 @@ class ACGNStockBot(discord.Client):
                         if gcs_error:
                             log.warning("SQLite 熱備份異地同步 GCS 失敗 (%s): %s（已寫入待補傳佇列）", info["filename"], gcs_error)
                     else:
-                        gcs_fallback_persisted = await asyncio.to_thread(
+                        gcs_fallback_persisted, fb_corrupt = await asyncio.to_thread(
                             self.store.enqueue_pending_gcs_fallback,
                             filename=str(info["filename"]),
                             gz_path=str(info["path"]),
                             sha256_path=str(info["sha256_path"]),
                             prefix=prefix,
                         )
+                        if fb_corrupt:
+                            await self._handle_corrupt_gcs_queue(fb_corrupt)
                         if gcs_fallback_persisted:
                             log.warning(
                                 "SQLite 熱備份異地同步 GCS 失敗 (%s): %s（DB 佇列不可用，已寫入本機備援保護檔待下次補傳）",
@@ -3662,6 +3670,26 @@ class ACGNStockBot(discord.Client):
             period_txt,
         )
         await self._run_db(self.store.set_meta, "current_round_id", new_round_id)
+        if not stats.get("round_reset_marker_written", True):
+            log.warning("換季備份基準標記寫入失敗，後續備份輪替可能因賽季表歸零暫停，請人工確認備份目錄權限。")
+            rr_alert = discord.Embed(
+                title="⚠️ [系統警報] 換季備份基準標記寫入失敗",
+                color=discord.Color.orange(),
+                description="新賽季資料清理已完成，但無法寫入 `.backup_round_reset.json` 標記，下一次備份可能誤觸發保護鎖並暫停舊備份輪替，請檢查磁碟空間或權限。",
+            )
+            _set_timed_footer(rr_alert, "ACGN Stock Bot 資料庫防護")
+            await self._notify_owners_dm(rr_alert)
+        else:
+            # 換季清理完成後立即建立新賽季基準快照，消除換季後至首次日備份間的資料流失偵測盲區
+            try:
+                post_info = await self.run_db_backup(prefix="daily", sync_gcs_in_background=True)
+                log.info(
+                    "換季清理後已建立新賽季基準快照：%s (%.1f KB)",
+                    post_info["filename"],
+                    float(post_info["size_bytes"]) / 1024.0,
+                )
+            except Exception as post_bk_exc:
+                log.warning("換季清理後建立新賽季基準快照失敗（後續首次備份將沿用換季標記）: %s", post_bk_exc)
         self.company_catalog = []
         self._settled_foundation_ids.clear()
         if await self._run_db(self._save_json_meta, "cache_company_catalog", []):

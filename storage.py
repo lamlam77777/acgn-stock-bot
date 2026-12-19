@@ -731,6 +731,7 @@ class SubscriptionStore:
     _HEALTHY_BASELINE_FILENAME = ".backup_healthy_baseline.json"
     _ROUND_RESET_MARKER_FILENAME = ".backup_round_reset.json"
     _PENDING_GCS_FALLBACK_FILENAME = ".pending_gcs_uploads_fallback.json"
+    _PENDING_GCS_FALLBACK_CORRUPT_FILENAME = ".pending_gcs_uploads_fallback_corrupt.json"
 
     @classmethod
     def get_backup_prune_hold(cls, bdir: str | Path) -> dict[str, Any] | None:
@@ -785,24 +786,32 @@ class SubscriptionStore:
         *,
         old_round_id: str = "",
         new_round_id: str = "",
-    ) -> None:
-        """於換季正常清理賽季訂閱表後寫入單次有效標記，避免換季後首次備份誤判為異常流失。"""
+        deleted_counts: dict[str, int] | None = None,
+    ) -> bool:
+        """於換季正常清理賽季訂閱表後寫入單次有效標記並記錄各表預期刪除筆數；回傳是否寫入成功。"""
         marker_path = bdir / cls._ROUND_RESET_MARKER_FILENAME
         tmp_path = bdir / f".{cls._ROUND_RESET_MARKER_FILENAME}.tmp"
-        payload = {
+        payload: dict[str, Any] = {
             "old_round_id": str(old_round_id or ""),
             "new_round_id": str(new_round_id or ""),
             "ts": time.time(),
         }
+        if deleted_counts is not None:
+            payload["deleted_counts"] = {
+                str(k): max(0, int(v)) for k, v in deleted_counts.items()
+            }
         try:
             tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             os.replace(str(tmp_path), str(marker_path))
-        except OSError:
+            return True
+        except OSError as exc:
+            _storage_log.warning("寫入換季備份基準標記失敗 (%s): %s", marker_path, exc)
             try:
                 if tmp_path.exists():
                     tmp_path.unlink()
             except OSError:
                 pass
+            return False
 
     @classmethod
     def _clear_backup_round_reset(cls, bdir: Path) -> bool:
@@ -1017,7 +1026,7 @@ class SubscriptionStore:
                 return "缺少健康基準且無法驗證既有舊備份以建立可信基準，已暫停自動清理"
 
         # 若剛完成正常換季清理且先前未處於異常保護鎖：
-        # 賽季訂閱表與每日價量預期歸零、檔案體積也可能縮小，但跨賽季核心資料表仍必須完整檢查
+        # 僅豁免換季清理已知刪除的賽季訂閱表差異，跨賽季核心資料表與未預期刪除之差異仍必須嚴格檢查
         round_reset = cls._read_backup_round_reset(bdir) if hold_info is None else None
         if round_reset is not None:
             if prev_table_counts and core_table_counts is not None:
@@ -1034,6 +1043,17 @@ class SubscriptionStore:
                         return f"跨賽季核心資料表 {tbl} 筆數由 {prev_cnt} 異常歸零（前基準 {prev_name}）"
                     if prev_cnt >= 10 and curr_cnt < int(prev_cnt * 0.5):
                         return f"跨賽季核心資料表 {tbl} 筆數驟降 ({curr_cnt} < 健康基準 {prev_name} {prev_cnt} 的 50%)"
+                deleted_map = round_reset.get("deleted_counts")
+                if isinstance(deleted_map, dict):
+                    for tbl in cls._SEASONAL_CORE_TABLES:
+                        prev_cnt = int(prev_table_counts.get(tbl, 0))
+                        del_cnt = max(0, int(deleted_map.get(tbl, 0) or 0))
+                        expected_cnt = max(0, prev_cnt - del_cnt)
+                        curr_cnt = int(core_table_counts.get(tbl, 0))
+                        if expected_cnt >= 5 and curr_cnt == 0:
+                            return f"換季後賽季表 {tbl} 非預期歸零（預期保留 {expected_cnt} 筆，前基準 {prev_name}）"
+                        if expected_cnt >= 10 and curr_cnt < int(expected_cnt * 0.5):
+                            return f"換季後賽季表 {tbl} 筆數低於預期 ({curr_cnt} < 預期 {expected_cnt} 的 50%)"
             return None
 
         # 規則 1a：先前健康基準有實際使用者資料（core_records > 0），但新備份全部歸零
@@ -2020,18 +2040,75 @@ class SubscriptionStore:
                 )
         self.remove_pending_gcs_fallback(fname)
 
-    def load_pending_gcs_fallback(self) -> list[dict[str, Any]]:
-        """讀取備份目錄下的檔案系統備援 GCS 待補傳清單（當 SQLite 寫入失敗時的保護機制）。"""
+    def _quarantine_pending_gcs_fallback_corrupt(self, corrupt_entries: list[dict[str, Any]]) -> bool:
+        """將檔案系統備援佇列中的損壞或缺欄位紀錄原子隔離至獨立 quarantine 檔，避免覆寫遺失。"""
+        if not corrupt_entries:
+            return True
+        q_path = self.backup_dir / self._PENDING_GCS_FALLBACK_CORRUPT_FILENAME
+        tmp_path = self.backup_dir / f".{self._PENDING_GCS_FALLBACK_CORRUPT_FILENAME}.tmp"
+        try:
+            self.backup_dir.mkdir(parents=True, exist_ok=True)
+            existing: list[Any] = []
+            if q_path.is_file():
+                try:
+                    loaded = json.loads(q_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, list):
+                        existing = loaded
+                    else:
+                        existing = [{"reason": "quarantine_non_list", "raw": str(loaded)[:500], "detected_at": int(time.time())}]
+                except Exception:
+                    existing = [{"reason": "quarantine_unparseable", "raw": q_path.read_text(encoding="utf-8", errors="replace")[:500], "detected_at": int(time.time())}]
+            now_ts = int(time.time())
+            for item in corrupt_entries:
+                rec = dict(item)
+                rec.setdefault("detected_at", now_ts)
+                rec.setdefault("source", "filesystem_fallback")
+                existing.append(rec)
+            tmp_path.write_text(
+                json.dumps(existing[-100:], ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            os.replace(str(tmp_path), str(q_path))
+            return True
+        except OSError as exc:
+            _storage_log.warning("隔離檔案系統備援 GCS 佇列損壞資料失敗 (%s): %s", q_path, exc)
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            return False
+
+    def load_pending_gcs_fallback(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """讀取備份目錄下的檔案系統備援 GCS 待補傳清單；若發現損壞或缺欄位項目則先原子隔離後再清理。"""
         fb_path = self.backup_dir / self._PENDING_GCS_FALLBACK_FILENAME
+        tmp_path = self.backup_dir / f".{self._PENDING_GCS_FALLBACK_FILENAME}.tmp"
         with self._GCS_QUEUE_LOCK:
             if not fb_path.is_file():
-                return []
+                return ([], [])
             try:
                 raw = fb_path.read_text(encoding="utf-8")
-                valid, _ = self._parse_pending_gcs_raw(raw)
-                return valid
-            except OSError:
-                return []
+                valid, corrupt = self._parse_pending_gcs_raw(raw)
+                if corrupt:
+                    q_ok = self._quarantine_pending_gcs_fallback_corrupt(corrupt)
+                    if q_ok:
+                        if not valid:
+                            fb_path.unlink(missing_ok=True)
+                        else:
+                            tmp_path.write_text(
+                                json.dumps(valid, ensure_ascii=False, separators=(",", ":")),
+                                encoding="utf-8",
+                            )
+                            os.replace(str(tmp_path), str(fb_path))
+                return (valid, corrupt)
+            except OSError as exc:
+                _storage_log.warning("讀取檔案系統備援 GCS 佇列失敗 (%s): %s", fb_path, exc)
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+                return ([], [{"reason": f"fallback_read_error:{type(exc).__name__}", "raw": str(exc)[:300]}])
 
     def enqueue_pending_gcs_fallback(
         self,
@@ -2040,16 +2117,21 @@ class SubscriptionStore:
         gz_path: str,
         sha256_path: str,
         prefix: str = "daily",
-    ) -> bool:
-        """將待補傳 GCS 項目原子寫入備份目錄下的檔案系統備援清單，保護本機檔免於輪替並供重啟補傳。"""
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        """將待補傳 GCS 項目原子寫入檔案系統備援清單；若舊檔損壞則先隔離再寫入，隔離失敗時拒絕覆寫。"""
         fb_path = self.backup_dir / self._PENDING_GCS_FALLBACK_FILENAME
         tmp_path = self.backup_dir / f".{self._PENDING_GCS_FALLBACK_FILENAME}.tmp"
         with self._GCS_QUEUE_LOCK:
+            corrupt: list[dict[str, Any]] = []
             try:
                 self.backup_dir.mkdir(parents=True, exist_ok=True)
                 existing: list[dict[str, Any]] = []
                 if fb_path.is_file():
-                    valid, _ = self._parse_pending_gcs_raw(fb_path.read_text(encoding="utf-8"))
+                    valid, corrupt = self._parse_pending_gcs_raw(fb_path.read_text(encoding="utf-8"))
+                    if corrupt:
+                        if not self._quarantine_pending_gcs_fallback_corrupt(corrupt):
+                            # 無法安全隔離損壞舊檔時採 fail-closed，拒絕直接覆寫以免遺失原始紀錄
+                            return (False, corrupt)
                     existing = [it for it in valid if str(it.get("filename") or "") != filename]
                 existing.append(
                     {
@@ -2065,43 +2147,49 @@ class SubscriptionStore:
                     encoding="utf-8",
                 )
                 os.replace(str(tmp_path), str(fb_path))
-                return True
-            except OSError:
+                return (True, corrupt)
+            except OSError as exc:
+                _storage_log.warning("寫入檔案系統備援 GCS 佇列失敗 (%s): %s", fb_path, exc)
                 try:
                     if tmp_path.exists():
                         tmp_path.unlink()
                 except OSError:
                     pass
-                return False
+                return (False, corrupt)
 
-    def remove_pending_gcs_fallback(self, filename: str) -> bool:
-        """從檔案系統備援待補傳清單移除單一已完成項目。"""
+    def remove_pending_gcs_fallback(self, filename: str) -> tuple[bool, list[dict[str, Any]]]:
+        """從檔案系統備援待補傳清單移除單一已完成項目；若舊檔損壞則先隔離，隔離失敗時拒絕覆寫。"""
         fb_path = self.backup_dir / self._PENDING_GCS_FALLBACK_FILENAME
         tmp_path = self.backup_dir / f".{self._PENDING_GCS_FALLBACK_FILENAME}.tmp"
         with self._GCS_QUEUE_LOCK:
             if not fb_path.is_file():
-                return False
+                return (False, [])
+            corrupt: list[dict[str, Any]] = []
             try:
-                valid, _ = self._parse_pending_gcs_raw(fb_path.read_text(encoding="utf-8"))
+                valid, corrupt = self._parse_pending_gcs_raw(fb_path.read_text(encoding="utf-8"))
+                if corrupt:
+                    if not self._quarantine_pending_gcs_fallback_corrupt(corrupt):
+                        return (False, corrupt)
                 new_valid = [it for it in valid if str(it.get("filename") or "") != filename]
-                if len(new_valid) == len(valid):
-                    return False
-                if not new_valid:
-                    fb_path.unlink(missing_ok=True)
-                else:
-                    tmp_path.write_text(
-                        json.dumps(new_valid, ensure_ascii=False, separators=(",", ":")),
-                        encoding="utf-8",
-                    )
-                    os.replace(str(tmp_path), str(fb_path))
-                return True
-            except OSError:
+                removed = len(new_valid) != len(valid)
+                if removed or corrupt:
+                    if not new_valid:
+                        fb_path.unlink(missing_ok=True)
+                    else:
+                        tmp_path.write_text(
+                            json.dumps(new_valid, ensure_ascii=False, separators=(",", ":")),
+                            encoding="utf-8",
+                        )
+                        os.replace(str(tmp_path), str(fb_path))
+                return (removed, corrupt)
+            except OSError as exc:
+                _storage_log.warning("更新檔案系統備援 GCS 佇列失敗 (%s): %s", fb_path, exc)
                 try:
                     if tmp_path.exists():
                         tmp_path.unlink()
                 except OSError:
                     pass
-                return False
+                return (False, corrupt)
 
     _META_PENDING_NEW_ROUND_UNSUB = "pending_new_round_unsub_notice"
 
@@ -2227,14 +2315,25 @@ class SubscriptionStore:
             kept_bindings = conn.execute("SELECT COUNT(*) AS c FROM user_bindings").fetchone()["c"]
             kept_users = conn.execute("SELECT COUNT(*) AS c FROM saved_users").fetchone()["c"]
 
+        round_reset_marker_written = True
         if self.backup_dir.is_dir():
-            self._write_backup_round_reset(
+            round_reset_marker_written = self._write_backup_round_reset(
                 self.backup_dir,
                 old_round_id=old_rid,
                 new_round_id=new_rid,
+                deleted_counts={
+                    "scheduled_subs": int(del_sched),
+                    "price_alerts": int(del_price),
+                    "target_price_alerts": int(del_target),
+                    "order_alerts": int(del_orders),
+                    "trade_alerts": int(del_trades),
+                    "vip_alerts": int(del_vip),
+                    "foundation_invest_alerts": int(del_found_invest),
+                },
             )
 
         return {
+            "round_reset_marker_written": round_reset_marker_written,
             "deleted_scheduled": del_sched,
             "deleted_price_alerts": del_price,
             "deleted_target_alerts": del_target,

@@ -672,14 +672,14 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             ):
                 ok_r, fail_r = await fake._retry_pending_gcs_uploads()
             self.assertEqual((ok_r, fail_r), (1, 0))
-            self.assertEqual(store.load_pending_gcs_fallback(), [])
+            self.assertEqual(store.load_pending_gcs_fallback(), ([], []))
 
             # C. DB 與本機備援檔皆寫入失敗且上傳失敗：不可宣稱已排入待補傳佇列，必須發出緊急告警
             fake.sent_owner_dms.clear()
             with (
                 patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://demo-bucket"),
                 patch.object(store, "enqueue_pending_gcs_upload", side_effect=sqlite3.OperationalError("disk full")),
-                patch.object(store, "enqueue_pending_gcs_fallback", return_value=False),
+                patch.object(store, "enqueue_pending_gcs_fallback", return_value=(False, [])),
                 patch.object(fake, "_sync_backup_to_gcs", new=AsyncMock(return_value=(False, "gcs 503"))),
                 patch.object(fake, "_prune_gcs_backups", new=AsyncMock(return_value=(0, None))),
                 self.assertLogs(bot_mod.log, level="WARNING") as log_cm,
@@ -693,6 +693,73 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("已寫入待補傳佇列", joined_logs)
             self.assertIn("不會自動補傳", joined_logs)
             self.assertTrue(any("均無法持久化" in str(e.title or "") for e in fake.sent_owner_dms))
+
+
+    async def test_filesystem_fallback_queue_quarantines_corrupt_data_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+            fake = _FakeBotForHardening(store, str(Path(tmp) / ".restart_reason.json"))
+            bdir.mkdir(parents=True, exist_ok=True)
+            fb_path = bdir / store._PENDING_GCS_FALLBACK_FILENAME
+            q_path = bdir / store._PENDING_GCS_FALLBACK_CORRUPT_FILENAME
+
+            # 1. 無效 JSON：讀取時必須原子隔離至 quarantine 檔、通知擁有者並標記健康異常
+            fb_path.write_text("{corrupt-fallback-json", encoding="utf-8")
+            loaded_1 = await fake._load_pending_gcs_uploads()
+            self.assertEqual(loaded_1, [])
+            self.assertTrue(q_path.is_file())
+            q_data = json.loads(q_path.read_text(encoding="utf-8"))
+            self.assertTrue(any("corrupt_json" in str(e.get("reason", "")) for e in q_data))
+            self.assertGreaterEqual(len(fake.sent_owner_dms), 1)
+
+            # 2. 部分損壞項目 + 有效項目：損壞項隔離，有效項保留且重啟可補傳
+            fake.sent_owner_dms.clear()
+            bk = store.create_hot_backup(prefix="pre_round", retention_days=7)
+            fb_path.write_text(
+                json.dumps([
+                    {"filename": "broken_only_name.db.gz"},
+                    {"filename": bk["filename"], "gz_path": bk["path"], "sha256_path": bk["sha256_path"], "prefix": "pre_round"},
+                ]),
+                encoding="utf-8",
+            )
+            loaded_2 = await fake._load_pending_gcs_uploads()
+            self.assertEqual([it["filename"] for it in loaded_2], [bk["filename"]])
+            self.assertGreaterEqual(len(fake.sent_owner_dms), 1)
+            with (
+                patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://demo-bucket"),
+                patch.object(fake, "_sync_backup_to_gcs", new=AsyncMock(return_value=(True, None))),
+            ):
+                ok_r, fail_r = await fake._retry_pending_gcs_uploads()
+            self.assertEqual((ok_r, fail_r), (1, 0))
+            self.assertEqual(store.load_pending_gcs_fallback(), ([], []))
+
+            # 3. 追加寫入時若舊檔損壞且隔離成功：隔離舊損壞內容並寫入新項目
+            fb_path.write_text("{corrupt-before-append", encoding="utf-8")
+            ok_enq, corrupt_enq = store.enqueue_pending_gcs_fallback(
+                filename=bk["filename"],
+                gz_path=bk["path"],
+                sha256_path=bk["sha256_path"],
+                prefix="pre_round",
+            )
+            self.assertTrue(ok_enq)
+            self.assertEqual(len(corrupt_enq), 1)
+            q_data2 = json.loads(q_path.read_text(encoding="utf-8"))
+            self.assertTrue(any("{corrupt-before-append" in str(e.get("raw", "")) for e in q_data2))
+
+            # 4. 隔離失敗時必須 fail-closed：拒絕覆寫原損壞檔，避免原始紀錄遺失
+            raw_sentinel = "{do-not-overwrite-me"
+            fb_path.write_text(raw_sentinel, encoding="utf-8")
+            with patch.object(store, "_quarantine_pending_gcs_fallback_corrupt", return_value=False):
+                ok_fc, corrupt_fc = store.enqueue_pending_gcs_fallback(
+                    filename="new_item.db.gz",
+                    gz_path=bk["path"],
+                    sha256_path=bk["sha256_path"],
+                    prefix="pre_round",
+                )
+            self.assertFalse(ok_fc)
+            self.assertEqual(len(corrupt_fc), 1)
+            self.assertEqual(fb_path.read_text(encoding="utf-8"), raw_sentinel)
 
 if __name__ == "__main__":
     unittest.main()
