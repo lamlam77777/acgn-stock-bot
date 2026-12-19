@@ -1078,6 +1078,7 @@ async def museum_company_autocomplete(
                 overall_deadline - 0.15,
             )
             scanned = 0
+            exact_hits = 0
             for idx_r, rinfo in enumerate(rounds):
                 if time.monotonic() >= ram_deadline or scanned >= _MUSEUM_AC_RAM_FALLBACK_COMPANY_MAX_ITEMS:
                     break
@@ -1114,8 +1115,10 @@ async def museum_company_autocomplete(
                     else:
                         continue
                     hits_r.append((sc, rec, float(c.get("totalValue") or 0), rinfo, c))
-                    if len(hits_r) >= 25:
-                        return hits_r, loaded_r
+                    if sc >= 100.0:
+                        exact_hits += 1
+                        if exact_hits >= 25:
+                            return hits_r, loaded_r
             return hits_r, loaded_r
 
         if not _try_acquire_museum_ac_slot():
@@ -2099,6 +2102,7 @@ async def museum_player_autocomplete(
                 overall_deadline - 0.15,
             )
             scanned = 0
+            exact_hits = 0
             for idx_r, rinfo in enumerate(rounds):
                 if time.monotonic() >= ram_deadline or scanned >= _MUSEUM_AC_RAM_FALLBACK_PLAYER_MAX_ITEMS:
                     break
@@ -2129,8 +2133,10 @@ async def museum_player_autocomplete(
                     if sc > 0:
                         seen_r.add(uid)
                         hits_r.append((sc, rec, rinfo, uid, uname))
-                        if len(hits_r) >= 25:
-                            return hits_r, loaded_r
+                        if sc >= 100.0:
+                            exact_hits += 1
+                            if exact_hits >= 25:
+                                return hits_r, loaded_r
             return hits_r, loaded_r
 
         if not _try_acquire_museum_ac_slot():

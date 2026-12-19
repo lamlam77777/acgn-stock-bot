@@ -2905,6 +2905,67 @@ class TestMuseumHotfix404AndAutocomplete(unittest.IsolatedAsyncioTestCase):
             museum_mod._MUSEUM_AC_ACTIVE_SCANS = orig_active
             museum_mod.bot = orig_bot
 
+    async def test_autocomplete_ram_fallback_preserves_exact_match_in_later_round(self):
+        """RAM 回退有輸入關鍵字時，不可因前季滿 25 筆部分匹配而提前中止，應保留後續季度的精確匹配。"""
+        from types import SimpleNamespace
+        from acgnbot import museum as museum_mod
+
+        rounds = [
+            {"round": "round10", "label": "第10季"},
+            {"round": "round9", "label": "第9季"},
+        ]
+        r10_companies = [
+            {"_id": f"c10_{i}", "companyName": f"測試公司{i}", "totalValue": 100 + i}
+            for i in range(30)
+        ]
+        r9_companies = [
+            {"_id": "c9_exact", "companyName": "測試", "totalValue": 500},
+        ]
+        r10_users = {f"u10_{i}": f"Alice{i}" for i in range(30)}
+        r9_users = {"u9_exact": "Alice"}
+
+        class _MultiRoundRamAPI:
+            def _get_cached(self, key: str):
+                return {
+                    "museum:companies:round10": r10_companies,
+                    "museum:companies:round9": r9_companies,
+                    "museum:users:v2:round10": r10_users,
+                    "museum:users:v2:round9": r9_users,
+                }.get(key)
+
+            def _read_museum_disk_sync(self, key: str):
+                raise AssertionError("RAM fallback must not read disk")
+
+        class _MultiRoundRamBot:
+            api = _MultiRoundRamAPI()
+
+            def is_blacklisted(self, uid: int) -> bool:
+                return False
+
+            async def get_verified_museum_rounds(self, *, timeout: float | None = None):
+                return rounds
+
+        inter = SimpleNamespace(
+            user=SimpleNamespace(id=1),
+            namespace=SimpleNamespace(round=None),
+        )
+        orig_bot = museum_mod.bot
+        orig_active = museum_mod._MUSEUM_AC_ACTIVE_SCANS
+        try:
+            museum_mod.bot = _MultiRoundRamBot()
+            museum_mod._MUSEUM_AC_ACTIVE_SCANS = museum_mod._MUSEUM_AC_MAX_CONCURRENT_SCANS
+
+            comp_choices = await museum_mod.museum_company_autocomplete(inter, "測試")
+            pl_choices = await museum_mod.museum_player_autocomplete(inter, "Alice")
+
+            self.assertGreater(len(comp_choices), 0)
+            self.assertIn("c9_exact", comp_choices[0].value)
+            self.assertGreater(len(pl_choices), 0)
+            self.assertIn("u9_exact", pl_choices[0].value)
+        finally:
+            museum_mod._MUSEUM_AC_ACTIVE_SCANS = orig_active
+            museum_mod.bot = orig_bot
+
     async def test_autocomplete_releases_slot_on_pre_start_cancellation(self):
         """執行緒工作尚未啟動即遭逾時取消時，掃描名額必須由 Future 回呼歸還且不可漏釋。"""
         import asyncio

@@ -1662,6 +1662,10 @@ class ACGNStockBot(discord.Client):
         bucket = str(GCS_BACKUP_BUCKET or "").strip().rstrip("/")
         if not bucket or not GCS_BACKUP_PRUNE_ENABLED:
             return (0, None)
+        prune_hold = await self._run_db(self.store.is_backup_prune_held)
+        if prune_hold is not None:
+            log.warning("備份異常保護鎖生效中，跳過 GCS 過期備份清理: %s", prune_hold)
+            return (0, None)
         dest = f"{bucket}/" if bucket.startswith("gs://") else f"gs://{bucket}/"
         try:
             rc_ls, out_ls, err_ls = await self._run_gcloud_subprocess(
@@ -1707,18 +1711,42 @@ class ACGNStockBot(discord.Client):
         except Exception as exc:
             return (0, str(exc)[:300])
 
-    async def _record_backup_health(self, *, ok: bool, detail: str = "") -> None:
-        """記錄備份成功／連續失敗狀態；連續失敗達 2 次以上時每 12 小時私訊提醒擁有者。"""
+    async def _record_backup_health(
+        self,
+        *,
+        ok: bool,
+        detail: str = "",
+        scope: str = "all",
+        gcs_synced: bool = False,
+    ) -> None:
+        """記錄備份成功／連續失敗狀態（區分本機與 GCS 同步）；連續失敗達 2 次以上時每 12 小時私訊提醒擁有者。"""
         now = time.time()
         try:
             if ok:
-                await self._run_db(
-                    self.store.set_meta_many,
-                    {
-                        "last_db_backup_ok_ts": str(int(now)),
-                        "db_backup_fail_streak": "0",
-                    },
-                )
+                if scope == "local":
+                    await self._run_db(
+                        self.store.set_meta_many,
+                        {"last_db_local_backup_ok_ts": str(int(now))},
+                    )
+                    return
+                if scope == "gcs":
+                    await self._run_db(
+                        self.store.set_meta_many,
+                        {
+                            "last_db_gcs_sync_ok_ts": str(int(now)),
+                            "last_db_backup_ok_ts": str(int(now)),
+                            "db_backup_fail_streak": "0",
+                        },
+                    )
+                    return
+                updates_ok = {
+                    "last_db_local_backup_ok_ts": str(int(now)),
+                    "last_db_backup_ok_ts": str(int(now)),
+                    "db_backup_fail_streak": "0",
+                }
+                if gcs_synced:
+                    updates_ok["last_db_gcs_sync_ok_ts"] = str(int(now))
+                await self._run_db(self.store.set_meta_many, updates_ok)
                 return
             streak_raw = await self._run_db(self.store.get_meta, "db_backup_fail_streak")
             streak = int(streak_raw or "0") + 1
@@ -1770,19 +1798,26 @@ class ACGNStockBot(discord.Client):
 
             gcs_enabled = bool(sync_gcs and str(GCS_BACKUP_BUCKET or "").strip())
             gcs_synced = False
+            gcs_sync_pending = False
             gcs_error: str | None = None
             gcs_pruned = 0
             gcs_prune_error: str | None = None
             if gcs_enabled and sync_gcs_in_background:
+                gcs_sync_pending = True
+
                 async def _bg_gcs_sync() -> None:
                     ok_s, err_s = await self._sync_backup_to_gcs(str(info["path"]), str(info["sha256_path"]))
-                    if not ok_s and err_s:
-                        log.warning("背景 SQLite 熱備份異地同步 GCS 失敗 (%s): %s", info["filename"], err_s)
-                        await self._record_backup_health(ok=False, detail=f"GCS 同步失敗: {err_s}")
-                    elif not prune_skipped:
+                    if not ok_s:
+                        err_msg = err_s or "unknown error"
+                        log.warning("背景 SQLite 熱備份異地同步 GCS 失敗 (%s): %s", info["filename"], err_msg)
+                        await self._record_backup_health(ok=False, detail=f"GCS 同步失敗: {err_msg}", scope="gcs")
+                        return
+                    await self._record_backup_health(ok=True, scope="gcs")
+                    if not prune_skipped:
                         _, err_p = await self._prune_gcs_backups(retention_days=DB_BACKUP_RETENTION_DAYS)
                         if err_p:
                             log.warning("背景 GCS 過期備份清理失敗: %s", err_p)
+
                 _t = asyncio.create_task(_bg_gcs_sync())
                 self._bg_tasks.add(_t)
                 _t.add_done_callback(self._bg_tasks.discard)
@@ -1801,13 +1836,17 @@ class ACGNStockBot(discord.Client):
                         log.warning("GCS 過期備份清理失敗: %s", gcs_prune_error)
             info["gcs_enabled"] = gcs_enabled
             info["gcs_synced"] = gcs_synced
+            info["gcs_sync_pending"] = gcs_sync_pending
             info["gcs_error"] = gcs_error
             info["gcs_pruned"] = gcs_pruned
             info["gcs_prune_error"] = gcs_prune_error
-            if gcs_enabled and not sync_gcs_in_background and not gcs_synced:
-                await self._record_backup_health(ok=False, detail=f"GCS 同步失敗: {gcs_error}")
+            if gcs_enabled and sync_gcs_in_background:
+                await self._record_backup_health(ok=True, scope="local")
+            elif gcs_enabled and not gcs_synced:
+                await self._record_backup_health(ok=True, scope="local")
+                await self._record_backup_health(ok=False, detail=f"GCS 同步失敗: {gcs_error or 'unknown error'}", scope="gcs")
             else:
-                await self._record_backup_health(ok=True)
+                await self._record_backup_health(ok=True, scope="all", gcs_synced=gcs_synced)
             return info
 
     @tasks.loop(hours=min(24, DB_BACKUP_INTERVAL_HOURS))
@@ -1815,12 +1854,18 @@ class ACGNStockBot(discord.Client):
         try:
             existing = await self._run_db(self.store.list_backups)
             now = time.time()
-            recent_daily = [
+            recent_daily_candidates = [
                 b for b in existing
                 if str(b.get("filename", "")).startswith("daily_")
+                and bool(b.get("has_sha256"))
                 and (now - float(b.get("mtime") or 0.0)) < max(3600.0, DB_BACKUP_INTERVAL_HOURS * 1800.0)
             ]
-            if recent_daily:
+            verified_recent_daily = None
+            for cand in recent_daily_candidates:
+                if await self._run_db(self.store.verify_backup_sha256, str(cand["path"])):
+                    verified_recent_daily = cand
+                    break
+            if verified_recent_daily is not None:
                 async with self._get_db_backup_lock():
                     pruned_local = await self._run_db(
                         self.store.prune_expired_backups,
@@ -2578,6 +2623,18 @@ class ACGNStockBot(discord.Client):
         self.ddp_sync_watchdog_loop.cancel()
         self.vip_watch_loop.cancel()
         self.daily_db_backup_loop.cancel()
+        pending_bg = [t for t in list(getattr(self, "_bg_tasks", set())) if not t.done()]
+        if pending_bg:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending_bg, return_exceptions=True),
+                    timeout=5.0,
+                )
+            except asyncio.TimeoutError:
+                log.warning("等待 %d 個背景任務完成超時 (5s)，將取消剩餘任務", len(pending_bg))
+                for t in pending_bg:
+                    if not t.done():
+                        t.cancel()
         await self.storyteller.close()
         await self.api.close()
         await super().close()

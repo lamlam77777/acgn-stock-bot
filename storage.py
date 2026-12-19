@@ -308,6 +308,22 @@ class SubscriptionStore:
                 h.update(chunk)
         return h.hexdigest()
 
+    def verify_backup_sha256(self, gz_path: str | Path) -> bool:
+        """檢查備份檔是否具有對應 .sha256 側車檔且雜湊值相符。"""
+        p = Path(gz_path)
+        sha_file = p.parent / f"{p.name}.sha256"
+        if not p.is_file() or not sha_file.is_file():
+            return False
+        try:
+            parts = sha_file.read_text(encoding="utf-8").strip().split()
+            if not parts:
+                return False
+            expected = parts[0].lower()
+            actual = self._sha256_file(p).lower()
+            return actual == expected
+        except Exception:
+            return False
+
     @staticmethod
     def _is_transient_sqlite_error(exc: BaseException) -> bool:
         msg = str(exc).lower()
@@ -651,9 +667,24 @@ class SubscriptionStore:
             core_records=core_records,
         )
         if prune_skipped_reason:
-            _storage_log.warning("偵測到異常備份（%s），本次暫停自動清理舊備份以保留歷史健康副本。", prune_skipped_reason)
+            self._set_backup_prune_hold(
+                bdir,
+                reason=prune_skipped_reason,
+                unhealthy_filename=final_gz.name,
+                newest_size=size_bytes,
+                core_records=core_records,
+            )
+            _storage_log.warning("偵測到異常備份（%s），已持久化暫停所有本機與遠端備份清理直到恢復健康備份。", prune_skipped_reason)
             pruned_files: list[str] = []
         else:
+            # 確認本次為健康備份：解除先前的異常暫停旗標並更新健康基準
+            self.clear_backup_prune_hold(bdir)
+            self._write_backup_healthy_baseline(
+                bdir,
+                filename=final_gz.name,
+                size_bytes=size_bytes,
+                core_records=core_records,
+            )
             pruned_files = self.prune_all_backups(
                 bdir,
                 retention_days=retention_days,
@@ -673,27 +704,136 @@ class SubscriptionStore:
             "prefix": safe_prefix,
         }
 
-    @staticmethod
-    def _count_core_records_conn(conn: sqlite3.Connection) -> int:
+    _CORE_RECORD_TABLES = (
+        "user_bindings",
+        "scheduled_subs",
+        "price_alerts",
+        "target_price_alerts",
+        "order_alerts",
+        "trade_alerts",
+        "foundation_alerts",
+        "foundation_invest_alerts",
+        "market_event_alerts",
+        "vip_alerts",
+    )
+    _PRUNE_HOLD_FILENAME = ".backup_prune_hold.json"
+    _HEALTHY_BASELINE_FILENAME = ".backup_healthy_baseline.json"
+
+    @classmethod
+    def get_backup_prune_hold(cls, bdir: str | Path) -> dict[str, Any] | None:
+        """讀取持久化之備份異常暫停清理狀態（若檔案存在且有效則回傳 dict，否則回傳 None）。"""
+        hold_path = Path(bdir) / cls._PRUNE_HOLD_FILENAME
+        if not hold_path.is_file():
+            return None
+        try:
+            raw = json.loads(hold_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("reason"):
+                return raw
+        except Exception:
+            # 暫停檔損毀時採 fail-closed，仍視為處於暫停清理狀態
+            return {"reason": "corrupted_prune_hold_file"}
+        return None
+
+    def is_backup_prune_held(self, *, backup_dir: str | Path | None = None) -> dict[str, Any] | None:
+        bdir = Path(backup_dir) if backup_dir is not None else self.backup_dir
+        return self.get_backup_prune_hold(bdir)
+
+    @classmethod
+    def clear_backup_prune_hold(cls, bdir: str | Path) -> bool:
+        """解除備份異常暫停清理狀態。"""
+        hold_path = Path(bdir) / cls._PRUNE_HOLD_FILENAME
+        if not hold_path.exists():
+            return False
+        try:
+            hold_path.unlink()
+            return True
+        except OSError:
+            return False
+
+    @classmethod
+    def _read_backup_healthy_baseline(cls, bdir: Path) -> dict[str, Any] | None:
+        base_path = bdir / cls._HEALTHY_BASELINE_FILENAME
+        if not base_path.is_file():
+            return None
+        try:
+            raw = json.loads(base_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and int(raw.get("size_bytes") or 0) > 0:
+                return raw
+        except Exception:
+            pass
+        return None
+
+    @classmethod
+    def _write_backup_healthy_baseline(
+        cls,
+        bdir: Path,
+        *,
+        filename: str,
+        size_bytes: int,
+        core_records: int,
+    ) -> None:
+        base_path = bdir / cls._HEALTHY_BASELINE_FILENAME
+        tmp_path = bdir / f".{cls._HEALTHY_BASELINE_FILENAME}.tmp"
+        payload = {
+            "filename": filename,
+            "size_bytes": int(size_bytes),
+            "core_records": int(core_records),
+            "updated_at": time.time(),
+        }
+        try:
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(str(tmp_path), str(base_path))
+        except OSError:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+
+    @classmethod
+    def _set_backup_prune_hold(
+        cls,
+        bdir: Path,
+        *,
+        reason: str,
+        unhealthy_filename: str,
+        newest_size: int,
+        core_records: int,
+    ) -> None:
+        hold_path = bdir / cls._PRUNE_HOLD_FILENAME
+        tmp_path = bdir / f".{cls._PRUNE_HOLD_FILENAME}.tmp"
+        existing = cls.get_backup_prune_hold(bdir) or {}
+        unhealthy_files = list(existing.get("unhealthy_files") or [])
+        if unhealthy_filename and unhealthy_filename not in unhealthy_files:
+            unhealthy_files.append(unhealthy_filename)
+        payload = {
+            "reason": str(reason),
+            "triggered_at": float(existing.get("triggered_at") or time.time()),
+            "updated_at": time.time(),
+            "last_unhealthy_file": unhealthy_filename,
+            "last_size_bytes": int(newest_size),
+            "last_core_records": int(core_records),
+            "unhealthy_files": unhealthy_files[-20:],
+        }
+        try:
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(str(tmp_path), str(hold_path))
+        except OSError:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+
+    @classmethod
+    def _count_core_records_conn(cls, conn: sqlite3.Connection) -> int:
         """統計關鍵使用者資料表（綁定與各類訂閱）總筆數，用於清理前防空庫異常檢查。"""
-        core_tables = (
-            "user_bindings",
-            "scheduled_subs",
-            "price_subs",
-            "target_alerts",
-            "order_alerts",
-            "trade_alerts",
-            "foundation_alerts",
-            "foundation_invest_alerts",
-            "market_event_alerts",
-            "vip_alerts",
-        )
         existing_tables = {
             str(r[0])
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
         total = 0
-        for tbl in core_tables:
+        for tbl in cls._CORE_RECORD_TABLES:
             if tbl not in existing_tables:
                 continue
             try:
@@ -703,38 +843,57 @@ class SubscriptionStore:
                 continue
         return total
 
-    @staticmethod
+    @classmethod
     def _check_backup_prune_anomaly(
+        cls,
         bdir: Path,
         *,
         newest_path: Path,
         newest_size: int,
         core_records: int,
     ) -> str | None:
-        """若新備份相較前一份健康備份體積驟降或關鍵表歸零，回傳異常原因以暫停清理舊備份。"""
+        """與持久化健康基準（或前份健康備份）比對；若體積驟降或關鍵表異常歸零，回傳異常原因。"""
         if not bdir.is_dir():
             return None
-        prev_sizes: list[tuple[float, int, str]] = []
-        for p in bdir.iterdir():
-            if not p.is_file() or not p.name.endswith(".db.gz") or p == newest_path:
-                continue
-            if not p.name.startswith(("daily_", "manual_", "pre_round_")):
-                continue
-            try:
-                st = p.stat()
-                prev_sizes.append((st.st_mtime, int(st.st_size), p.name))
-            except OSError:
-                continue
-        if not prev_sizes:
-            return None
-        prev_sizes.sort(key=lambda x: x[0], reverse=True)
-        _, prev_size, prev_name = prev_sizes[0]
-        # 僅在先前備份 >= 4 KiB（排除極小空測試庫）時進行驟降防呆比對
+        baseline = cls._read_backup_healthy_baseline(bdir)
+        hold_info = cls.get_backup_prune_hold(bdir)
+        unhealthy_set = set((hold_info or {}).get("unhealthy_files") or ())
+
+        prev_size = 0
+        prev_name = ""
+        prev_core = 0
+        if baseline and str(baseline.get("filename") or "") != newest_path.name:
+            prev_size = int(baseline.get("size_bytes") or 0)
+            prev_name = str(baseline.get("filename") or "healthy_baseline")
+            prev_core = int(baseline.get("core_records") or 0)
+        else:
+            prev_sizes: list[tuple[float, int, str]] = []
+            for p in bdir.iterdir():
+                if not p.is_file() or not p.name.endswith(".db.gz") or p == newest_path:
+                    continue
+                if p.name in unhealthy_set:
+                    continue
+                if not p.name.startswith(("daily_", "manual_", "pre_round_")):
+                    continue
+                try:
+                    st = p.stat()
+                    prev_sizes.append((st.st_mtime, int(st.st_size), p.name))
+                except OSError:
+                    continue
+            if not prev_sizes:
+                return None
+            prev_sizes.sort(key=lambda x: x[0], reverse=True)
+            _, prev_size, prev_name = prev_sizes[0]
+
+        # 規則 1：先前健康基準有實際使用者資料（core_records > 0），但新備份全部歸零
+        if prev_core > 0 and core_records == 0:
+            return f"關鍵資料表筆數由 {prev_core} 異常歸零（前基準 {prev_name}）"
+        # 規則 2：先前健康基準 >= 4 KiB 時進行體積驟降防呆比對
         if prev_size >= 4096:
             if newest_size < int(prev_size * 0.4):
-                return f"新備份體積驟降 ({newest_size} B < 前份 {prev_name} {prev_size} B 的 40%)"
+                return f"新備份體積驟降 ({newest_size} B < 健康基準 {prev_name} {prev_size} B 的 40%)"
             if core_records == 0 and newest_size < int(prev_size * 0.7):
-                return f"關鍵資料表筆數為 0 且體積明顯縮水 ({newest_size} B vs {prev_name} {prev_size} B)"
+                return f"關鍵資料表筆數為 0 且體積明顯縮水 ({newest_size} B vs 健康基準 {prev_name} {prev_size} B)"
         return None
 
     NON_DAILY_BACKUP_MAX_DAYS = 30
@@ -832,6 +991,13 @@ class SubscriptionStore:
                 prefixes.append(ep)
         pruned_files: list[str] = []
         with cls._BACKUP_PRUNE_LOCK:
+            hold = cls.get_backup_prune_hold(bdir)
+            if hold is not None:
+                _storage_log.warning(
+                    "備份異常暫停清理狀態生效中（%s），已略過所有本機備份清理。",
+                    hold.get("reason"),
+                )
+                return []
             for pref in prefixes:
                 pruned_files.extend(
                     cls._prune_prefix_backups(

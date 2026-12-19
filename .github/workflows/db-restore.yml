@@ -174,13 +174,20 @@ jobs:
               fi
               echo "Downloading ${BACKUP_FILE} from ${GCS_BUCKET} ..."
               gcloud storage cp "${GCS_BUCKET}/${BACKUP_FILE}" "$TARGET_GZ"
-              if ! gcloud storage cp "${GCS_BUCKET}/${BACKUP_FILE}.sha256" "$TARGET_SHA"; then
-                if [ "${ALLOW_MISSING_SHA256:-false}" = "true" ]; then
-                  echo "Warning: .sha256 download failed, but allow_missing_sha256=true; continuing."
+              SHA_ERR_FILE="$(mktemp)"
+              if ! gcloud storage cp "${GCS_BUCKET}/${BACKUP_FILE}.sha256" "$TARGET_SHA" 2>"$SHA_ERR_FILE"; then
+                SHA_ERR="$(cat "$SHA_ERR_FILE" 2>/dev/null || true)"
+                rm -f "$SHA_ERR_FILE"
+                [ -n "$SHA_ERR" ] && printf '%s\n' "$SHA_ERR" >&2
+                if [ "${ALLOW_MISSING_SHA256:-false}" = "true" ] && printf '%s' "$SHA_ERR" | grep -Eiq 'matched no objects|NotFound|HTTPError 404|404|does not exist|No URLs matched'; then
+                  rm -f "$TARGET_SHA"
+                  echo "Warning: .sha256 object not found in GCS, and allow_missing_sha256=true; continuing."
                 else
-                  echo "Error: Failed to download ${BACKUP_FILE}.sha256 from GCS (set allow_missing_sha256=true only for legacy backups)."
+                  echo "Error: Failed to download ${BACKUP_FILE}.sha256 from GCS (only object-not-found may be skipped when allow_missing_sha256=true)."
                   exit 1
                 fi
+              else
+                rm -f "$SHA_ERR_FILE"
               fi
             fi
 

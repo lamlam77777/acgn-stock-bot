@@ -8,6 +8,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+try:
+    import discord  # noqa: F401
+except ImportError:
+    import tests.test_reliability  # noqa: F401
+
 import bot as bot_mod
 from storage import SubscriptionStore
 
@@ -25,6 +30,9 @@ class _FakeBotForHardening:
     _run_gcloud_subprocess = staticmethod(bot_mod.ACGNStockBot._run_gcloud_subprocess)
     _sync_backup_to_gcs = bot_mod.ACGNStockBot._sync_backup_to_gcs
     _prune_gcs_backups = bot_mod.ACGNStockBot._prune_gcs_backups
+    _record_backup_health = bot_mod.ACGNStockBot._record_backup_health
+    _get_db_backup_lock = bot_mod.ACGNStockBot._get_db_backup_lock
+    run_db_backup = bot_mod.ACGNStockBot.run_db_backup
 
     def __init__(self, store: SubscriptionStore, marker_path: str) -> None:
         self.store = store
@@ -39,6 +47,8 @@ class _FakeBotForHardening:
         self.sent_channel_embeds: list = []
         self.sent_owner_dms: list = []
         self._sys_notify_cfg = None
+        self._db_backup_lock = None
+        self._bg_tasks: set[asyncio.Task] = set()
 
     async def wait_until_ready(self) -> None:
         return None
@@ -210,6 +220,147 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIn("異常中斷", startup_crash)
 
+
+    async def test_prune_gcs_backups_skips_when_prune_hold_active(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+            bdir.mkdir(parents=True, exist_ok=True)
+            SubscriptionStore._set_backup_prune_hold(
+                bdir,
+                reason="simulated anomaly",
+                unhealthy_filename="daily_bad.db.gz",
+                newest_size=100,
+                core_records=0,
+            )
+            fake = _FakeBotForHardening(store, str(Path(tmp) / ".restart_reason.json"))
+            mock_run = AsyncMock()
+            with (
+                patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://demo-bucket"),
+                patch.object(bot_mod, "GCS_BACKUP_PRUNE_ENABLED", True),
+                patch.object(fake, "_run_gcloud_subprocess", new=mock_run),
+            ):
+                deleted, err = await fake._prune_gcs_backups()
+            self.assertEqual(deleted, 0)
+            self.assertIsNone(err)
+            mock_run.assert_not_called()
+
+    async def test_daily_backup_loop_requires_verified_sha256_before_skipping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+            bdir.mkdir(parents=True, exist_ok=True)
+            fake = _FakeBotForHardening(store, str(Path(tmp) / ".restart_reason.json"))
+
+            # 1. 僅有未完成/缺 .sha256 的近期 daily 備份 -> 不可跳過，必須執行新備份
+            partial_gz = bdir / "daily_20261219_000000_000_part0001.db.gz"
+            partial_gz.write_bytes(b"incomplete")
+            run_mock = AsyncMock(return_value={
+                "filename": "daily_new.db.gz",
+                "size_bytes": 1024,
+                "duration_sec": 0.01,
+                "pruned": 0,
+                "gcs_enabled": False,
+                "gcs_synced": False,
+                "gcs_pruned": 0,
+            })
+            with patch.object(fake, "run_db_backup", new=run_mock):
+                await getattr(bot_mod.ACGNStockBot.daily_db_backup_loop, "coro", getattr(bot_mod.ACGNStockBot.daily_db_backup_loop, "fn", bot_mod.ACGNStockBot.daily_db_backup_loop))(fake)
+            run_mock.assert_awaited_once_with(prefix="daily")
+
+            # 2. 有 .sha256 但雜湊值不符 -> 仍不可跳過
+            (bdir / f"{partial_gz.name}.sha256").write_text(f"{'0' * 64}  {partial_gz.name}\n", encoding="utf-8")
+            run_mock.reset_mock()
+            with patch.object(fake, "run_db_backup", new=run_mock):
+                await getattr(bot_mod.ACGNStockBot.daily_db_backup_loop, "coro", getattr(bot_mod.ACGNStockBot.daily_db_backup_loop, "fn", bot_mod.ACGNStockBot.daily_db_backup_loop))(fake)
+            run_mock.assert_awaited_once_with(prefix="daily")
+
+            # 3. 真正完整且通過 SHA-256 驗證的近期 daily 備份 -> 才允許跳過新備份
+            partial_gz.unlink()
+            (bdir / f"{partial_gz.name}.sha256").unlink()
+            store.create_hot_backup(prefix="daily", retention_days=7)
+            run_mock.reset_mock()
+            with patch.object(fake, "run_db_backup", new=run_mock):
+                await getattr(bot_mod.ACGNStockBot.daily_db_backup_loop, "coro", getattr(bot_mod.ACGNStockBot.daily_db_backup_loop, "fn", bot_mod.ACGNStockBot.daily_db_backup_loop))(fake)
+            run_mock.assert_not_awaited()
+
+    async def test_background_gcs_sync_health_deferred_until_completion_and_drained_on_close(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+            fake = _FakeBotForHardening(store, str(Path(tmp) / ".restart_reason.json"))
+
+            gate = asyncio.Event()
+            sync_result = (False, "gcs timeout")
+
+            async def _delayed_sync(gz_path, sha_path):
+                await gate.wait()
+                return sync_result
+
+            with (
+                patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://demo-bucket"),
+                patch.object(fake, "_sync_backup_to_gcs", side_effect=_delayed_sync),
+                patch.object(fake, "_prune_gcs_backups", new=AsyncMock(return_value=(0, None))),
+            ):
+                info = await fake.run_db_backup(prefix="pre_round", sync_gcs=True, sync_gcs_in_background=True)
+                self.assertTrue(info["gcs_sync_pending"])
+                # 背景上傳尚未結束前，僅記錄本機成功，不可提前標記 GCS 或整體備份成功
+                self.assertIsNotNone(store.get_meta("last_db_local_backup_ok_ts"))
+                self.assertIsNone(store.get_meta("last_db_gcs_sync_ok_ts"))
+                self.assertIsNone(store.get_meta("last_db_backup_ok_ts"))
+
+                # 釋放背景任務並回傳失敗 -> 應累計失敗次數而非標記健康
+                gate.set()
+                await asyncio.gather(*list(fake._bg_tasks))
+                self.assertEqual(store.get_meta("db_backup_fail_streak"), "1")
+                self.assertIsNone(store.get_meta("last_db_gcs_sync_ok_ts"))
+
+                # 第 2 次背景上傳成功 -> 完成後才標記 GCS 與整體健康並歸零失敗次數
+                gate.clear()
+                sync_result = (True, None)
+                await fake.run_db_backup(prefix="pre_round", sync_gcs=True, sync_gcs_in_background=True)
+                gate.set()
+                await asyncio.gather(*list(fake._bg_tasks))
+                self.assertEqual(store.get_meta("db_backup_fail_streak"), "0")
+                self.assertIsNotNone(store.get_meta("last_db_gcs_sync_ok_ts"))
+                self.assertIsNotNone(store.get_meta("last_db_backup_ok_ts"))
+
+            # 驗證 close() 會等待執行中的 _bg_tasks 完成後再關閉
+            drained = False
+
+            async def _short_bg():
+                nonlocal drained
+                await asyncio.sleep(0.02)
+                drained = True
+
+            t_bg = asyncio.create_task(_short_bg())
+            fake._bg_tasks.add(t_bg)
+            t_bg.add_done_callback(fake._bg_tasks.discard)
+            fake._shutdown_notified = True
+            fake.is_closed = lambda: True
+            fake.realtime = SimpleNamespace(stop=AsyncMock())
+            fake.refresh_company_catalog_loop = SimpleNamespace(cancel=lambda: None)
+            fake.refresh_rank_users_loop = SimpleNamespace(cancel=lambda: None)
+            fake._round_scheduler_task = None
+            fake._museum_prefetch_task = None
+            fake._cancel_ddp_disconnect_grace_task = lambda: None
+            fake._ddp_recovery_tasks = set()
+            fake._foundation_end_tasks = {}
+            fake._market_window_tasks = {}
+            fake.scheduled_push_loop = SimpleNamespace(cancel=lambda: None)
+            fake.ddp_sync_watchdog_loop = SimpleNamespace(cancel=lambda: None)
+            fake.vip_watch_loop = SimpleNamespace(cancel=lambda: None)
+            fake.daily_db_backup_loop = SimpleNamespace(cancel=lambda: None)
+            fake.storyteller = SimpleNamespace(close=AsyncMock())
+            fake.api = SimpleNamespace(close=AsyncMock())
+            shim = object.__new__(bot_mod.ACGNStockBot)
+            shim.__dict__.update(fake.__dict__)
+            shim._detect_shutdown_reason = AsyncMock(return_value="test")
+            shim._run_db = fake._run_db
+            shim.is_closed = lambda: True
+            with patch.object(bot_mod.ACGNStockBot.__mro__[1], "close", new=AsyncMock(), create=True):
+                await shim.close()
+            self.assertTrue(drained)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1794,5 +1794,74 @@ class TestSubscriptionStore(unittest.TestCase):
             self.assertIn("backup_age_sec", restored.last_restore_info)
             self.assertGreaterEqual(float(restored.last_restore_info["backup_age_sec"]), 0.0)
 
+    def test_core_record_tables_match_schema_and_count_accurately(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "acgn_bot.db"
+            bdir = Path(tmp) / "db_backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            with sqlite3.connect(db_path) as conn:
+                tables = {
+                    str(r[0])
+                    for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                for tbl in SubscriptionStore._CORE_RECORD_TABLES:
+                    self.assertIn(tbl, tables, f"Core table {tbl} missing from schema")
+                self.assertEqual(SubscriptionStore._count_core_records_conn(conn), 0)
+
+            store.bind_account(1001, "uid_1", "Alice")
+            store.upsert_price_alert(1001, 2001, "c1", "Comp1", 100.0, 5.0)
+            store.add_target_price_alert(1001, 2001, "c1", "Comp1", "lastPrice", "above", 120)
+            with sqlite3.connect(db_path) as conn:
+                self.assertEqual(SubscriptionStore._count_core_records_conn(conn), 3)
+
+    def test_backup_prune_hold_persists_across_second_anomaly_and_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "acgn_bot.db"
+            bdir = Path(tmp) / "db_backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            store.bind_account(1001, "uid_1", "Alice")
+            store.upsert_price_alert(1001, 2001, "c1", "Comp1", 100.0, 5.0)
+
+            # 1. 先建立一份健康備份（同時建立健康基準），再放一份 15 天前的舊健康備份
+            healthy_1 = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNone(healthy_1["prune_skipped_reason"])
+            self.assertIsNone(store.is_backup_prune_held())
+
+            old_healthy = bdir / "daily_20261101_000000_000_old00001.db.gz"
+            old_healthy.write_bytes(Path(healthy_1["path"]).read_bytes())
+            old_ts = time.time() - 15 * 86400
+            os.utime(old_healthy, (old_ts, old_ts))
+
+            # 2. 模擬資料庫關鍵資料表異常歸零 -> 第 1 次異常備份觸發持久化保護鎖
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("DELETE FROM user_bindings")
+                conn.execute("DELETE FROM price_alerts")
+                conn.commit()
+            anom_1 = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(anom_1["prune_skipped_reason"])
+            self.assertIsNotNone(store.is_backup_prune_held())
+            self.assertTrue(old_healthy.exists())
+
+            # 3. 第 2 次相同異常備份仍應比對健康基準，不可解除鎖或刪除舊健康備份
+            anom_2 = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(anom_2["prune_skipped_reason"])
+            self.assertIsNotNone(store.is_backup_prune_held())
+            self.assertTrue(old_healthy.exists())
+
+            # 4. 模擬服務重啟後的 recent_daily 路徑直接呼叫 prune_expired_backups，仍不可刪除舊健康備份
+            restarted_store = SubscriptionStore(db_path, backup_dir=bdir)
+            self.assertIsNotNone(restarted_store.is_backup_prune_held())
+            pruned_while_held = restarted_store.prune_expired_backups(retention_days=7)
+            self.assertEqual(pruned_while_held, [])
+            self.assertTrue(old_healthy.exists())
+
+            # 5. 恢復資料並建立健康備份後，自動解除保護鎖並恢復正常過期清理
+            restarted_store.bind_account(1001, "uid_1", "Alice")
+            restarted_store.upsert_price_alert(1001, 2001, "c1", "Comp1", 100.0, 5.0)
+            healthy_2 = restarted_store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNone(healthy_2["prune_skipped_reason"])
+            self.assertIsNone(restarted_store.is_backup_prune_held())
+            self.assertFalse(old_healthy.exists())
+
 if __name__ == "__main__":
     unittest.main()
