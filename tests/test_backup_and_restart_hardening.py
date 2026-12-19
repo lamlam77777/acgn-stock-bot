@@ -1189,5 +1189,150 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(post_ok["prune_skipped_reason"])
             self.assertIsNone(store.is_backup_prune_held())
 
+    def test_legacy_round_reset_marker_without_active_token_rejected_fail_closed(self):
+        # 驗證升級前殘留於磁碟的舊版換季標記（SQLite 無 active_reset_token 與 invalidated_reset_token）一律採 fail-closed 拒絕
+        for legacy_payload in (
+            {"old_round_id": "r0", "new_round_id": "r1", "reset_token": "legacy_tok_123", "deleted_counts": {"price_alerts": 50}},
+            {"old_round_id": "r0", "new_round_id": "r1", "deleted_counts": {"price_alerts": 50}},
+        ):
+            with self.subTest(has_token="reset_token" in legacy_payload):
+                with tempfile.TemporaryDirectory() as tmp:
+                    bdir = Path(tmp) / "backups"
+                    store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+                    for i in range(10):
+                        store.bind_account(7700 + i, f"u_{i}", f"U {i}")
+                    with store._connect() as conn:
+                        conn.executemany(
+                            "INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price) VALUES (?, ?, ?, ?, ?, ?)",
+                            [(100, 7700 + i, f"c_{i}", f"C {i}", 100, 100) for i in range(50)],
+                        )
+                    pre_b = store.create_hot_backup(prefix="pre_round", retention_days=7)
+                    self.assertIsNone(pre_b["prune_skipped_reason"])
+
+                    # 模擬舊版遺留標記且 SQLite 沒有 active_reset_token / invalidated_reset_token
+                    with store._connect() as conn:
+                        conn.execute("DELETE FROM price_alerts")
+                    marker_path = bdir / SubscriptionStore._ROUND_RESET_MARKER_FILENAME
+                    marker_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+                    self.assertIsNone(store.get_meta(SubscriptionStore._META_ROUND_RESET_ACTIVE_TOKEN))
+                    self.assertIsNone(store.get_meta(SubscriptionStore._META_ROUND_RESET_INVALIDATED_TOKEN))
+
+                    bk = store.create_hot_backup(prefix="daily", retention_days=7)
+                    self.assertIsNotNone(bk["prune_skipped_reason"])
+                    self.assertIsNotNone(store.is_backup_prune_held())
+
+    def test_round_reset_crash_between_db_commit_and_marker_write_is_fail_closed(self):
+        # 驗證 cleanup_for_new_round 先於 SQLite 交易提交新 active_reset_token，再寫入標記檔：
+        # 若程序在寫入新標記檔前中止（磁碟仍殘留舊標記或無標記），後續備份必須維持 fail-closed。
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+            for i in range(10):
+                store.bind_account(7800 + i, f"u_{i}", f"U {i}")
+            with store._connect() as conn:
+                conn.executemany(
+                    "INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(100, 7800 + i, f"c_{i}", f"C {i}", 100, 100) for i in range(50)],
+                )
+            pre_b = store.create_hot_backup(prefix="pre_round", retention_days=7)
+            self.assertIsNone(pre_b["prune_skipped_reason"])
+
+            # 預先放一份舊賽季殘留標記於磁碟
+            store._write_backup_round_reset(
+                bdir,
+                old_round_id="r0",
+                new_round_id="r1",
+                reset_token="stale_old_tok",
+                deleted_counts={"price_alerts": 50},
+            )
+
+            # 模擬 DB 交易已提交新 active_reset_token，但在寫入新標記檔瞬間程序崩潰中斷
+            def _simulate_crash(*args, **kwargs):
+                raise RuntimeError("simulated crash before marker replace")
+
+            with patch.object(SubscriptionStore, "_write_backup_round_reset", side_effect=_simulate_crash):
+                with self.assertRaises(RuntimeError):
+                    store.cleanup_for_new_round("r1", "r2", "賽季二")
+
+            # SQLite 內已提交的是新世代 token，與磁碟殘留的 stale_old_tok 不符 -> 後續備份必為 fail-closed
+            active_tok = store.get_meta(SubscriptionStore._META_ROUND_RESET_ACTIVE_TOKEN)
+            self.assertTrue(bool(active_tok))
+            self.assertNotEqual(active_tok, "stale_old_tok")
+            bk = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(bk["prune_skipped_reason"])
+            self.assertIsNotNone(store.is_backup_prune_held())
+
+    async def test_bind_account_sync_roster_is_atomic_and_view_preserves_pending_on_roster_failure(self):
+        import sqlite3
+        from acgnbot import bind_view as bind_view_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+            discord_uid = 998877
+
+            # 1. 模擬名冊寫入失敗時，bind_account(sync_roster=True) 必須整筆交易回滾，且 BindVerifyView 保留 pending 並回報可重試錯誤
+            locks: dict[int, asyncio.Lock] = {}
+            fake_bot = SimpleNamespace(
+                _pending_binds={
+                    discord_uid: {
+                        "acgn_user_id": "acgn_u_atom",
+                        "acgn_name": "原子測試玩家",
+                        "code": "ACGN-ATOM99",
+                        "expires_at": time.time() + 600.0,
+                    }
+                },
+                get_bind_user_lock=lambda uid: locks.setdefault(int(uid), asyncio.Lock()),
+                api=SimpleNamespace(
+                    get_account_info=AsyncMock(return_value={"name": "原子測試玩家", "about": {"description": "hello ACGN-ATOM99"}})
+                ),
+                store=store,
+                _run_db=lambda fn, *a, **kw: asyncio.to_thread(fn, *a, **kw),
+            )
+            orig_bot = bind_view_mod.bot
+            try:
+                bind_view_mod.install(bot=fake_bot)
+                view = bind_view_mod.BindVerifyView(
+                    discord_user_id=discord_uid,
+                    acgn_user_id="acgn_u_atom",
+                    acgn_name="原子測試玩家",
+                    code="ACGN-ATOM99",
+                    expires_at=time.time() + 600.0,
+                )
+                inter = SimpleNamespace(
+                    user=SimpleNamespace(id=discord_uid),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
+                    edit_original_response=AsyncMock(),
+                )
+                cb = getattr(view.verify_btn, "callback", None)
+                with patch.object(SubscriptionStore, "_upsert_user_conn", side_effect=sqlite3.OperationalError("roster disk full")):
+                    await (cb(inter) if callable(cb) else view.verify_btn(inter, None))
+
+                # 綁定與名冊皆須回滾，pending 保留，UI 回報暫時性錯誤而非靜默失敗
+                self.assertIsNone(store.get_bound_account(discord_uid))
+                self.assertIn(discord_uid, fake_bot._pending_binds)
+                self.assertIn("暫時性資料庫錯誤", inter.edit_original_response.await_args.kwargs["content"])
+
+                # 2. 資料庫恢復且冷卻結束後重按驗證：綁定與名冊在同交易內原子寫入成功
+                view._last_check_ts = 0.0
+                inter2 = SimpleNamespace(
+                    user=SimpleNamespace(id=discord_uid),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
+                    edit_original_response=AsyncMock(),
+                )
+                await (cb(inter2) if callable(cb) else view.verify_btn(inter2, None))
+                bound = store.get_bound_account(discord_uid)
+                self.assertIsNotNone(bound)
+                self.assertEqual(bound.acgn_user_id, "acgn_u_atom")
+                self.assertNotIn(discord_uid, fake_bot._pending_binds)
+                with store._connect() as conn:
+                    row = conn.execute("SELECT name FROM saved_users WHERE user_id = ?", ("acgn_u_atom",)).fetchone()
+                self.assertIsNotNone(row)
+                self.assertEqual(row["name"], "原子測試玩家")
+                inter2.followup.send.assert_awaited_once()
+            finally:
+                bind_view_mod.install(bot=orig_bot)
+
 if __name__ == "__main__":
     unittest.main()

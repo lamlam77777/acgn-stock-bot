@@ -172,13 +172,14 @@ class BindVerifyView(discord.ui.View):
                 )
                 return
 
-            # 驗證通過 → 寫入資料庫（維持嚴格 1 對 1 唯一檢查防搶綁）
+            # 驗證通過 → 單一交易內原子寫入帳號綁定與公開玩家名冊（維持嚴格 1 對 1 唯一檢查防搶綁）
             try:
                 status, conflict = await bot._run_db(
                     bot.store.bind_account,
                     discord_user_id=self.discord_user_id,
                     acgn_user_id=self.acgn_user_id,
                     acgn_user_name=self.acgn_name,
+                    sync_roster=True,
                 )
             except Exception as exc:
                 log.warning("寫入 ACGN 帳號綁定失敗 (discord_uid=%s): %s", self.discord_user_id, exc)
@@ -214,7 +215,6 @@ class BindVerifyView(discord.ui.View):
             )
             return
 
-        await bot._run_db(bot.store.upsert_user, user_id=self.acgn_user_id, name=self.acgn_name)
         ok_embed = discord.Embed(
             title="✅ 驗證通過，已完成帳號綁定",
             description=(

@@ -1164,13 +1164,21 @@ class SubscriptionStore:
         # 僅豁免換季清理已知刪除的賽季訂閱表差異，跨賽季核心資料表、未預期刪除差異與換季後新寫入之流失均須嚴格檢查
         round_reset = cls._read_backup_round_reset(bdir) if hold_info is None else None
         if round_reset is not None:
-            rr_token = str(round_reset.get("reset_token") or "")
-            if invalidated_reset_token and (
-                invalidated_reset_token == "__all__"
-                or (rr_token and invalidated_reset_token == rr_token)
+            rr_token = str(round_reset.get("reset_token") or "").strip()
+            # 嚴格要求 SQLite 必須存在對應的 active_reset_token 且與磁碟標記完全一致，
+            # 任何升級前殘留的舊版標記或未授權標記一律採 fail-closed 拒絕。
+            if (
+                not active_reset_token
+                or not rr_token
+                or rr_token != active_reset_token
+                or (
+                    invalidated_reset_token
+                    and (
+                        invalidated_reset_token == "__all__"
+                        or invalidated_reset_token == rr_token
+                    )
+                )
             ):
-                round_reset = None
-            elif active_reset_token and rr_token != active_reset_token:
                 round_reset = None
         if round_reset is not None:
             if prev_table_counts and core_table_counts is not None:
@@ -2400,6 +2408,8 @@ class SubscriptionStore:
         new_rid = str(new_round_id or "").strip()
         old_rid = str(old_round_id or "").strip()
         p_txt = str(period_txt or "").strip() or "已開始"
+        has_backup_dir = self.backup_dir.is_dir()
+        new_reset_token = uuid.uuid4().hex if has_backup_dir else ""
         with self._connect() as conn:
             for kind, table_name in cleared_tables:
                 rows = conn.execute(
@@ -2506,12 +2516,22 @@ class SubscriptionStore:
                     """,
                     (f"{self._META_SEASONAL_LEGIT_DELETE_PREFIX}{tbl}",),
                 )
+            if has_backup_dir and new_reset_token:
+                # 先於同交易內提交新一代 active_reset_token（不提前刪除舊失效鍵）：
+                # 若程式在寫入標記檔前中止，磁碟上無對應新 token 將自動 fail-closed；
+                # 若標記檔成功原子替換，則 SQLite 與磁碟權杖立即一致，無兩階段視窗。
+                conn.execute(
+                    """
+                    INSERT INTO bot_meta (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (self._META_ROUND_RESET_ACTIVE_TOKEN, new_reset_token),
+                )
             kept_bindings = conn.execute("SELECT COUNT(*) AS c FROM user_bindings").fetchone()["c"]
             kept_users = conn.execute("SELECT COUNT(*) AS c FROM saved_users").fetchone()["c"]
 
         round_reset_marker_written = True
-        if self.backup_dir.is_dir():
-            new_reset_token = uuid.uuid4().hex
+        if has_backup_dir:
             round_reset_marker_written = self._write_backup_round_reset(
                 self.backup_dir,
                 old_round_id=old_rid,
@@ -2530,19 +2550,13 @@ class SubscriptionStore:
             try:
                 with self._connect() as conn:
                     if round_reset_marker_written:
-                        conn.execute(
-                            """
-                            INSERT INTO bot_meta (key, value) VALUES (?, ?)
-                            ON CONFLICT(key) DO UPDATE SET value = excluded.value
-                            """,
-                            (self._META_ROUND_RESET_ACTIVE_TOKEN, new_reset_token),
-                        )
+                        # 新標記檔已成功原子替換，此時才安全清除舊失效鍵（特別是 __all__）
                         conn.execute(
                             "DELETE FROM bot_meta WHERE key = ?",
                             (self._META_ROUND_RESET_INVALIDATED_TOKEN,),
                         )
                     else:
-                        # 新標記寫入失敗時絕不清除舊失效鍵，且明確撤銷有效權杖；若磁碟已有殘留舊標記亦確保其權杖失效
+                        # 新標記寫入失敗時撤銷剛提交的有效權杖並保留既有失效鍵；若磁碟已有殘留舊標記亦鎖死其權杖
                         conn.execute(
                             "DELETE FROM bot_meta WHERE key = ?",
                             (self._META_ROUND_RESET_ACTIVE_TOKEN,),
@@ -2904,6 +2918,8 @@ class SubscriptionStore:
         discord_user_id: int,
         acgn_user_id: str,
         acgn_user_name: str,
+        *,
+        sync_roster: bool = False,
     ) -> tuple[str, BoundAccount | None]:
         """
         1 對 1 綁定 Discord 帳號與 ACGN 帳號（禁止重複綁定）。
@@ -2963,6 +2979,13 @@ class SubscriptionStore:
                     (acgn_user_id,),
                 ).fetchone()
                 return ("acgn_taken", BoundAccount(**dict(conflict_other)) if conflict_other else None)
+            if sync_roster:
+                self._upsert_user_conn(
+                    conn,
+                    user_id=acgn_user_id,
+                    name=acgn_user_name,
+                    now=now,
+                )
         return ("ok", None)
 
     def unbind_account(self, discord_user_id: int) -> bool:
@@ -3271,6 +3294,43 @@ class SubscriptionStore:
                 result[str(row["user_id"])] = str(row["name"])
         return result
 
+    @staticmethod
+    def _upsert_user_conn(
+        conn: sqlite3.Connection,
+        *,
+        user_id: str,
+        name: str,
+        rank_pos: int | None = None,
+        rank_wealth: int = 0,
+        roles: list[str] | None = None,
+        now: float | None = None,
+    ) -> None:
+        """在既有 SQLite 交易內寫入或更新全域公開玩家名冊。"""
+        ts = time.time() if now is None else float(now)
+        roles_json = json.dumps(list(roles), ensure_ascii=False) if roles is not None else None
+        conn.execute(
+            """
+            INSERT INTO saved_users (user_id, name, rank_pos, rank_wealth, roles, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                name = excluded.name,
+                rank_pos = COALESCE(excluded.rank_pos, saved_users.rank_pos),
+                rank_wealth = CASE WHEN excluded.rank_wealth > 0 THEN excluded.rank_wealth ELSE saved_users.rank_wealth END,
+                roles = CASE WHEN ? IS NOT NULL THEN ? ELSE saved_users.roles END,
+                updated_at = excluded.updated_at
+            """,
+            (
+                user_id,
+                name,
+                rank_pos,
+                int(rank_wealth),
+                roles_json if roles_json is not None else "[]",
+                ts,
+                roles_json,
+                roles_json,
+            ),
+        )
+
     def upsert_user(
         self,
         user_id: str,
@@ -3280,30 +3340,14 @@ class SubscriptionStore:
         roles: list[str] | None = None,
     ) -> None:
         """寫入或更新全域公開玩家名冊（不含個人釘選與別稱）。"""
-        now = time.time()
-        roles_json = json.dumps(list(roles), ensure_ascii=False) if roles is not None else None
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO saved_users (user_id, name, rank_pos, rank_wealth, roles, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    name = excluded.name,
-                    rank_pos = COALESCE(excluded.rank_pos, saved_users.rank_pos),
-                    rank_wealth = CASE WHEN excluded.rank_wealth > 0 THEN excluded.rank_wealth ELSE saved_users.rank_wealth END,
-                    roles = CASE WHEN ? IS NOT NULL THEN ? ELSE saved_users.roles END,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    user_id,
-                    name,
-                    rank_pos,
-                    int(rank_wealth),
-                    roles_json if roles_json is not None else "[]",
-                    now,
-                    roles_json,
-                    roles_json,
-                ),
+            self._upsert_user_conn(
+                conn,
+                user_id=user_id,
+                name=name,
+                rank_pos=rank_pos,
+                rank_wealth=rank_wealth,
+                roles=roles,
             )
 
     def get_all_user_roles(self) -> dict[str, list[str]]:

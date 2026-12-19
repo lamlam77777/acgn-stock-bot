@@ -2105,11 +2105,13 @@ class TestSubscriptionStore(unittest.TestCase):
             self.assertFalse(stats_fail["round_reset_marker_written"])
 
             # 2. 若標記中的 deleted_counts 只記錄刪除 10 筆（前基準有 50 筆），實際卻歸零，仍必須觸發異常
+            store.set_meta(store._META_ROUND_RESET_ACTIVE_TOKEN, "tok_partial_floor")
             self.assertTrue(
                 store._write_backup_round_reset(
                     bdir,
                     old_round_id="r1",
                     new_round_id="r2",
+                    reset_token="tok_partial_floor",
                     deleted_counts={"price_alerts": 10},
                 )
             )
