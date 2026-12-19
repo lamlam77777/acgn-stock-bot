@@ -174,6 +174,12 @@ DB_REQUIRE_EXISTING_ON_STARTUP = os.getenv("DB_REQUIRE_EXISTING_ON_STARTUP", "fa
     "on",
 )
 GCS_BACKUP_BUCKET = os.getenv("GCS_BACKUP_BUCKET", "").strip().rstrip("/")
+GCS_BACKUP_PRUNE_ENABLED = os.getenv("GCS_BACKUP_PRUNE_ENABLED", "true").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
 
 USER_SUB_QUOTA_PER_TYPE = _env_int("USER_SUB_QUOTA_PER_TYPE", 30, min_value=0, max_value=500)
 

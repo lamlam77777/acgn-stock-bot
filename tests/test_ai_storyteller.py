@@ -1229,5 +1229,16 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         finally:
             museum_fun_mod.bot = orig_bot
 
+    def test_sanitize_story_output_strips_markdown_links_and_urls(self):
+        from acgnbot.ai_storyteller import sanitize_story_output
+
+        raw = "請看 [點我領獎](https://evil.example/phish) 或前往 https://bad.example/x 與 www.spam.test/123"
+        out = sanitize_story_output(raw)
+        self.assertIn("點我領獎", out)
+        self.assertNotIn("evil.example", out)
+        self.assertNotIn("bad.example", out)
+        self.assertNotIn("www.spam.test", out)
+        self.assertIn("[連結已移除]", out)
+
 if __name__ == "__main__":
     unittest.main()

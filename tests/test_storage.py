@@ -1573,10 +1573,11 @@ class TestSubscriptionStore(unittest.TestCase):
             store = SubscriptionStore(db_path, backup_dir=bdir)
             bdir.mkdir(exist_ok=True)
             now = time.time()
-            old_manual = bdir / "manual_20260101_000000_000.db.gz"
-            old_pre = bdir / "pre_round_20260101_000000_000.db.gz"
+            m_info = store.create_hot_backup(prefix="manual", retention_days=90)
+            p_info = store.create_hot_backup(prefix="pre_round", retention_days=90)
+            old_manual = Path(m_info["path"])
+            old_pre = Path(p_info["path"])
             for fp in (old_manual, old_pre):
-                fp.write_bytes(b"old")
                 os.utime(fp, (now - 40 * 86400.0, now - 40 * 86400.0))
             info = store.create_hot_backup(prefix="daily", retention_days=90)
             self.assertEqual(info["pruned"], 2)
@@ -1727,6 +1728,396 @@ class TestSubscriptionStore(unittest.TestCase):
                 self.assertTrue(Path(info["path"]).is_file())
                 self.assertTrue(Path(info["sha256_path"]).is_file())
                 self.assertIsNotNone(SubscriptionStore._REMOTE_BACKUP_NAME_RE.match(info["filename"]))
+
+    def test_startup_cleans_stale_tmp_and_prunes_corrupted_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "acgn_bot.db"
+            bdir = Path(tmp) / "db_backups"
+            bdir.mkdir(parents=True, exist_ok=True)
+            stale1 = bdir / ".daily_20261218_000000_000_abcd1234.db.tmp"
+            stale2 = bdir / ".daily_20261218_000000_000_abcd1234.db.gz.tmp"
+            stale1.write_bytes(b"partial")
+            stale2.write_bytes(b"partial")
+
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            self.assertFalse(stale1.exists())
+            self.assertFalse(stale2.exists())
+
+            # 建立 7 個 corrupted 隔離目錄，驗證保留最新 5 份
+            croot = bdir / "corrupted"
+            croot.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            for i in range(7):
+                d = croot / f"20261218_00000{i}_100"
+                d.mkdir()
+                (d / "acgn_bot.db").write_bytes(b"bad")
+                ts = now - i * 60
+                os.utime(d, (ts, ts))
+            pruned = SubscriptionStore.prune_all_backups(bdir, retention_days=7)
+            self.assertEqual(len([x for x in pruned if x.startswith("corrupted/")]), 2)
+            self.assertEqual(len(list(croot.iterdir())), 5)
+
+    def test_backup_anomaly_and_restore_age_and_extract_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "acgn_bot.db"
+            bdir = Path(tmp) / "db_backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            info = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIn("duration_sec", info)
+            self.assertIsNone(info["prune_skipped_reason"])
+
+            # 驗證異常體積驟降檢查會觸發暫停清理
+            big_prev = bdir / "daily_20261210_000000_000_aaaa1111.db.gz"
+            big_prev.write_bytes(b"x" * 20000)
+            reason = SubscriptionStore._check_backup_prune_anomaly(
+                bdir,
+                newest_path=Path(info["path"]),
+                newest_size=1000,
+                core_records=0,
+            )
+            self.assertIsNotNone(reason)
+            big_prev.unlink()
+
+            # 驗證解壓大小上限保護
+            orig_cap = SubscriptionStore._MAX_BACKUP_EXTRACT_BYTES
+            try:
+                SubscriptionStore._MAX_BACKUP_EXTRACT_BYTES = 128
+                ok, detail = store._verify_and_extract_backup(Path(info["path"]), bdir / ".cap_test.tmp")
+                self.assertFalse(ok)
+                self.assertIn("size limit", detail)
+            finally:
+                SubscriptionStore._MAX_BACKUP_EXTRACT_BYTES = orig_cap
+
+            # 驗證啟動自動還原會附帶 backup_age_sec
+            db_path.write_bytes(b"corrupted-not-sqlite")
+            restored = SubscriptionStore(db_path, backup_dir=bdir, auto_restore_on_startup=True)
+            self.assertIsNotNone(restored.last_restore_info)
+            self.assertIn("backup_age_sec", restored.last_restore_info)
+            self.assertGreaterEqual(float(restored.last_restore_info["backup_age_sec"]), 0.0)
+
+    def test_core_record_tables_match_schema_and_count_accurately(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "acgn_bot.db"
+            bdir = Path(tmp) / "db_backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            with sqlite3.connect(db_path) as conn:
+                tables = {
+                    str(r[0])
+                    for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                for tbl in SubscriptionStore._CORE_RECORD_TABLES:
+                    self.assertIn(tbl, tables, f"Core table {tbl} missing from schema")
+                self.assertEqual(SubscriptionStore._count_core_records_conn(conn), 0)
+
+            store.bind_account(1001, "uid_1", "Alice")
+            store.upsert_price_alert(1001, 2001, "c1", "Comp1", 100.0, 5.0)
+            store.add_target_price_alert(1001, 2001, "c1", "Comp1", "lastPrice", "above", 120)
+            with sqlite3.connect(db_path) as conn:
+                self.assertEqual(SubscriptionStore._count_core_records_conn(conn), 3)
+
+    def test_backup_prune_hold_persists_across_second_anomaly_and_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "acgn_bot.db"
+            bdir = Path(tmp) / "db_backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            store.bind_account(1001, "uid_1", "Alice")
+            store.upsert_price_alert(1001, 2001, "c1", "Comp1", 100.0, 5.0)
+
+            # 1. 先建立一份健康備份（同時建立健康基準），再放一份 15 天前的舊健康備份
+            healthy_1 = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNone(healthy_1["prune_skipped_reason"])
+            self.assertIsNone(store.is_backup_prune_held())
+
+            old_healthy = bdir / "daily_20261101_000000_000_old00001.db.gz"
+            old_healthy.write_bytes(Path(healthy_1["path"]).read_bytes())
+            old_ts = time.time() - 15 * 86400
+            os.utime(old_healthy, (old_ts, old_ts))
+
+            # 2. 模擬資料庫關鍵資料表異常歸零 -> 第 1 次異常備份觸發持久化保護鎖
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("DELETE FROM user_bindings")
+                conn.execute("DELETE FROM price_alerts")
+                conn.commit()
+            anom_1 = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(anom_1["prune_skipped_reason"])
+            self.assertIsNotNone(store.is_backup_prune_held())
+            self.assertTrue(old_healthy.exists())
+
+            # 3. 第 2 次相同異常備份仍應比對健康基準，不可解除鎖或刪除舊健康備份
+            anom_2 = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(anom_2["prune_skipped_reason"])
+            self.assertIsNotNone(store.is_backup_prune_held())
+            self.assertTrue(old_healthy.exists())
+
+            # 4. 模擬服務重啟後的 recent_daily 路徑直接呼叫 prune_expired_backups，仍不可刪除舊健康備份
+            restarted_store = SubscriptionStore(db_path, backup_dir=bdir)
+            self.assertIsNotNone(restarted_store.is_backup_prune_held())
+            pruned_while_held = restarted_store.prune_expired_backups(retention_days=7)
+            self.assertEqual(pruned_while_held, [])
+            self.assertTrue(old_healthy.exists())
+
+            # 5. 恢復資料並建立健康備份後，自動解除保護鎖並恢復正常過期清理
+            restarted_store.bind_account(1001, "uid_1", "Alice")
+            restarted_store.upsert_price_alert(1001, 2001, "c1", "Comp1", 100.0, 5.0)
+            healthy_2 = restarted_store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNone(healthy_2["prune_skipped_reason"])
+            self.assertIsNone(restarted_store.is_backup_prune_held())
+            self.assertFalse(old_healthy.exists())
+
+    def test_prune_hold_fail_closed_on_invalid_metadata_or_missing_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "acgn_bot.db"
+            bdir = Path(tmp) / "db_backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            store.bind_account(1001, "uid_1", "Alice")
+            healthy_1 = store.create_hot_backup(prefix="daily", retention_days=7)
+
+            old_healthy = bdir / "daily_20261101_000000_000_old00002.db.gz"
+            old_healthy.write_bytes(Path(healthy_1["path"]).read_bytes())
+            old_ts = time.time() - 15 * 86400
+            os.utime(old_healthy, (old_ts, old_ts))
+
+            hold_file = bdir / SubscriptionStore._PRUNE_HOLD_FILENAME
+            # 合法 JSON 但缺少有效 reason / 非 dict 皆必須 fail-closed
+            for bad_payload in ("{}", '{"reason": "   "}', '["not-a-dict"]', "{broken-json"):
+                hold_file.write_text(bad_payload, encoding="utf-8")
+                self.assertIsNotNone(SubscriptionStore.get_backup_prune_hold(bdir))
+                self.assertEqual(store.prune_expired_backups(retention_days=7), [])
+                self.assertTrue(old_healthy.exists())
+
+            # 保護鎖存在但健康基準檔遺失或損壞時，即使新備份體積未低於 70% 也不可自動解除保護鎖
+            base_file = bdir / SubscriptionStore._HEALTHY_BASELINE_FILENAME
+            base_file.unlink(missing_ok=True)
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("DELETE FROM user_bindings")
+                conn.commit()
+            info_missing_base = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(info_missing_base["prune_skipped_reason"])
+            self.assertIsNotNone(store.is_backup_prune_held())
+            self.assertTrue(old_healthy.exists())
+
+            # 健康基準檔為損壞/無效數值時亦禁止解除保護鎖
+            base_file.write_text('{"filename": "", "size_bytes": 0, "core_records": -1}', encoding="utf-8")
+            info_bad_base = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(info_bad_base["prune_skipped_reason"])
+            self.assertIsNotNone(store.is_backup_prune_held())
+            self.assertTrue(old_healthy.exists())
+
+    def test_first_baseline_migration_probes_previous_backup_core_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "acgn_bot.db"
+            bdir = Path(tmp) / "db_backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            store.bind_account(1001, "uid_1", "Alice")
+            store.upsert_price_alert(1001, 2001, "c1", "Comp1", 100.0, 5.0)
+            prev = store.create_hot_backup(prefix="daily", retention_days=7)
+
+            # 模擬從舊版升級：尚無 .backup_healthy_baseline.json，但目錄有舊健康備份
+            base_file = bdir / SubscriptionStore._HEALTHY_BASELINE_FILENAME
+            base_file.unlink(missing_ok=True)
+            self.assertFalse(base_file.exists())
+
+            # 刪除關鍵資料列（SQLite 檔案大小未必大幅縮水），首次建基準必須探查舊備份 core_records 並攔截
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("DELETE FROM user_bindings")
+                conn.execute("DELETE FROM price_alerts")
+                conn.commit()
+            anom = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(anom["prune_skipped_reason"])
+            self.assertIn("異常歸零", anom["prune_skipped_reason"])
+            self.assertFalse(base_file.exists())
+            self.assertIsNotNone(store.is_backup_prune_held())
+            self.assertTrue(Path(prev["path"]).exists())
+
+    def test_protected_filenames_exempt_from_local_rotation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "acgn_bot.db"
+            bdir = Path(tmp) / "db_backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            b1 = store.create_hot_backup(prefix="daily", retention_days=7)
+            b2 = store.create_hot_backup(prefix="daily", retention_days=7)
+            b3 = store.create_hot_backup(prefix="daily", retention_days=7)
+            old_ts = time.time() - 15 * 86400.0
+            os.utime(b1["path"], (old_ts, old_ts))
+            os.utime(b2["path"], (old_ts - 60, old_ts - 60))
+
+            pruned = store.prune_expired_backups(
+                retention_days=7,
+                protected_filenames={b1["filename"]},
+            )
+            self.assertIn(b2["filename"], pruned)
+            self.assertNotIn(b1["filename"], pruned)
+            self.assertTrue(Path(b1["path"]).exists())
+            self.assertFalse(Path(b2["path"]).exists())
+            self.assertTrue(Path(b3["path"]).exists())
+
+    def test_partial_core_data_loss_1000_to_1_and_per_table_drop_triggers_hold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "acgn_bot.db"
+            bdir = Path(tmp) / "db_backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+
+            # 寫入 1,000 筆 price_alerts 與 20 筆 user_bindings
+            with sqlite3.connect(db_path) as conn:
+                conn.executemany(
+                    """
+                    INSERT INTO price_alerts (
+                        channel_id, user_id, company_id, company_name,
+                        last_price, list_price
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    [(1001, 2000 + i, f"c{i}", f"Comp{i}", 100, 100) for i in range(1000)],
+                )
+                conn.commit()
+            for i in range(20):
+                store.bind_account(3000 + i, f"uid_{i}", f"User{i}")
+
+            healthy_1 = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNone(healthy_1["prune_skipped_reason"])
+            self.assertEqual(healthy_1["core_records"], 1020)
+
+            old_healthy = bdir / "daily_20261101_000000_000_old1000.db.gz"
+            old_healthy.write_bytes(Path(healthy_1["path"]).read_bytes())
+            old_ts = time.time() - 15 * 86400.0
+            os.utime(old_healthy, (old_ts, old_ts))
+
+            # 1. 模擬 1,000 筆驟降至 1 筆（未執行 VACUUM，SQLite 檔大小幾乎不變）
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("DELETE FROM price_alerts WHERE company_id != 'c0'")
+                conn.execute("DELETE FROM user_bindings")
+                conn.commit()
+            anom_partial = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertEqual(anom_partial["core_records"], 1)
+            self.assertIsNotNone(anom_partial["prune_skipped_reason"])
+            self.assertIn("驟降", anom_partial["prune_skipped_reason"])
+            self.assertIsNotNone(store.is_backup_prune_held())
+            self.assertTrue(old_healthy.exists())
+            # 健康基準不可被這份殘缺備份覆蓋
+            base_after = SubscriptionStore._read_backup_healthy_baseline(bdir)
+            self.assertEqual(base_after["filename"], healthy_1["filename"])
+            self.assertEqual(base_after["core_records"], 1020)
+
+            # 2. 模擬單一核心表（user_bindings）由 20 歸零，但總筆數仍有 1,000 筆 -> 逐表檢查仍須攔截
+            with sqlite3.connect(db_path) as conn:
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO price_alerts (
+                        channel_id, user_id, company_id, company_name,
+                        last_price, list_price
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    [(1001, 2000 + i, f"c{i}", f"Comp{i}", 100, 100) for i in range(1000)],
+                )
+                conn.commit()
+            anom_single_tbl = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertEqual(anom_single_tbl["core_records"], 1000)
+            self.assertIsNotNone(anom_single_tbl["prune_skipped_reason"])
+            self.assertIn("user_bindings", anom_single_tbl["prune_skipped_reason"])
+            self.assertTrue(old_healthy.exists())
+
+
+    def test_round_cleanup_after_pre_round_backup_does_not_trigger_false_prune_hold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+
+            # 1. 賽季中：建立跨賽季核心資料（user_bindings=20）與大量賽季訂閱（price_alerts=200、scheduled_subs=30）
+            for i in range(20):
+                store.bind_account(5000 + i, f"acgn_u_{i}", f"User {i}")
+            with store._connect() as conn:
+                conn.executemany(
+                    "INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(100, 1000 + i, f"comp_{i}", f"Comp {i}", 100, 100) for i in range(200)],
+                )
+                conn.executemany(
+                    "INSERT INTO scheduled_subs (channel_id, user_id, company_id, company_name, interval_minutes) VALUES (?, ?, ?, ?, ?)",
+                    [(100, 1000 + i, f"scomp_{i}", f"SComp {i}", 60) for i in range(30)],
+                )
+
+            # 2. 換季前建立 pre_round 備份成為舊賽季健康基準
+            pre_b = store.create_hot_backup(prefix="pre_round", retention_days=7)
+            self.assertIsNone(pre_b["prune_skipped_reason"])
+            self.assertIsNone(store.is_backup_prune_held())
+
+            # 3. 執行正常換季清理（清空所有賽季訂閱表，保留 user_bindings）
+            cleanup_stats = store.cleanup_for_new_round("round_old", "round_new", "新賽季")
+            self.assertEqual(cleanup_stats["deleted_price_alerts"], 200)
+            self.assertEqual(cleanup_stats["deleted_scheduled"], 30)
+            self.assertEqual(cleanup_stats["kept_bindings"], 20)
+
+            # 4. 換季後首次日備份不應誤觸發保護鎖，且應更新健康基準並消費換季標記
+            daily_b = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNone(daily_b["prune_skipped_reason"])
+            self.assertIsNone(store.is_backup_prune_held())
+            self.assertIsNone(store._read_backup_round_reset(bdir))
+
+            # 5. 新賽季累積訂閱後，若非換季情境下無故清空 price_alerts，仍必須觸發保護鎖
+            with store._connect() as conn:
+                conn.executemany(
+                    "INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(100, 2000 + i, f"ncomp_{i}", f"NComp {i}", 100, 100) for i in range(20)],
+                )
+            mid_b = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNone(mid_b["prune_skipped_reason"])
+            with store._connect() as conn:
+                conn.execute("DELETE FROM price_alerts")
+            bad_mid_b = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(bad_mid_b["prune_skipped_reason"])
+            self.assertIn("price_alerts", str(bad_mid_b["prune_skipped_reason"]))
+            self.assertIsNotNone(store.is_backup_prune_held())
+
+            # 6. 若換季清理後跨賽季核心表 user_bindings 異常歸零，仍必須觸發保護鎖
+            with store._connect() as conn:
+                conn.executemany(
+                    "INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(100, 3000 + i, f"rcomp_{i}", f"RComp {i}", 100, 100) for i in range(20)],
+                )
+            store.clear_backup_prune_hold(bdir)
+            pre_b2 = store.create_hot_backup(prefix="pre_round", retention_days=7)
+            self.assertIsNone(pre_b2["prune_skipped_reason"])
+            store.cleanup_for_new_round("round_new", "round_3", "第三賽季")
+            with store._connect() as conn:
+                conn.execute("DELETE FROM user_bindings")
+            bad_post_round = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(bad_post_round["prune_skipped_reason"])
+            self.assertIn("跨賽季核心資料表", str(bad_post_round["prune_skipped_reason"]))
+            self.assertIsNotNone(store.is_backup_prune_held())
+
+
+    def test_round_reset_marker_write_failure_is_reported_and_expected_floor_enforced(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=bdir)
+            for i in range(10):
+                store.bind_account(7000 + i, f"u_{i}", f"U {i}")
+            with store._connect() as conn:
+                conn.executemany(
+                    "INSERT INTO price_alerts (channel_id, user_id, company_id, company_name, last_price, list_price) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(100, 7000 + i, f"c_{i}", f"C {i}", 100, 100) for i in range(50)],
+                )
+            pre_b = store.create_hot_backup(prefix="pre_round", retention_days=7)
+            self.assertIsNone(pre_b["prune_skipped_reason"])
+
+            # 1. 換季標記寫入失敗必須明確回報 round_reset_marker_written=False（不可靜默忽略）
+            with patch.object(store, "_write_backup_round_reset", return_value=False):
+                stats_fail = store.cleanup_for_new_round("r1", "r2", "新賽季")
+            self.assertFalse(stats_fail["round_reset_marker_written"])
+
+            # 2. 若標記中的 deleted_counts 只記錄刪除 10 筆（前基準有 50 筆），實際卻歸零，仍必須觸發異常
+            store.set_meta(store._META_ROUND_RESET_ACTIVE_TOKEN, "tok_partial_floor")
+            self.assertTrue(
+                store._write_backup_round_reset(
+                    bdir,
+                    old_round_id="r1",
+                    new_round_id="r2",
+                    reset_token="tok_partial_floor",
+                    deleted_counts={"price_alerts": 10},
+                )
+            )
+            bad_b = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNotNone(bad_b["prune_skipped_reason"])
+            self.assertIn("price_alerts", str(bad_b["prune_skipped_reason"]))
 
 if __name__ == "__main__":
     unittest.main()

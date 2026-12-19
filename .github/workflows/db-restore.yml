@@ -27,6 +27,11 @@ on:
         required: false
         default: ""
         type: string
+      allow_missing_sha256:
+        description: "允許略過缺少 .sha256 校驗檔的舊備份（預設 false，強制驗證）"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -103,13 +108,14 @@ jobs:
           MODE: ${{ inputs.mode }}
           BACKUP_FILE: ${{ inputs.backup_file }}
           GCS_BUCKET_INPUT: ${{ inputs.gcs_bucket }}
+          ALLOW_MISSING_SHA256: ${{ inputs.allow_missing_sha256 }}
         with:
           host: ${{ secrets.GCP_HOST }}
           username: ${{ secrets.GCP_USER }}
           key: ${{ secrets.GCP_SSH_KEY }}
           fingerprint: ${{ secrets.GCP_SSH_FINGERPRINT }}
           port: 22
-          envs: MODE,BACKUP_FILE,GCS_BUCKET_INPUT
+          envs: MODE,BACKUP_FILE,GCS_BUCKET_INPUT,ALLOW_MISSING_SHA256
           script: |
             set -euo pipefail
             cd ~
@@ -168,7 +174,21 @@ jobs:
               fi
               echo "Downloading ${BACKUP_FILE} from ${GCS_BUCKET} ..."
               gcloud storage cp "${GCS_BUCKET}/${BACKUP_FILE}" "$TARGET_GZ"
-              gcloud storage cp "${GCS_BUCKET}/${BACKUP_FILE}.sha256" "$TARGET_SHA" || true
+              SHA_ERR_FILE="$(mktemp)"
+              if ! gcloud storage cp "${GCS_BUCKET}/${BACKUP_FILE}.sha256" "$TARGET_SHA" 2>"$SHA_ERR_FILE"; then
+                SHA_ERR="$(cat "$SHA_ERR_FILE" 2>/dev/null || true)"
+                rm -f "$SHA_ERR_FILE"
+                [ -n "$SHA_ERR" ] && printf '%s\n' "$SHA_ERR" >&2
+                if [ "${ALLOW_MISSING_SHA256:-false}" = "true" ] && printf '%s' "$SHA_ERR" | grep -Eiq 'matched no objects|NotFound|HTTPError 404|status[=: ]+404|code[=: ]+404|does not exist|No URLs matched'; then
+                  rm -f "$TARGET_SHA"
+                  echo "Warning: .sha256 object not found in GCS, and allow_missing_sha256=true; continuing."
+                else
+                  echo "Error: Failed to download ${BACKUP_FILE}.sha256 from GCS (only object-not-found may be skipped when allow_missing_sha256=true)."
+                  exit 1
+                fi
+              else
+                rm -f "$SHA_ERR_FILE"
+              fi
             fi
 
             if [ ! -f "$TARGET_GZ" ]; then
@@ -180,8 +200,11 @@ jobs:
             if [ -f "$TARGET_SHA" ]; then
               echo "Verifying SHA-256 checksum..."
               (cd "$BACKUP_DIR" && sha256sum -c "$(basename "$TARGET_SHA")")
+            elif [ "${ALLOW_MISSING_SHA256:-false}" = "true" ]; then
+              echo "Warning: .sha256 file not found (allow_missing_sha256=true); proceeding with gzip + SQLite integrity_check."
             else
-              echo "Warning: .sha256 file not found; proceeding with gzip + SQLite integrity_check."
+              echo "Error: Required .sha256 checksum file not found: $TARGET_SHA"
+              exit 1
             fi
 
             TS="$(date -u +%Y%m%d_%H%M%S)"
@@ -194,7 +217,25 @@ jobs:
             trap cleanup_stage EXIT
 
             echo "Decompressing and running PRAGMA integrity_check before stopping service..."
-            gzip -dc "$TARGET_GZ" > "$STAGE_DB"
+            ./venv/bin/python -c 'import gzip, os, shutil, sys
+            max_bytes = 512 * 1024 * 1024
+            min_free_bytes = 64 * 1024 * 1024
+            out_dir = os.path.dirname(os.path.abspath(sys.argv[2]))
+            if shutil.disk_usage(out_dir).free < min_free_bytes:
+                raise SystemExit(f"insufficient disk space before decompress (< {min_free_bytes} bytes free)")
+            total = 0
+            with gzip.open(sys.argv[1], "rb") as fin, open(sys.argv[2], "wb") as fout:
+                while True:
+                    chunk = fin.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise SystemExit(f"decompressed backup exceeds {max_bytes} bytes limit")
+                    fout.write(chunk)
+            if shutil.disk_usage(out_dir).free < min_free_bytes:
+                raise SystemExit(f"insufficient disk space after decompress (< {min_free_bytes} bytes free)")
+            ' "$TARGET_GZ" "$STAGE_DB"
             ./venv/bin/python -c 'import sqlite3, sys; conn = sqlite3.connect(sys.argv[1]); rows = conn.execute("PRAGMA integrity_check").fetchall(); conn.close(); ok = len(rows) == 1 and str(rows[0][0]).lower() == "ok"; print("integrity_check:", rows[:3]); sys.exit(0 if ok else 1)' "$STAGE_DB"
 
             # 驗證通過後才停機並隔離舊檔（含 -wal/-shm），同時設定失敗自動回滾
@@ -221,13 +262,17 @@ jobs:
                 echo "Original DB was not yet isolated; preserving original DB untouched."
               fi
               if [ "$STOPPED_SERVICE" -eq 1 ]; then
+                printf '{"reason":"restore_rollback","backup_file":"%s","ts":%s}\n' "$BACKUP_FILE" "$(date +%s)" > .restart_reason.json || rm -f .restart_reason.json || true
                 sudo systemctl start acgn-bot || true
+              else
+                rm -f .restart_reason.json || true
               fi
               rm -f "$STAGE_DB" || true
               exit 1
             }
             trap rollback ERR
 
+            printf '{"reason":"db_restore","backup_file":"%s","ts":%s}\n' "$BACKUP_FILE" "$(date +%s)" > .restart_reason.json
             echo "Stopping acgn-bot service..."
             sudo systemctl stop acgn-bot
             STOPPED_SERVICE=1
@@ -249,7 +294,10 @@ jobs:
             READY=0
             for i in $(seq 1 15); do
               sleep 2
-              sudo systemctl is-active --quiet acgn-bot
+              if ! sudo systemctl is-active --quiet acgn-bot; then
+                echo "Waiting for acgn-bot.service to become active (attempt $i/15)..."
+                continue
+              fi
               MAIN_PID="$(systemctl show -p MainPID --value acgn-bot)"
               if ./venv/bin/python -c 'import json, os, sys; pid = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 0; d = json.load(open("bot_health.json", encoding="utf-8")) if pid > 0 and os.path.exists("bot_health.json") else {}; desired = int(d.get("desired_subs") or 0); ready = int(d.get("ready_subs") or 0); failed = int(d.get("failed_subs") or 0); state = str(d.get("ddp_resub_state") or ""); full_ok = failed == 0 and bool(d.get("ddp_subs_synced")); batch_ok = failed == 0 and desired > 18 and ready >= 18 and state == "syncing"; ok = int(d.get("pid") or 0) == pid and bool(d.get("discord_ready")) and bool(d.get("ddp_connected")) and (full_ok or batch_ok); sys.exit(0 if ok else 1)' "$MAIN_PID"; then
                 READY=1

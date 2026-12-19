@@ -69,6 +69,8 @@ _DEFAULT_5XX_BACKOFF_SEC = 15.0
 _MENTION_RE = re.compile(r"<(?:@[!&]?|#)\d+>")
 _EVERYONE_RE = re.compile(r"@(everyone|here)\b", re.IGNORECASE)
 _MULTI_BLANK_RE = re.compile(r"\n{3,}")
+_MD_LINK_RE = re.compile(r"\[([^\]\n]{1,120})\]\(\s*(?:https?://|mailto:|discord://)[^)\s]+\s*\)", re.IGNORECASE)
+_BARE_URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 _META_KEY_DAY_TS = "ai_story_day_ts_json"
@@ -256,6 +258,8 @@ def sanitize_story_output(text: str, *, max_chars: int = _MAX_OUTPUT_CHARS) -> s
         lines = cleaned.splitlines()
         if len(lines) >= 3:
             cleaned = "\n".join(lines[1:-1]).strip()
+    cleaned = _MD_LINK_RE.sub(lambda m: m.group(1), cleaned)
+    cleaned = _BARE_URL_RE.sub("[連結已移除]", cleaned)
     cleaned = _EVERYONE_RE.sub(lambda m: f"@\u200b{m.group(1)}", cleaned)
     cleaned = _MENTION_RE.sub("[提及]", cleaned)
     cleaned = _MULTI_BLANK_RE.sub("\n\n", cleaned)

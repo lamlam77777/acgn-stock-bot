@@ -242,6 +242,7 @@ class SubscriptionStore:
             self.backup_dir = Path(self.db_path).resolve().parent / "db_backups"
         self.require_existing_db = bool(require_existing_db)
         self.last_restore_info: dict[str, Any] | None = None
+        self._in_memory_prune_hold: dict[str, Any] | None = None
         if self.db_path != ":memory:":
             if auto_restore_on_startup:
                 self._maybe_auto_restore_on_startup()
@@ -249,6 +250,8 @@ class SubscriptionStore:
                 self._assert_existing_db_present()
         self._init_db()
         self._mark_db_initialized()
+        if self.db_path != ":memory:":
+            self._cleanup_stale_backup_tmps()
 
     def _initialized_sentinel_paths(self) -> list[Path]:
         if self.db_path == ":memory:":
@@ -305,6 +308,22 @@ class SubscriptionStore:
                     break
                 h.update(chunk)
         return h.hexdigest()
+
+    def verify_backup_sha256(self, gz_path: str | Path) -> bool:
+        """檢查備份檔是否具有對應 .sha256 側車檔且雜湊值相符。"""
+        p = Path(gz_path)
+        sha_file = p.parent / f"{p.name}.sha256"
+        if not p.is_file() or not sha_file.is_file():
+            return False
+        try:
+            parts = sha_file.read_text(encoding="utf-8").strip().split()
+            if not parts:
+                return False
+            expected = parts[0].lower()
+            actual = self._sha256_file(p).lower()
+            return actual == expected
+        except Exception:
+            return False
 
     @staticmethod
     def _is_transient_sqlite_error(exc: BaseException) -> bool:
@@ -384,23 +403,58 @@ class SubscriptionStore:
                     os.replace(str(src), str(dst))
         return qdir
 
-    def _verify_and_extract_backup(self, gz_path: Path, tmp_out: Path) -> tuple[bool, str]:
-        """驗證 .sha256（若存在）、解壓至 tmp_out 並執行完整 PRAGMA integrity_check。"""
+    _MAX_BACKUP_EXTRACT_BYTES = 512 * 1024 * 1024  # 512 MiB 解壓安全上限
+
+    def _cleanup_stale_backup_tmps(self, *, max_age_sec: float = 0.0) -> list[str]:
+        """啟動時清理因 SIGKILL 或意外中斷殘留於備份目錄的隱藏 .tmp 暫存檔。"""
+        if not self.backup_dir.is_dir():
+            return []
+        now = time.time()
+        removed: list[str] = []
+        for p in self.backup_dir.iterdir():
+            if not p.is_file():
+                continue
+            if not (p.name.startswith(".") and p.name.endswith(".tmp")):
+                continue
+            try:
+                if max_age_sec > 0.0 and (now - p.stat().st_mtime) < max_age_sec:
+                    continue
+                p.unlink()
+                removed.append(p.name)
+            except OSError:
+                continue
+        if removed:
+            _storage_log.info("已清理 %d 個殘留的備份暫存檔: %s", len(removed), ", ".join(removed[:5]))
+        return removed
+
+    @classmethod
+    def _verify_and_extract_backup(cls, gz_path: Path, tmp_out: Path) -> tuple[bool, str]:
+        """驗證 .sha256（若存在）、受上限保護地解壓至 tmp_out 並執行完整 PRAGMA integrity_check。"""
         sha_file = gz_path.parent / f"{gz_path.name}.sha256"
         if sha_file.is_file():
             try:
                 expected = sha_file.read_text(encoding="utf-8").strip().split()[0].lower()
             except Exception as exc:
                 return (False, f"cannot read sha256: {exc}")
-            actual = self._sha256_file(gz_path).lower()
+            actual = cls._sha256_file(gz_path).lower()
             if actual != expected:
                 return (False, f"sha256 mismatch ({actual[:12]} != {expected[:12]})")
+        else:
+            _storage_log.warning("備份檔 %s 缺少對應的 .sha256 校驗檔，將改以 gzip 與 integrity_check 驗證。", gz_path.name)
         try:
+            total_written = 0
             with gzip.open(gz_path, "rb") as gfp, open(tmp_out, "wb") as out_fp:
-                shutil.copyfileobj(gfp, out_fp, length=65536)
+                while True:
+                    chunk = gfp.read(65536)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > cls._MAX_BACKUP_EXTRACT_BYTES:
+                        return (False, f"gzip extract exceeded size limit ({cls._MAX_BACKUP_EXTRACT_BYTES} bytes)")
+                    out_fp.write(chunk)
         except Exception as exc:
             return (False, f"gzip extract failed: {exc}")
-        status, detail = self._verify_sqlite_file(tmp_out, quick=False)
+        status, detail = cls._verify_sqlite_file(tmp_out, quick=False)
         if status != "ok":
             return (False, f"integrity_check failed ({status}): {detail}")
         return (True, "ok")
@@ -484,11 +538,14 @@ class SubscriptionStore:
                 shutil.copyfile(str(tmp_out), str(staged_target))
                 qdir = self._quarantine_db_files(db_file, subdir_name=f"{ts_tag}_{os.getpid()}")
                 os.replace(str(staged_target), str(db_file))
+                now_ts = time.time()
+                backup_mtime = float(item.get("mtime") or now_ts)
                 self.last_restore_info = {
                     "backup_name": cand.name,
                     "reason": reason,
                     "quarantine_dir": str(qdir),
-                    "restored_at": time.time(),
+                    "restored_at": now_ts,
+                    "backup_age_sec": max(0.0, now_ts - backup_mtime),
                 }
                 _storage_log.warning(
                     "偵測到 SQLite 資料庫異常 (%s)，已自動從備份 %s 還原並隔離舊檔至 %s",
@@ -515,6 +572,7 @@ class SubscriptionStore:
         prefix: str = "daily",
         retention_days: int = 7,
         backup_dir: str | Path | None = None,
+        protected_filenames: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         """以 SQLite Online Backup API 建立 WAL 安全的熱備份（.db.gz + .sha256）並執行保留天數清理。"""
         safe_prefix = re.sub(r"[^A-Za-z0-9_-]+", "_", str(prefix or "daily").strip())[:32] or "daily"
@@ -532,16 +590,28 @@ class SubscriptionStore:
         final_gz = bdir / f"{base_name}.db.gz"
         final_sha = bdir / f"{base_name}.db.gz.sha256"
 
+        t0 = time.monotonic()
         src_conn: sqlite3.Connection | None = None
         dst_conn: sqlite3.Connection | None = None
+        core_records = 0
+        core_table_counts: dict[str, int] = {}
+        seasonal_inserts_since_reset: dict[str, int] = {}
+        invalidated_reset_token = ""
         try:
             src_conn = sqlite3.connect(self.db_path, timeout=30.0)
             dst_conn = sqlite3.connect(str(tmp_db), timeout=30.0)
-            src_conn.backup(dst_conn, pages=100, sleep=0.05)
+            # WAL 模式下以單次一致快照備份（pages=-1），避免分頁步進期間被持續寫入打斷重啟
+            src_conn.backup(dst_conn, pages=-1)
             src_conn.close()
             src_conn = None
 
             check_rows = dst_conn.execute("PRAGMA integrity_check").fetchall()
+            core_table_counts = self._count_core_records_by_table_conn(dst_conn)
+            core_records = sum(core_table_counts.values())
+            seasonal_inserts_since_reset = self._read_seasonal_insert_counts_conn(dst_conn)
+            seasonal_legit_deletes_since_reset = self._read_seasonal_legit_delete_counts_conn(dst_conn)
+            active_reset_token = self._read_round_reset_active_token_conn(dst_conn)
+            invalidated_reset_token = self._read_round_reset_invalidated_token_conn(dst_conn)
             dst_conn.close()
             dst_conn = None
             if not (check_rows and len(check_rows) == 1 and str(check_rows[0][0]).strip().lower() == "ok"):
@@ -558,6 +628,12 @@ class SubscriptionStore:
                 ) as gz_fp,
             ):
                 shutil.copyfileobj(in_fp, gz_fp, length=65536)
+                gz_fp.flush()
+                raw_gz_fp.flush()
+                try:
+                    os.fsync(raw_gz_fp.fileno())
+                except OSError:
+                    pass
             digest = self._sha256_file(tmp_gz)
             tmp_sha.write_text(f"{digest}  {final_gz.name}\n", encoding="utf-8")
 
@@ -582,27 +658,705 @@ class SubscriptionStore:
                     except OSError:
                         pass
 
+        duration_sec = round(max(0.0, time.monotonic() - t0), 3)
+        if duration_sec >= 5.0:
+            _storage_log.warning("SQLite 熱備份耗時較長：%s (%.2fs, %.1f KB)", final_gz.name, duration_sec, size_bytes / 1024.0)
+        else:
+            _storage_log.info("SQLite 熱備份已寫入：%s (%.2fs, %.1f KB, core_records=%d)", final_gz.name, duration_sec, size_bytes / 1024.0, core_records)
+
         try:
             sentinel = bdir / ".db_initialized"
             if not sentinel.exists():
                 sentinel.write_text("1\n", encoding="utf-8")
         except OSError:
             pass
-        pruned_files = self.prune_all_backups(
+
+        existing_hold = self.is_backup_prune_held(backup_dir=bdir)
+        prune_skipped_reason = self._check_backup_prune_anomaly(
             bdir,
-            retention_days=retention_days,
-            extra_prefixes=(safe_prefix,),
+            newest_path=final_gz,
+            newest_size=size_bytes,
+            core_records=core_records,
+            core_table_counts=core_table_counts,
+            seasonal_inserts_since_reset=seasonal_inserts_since_reset,
+            seasonal_legit_deletes_since_reset=seasonal_legit_deletes_since_reset,
+            active_reset_token=active_reset_token,
+            invalidated_reset_token=invalidated_reset_token,
+            active_hold=existing_hold,
         )
+        prune_hold_persisted = True
+        if prune_skipped_reason:
+            hold_payload = self._build_backup_prune_hold_payload(
+                bdir,
+                reason=prune_skipped_reason,
+                unhealthy_filename=final_gz.name,
+                newest_size=size_bytes,
+                core_records=core_records,
+                existing_hold=existing_hold,
+            )
+            self._in_memory_prune_hold = dict(hold_payload)
+            hold_file_ok = self._set_backup_prune_hold(
+                bdir,
+                reason=prune_skipped_reason,
+                unhealthy_filename=final_gz.name,
+                newest_size=size_bytes,
+                core_records=core_records,
+            )
+            hold_db_ok = False
+            if not hold_file_ok:
+                hold_db_ok = self._set_db_backup_prune_hold(hold_payload)
+            prune_hold_persisted = bool(hold_file_ok or hold_db_ok)
+            if hold_file_ok:
+                _storage_log.warning("偵測到異常備份（%s），已持久化暫停所有本機與遠端備份清理直到恢復健康備份。", prune_skipped_reason)
+            elif hold_db_ok:
+                _storage_log.warning("偵測到異常備份（%s），保護鎖檔寫入失敗，已改由 SQLite bot_meta 持久化暫停所有備份清理。", prune_skipped_reason)
+            else:
+                _storage_log.error("偵測到異常備份（%s），保護鎖檔與 SQLite 備援皆無法寫入，僅維持本程序記憶體保護鎖，請立即檢查磁碟與資料庫權限。", prune_skipped_reason)
+            pruned_files: list[str] = []
+        else:
+            # 確認本次為健康備份：解除先前的異常暫停旗標（檔案、SQLite 備援與記憶體）、消費換季基準旗標並更新健康基準
+            self.clear_backup_prune_hold(bdir)
+            self._clear_db_backup_prune_hold()
+            self._in_memory_prune_hold = None
+            self.invalidate_backup_round_reset(bdir)
+            self._write_backup_healthy_baseline(
+                bdir,
+                filename=final_gz.name,
+                size_bytes=size_bytes,
+                core_records=core_records,
+                core_table_counts=core_table_counts,
+            )
+            pruned_files = self.prune_all_backups(
+                bdir,
+                retention_days=retention_days,
+                extra_prefixes=(safe_prefix,),
+                protected_filenames=protected_filenames,
+            )
         return {
             "path": str(final_gz),
             "sha256_path": str(final_sha),
             "filename": final_gz.name,
             "sha256": digest,
             "size_bytes": size_bytes,
+            "duration_sec": duration_sec,
+            "core_records": core_records,
+            "prune_skipped_reason": prune_skipped_reason,
+            "prune_hold_persisted": prune_hold_persisted,
             "pruned": len(pruned_files),
             "pruned_files": pruned_files,
             "prefix": safe_prefix,
         }
+
+    _PERSISTENT_CORE_TABLES = (
+        "user_bindings",
+        "foundation_alerts",
+        "market_event_alerts",
+    )
+    _SEASONAL_CORE_TABLES = (
+        "scheduled_subs",
+        "price_alerts",
+        "target_price_alerts",
+        "order_alerts",
+        "trade_alerts",
+        "foundation_invest_alerts",
+        "vip_alerts",
+    )
+    _CORE_RECORD_TABLES = _PERSISTENT_CORE_TABLES + _SEASONAL_CORE_TABLES
+    _PRUNE_HOLD_FILENAME = ".backup_prune_hold.json"
+    _HEALTHY_BASELINE_FILENAME = ".backup_healthy_baseline.json"
+    _ROUND_RESET_MARKER_FILENAME = ".backup_round_reset.json"
+    _PENDING_GCS_FALLBACK_FILENAME = ".pending_gcs_uploads_fallback.json"
+    _PENDING_GCS_FALLBACK_CORRUPT_FILENAME = ".pending_gcs_uploads_fallback_corrupt.json"
+    _META_SEASONAL_INSERT_PREFIX = "seasonal_insert_epoch_"
+    _META_SEASONAL_LEGIT_DELETE_PREFIX = "seasonal_legit_delete_epoch_"
+    _META_ROUND_RESET_ACTIVE_TOKEN = "backup_round_reset_active_token"
+    _META_ROUND_RESET_INVALIDATED_TOKEN = "backup_round_reset_invalidated_token"
+    _META_BACKUP_PRUNE_HOLD = "backup_prune_hold_fallback"
+
+    @classmethod
+    def get_backup_prune_hold(cls, bdir: str | Path) -> dict[str, Any] | None:
+        """讀取持久化之備份異常暫停清理狀態（若檔案存在且有效則回傳 dict，否則回傳 None）。"""
+        hold_path = Path(bdir) / cls._PRUNE_HOLD_FILENAME
+        if not hold_path.is_file():
+            return None
+        try:
+            raw = json.loads(hold_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("reason"), str) and raw["reason"].strip():
+                return raw
+            # 保護鎖檔存在但格式不符預期（例如合法 JSON 但缺少有效 reason）時採 fail-closed
+            return {"reason": "invalid_prune_hold_metadata", "corrupted": True}
+        except Exception:
+            # 暫停檔損毀時採 fail-closed，仍視為處於暫停清理狀態
+            return {"reason": "corrupted_prune_hold_file", "corrupted": True}
+
+    def _get_db_backup_prune_hold(self) -> dict[str, Any] | None:
+        try:
+            raw_txt = self.get_meta(self._META_BACKUP_PRUNE_HOLD)
+        except Exception as exc:
+            _storage_log.warning("讀取 SQLite bot_meta 備份保護鎖失敗，採 fail-closed 暫停清理: %s", exc)
+            return {
+                "reason": "db_prune_hold_read_error",
+                "read_error": True,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        if raw_txt is None or not str(raw_txt).strip():
+            return None
+        try:
+            raw = json.loads(raw_txt)
+            if isinstance(raw, dict) and isinstance(raw.get("reason"), str) and raw["reason"].strip():
+                return raw
+            return {"reason": "invalid_db_prune_hold_metadata", "corrupted": True}
+        except Exception:
+            return {"reason": "corrupted_db_prune_hold_metadata", "corrupted": True}
+
+    def _set_db_backup_prune_hold(self, payload: dict[str, Any]) -> bool:
+        try:
+            self.set_meta(self._META_BACKUP_PRUNE_HOLD, json.dumps(payload, ensure_ascii=False))
+            return True
+        except Exception as exc:
+            _storage_log.warning("寫入 SQLite bot_meta 備份保護鎖備援失敗: %s", exc)
+            return False
+
+    def _clear_db_backup_prune_hold(self) -> None:
+        try:
+            with self._connect() as conn:
+                conn.execute("DELETE FROM bot_meta WHERE key = ?", (self._META_BACKUP_PRUNE_HOLD,))
+        except Exception:
+            pass
+
+    def is_backup_prune_held(self, *, backup_dir: str | Path | None = None) -> dict[str, Any] | None:
+        bdir = Path(backup_dir) if backup_dir is not None else self.backup_dir
+        hold = self.get_backup_prune_hold(bdir)
+        if hold is not None:
+            return hold
+        db_hold = self._get_db_backup_prune_hold()
+        if db_hold is not None:
+            return db_hold
+        if self._in_memory_prune_hold is not None:
+            return dict(self._in_memory_prune_hold)
+        return None
+
+    def is_recent_backup_healthy_for_prune(
+        self,
+        filename: str,
+        *,
+        backup_dir: str | Path | None = None,
+    ) -> tuple[bool, str | None]:
+        """排程跳過重複備份前，確認無生效保護鎖且該近期備份符合最新健康基準（fail-closed）。"""
+        bdir = Path(backup_dir) if backup_dir is not None else self.backup_dir
+        hold = self.is_backup_prune_held(backup_dir=bdir)
+        if hold is not None:
+            return (False, str(hold.get("reason") or "prune_hold_active"))
+        baseline = self._read_backup_healthy_baseline(bdir)
+        if baseline is None:
+            return (False, f"missing_or_corrupt_healthy_baseline:{filename}")
+        if str(baseline.get("filename") or "") != str(filename or ""):
+            return (False, f"recent_backup_not_healthy_baseline:{filename}")
+        return (True, None)
+
+    @classmethod
+    def clear_backup_prune_hold(cls, bdir: str | Path) -> bool:
+        """解除備份異常暫停清理狀態。"""
+        hold_path = Path(bdir) / cls._PRUNE_HOLD_FILENAME
+        if not hold_path.exists():
+            return False
+        try:
+            hold_path.unlink()
+            return True
+        except OSError:
+            return False
+
+    @classmethod
+    def _read_backup_round_reset(cls, bdir: Path) -> dict[str, Any] | None:
+        """讀取換季清理標記（若有有效換季清理尚未建立新基準則回傳 dict）。"""
+        marker_path = bdir / cls._ROUND_RESET_MARKER_FILENAME
+        if not marker_path.is_file():
+            return None
+        try:
+            raw = json.loads(marker_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("ts"):
+                return raw
+        except Exception:
+            pass
+        return None
+
+    @classmethod
+    def _write_backup_round_reset(
+        cls,
+        bdir: Path,
+        *,
+        old_round_id: str = "",
+        new_round_id: str = "",
+        deleted_counts: dict[str, int] | None = None,
+        reset_token: str = "",
+    ) -> bool:
+        """於換季正常清理賽季訂閱表後寫入單次有效標記並記錄各表預期刪除筆數與唯一權杖；回傳是否寫入成功。"""
+        marker_path = bdir / cls._ROUND_RESET_MARKER_FILENAME
+        tmp_path = bdir / f".{cls._ROUND_RESET_MARKER_FILENAME}.tmp"
+        payload: dict[str, Any] = {
+            "old_round_id": str(old_round_id or ""),
+            "new_round_id": str(new_round_id or ""),
+            "reset_token": str(reset_token or uuid.uuid4().hex),
+            "ts": time.time(),
+        }
+        if deleted_counts is not None:
+            payload["deleted_counts"] = {
+                str(k): max(0, int(v)) for k, v in deleted_counts.items()
+            }
+        try:
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(str(tmp_path), str(marker_path))
+            return True
+        except OSError as exc:
+            _storage_log.warning("寫入換季備份基準標記失敗 (%s): %s", marker_path, exc)
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            return False
+
+    @classmethod
+    def _clear_backup_round_reset(cls, bdir: Path) -> bool:
+        """刪除換季備份標記檔；僅明確 FileNotFoundError 或成功 unlink 時回傳 True，其餘 OSError 一律回傳 False。"""
+        marker_path = bdir / cls._ROUND_RESET_MARKER_FILENAME
+        try:
+            marker_path.unlink()
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError as exc:
+            _storage_log.warning("清除換季備份基準標記失敗 (%s): %s", marker_path, exc)
+            return False
+
+    def invalidate_backup_round_reset(self, bdir: str | Path | None = None) -> tuple[bool, bool]:
+        """嘗試清除換季標記檔並撤銷 SQLite 有效權杖；若檔案系統無法刪除，則將該標記權杖寫入 SQLite 失效鍵以維持降級 fail-closed。"""
+        target_dir = Path(bdir) if bdir is not None else self.backup_dir
+        marker_info = self._read_backup_round_reset(target_dir)
+        token = str((marker_info or {}).get("reset_token") or "__all__")
+        file_cleared = self._clear_backup_round_reset(target_dir)
+        if file_cleared:
+            try:
+                with self._connect() as conn:
+                    conn.execute(
+                        "DELETE FROM bot_meta WHERE key = ?",
+                        (self._META_ROUND_RESET_ACTIVE_TOKEN,),
+                    )
+            except Exception:
+                pass
+            return (True, True)
+        db_invalidated = False
+        try:
+            self.set_meta(self._META_ROUND_RESET_INVALIDATED_TOKEN, token)
+            try:
+                with self._connect() as conn:
+                    conn.execute(
+                        "DELETE FROM bot_meta WHERE key = ?",
+                        (self._META_ROUND_RESET_ACTIVE_TOKEN,),
+                    )
+            except Exception:
+                pass
+            db_invalidated = True
+        except Exception as exc:
+            _storage_log.error("寫入 SQLite 換季標記失效鍵失敗（fail-closed 降級亦失敗）: %s", exc)
+        return (False, db_invalidated)
+
+    @classmethod
+    def _read_seasonal_insert_counts_conn(cls, conn: sqlite3.Connection) -> dict[str, int]:
+        """讀取同一 SQLite 快照內自上次換季清理後各賽季表的累計寫入筆數。"""
+        counts: dict[str, int] = {tbl: 0 for tbl in cls._SEASONAL_CORE_TABLES}
+        try:
+            rows = conn.execute(
+                "SELECT key, value FROM bot_meta WHERE key LIKE ?",
+                (f"{cls._META_SEASONAL_INSERT_PREFIX}%",),
+            ).fetchall()
+            prefix_len = len(cls._META_SEASONAL_INSERT_PREFIX)
+            for row in rows:
+                tbl = str(row[0])[prefix_len:]
+                if tbl in counts:
+                    try:
+                        counts[tbl] = max(0, int(row[1] or 0))
+                    except (TypeError, ValueError):
+                        counts[tbl] = 0
+        except sqlite3.DatabaseError:
+            pass
+        return counts
+
+    @classmethod
+    def _record_seasonal_legit_delete_conn(
+        cls, conn: sqlite3.Connection, table_name: str, count: int
+    ) -> None:
+        """記錄同一交易內經由合法業務路徑刪除之賽季表筆數，供換季快照比對排除誤判。"""
+        n = int(count or 0)
+        if n <= 0 or table_name not in cls._SEASONAL_CORE_TABLES:
+            return
+        key_name = f"{cls._META_SEASONAL_LEGIT_DELETE_PREFIX}{table_name}"
+        conn.execute(
+            """
+            INSERT INTO bot_meta (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + CAST(excluded.value AS INTEGER) AS TEXT)
+            """,
+            (key_name, str(n)),
+        )
+
+    @classmethod
+    def _read_seasonal_legit_delete_counts_conn(cls, conn: sqlite3.Connection) -> dict[str, int]:
+        """讀取同一 SQLite 快照內自上次換季清理後各賽季表的合法刪除筆數。"""
+        counts: dict[str, int] = {tbl: 0 for tbl in cls._SEASONAL_CORE_TABLES}
+        try:
+            rows = conn.execute(
+                "SELECT key, value FROM bot_meta WHERE key LIKE ?",
+                (f"{cls._META_SEASONAL_LEGIT_DELETE_PREFIX}%",),
+            ).fetchall()
+            prefix_len = len(cls._META_SEASONAL_LEGIT_DELETE_PREFIX)
+            for row in rows:
+                tbl = str(row[0])[prefix_len:]
+                if tbl in counts:
+                    try:
+                        counts[tbl] = max(0, int(row[1] or 0))
+                    except (TypeError, ValueError):
+                        counts[tbl] = 0
+        except sqlite3.DatabaseError:
+            pass
+        return counts
+
+    @classmethod
+    def _read_round_reset_active_token_conn(cls, conn: sqlite3.Connection) -> str:
+        try:
+            row = conn.execute(
+                "SELECT value FROM bot_meta WHERE key = ?",
+                (cls._META_ROUND_RESET_ACTIVE_TOKEN,),
+            ).fetchone()
+            return str(row[0] or "").strip() if row else ""
+        except sqlite3.DatabaseError:
+            return ""
+
+    @classmethod
+    def _read_round_reset_invalidated_token_conn(cls, conn: sqlite3.Connection) -> str:
+        try:
+            row = conn.execute(
+                "SELECT value FROM bot_meta WHERE key = ?",
+                (cls._META_ROUND_RESET_INVALIDATED_TOKEN,),
+            ).fetchone()
+            return str(row[0] or "").strip() if row else ""
+        except sqlite3.DatabaseError:
+            return ""
+
+    @classmethod
+    def _read_backup_healthy_baseline(cls, bdir: Path) -> dict[str, Any] | None:
+        base_path = bdir / cls._HEALTHY_BASELINE_FILENAME
+        if not base_path.is_file():
+            return None
+        try:
+            raw = json.loads(base_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return None
+            fname = raw.get("filename")
+            sz = raw.get("size_bytes")
+            core = raw.get("core_records")
+            if (
+                isinstance(fname, str)
+                and fname.strip()
+                and isinstance(sz, int)
+                and not isinstance(sz, bool)
+                and sz > 0
+                and isinstance(core, int)
+                and not isinstance(core, bool)
+                and core >= 0
+            ):
+                return raw
+        except Exception:
+            pass
+        return None
+
+    @classmethod
+    def _write_backup_healthy_baseline(
+        cls,
+        bdir: Path,
+        *,
+        filename: str,
+        size_bytes: int,
+        core_records: int,
+        core_table_counts: dict[str, int] | None = None,
+    ) -> None:
+        base_path = bdir / cls._HEALTHY_BASELINE_FILENAME
+        tmp_path = bdir / f".{cls._HEALTHY_BASELINE_FILENAME}.tmp"
+        payload: dict[str, Any] = {
+            "filename": filename,
+            "size_bytes": int(size_bytes),
+            "core_records": int(core_records),
+            "updated_at": time.time(),
+        }
+        if core_table_counts is not None:
+            payload["core_table_counts"] = {
+                str(k): int(v) for k, v in core_table_counts.items()
+            }
+        try:
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(str(tmp_path), str(base_path))
+        except OSError:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+
+    @classmethod
+    def _build_backup_prune_hold_payload(
+        cls,
+        bdir: Path,
+        *,
+        reason: str,
+        unhealthy_filename: str,
+        newest_size: int,
+        core_records: int,
+        existing_hold: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        existing = existing_hold if existing_hold is not None else (cls.get_backup_prune_hold(bdir) or {})
+        unhealthy_files = list(existing.get("unhealthy_files") or [])
+        if unhealthy_filename and unhealthy_filename not in unhealthy_files:
+            unhealthy_files.append(unhealthy_filename)
+        return {
+            "reason": str(reason),
+            "triggered_at": float(existing.get("triggered_at") or time.time()),
+            "updated_at": time.time(),
+            "last_unhealthy_file": unhealthy_filename,
+            "last_size_bytes": int(newest_size),
+            "last_core_records": int(core_records),
+            "unhealthy_files": unhealthy_files[-20:],
+        }
+
+    @classmethod
+    def _set_backup_prune_hold(
+        cls,
+        bdir: Path,
+        *,
+        reason: str,
+        unhealthy_filename: str,
+        newest_size: int,
+        core_records: int,
+    ) -> bool:
+        hold_path = bdir / cls._PRUNE_HOLD_FILENAME
+        tmp_path = bdir / f".{cls._PRUNE_HOLD_FILENAME}.tmp"
+        payload = cls._build_backup_prune_hold_payload(
+            bdir,
+            reason=reason,
+            unhealthy_filename=unhealthy_filename,
+            newest_size=newest_size,
+            core_records=core_records,
+        )
+        try:
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(str(tmp_path), str(hold_path))
+            return True
+        except OSError as exc:
+            _storage_log.warning("寫入備份異常保護鎖檔失敗 (%s): %s", hold_path, exc)
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            return False
+
+    @classmethod
+    def _count_core_records_by_table_conn(cls, conn: sqlite3.Connection) -> dict[str, int]:
+        """逐表統計關鍵使用者資料表（綁定與各類訂閱）筆數，用於清理前防空庫與部分流失異常檢查。"""
+        existing_tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        counts: dict[str, int] = {}
+        for tbl in cls._CORE_RECORD_TABLES:
+            if tbl not in existing_tables:
+                counts[tbl] = 0
+                continue
+            try:
+                row = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()
+                counts[tbl] = int(row[0] or 0) if row else 0
+            except sqlite3.DatabaseError:
+                counts[tbl] = 0
+        return counts
+
+    @classmethod
+    def _count_core_records_conn(cls, conn: sqlite3.Connection) -> int:
+        """統計關鍵使用者資料表（綁定與各類訂閱）總筆數，用於清理前防空庫異常檢查。"""
+        return sum(cls._count_core_records_by_table_conn(conn).values())
+
+    @classmethod
+    def _check_backup_prune_anomaly(
+        cls,
+        bdir: Path,
+        *,
+        newest_path: Path,
+        newest_size: int,
+        core_records: int,
+        core_table_counts: dict[str, int] | None = None,
+        seasonal_inserts_since_reset: dict[str, int] | None = None,
+        seasonal_legit_deletes_since_reset: dict[str, int] | None = None,
+        active_reset_token: str = "",
+        invalidated_reset_token: str = "",
+        active_hold: dict[str, Any] | None = None,
+    ) -> str | None:
+        """與持久化健康基準（或前份健康備份）比對；若體積驟降、關鍵表歸零或筆數大幅流失，回傳異常原因。"""
+        if not bdir.is_dir():
+            return None
+        baseline = cls._read_backup_healthy_baseline(bdir)
+        hold_info = active_hold if active_hold is not None else cls.get_backup_prune_hold(bdir)
+        unhealthy_set = set((hold_info or {}).get("unhealthy_files") or ())
+
+        # 若保護鎖已生效但健康基準檔遺失或無效，禁止自動解除保護鎖（fail-closed）
+        if hold_info is not None and (
+            baseline is None or str(baseline.get("filename") or "") == newest_path.name
+        ):
+            return "保護鎖生效中但健康基準檔遺失或無效，禁止自動解除保護鎖（請人工確認或明確清除）"
+
+        prev_size = 0
+        prev_name = ""
+        prev_core = 0
+        prev_table_counts: dict[str, int] = {}
+        if baseline and str(baseline.get("filename") or "") != newest_path.name:
+            prev_size = int(baseline.get("size_bytes") or 0)
+            prev_name = str(baseline.get("filename") or "healthy_baseline")
+            prev_core = int(baseline.get("core_records") or 0)
+            raw_tc = baseline.get("core_table_counts")
+            if isinstance(raw_tc, dict):
+                prev_table_counts = {
+                    str(k): int(v)
+                    for k, v in raw_tc.items()
+                    if isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                }
+        else:
+            prev_candidates: list[tuple[float, int, Path]] = []
+            for p in bdir.iterdir():
+                if not p.is_file() or not p.name.endswith(".db.gz") or p == newest_path:
+                    continue
+                if p.name in unhealthy_set:
+                    continue
+                if not p.name.startswith(("daily_", "manual_", "pre_round_")):
+                    continue
+                try:
+                    st = p.stat()
+                    prev_candidates.append((st.st_mtime, int(st.st_size), p))
+                except OSError:
+                    continue
+            if not prev_candidates:
+                return None
+            prev_candidates.sort(key=lambda x: (x[0], x[2].name), reverse=True)
+            probed = False
+            for _, cand_size, cand_path in prev_candidates[:5]:
+                tmp_probe = bdir / f".baseline_probe_{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp"
+                try:
+                    ok_p, _ = cls._verify_and_extract_backup(cand_path, tmp_probe)
+                    if not ok_p:
+                        continue
+                    pconn = sqlite3.connect(str(tmp_probe), timeout=10.0)
+                    try:
+                        prev_table_counts = cls._count_core_records_by_table_conn(pconn)
+                        prev_core = sum(prev_table_counts.values())
+                    finally:
+                        pconn.close()
+                    prev_size = cand_size
+                    prev_name = cand_path.name
+                    probed = True
+                    break
+                except Exception:
+                    continue
+                finally:
+                    try:
+                        if tmp_probe.exists():
+                            tmp_probe.unlink()
+                    except OSError:
+                        pass
+            if not probed:
+                return "缺少健康基準且無法驗證既有舊備份以建立可信基準，已暫停自動清理"
+
+        # 若剛完成正常換季清理且先前未處於異常保護鎖：
+        # 僅豁免換季清理已知刪除的賽季訂閱表差異，跨賽季核心資料表、未預期刪除差異與換季後新寫入之流失均須嚴格檢查
+        round_reset = cls._read_backup_round_reset(bdir) if hold_info is None else None
+        if round_reset is not None:
+            rr_token = str(round_reset.get("reset_token") or "").strip()
+            # 嚴格要求 SQLite 必須存在對應的 active_reset_token 且與磁碟標記完全一致，
+            # 任何升級前殘留的舊版標記或未授權標記一律採 fail-closed 拒絕。
+            if (
+                not active_reset_token
+                or not rr_token
+                or rr_token != active_reset_token
+                or (
+                    invalidated_reset_token
+                    and (
+                        invalidated_reset_token == "__all__"
+                        or invalidated_reset_token == rr_token
+                    )
+                )
+            ):
+                round_reset = None
+        if round_reset is not None:
+            if prev_table_counts and core_table_counts is not None:
+                prev_persistent = sum(int(prev_table_counts.get(t, 0)) for t in cls._PERSISTENT_CORE_TABLES)
+                curr_persistent = sum(int(core_table_counts.get(t, 0)) for t in cls._PERSISTENT_CORE_TABLES)
+                if prev_persistent > 0 and curr_persistent == 0:
+                    return f"跨賽季核心資料表筆數由 {prev_persistent} 異常歸零（前基準 {prev_name}）"
+                if prev_persistent >= 10 and curr_persistent < int(prev_persistent * 0.5):
+                    return f"跨賽季核心資料表總筆數驟降 ({curr_persistent} < 健康基準 {prev_name} {prev_persistent} 的 50%)"
+                for tbl in cls._PERSISTENT_CORE_TABLES:
+                    prev_cnt = int(prev_table_counts.get(tbl, 0))
+                    curr_cnt = int(core_table_counts.get(tbl, 0))
+                    if prev_cnt >= 5 and curr_cnt == 0:
+                        return f"跨賽季核心資料表 {tbl} 筆數由 {prev_cnt} 異常歸零（前基準 {prev_name}）"
+                    if prev_cnt >= 10 and curr_cnt < int(prev_cnt * 0.5):
+                        return f"跨賽季核心資料表 {tbl} 筆數驟降 ({curr_cnt} < 健康基準 {prev_name} {prev_cnt} 的 50%)"
+                deleted_map = round_reset.get("deleted_counts")
+                if isinstance(deleted_map, dict):
+                    for tbl in cls._SEASONAL_CORE_TABLES:
+                        prev_cnt = int(prev_table_counts.get(tbl, 0))
+                        del_cnt = max(0, int(deleted_map.get(tbl, 0) or 0))
+                        expected_cnt = max(0, prev_cnt - del_cnt)
+                        curr_cnt = int(core_table_counts.get(tbl, 0))
+                        if expected_cnt >= 5 and curr_cnt == 0:
+                            return f"換季後賽季表 {tbl} 非預期歸零（預期保留 {expected_cnt} 筆，前基準 {prev_name}）"
+                        if expected_cnt >= 10 and curr_cnt < int(expected_cnt * 0.5):
+                            return f"換季後賽季表 {tbl} 筆數低於預期 ({curr_cnt} < 預期 {expected_cnt} 的 50%)"
+            if seasonal_inserts_since_reset and core_table_counts is not None:
+                legit_del_map = seasonal_legit_deletes_since_reset or {}
+                for tbl in cls._SEASONAL_CORE_TABLES:
+                    inserted_cnt = max(0, int(seasonal_inserts_since_reset.get(tbl, 0) or 0))
+                    legit_del_cnt = max(0, int(legit_del_map.get(tbl, 0) or 0))
+                    expected_new = max(0, inserted_cnt - legit_del_cnt)
+                    curr_cnt = int(core_table_counts.get(tbl, 0))
+                    if expected_new >= 1 and curr_cnt == 0:
+                        return (
+                            f"換季後新賽季表 {tbl} 預期應有 {expected_new} 筆"
+                            f"（累計寫入 {inserted_cnt}、合法刪除 {legit_del_cnt}）卻異常歸零（基準快照前流失）"
+                        )
+                    if expected_new >= 2 and curr_cnt < expected_new:
+                        return (
+                            f"換季後新賽季表 {tbl} 筆數短少 ({curr_cnt} < 預期 {expected_new}，"
+                            f"累計寫入 {inserted_cnt}、合法刪除 {legit_del_cnt}，基準快照前流失)"
+                        )
+            return None
+
+        # 規則 1a：先前健康基準有實際使用者資料（core_records > 0），但新備份全部歸零
+        if prev_core > 0 and core_records == 0:
+            return f"關鍵資料表筆數由 {prev_core} 異常歸零（前基準 {prev_name}）"
+        # 規則 1b：總核心資料筆數大幅驟降（未歸零但流失超過 50%，例如 1000 筆驟降至 1 筆）
+        if prev_core >= 10 and core_records < int(prev_core * 0.5):
+            return f"關鍵資料表總筆數驟降 ({core_records} < 健康基準 {prev_name} {prev_core} 的 50%)"
+        # 規則 1c：逐表比對核心資料表是否發生大幅流失或整表歸零
+        if prev_table_counts and core_table_counts is not None:
+            for tbl in cls._CORE_RECORD_TABLES:
+                prev_cnt = int(prev_table_counts.get(tbl, 0))
+                curr_cnt = int(core_table_counts.get(tbl, 0))
+                if prev_cnt >= 5 and curr_cnt == 0:
+                    return f"核心資料表 {tbl} 筆數由 {prev_cnt} 異常歸零（前基準 {prev_name}）"
+                if prev_cnt >= 10 and curr_cnt < int(prev_cnt * 0.5):
+                    return f"核心資料表 {tbl} 筆數驟降 ({curr_cnt} < 健康基準 {prev_name} {prev_cnt} 的 50%)"
+        # 規則 2：先前健康基準 >= 4 KiB 時進行體積驟降防呆比對
+        if prev_size >= 4096:
+            if newest_size < int(prev_size * 0.4):
+                return f"新備份體積驟降 ({newest_size} B < 健康基準 {prev_name} {prev_size} B 的 40%)"
+            if core_records == 0 and newest_size < int(prev_size * 0.7):
+                return f"關鍵資料表筆數為 0 且體積明顯縮水 ({newest_size} B vs 健康基準 {prev_name} {prev_size} B)"
+        return None
 
     NON_DAILY_BACKUP_MAX_DAYS = 30
     _BACKUP_PRUNE_LOCK = threading.RLock()
@@ -618,10 +1372,12 @@ class SubscriptionStore:
         prefix: str,
         retention_days: int,
         non_daily_max_days: int = NON_DAILY_BACKUP_MAX_DAYS,
+        protected_filenames: Iterable[str] | None = None,
     ) -> list[str]:
-        """清理單一前綴的過期備份並回傳已刪除的 .db.gz 檔名清單。"""
+        """清理單一前綴的過期備份並回傳已刪除的 .db.gz 檔名清單（protected_filenames 內的檔案免於刪除）。"""
         if not bdir.exists():
             return []
+        protected = {str(x) for x in (protected_filenames or ()) if x}
         now = time.time()
         matched_with_key: list[tuple[Path, float, str]] = []
         for p in bdir.iterdir():
@@ -636,8 +1392,8 @@ class SubscriptionStore:
         if prefix == "daily":
             cutoff = now - max(1, int(retention_days)) * 86400.0
             for idx, p in enumerate(matched):
-                if idx == 0:
-                    continue  # 至少保留最新 1 份
+                if idx == 0 or p.name in protected:
+                    continue  # 至少保留最新 1 份，且保護待補傳備份免受刪除
                 try:
                     if p.stat().st_mtime < cutoff:
                         p.unlink()
@@ -651,6 +1407,8 @@ class SubscriptionStore:
             # manual_ / pre_round_ 嚴格受限於最新 10 份且最長保存 30 天（不受較長的 daily retention_days 放寬）
             max_age_cutoff = now - max(1, int(non_daily_max_days)) * 86400.0
             for idx, p in enumerate(matched):
+                if p.name in protected:
+                    continue
                 try:
                     expired = p.stat().st_mtime < max_age_cutoff
                     if idx >= 10 or expired:
@@ -690,6 +1448,7 @@ class SubscriptionStore:
         retention_days: int = 7,
         extra_prefixes: Iterable[str] = (),
         non_daily_max_days: int = NON_DAILY_BACKUP_MAX_DAYS,
+        protected_filenames: Iterable[str] | None = None,
     ) -> list[str]:
         """跨前綴清理所有過期備份（daily / manual / pre_round 及額外指定前綴），避免低頻前綴未觸發而逾期殘留。"""
         prefixes: list[str] = ["daily", "manual", "pre_round"]
@@ -699,6 +1458,13 @@ class SubscriptionStore:
                 prefixes.append(ep)
         pruned_files: list[str] = []
         with cls._BACKUP_PRUNE_LOCK:
+            hold = cls.get_backup_prune_hold(bdir)
+            if hold is not None:
+                _storage_log.warning(
+                    "備份異常暫停清理狀態生效中（%s），已略過所有本機備份清理。",
+                    hold.get("reason"),
+                )
+                return []
             for pref in prefixes:
                 pruned_files.extend(
                     cls._prune_prefix_backups(
@@ -706,9 +1472,11 @@ class SubscriptionStore:
                         prefix=pref,
                         retention_days=retention_days,
                         non_daily_max_days=non_daily_max_days,
+                        protected_filenames=protected_filenames,
                     )
                 )
             pruned_files.extend(cls._prune_pre_restore_dirs(bdir))
+            pruned_files.extend(cls._prune_corrupted_dirs(bdir))
         return pruned_files
 
     @classmethod
@@ -741,19 +1509,59 @@ class SubscriptionStore:
                 pass
         return pruned
 
+    @classmethod
+    def _prune_corrupted_dirs(
+        cls,
+        bdir: Path,
+        *,
+        max_days: int = 7,
+        max_keep: int = 5,
+    ) -> list[str]:
+        """清理啟動自動還原隔離之 corrupted/* 目錄，比照 pre_restore_* 最多保留最新 5 份且最長 7 天。"""
+        corrupted_root = bdir / "corrupted"
+        if not corrupted_root.is_dir():
+            return []
+        cutoff = time.time() - max(1, int(max_days)) * 86400
+        dirs_with_mtime: list[tuple[Path, float]] = []
+        for p in corrupted_root.iterdir():
+            try:
+                if p.is_dir():
+                    dirs_with_mtime.append((p, p.stat().st_mtime))
+            except OSError:
+                continue
+        dirs_with_mtime.sort(key=lambda item: item[1], reverse=True)
+        pruned: list[str] = []
+        for idx, (d, mtime) in enumerate(dirs_with_mtime):
+            try:
+                if idx >= max_keep or mtime < cutoff:
+                    shutil.rmtree(d)
+                    pruned.append(f"corrupted/{d.name}")
+            except OSError:
+                pass
+        return pruned
+
     def prune_expired_backups(
         self,
         *,
         retention_days: int = 7,
         non_daily_max_days: int = NON_DAILY_BACKUP_MAX_DAYS,
         backup_dir: str | Path | None = None,
+        protected_filenames: Iterable[str] | None = None,
     ) -> list[str]:
         """實例方法：立即清理本機備份目錄中所有過期的 daily/manual/pre_round 備份。"""
         bdir = Path(backup_dir) if backup_dir is not None else self.backup_dir
+        hold = self.is_backup_prune_held(backup_dir=bdir)
+        if hold is not None:
+            _storage_log.warning(
+                "備份異常暫停清理狀態生效中（%s），已略過所有本機備份清理。",
+                hold.get("reason"),
+            )
+            return []
         return self.prune_all_backups(
             bdir,
             retention_days=retention_days,
             non_daily_max_days=non_daily_max_days,
+            protected_filenames=protected_filenames,
         )
 
     @classmethod
@@ -1237,7 +2045,7 @@ class SubscriptionStore:
                 conn.execute("ALTER TABLE user_bindings ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
 
             # 確保 user_bindings.acgn_user_id 無重複紀錄後再升級為 UNIQUE INDEX
-            conn.execute(
+            dedup_cur = conn.execute(
                 """
                 DELETE FROM user_bindings
                 WHERE rowid NOT IN (
@@ -1253,6 +2061,11 @@ class SubscriptionStore:
                 )
                 """
             )
+            if dedup_cur.rowcount and dedup_cur.rowcount > 0:
+                _storage_log.warning(
+                    "啟動檢查偵測到 %d 筆重複的 user_bindings.acgn_user_id 紀錄，已保留最新一筆並清理舊重複項。",
+                    dedup_cur.rowcount,
+                )
             idx_row = conn.execute(
                 "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_user_bindings_acgn_user_id'"
             ).fetchone()
@@ -1260,6 +2073,23 @@ class SubscriptionStore:
                 conn.execute("DROP INDEX idx_user_bindings_acgn_user_id")
 
             self._ensure_indexes(conn)
+            self._ensure_seasonal_insert_triggers(conn)
+
+    def _ensure_seasonal_insert_triggers(self, conn: sqlite3.Connection) -> None:
+        """為賽季訂閱表建立輕量級 AFTER INSERT 觸發器，原子追蹤換季後新賽季寫入筆數以消除快照前流失盲區。"""
+        for tbl in self._SEASONAL_CORE_TABLES:
+            key_name = f"{self._META_SEASONAL_INSERT_PREFIX}{tbl}"
+            conn.execute(
+                f"""
+                CREATE TRIGGER IF NOT EXISTS trg_seasonal_insert_{tbl}
+                AFTER INSERT ON {tbl}
+                BEGIN
+                    INSERT INTO bot_meta (key, value)
+                    VALUES ('{key_name}', '1')
+                    ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT);
+                END
+                """
+            )
 
     # ---------- 系統狀態與賽季自動清理 ----------
     def get_meta(self, key: str) -> str | None:
@@ -1289,6 +2119,380 @@ class SubscriptionStore:
                 """,
                 [(str(k), str(v)) for k, v in items.items()],
             )
+
+    _GCS_QUEUE_LOCK = threading.RLock()
+    _META_PENDING_GCS_UPLOADS = "pending_gcs_backup_uploads"
+    _META_CORRUPT_GCS_UPLOADS = "pending_gcs_backup_uploads_corrupt"
+    _META_MISSING_GCS_UPLOADS = "missing_gcs_backup_uploads"
+
+    @staticmethod
+    def _parse_pending_gcs_raw(raw: str | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """解析 GCS 待補傳佇列並隔離任何損壞 JSON 或缺少必要欄位的項目。"""
+        if not raw:
+            return ([], [])
+        now_i = int(time.time())
+        try:
+            parsed = json.loads(raw)
+        except Exception as exc:
+            return (
+                [],
+                [{"reason": f"corrupt_json:{type(exc).__name__}", "raw": str(raw)[:2000], "detected_at": now_i}],
+            )
+        if not isinstance(parsed, list):
+            return (
+                [],
+                [{"reason": "non_list_payload", "raw": str(raw)[:2000], "detected_at": now_i}],
+            )
+        valid: list[dict[str, Any]] = []
+        corrupt: list[dict[str, Any]] = []
+        for elem in parsed:
+            if (
+                isinstance(elem, dict)
+                and isinstance(elem.get("filename"), str)
+                and elem["filename"].strip()
+                and isinstance(elem.get("gz_path"), str)
+                and elem["gz_path"].strip()
+                and isinstance(elem.get("sha256_path"), str)
+                and elem["sha256_path"].strip()
+            ):
+                valid.append(elem)
+            else:
+                corrupt.append({"reason": "invalid_queue_entry", "entry": elem, "detected_at": now_i})
+        return (valid, corrupt)
+
+    @classmethod
+    def _quarantine_corrupt_gcs_entries_conn(
+        cls,
+        conn: sqlite3.Connection,
+        corrupt_entries: list[dict[str, Any]],
+    ) -> None:
+        if not corrupt_entries:
+            return
+        row = conn.execute(
+            "SELECT value FROM bot_meta WHERE key = ?",
+            (cls._META_CORRUPT_GCS_UPLOADS,),
+        ).fetchone()
+        existing: list[Any] = []
+        if row and row[0]:
+            try:
+                loaded = json.loads(row[0])
+                if isinstance(loaded, list):
+                    existing = loaded
+            except Exception:
+                existing = [{"reason": "previous_corrupt_quarantine", "raw": str(row[0])[:1000]}]
+        existing.extend(corrupt_entries)
+        conn.execute(
+            """
+            INSERT INTO bot_meta (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (
+                cls._META_CORRUPT_GCS_UPLOADS,
+                json.dumps(existing[-100:], ensure_ascii=False, separators=(",", ":")),
+            ),
+        )
+
+    def load_pending_gcs_uploads(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """在 SQLite 交易內讀取待補傳佇列；若發現損壞或殘缺項目則隔離至專屬鍵而非靜默丟棄。"""
+        with self._GCS_QUEUE_LOCK:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT value FROM bot_meta WHERE key = ?",
+                    (self._META_PENDING_GCS_UPLOADS,),
+                ).fetchone()
+                raw = str(row[0]) if row and row[0] is not None else None
+                valid, corrupt = self._parse_pending_gcs_raw(raw)
+                if corrupt:
+                    self._quarantine_corrupt_gcs_entries_conn(conn, corrupt)
+                    conn.execute(
+                        """
+                        INSERT INTO bot_meta (key, value) VALUES (?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                        """,
+                        (
+                            self._META_PENDING_GCS_UPLOADS,
+                            json.dumps(valid, ensure_ascii=False, separators=(",", ":")),
+                        ),
+                    )
+                return (valid, corrupt)
+
+    def enqueue_pending_gcs_upload(
+        self,
+        *,
+        filename: str,
+        gz_path: str,
+        sha256_path: str,
+        prefix: str = "daily",
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """在 SQLite BEGIN IMMEDIATE 交易內原子加入待補傳項目，避免並發讀改寫覆蓋。"""
+        with self._GCS_QUEUE_LOCK:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT value FROM bot_meta WHERE key = ?",
+                    (self._META_PENDING_GCS_UPLOADS,),
+                ).fetchone()
+                raw = str(row[0]) if row and row[0] is not None else None
+                valid, corrupt = self._parse_pending_gcs_raw(raw)
+                if corrupt:
+                    self._quarantine_corrupt_gcs_entries_conn(conn, corrupt)
+                valid = [it for it in valid if str(it.get("filename") or "") != filename]
+                valid.append(
+                    {
+                        "filename": str(filename),
+                        "gz_path": str(gz_path),
+                        "sha256_path": str(sha256_path),
+                        "prefix": str(prefix or "daily"),
+                        "queued_at": int(time.time()),
+                    }
+                )
+                conn.execute(
+                    """
+                    INSERT INTO bot_meta (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (
+                        self._META_PENDING_GCS_UPLOADS,
+                        json.dumps(valid, ensure_ascii=False, separators=(",", ":")),
+                    ),
+                )
+                return (len(valid), corrupt)
+
+    def remove_pending_gcs_upload(self, filename: str) -> tuple[bool, list[dict[str, Any]]]:
+        """在 SQLite BEGIN IMMEDIATE 交易內原子移除單一已完成補傳項目，避免覆蓋並發新增項目。"""
+        with self._GCS_QUEUE_LOCK:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT value FROM bot_meta WHERE key = ?",
+                    (self._META_PENDING_GCS_UPLOADS,),
+                ).fetchone()
+                raw = str(row[0]) if row and row[0] is not None else None
+                valid, corrupt = self._parse_pending_gcs_raw(raw)
+                if corrupt:
+                    self._quarantine_corrupt_gcs_entries_conn(conn, corrupt)
+                new_valid = [it for it in valid if str(it.get("filename") or "") != filename]
+                removed = len(new_valid) != len(valid)
+                if removed or corrupt:
+                    conn.execute(
+                        """
+                        INSERT INTO bot_meta (key, value) VALUES (?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                        """,
+                        (
+                            self._META_PENDING_GCS_UPLOADS,
+                            json.dumps(new_valid, ensure_ascii=False, separators=(",", ":")),
+                        ),
+                    )
+                return (removed, corrupt)
+
+    def record_missing_gcs_upload(self, item: dict[str, Any]) -> None:
+        """在單一 SQLite 交易內將本機遺失之待補傳項目移至遺失紀錄清單。"""
+        fname = str(item.get("filename") or "")
+        with self._GCS_QUEUE_LOCK:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT value FROM bot_meta WHERE key = ?",
+                    (self._META_PENDING_GCS_UPLOADS,),
+                ).fetchone()
+                raw = str(row[0]) if row and row[0] is not None else None
+                valid, corrupt = self._parse_pending_gcs_raw(raw)
+                if corrupt:
+                    self._quarantine_corrupt_gcs_entries_conn(conn, corrupt)
+                new_valid = [it for it in valid if str(it.get("filename") or "") != fname]
+                conn.execute(
+                    """
+                    INSERT INTO bot_meta (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (
+                        self._META_PENDING_GCS_UPLOADS,
+                        json.dumps(new_valid, ensure_ascii=False, separators=(",", ":")),
+                    ),
+                )
+                mrow = conn.execute(
+                    "SELECT value FROM bot_meta WHERE key = ?",
+                    (self._META_MISSING_GCS_UPLOADS,),
+                ).fetchone()
+                missing_list: list[Any] = []
+                if mrow and mrow[0]:
+                    try:
+                        loaded = json.loads(mrow[0])
+                        if isinstance(loaded, list):
+                            missing_list = loaded
+                    except Exception:
+                        missing_list = []
+                entry = dict(item)
+                entry["missing_detected_at"] = int(time.time())
+                missing_list = [
+                    m for m in missing_list
+                    if isinstance(m, dict) and str(m.get("filename") or "") != fname
+                ]
+                missing_list.append(entry)
+                conn.execute(
+                    """
+                    INSERT INTO bot_meta (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (
+                        self._META_MISSING_GCS_UPLOADS,
+                        json.dumps(missing_list[-50:], ensure_ascii=False, separators=(",", ":")),
+                    ),
+                )
+        self.remove_pending_gcs_fallback(fname)
+
+    def _quarantine_pending_gcs_fallback_corrupt(self, corrupt_entries: list[dict[str, Any]]) -> bool:
+        """將檔案系統備援佇列中的損壞或缺欄位紀錄原子隔離至獨立 quarantine 檔，避免覆寫遺失。"""
+        if not corrupt_entries:
+            return True
+        q_path = self.backup_dir / self._PENDING_GCS_FALLBACK_CORRUPT_FILENAME
+        tmp_path = self.backup_dir / f".{self._PENDING_GCS_FALLBACK_CORRUPT_FILENAME}.tmp"
+        try:
+            self.backup_dir.mkdir(parents=True, exist_ok=True)
+            existing: list[Any] = []
+            if q_path.is_file():
+                try:
+                    loaded = json.loads(q_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, list):
+                        existing = loaded
+                    else:
+                        existing = [{"reason": "quarantine_non_list", "raw": str(loaded)[:500], "detected_at": int(time.time())}]
+                except Exception:
+                    existing = [{"reason": "quarantine_unparseable", "raw": q_path.read_text(encoding="utf-8", errors="replace")[:500], "detected_at": int(time.time())}]
+            now_ts = int(time.time())
+            for item in corrupt_entries:
+                rec = dict(item)
+                rec.setdefault("detected_at", now_ts)
+                rec.setdefault("source", "filesystem_fallback")
+                existing.append(rec)
+            tmp_path.write_text(
+                json.dumps(existing[-100:], ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            os.replace(str(tmp_path), str(q_path))
+            return True
+        except OSError as exc:
+            _storage_log.warning("隔離檔案系統備援 GCS 佇列損壞資料失敗 (%s): %s", q_path, exc)
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            return False
+
+    def load_pending_gcs_fallback(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """讀取備份目錄下的檔案系統備援 GCS 待補傳清單；若發現損壞或缺欄位項目則先原子隔離後再清理。"""
+        fb_path = self.backup_dir / self._PENDING_GCS_FALLBACK_FILENAME
+        tmp_path = self.backup_dir / f".{self._PENDING_GCS_FALLBACK_FILENAME}.tmp"
+        with self._GCS_QUEUE_LOCK:
+            if not fb_path.is_file():
+                return ([], [])
+            try:
+                raw = fb_path.read_text(encoding="utf-8")
+                valid, corrupt = self._parse_pending_gcs_raw(raw)
+                if corrupt:
+                    q_ok = self._quarantine_pending_gcs_fallback_corrupt(corrupt)
+                    if q_ok:
+                        if not valid:
+                            fb_path.unlink(missing_ok=True)
+                        else:
+                            tmp_path.write_text(
+                                json.dumps(valid, ensure_ascii=False, separators=(",", ":")),
+                                encoding="utf-8",
+                            )
+                            os.replace(str(tmp_path), str(fb_path))
+                return (valid, corrupt)
+            except OSError as exc:
+                _storage_log.warning("讀取檔案系統備援 GCS 佇列失敗 (%s): %s", fb_path, exc)
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+                return ([], [{"reason": f"fallback_read_error:{type(exc).__name__}", "raw": str(exc)[:300]}])
+
+    def enqueue_pending_gcs_fallback(
+        self,
+        *,
+        filename: str,
+        gz_path: str,
+        sha256_path: str,
+        prefix: str = "daily",
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        """將待補傳 GCS 項目原子寫入檔案系統備援清單；若舊檔損壞則先隔離再寫入，隔離失敗時拒絕覆寫。"""
+        fb_path = self.backup_dir / self._PENDING_GCS_FALLBACK_FILENAME
+        tmp_path = self.backup_dir / f".{self._PENDING_GCS_FALLBACK_FILENAME}.tmp"
+        with self._GCS_QUEUE_LOCK:
+            corrupt: list[dict[str, Any]] = []
+            try:
+                self.backup_dir.mkdir(parents=True, exist_ok=True)
+                existing: list[dict[str, Any]] = []
+                if fb_path.is_file():
+                    valid, corrupt = self._parse_pending_gcs_raw(fb_path.read_text(encoding="utf-8"))
+                    if corrupt:
+                        if not self._quarantine_pending_gcs_fallback_corrupt(corrupt):
+                            # 無法安全隔離損壞舊檔時採 fail-closed，拒絕直接覆寫以免遺失原始紀錄
+                            return (False, corrupt)
+                    existing = [it for it in valid if str(it.get("filename") or "") != filename]
+                existing.append(
+                    {
+                        "filename": str(filename),
+                        "gz_path": str(gz_path),
+                        "sha256_path": str(sha256_path),
+                        "prefix": str(prefix or "daily"),
+                        "queued_at": int(time.time()),
+                    }
+                )
+                tmp_path.write_text(
+                    json.dumps(existing, ensure_ascii=False, separators=(",", ":")),
+                    encoding="utf-8",
+                )
+                os.replace(str(tmp_path), str(fb_path))
+                return (True, corrupt)
+            except OSError as exc:
+                _storage_log.warning("寫入檔案系統備援 GCS 佇列失敗 (%s): %s", fb_path, exc)
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+                return (False, corrupt)
+
+    def remove_pending_gcs_fallback(self, filename: str) -> tuple[bool, list[dict[str, Any]]]:
+        """從檔案系統備援待補傳清單移除單一已完成項目；若舊檔損壞則先隔離，隔離失敗時拒絕覆寫。"""
+        fb_path = self.backup_dir / self._PENDING_GCS_FALLBACK_FILENAME
+        tmp_path = self.backup_dir / f".{self._PENDING_GCS_FALLBACK_FILENAME}.tmp"
+        with self._GCS_QUEUE_LOCK:
+            if not fb_path.is_file():
+                return (False, [])
+            corrupt: list[dict[str, Any]] = []
+            try:
+                valid, corrupt = self._parse_pending_gcs_raw(fb_path.read_text(encoding="utf-8"))
+                if corrupt:
+                    if not self._quarantine_pending_gcs_fallback_corrupt(corrupt):
+                        return (False, corrupt)
+                new_valid = [it for it in valid if str(it.get("filename") or "") != filename]
+                removed = len(new_valid) != len(valid)
+                if removed or corrupt:
+                    if not new_valid:
+                        fb_path.unlink(missing_ok=True)
+                    else:
+                        tmp_path.write_text(
+                            json.dumps(new_valid, ensure_ascii=False, separators=(",", ":")),
+                            encoding="utf-8",
+                        )
+                        os.replace(str(tmp_path), str(fb_path))
+                return (removed, corrupt)
+            except OSError as exc:
+                _storage_log.warning("更新檔案系統備援 GCS 佇列失敗 (%s): %s", fb_path, exc)
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+                return (False, corrupt)
 
     _META_PENDING_NEW_ROUND_UNSUB = "pending_new_round_unsub_notice"
 
@@ -1321,6 +2525,8 @@ class SubscriptionStore:
         new_rid = str(new_round_id or "").strip()
         old_rid = str(old_round_id or "").strip()
         p_txt = str(period_txt or "").strip() or "已開始"
+        has_backup_dir = self.backup_dir.is_dir()
+        new_reset_token = uuid.uuid4().hex if has_backup_dir else ""
         with self._connect() as conn:
             for kind, table_name in cleared_tables:
                 rows = conn.execute(
@@ -1411,10 +2617,84 @@ class SubscriptionStore:
                         ),
                     )
 
+            # 同交易歸零新賽季寫入與合法刪除計數；不可於此提前刪除舊失效鍵，避免新標記寫入失敗時舊標記復活
+            for tbl in self._SEASONAL_CORE_TABLES:
+                conn.execute(
+                    """
+                    INSERT INTO bot_meta (key, value) VALUES (?, '0')
+                    ON CONFLICT(key) DO UPDATE SET value = '0'
+                    """,
+                    (f"{self._META_SEASONAL_INSERT_PREFIX}{tbl}",),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO bot_meta (key, value) VALUES (?, '0')
+                    ON CONFLICT(key) DO UPDATE SET value = '0'
+                    """,
+                    (f"{self._META_SEASONAL_LEGIT_DELETE_PREFIX}{tbl}",),
+                )
+            if has_backup_dir and new_reset_token:
+                # 先於同交易內提交新一代 active_reset_token（不提前刪除舊失效鍵）：
+                # 若程式在寫入標記檔前中止，磁碟上無對應新 token 將自動 fail-closed；
+                # 若標記檔成功原子替換，則 SQLite 與磁碟權杖立即一致，無兩階段視窗。
+                conn.execute(
+                    """
+                    INSERT INTO bot_meta (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (self._META_ROUND_RESET_ACTIVE_TOKEN, new_reset_token),
+                )
             kept_bindings = conn.execute("SELECT COUNT(*) AS c FROM user_bindings").fetchone()["c"]
             kept_users = conn.execute("SELECT COUNT(*) AS c FROM saved_users").fetchone()["c"]
 
+        round_reset_marker_written = True
+        if has_backup_dir:
+            round_reset_marker_written = self._write_backup_round_reset(
+                self.backup_dir,
+                old_round_id=old_rid,
+                new_round_id=new_rid,
+                reset_token=new_reset_token,
+                deleted_counts={
+                    "scheduled_subs": int(del_sched),
+                    "price_alerts": int(del_price),
+                    "target_price_alerts": int(del_target),
+                    "order_alerts": int(del_orders),
+                    "trade_alerts": int(del_trades),
+                    "vip_alerts": int(del_vip),
+                    "foundation_invest_alerts": int(del_found_invest),
+                },
+            )
+            try:
+                with self._connect() as conn:
+                    if round_reset_marker_written:
+                        # 新標記檔已成功原子替換，此時才安全清除舊失效鍵（特別是 __all__）
+                        conn.execute(
+                            "DELETE FROM bot_meta WHERE key = ?",
+                            (self._META_ROUND_RESET_INVALIDATED_TOKEN,),
+                        )
+                    else:
+                        # 新標記寫入失敗時撤銷剛提交的有效權杖並保留既有失效鍵；若磁碟已有殘留舊標記亦鎖死其權杖
+                        conn.execute(
+                            "DELETE FROM bot_meta WHERE key = ?",
+                            (self._META_ROUND_RESET_ACTIVE_TOKEN,),
+                        )
+                        stale_marker = self._read_backup_round_reset(self.backup_dir)
+                        if stale_marker is not None:
+                            stale_tok = str(stale_marker.get("reset_token") or "__all__")
+                            existing_inv = self._read_round_reset_invalidated_token_conn(conn)
+                            if not existing_inv or (existing_inv != "__all__" and existing_inv != stale_tok):
+                                conn.execute(
+                                    """
+                                    INSERT INTO bot_meta (key, value) VALUES (?, ?)
+                                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                                    """,
+                                    (self._META_ROUND_RESET_INVALIDATED_TOKEN, stale_tok),
+                                )
+            except Exception as exc:
+                _storage_log.warning("更新換季備份權杖狀態失敗: %s", exc)
+
         return {
+            "round_reset_marker_written": round_reset_marker_written,
             "deleted_scheduled": del_sched,
             "deleted_price_alerts": del_price,
             "deleted_target_alerts": del_target,
@@ -1755,6 +3035,8 @@ class SubscriptionStore:
         discord_user_id: int,
         acgn_user_id: str,
         acgn_user_name: str,
+        *,
+        sync_roster: bool = False,
     ) -> tuple[str, BoundAccount | None]:
         """
         1 對 1 綁定 Discord 帳號與 ACGN 帳號（禁止重複綁定）。
@@ -1778,6 +3060,13 @@ class SubscriptionStore:
             if self_row:
                 existing = BoundAccount(**dict(self_row))
                 if existing.acgn_user_id == acgn_user_id:
+                    if sync_roster:
+                        self._upsert_user_conn(
+                            conn,
+                            user_id=acgn_user_id,
+                            name=acgn_user_name or existing.acgn_user_name,
+                            now=now,
+                        )
                     return ("already_bound_same", existing)
                 return ("already_bound_other", existing)
 
@@ -1808,12 +3097,28 @@ class SubscriptionStore:
                 ).fetchone()
                 if conflict_self:
                     existing = BoundAccount(**dict(conflict_self))
-                    return ("already_bound_same" if existing.acgn_user_id == acgn_user_id else "already_bound_other", existing)
+                    if existing.acgn_user_id == acgn_user_id:
+                        if sync_roster:
+                            self._upsert_user_conn(
+                                conn,
+                                user_id=acgn_user_id,
+                                name=acgn_user_name or existing.acgn_user_name,
+                                now=now,
+                            )
+                        return ("already_bound_same", existing)
+                    return ("already_bound_other", existing)
                 conflict_other = conn.execute(
                     "SELECT discord_user_id, acgn_user_id, acgn_user_name, updated_at FROM user_bindings WHERE acgn_user_id = ? LIMIT 1",
                     (acgn_user_id,),
                 ).fetchone()
                 return ("acgn_taken", BoundAccount(**dict(conflict_other)) if conflict_other else None)
+            if sync_roster:
+                self._upsert_user_conn(
+                    conn,
+                    user_id=acgn_user_id,
+                    name=acgn_user_name,
+                    now=now,
+                )
         return ("ok", None)
 
     def unbind_account(self, discord_user_id: int) -> bool:
@@ -2122,6 +3427,43 @@ class SubscriptionStore:
                 result[str(row["user_id"])] = str(row["name"])
         return result
 
+    @staticmethod
+    def _upsert_user_conn(
+        conn: sqlite3.Connection,
+        *,
+        user_id: str,
+        name: str,
+        rank_pos: int | None = None,
+        rank_wealth: int = 0,
+        roles: list[str] | None = None,
+        now: float | None = None,
+    ) -> None:
+        """在既有 SQLite 交易內寫入或更新全域公開玩家名冊。"""
+        ts = time.time() if now is None else float(now)
+        roles_json = json.dumps(list(roles), ensure_ascii=False) if roles is not None else None
+        conn.execute(
+            """
+            INSERT INTO saved_users (user_id, name, rank_pos, rank_wealth, roles, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                name = excluded.name,
+                rank_pos = COALESCE(excluded.rank_pos, saved_users.rank_pos),
+                rank_wealth = CASE WHEN excluded.rank_wealth > 0 THEN excluded.rank_wealth ELSE saved_users.rank_wealth END,
+                roles = CASE WHEN ? IS NOT NULL THEN ? ELSE saved_users.roles END,
+                updated_at = excluded.updated_at
+            """,
+            (
+                user_id,
+                name,
+                rank_pos,
+                int(rank_wealth),
+                roles_json if roles_json is not None else "[]",
+                ts,
+                roles_json,
+                roles_json,
+            ),
+        )
+
     def upsert_user(
         self,
         user_id: str,
@@ -2131,30 +3473,14 @@ class SubscriptionStore:
         roles: list[str] | None = None,
     ) -> None:
         """寫入或更新全域公開玩家名冊（不含個人釘選與別稱）。"""
-        now = time.time()
-        roles_json = json.dumps(list(roles), ensure_ascii=False) if roles is not None else None
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO saved_users (user_id, name, rank_pos, rank_wealth, roles, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    name = excluded.name,
-                    rank_pos = COALESCE(excluded.rank_pos, saved_users.rank_pos),
-                    rank_wealth = CASE WHEN excluded.rank_wealth > 0 THEN excluded.rank_wealth ELSE saved_users.rank_wealth END,
-                    roles = CASE WHEN ? IS NOT NULL THEN ? ELSE saved_users.roles END,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    user_id,
-                    name,
-                    rank_pos,
-                    int(rank_wealth),
-                    roles_json if roles_json is not None else "[]",
-                    now,
-                    roles_json,
-                    roles_json,
-                ),
+            self._upsert_user_conn(
+                conn,
+                user_id=user_id,
+                name=name,
+                rank_pos=rank_pos,
+                rank_wealth=rank_wealth,
+                roles=roles,
             )
 
     def get_all_user_roles(self) -> dict[str, list[str]]:
@@ -2375,6 +3701,7 @@ class SubscriptionStore:
                 """,
                 (int(channel_id), company_id, int(user_id)),
             )
+            self._record_seasonal_legit_delete_conn(conn, "scheduled_subs", cur.rowcount)
             return cur.rowcount > 0
 
     def list_due_scheduled_subs(self, now_ts: float | None = None) -> list[ScheduledSub]:
@@ -2480,6 +3807,7 @@ class SubscriptionStore:
                 """,
                 (int(channel_id), company_id, int(user_id)),
             )
+            self._record_seasonal_legit_delete_conn(conn, "price_alerts", cur.rowcount)
             removed = cur.rowcount > 0
             if removed:
                 self._prune_user_from_pending_deliveries_conn(
@@ -2598,6 +3926,7 @@ class SubscriptionStore:
                 """,
                 (int(alert_id), int(channel_id), int(user_id)),
             )
+            self._record_seasonal_legit_delete_conn(conn, "target_price_alerts", cur.rowcount)
             removed = cur.rowcount > 0
             if removed:
                 self._prune_user_from_pending_deliveries_conn(
@@ -2610,7 +3939,8 @@ class SubscriptionStore:
 
     def delete_target_price_alert_by_id(self, alert_id: int) -> None:
         with self._connect() as conn:
-            conn.execute("DELETE FROM target_price_alerts WHERE id = ?", (int(alert_id),))
+            cur = conn.execute("DELETE FROM target_price_alerts WHERE id = ?", (int(alert_id),))
+            self._record_seasonal_legit_delete_conn(conn, "target_price_alerts", cur.rowcount)
 
     def set_target_price_triggered(self, alert_id: int, triggered: bool) -> None:
         with self._connect() as conn:
@@ -2733,6 +4063,7 @@ class SubscriptionStore:
                 """,
                 (int(channel_id), company_id, int(user_id)),
             )
+            self._record_seasonal_legit_delete_conn(conn, "order_alerts", cur.rowcount)
             removed = cur.rowcount > 0
             if removed:
                 self._prune_user_from_pending_deliveries_conn(
@@ -3017,6 +4348,7 @@ class SubscriptionStore:
                 """,
                 (int(channel_id), int(user_id), fid),
             )
+            self._record_seasonal_legit_delete_conn(conn, "foundation_invest_alerts", cur.rowcount)
             removed = cur.rowcount > 0
             if removed:
                 self._prune_user_from_pending_deliveries_conn(
@@ -3039,6 +4371,7 @@ class SubscriptionStore:
                 "DELETE FROM foundation_invest_alerts WHERE foundation_id = ?",
                 (fid,),
             )
+            self._record_seasonal_legit_delete_conn(conn, "foundation_invest_alerts", cur.rowcount)
             conn.execute(
                 """
                 DELETE FROM notification_deliveries
@@ -3185,6 +4518,7 @@ class SubscriptionStore:
                 """,
                 (int(channel_id), company_id, int(user_id)),
             )
+            self._record_seasonal_legit_delete_conn(conn, "trade_alerts", cur.rowcount)
             removed = cur.rowcount > 0
             if removed:
                 self._prune_user_from_pending_deliveries_conn(
@@ -3455,6 +4789,7 @@ class SubscriptionStore:
                 """,
                 (ch_id, uid, sc, cid),
             )
+            self._record_seasonal_legit_delete_conn(conn, "vip_alerts", cur.rowcount)
             removed = cur.rowcount > 0
             if removed:
                 rem_rows = conn.execute(
@@ -4667,7 +6002,8 @@ class SubscriptionStore:
                 ).fetchone()[0]
             )
             if not dry_run and deleted_triggered_targets > 0:
-                conn.execute("DELETE FROM target_price_alerts WHERE one_shot = 1 AND triggered = 1")
+                cur_t = conn.execute("DELETE FROM target_price_alerts WHERE one_shot = 1 AND triggered = 1")
+                self._record_seasonal_legit_delete_conn(conn, "target_price_alerts", cur_t.rowcount)
 
             # 2) 舊版已棄用的 bot_meta 鍵
             qmarks = ",".join("?" for _ in deprecated_meta_keys)
@@ -4750,10 +6086,11 @@ class SubscriptionStore:
                     )
                     deleted_dead_channel_subs += cnt
                     if not dry_run and cnt > 0:
-                        conn.execute(
+                        cur_dead = conn.execute(
                             f"DELETE FROM {tbl} WHERE channel_id IN ({ch_qmarks})",
                             dead_chs,
                         )
+                        self._record_seasonal_legit_delete_conn(conn, tbl, cur_dead.rowcount)
 
             # 6) 清理無效或已不存在於公開名冊的個人名冊孤兒紀錄
             orphan_pref_where = (
@@ -4952,6 +6289,7 @@ class SubscriptionStore:
         with self._connect() as conn:
             for tbl in sub_tables:
                 cur = conn.execute(f"DELETE FROM {tbl} WHERE user_id = ?", (uid,))
+                self._record_seasonal_legit_delete_conn(conn, tbl, cur.rowcount)
                 total += int(cur.rowcount or 0)
             self._prune_user_from_pending_deliveries_conn(conn, uid)
             bind_row = conn.execute(
@@ -5006,6 +6344,7 @@ class SubscriptionStore:
                         f"DELETE FROM {tbl} WHERE channel_id IN ({placeholders})",
                         chunk,
                     )
+                    self._record_seasonal_legit_delete_conn(conn, tbl, cur.rowcount)
                     total_subs += int(cur.rowcount or 0)
                 cur_pending = conn.execute(
                     f"DELETE FROM notification_deliveries WHERE status = 'pending' AND channel_id IN ({placeholders})",
