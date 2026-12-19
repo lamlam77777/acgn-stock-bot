@@ -792,8 +792,13 @@ class SubscriptionStore:
     def _get_db_backup_prune_hold(self) -> dict[str, Any] | None:
         try:
             raw_txt = self.get_meta(self._META_BACKUP_PRUNE_HOLD)
-        except Exception:
-            return None
+        except Exception as exc:
+            _storage_log.warning("讀取 SQLite bot_meta 備份保護鎖失敗，採 fail-closed 暫停清理: %s", exc)
+            return {
+                "reason": "db_prune_hold_read_error",
+                "read_error": True,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
         if raw_txt is None or not str(raw_txt).strip():
             return None
         try:

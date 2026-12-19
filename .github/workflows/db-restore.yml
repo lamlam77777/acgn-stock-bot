@@ -218,24 +218,24 @@ jobs:
 
             echo "Decompressing and running PRAGMA integrity_check before stopping service..."
             ./venv/bin/python -c 'import gzip, os, shutil, sys
-max_bytes = 512 * 1024 * 1024
-min_free_bytes = 64 * 1024 * 1024
-out_dir = os.path.dirname(os.path.abspath(sys.argv[2]))
-if shutil.disk_usage(out_dir).free < min_free_bytes:
-    raise SystemExit(f"insufficient disk space before decompress (< {min_free_bytes} bytes free)")
-total = 0
-with gzip.open(sys.argv[1], "rb") as fin, open(sys.argv[2], "wb") as fout:
-    while True:
-        chunk = fin.read(1024 * 1024)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > max_bytes:
-            raise SystemExit(f"decompressed backup exceeds {max_bytes} bytes limit")
-        fout.write(chunk)
-if shutil.disk_usage(out_dir).free < min_free_bytes:
-    raise SystemExit(f"insufficient disk space after decompress (< {min_free_bytes} bytes free)")
-' "$TARGET_GZ" "$STAGE_DB"
+            max_bytes = 512 * 1024 * 1024
+            min_free_bytes = 64 * 1024 * 1024
+            out_dir = os.path.dirname(os.path.abspath(sys.argv[2]))
+            if shutil.disk_usage(out_dir).free < min_free_bytes:
+                raise SystemExit(f"insufficient disk space before decompress (< {min_free_bytes} bytes free)")
+            total = 0
+            with gzip.open(sys.argv[1], "rb") as fin, open(sys.argv[2], "wb") as fout:
+                while True:
+                    chunk = fin.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise SystemExit(f"decompressed backup exceeds {max_bytes} bytes limit")
+                    fout.write(chunk)
+            if shutil.disk_usage(out_dir).free < min_free_bytes:
+                raise SystemExit(f"insufficient disk space after decompress (< {min_free_bytes} bytes free)")
+            ' "$TARGET_GZ" "$STAGE_DB"
             ./venv/bin/python -c 'import sqlite3, sys; conn = sqlite3.connect(sys.argv[1]); rows = conn.execute("PRAGMA integrity_check").fetchall(); conn.close(); ok = len(rows) == 1 and str(rows[0][0]).lower() == "ok"; print("integrity_check:", rows[:3]); sys.exit(0 if ok else 1)' "$STAGE_DB"
 
             # 驗證通過後才停機並隔離舊檔（含 -wal/-shm），同時設定失敗自動回滾

@@ -1668,5 +1668,106 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(gcs_prune_called, [])
 
 
+    async def test_sqlite_prune_hold_read_error_fails_closed_with_valid_healthy_baseline(self) -> None:
+        """健康基準有效且匹配每日備份、保護鎖僅存於 SQLite 且重啟後讀取失敗時，本機與 GCS 清理皆必須 fail-closed。"""
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / "backups"
+            store = SubscriptionStore(Path(td) / "test.db", backup_dir=bdir, auto_restore_on_startup=False)
+            for i in range(10):
+                store.bind_account(3000 + i, f"acgn_u_{i}", f"Player{i}")
+
+            # 建立一份近期健康每日備份（健康基準指向這份 daily），並放一份過期舊備份供驗證未被清理
+            healthy = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIsNone(healthy["prune_skipped_reason"])
+            old_ts = time.time() - 30 * 86400.0
+            expired_path = bdir / "daily_20250101_000000_000_old00001.db.gz"
+            expired_path.write_bytes(Path(healthy["path"]).read_bytes())
+            os.utime(expired_path, (old_ts, old_ts))
+
+            # 清空核心資料並以 manual 備份觸發異常，且 .backup_prune_hold.json 寫入失敗，只成功寫入 SQLite bot_meta
+            with store._connect() as conn:
+                conn.execute("DELETE FROM user_bindings")
+
+            orig_replace = os.replace
+
+            def _fail_hold_replace(src, dst):
+                if str(dst).endswith(SubscriptionStore._PRUNE_HOLD_FILENAME):
+                    raise OSError("read-only backup dir")
+                return orig_replace(src, dst)
+
+            with patch("storage.os.replace", side_effect=_fail_hold_replace):
+                anomalous = store.create_hot_backup(prefix="manual", retention_days=7)
+
+            self.assertIsNotNone(anomalous["prune_skipped_reason"])
+            self.assertTrue(anomalous["prune_hold_persisted"])
+            self.assertFalse((bdir / SubscriptionStore._PRUNE_HOLD_FILENAME).exists())
+
+            # 模擬程序重啟（記憶體保護鎖歸零），且健康基準檔仍完整指向近期健康每日備份
+            restarted_store = SubscriptionStore(Path(td) / "test.db", backup_dir=bdir, auto_restore_on_startup=False)
+            baseline = restarted_store._read_backup_healthy_baseline(bdir)
+            self.assertIsNotNone(baseline)
+            self.assertEqual(baseline["filename"], healthy["filename"])
+
+            # 模擬 SQLite 讀取保護鎖時發生錯誤（例如 database is locked）
+            with patch.object(restarted_store, "get_meta", side_effect=sqlite3.OperationalError("database is locked")):
+                hold = restarted_store.is_backup_prune_held()
+                self.assertIsNotNone(hold)
+                self.assertEqual(hold.get("reason"), "db_prune_hold_read_error")
+                self.assertTrue(hold.get("read_error"))
+
+                ok, skip_reason = restarted_store.is_recent_backup_healthy_for_prune(healthy["filename"])
+                self.assertFalse(ok)
+                self.assertEqual(skip_reason, "db_prune_hold_read_error")
+
+                # 直接呼叫本機過期清理也必須 fail-closed
+                pruned = restarted_store.prune_expired_backups(retention_days=7)
+                self.assertEqual(pruned, [])
+                self.assertTrue(expired_path.exists())
+
+                # 每日排程走近期每日備份捷徑（SHA-256 正常且健康基準匹配），本機與 GCS 清理皆須略過
+                fake = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+                fake.store = restarted_store
+                fake._db_backup_lock = asyncio.Lock()
+                gcs_prune_called = []
+
+                async def _fake_run_db(fn, *args, **kwargs):
+                    return fn(*args, **kwargs)
+
+                async def _fake_retry_pending():
+                    return (0, 0)
+
+                async def _fake_prune_gcs(*, retention_days: int):
+                    gcs_prune_called.append(retention_days)
+                    return (0, None)
+
+                fake._run_db = _fake_run_db
+                fake._retry_pending_gcs_uploads = _fake_retry_pending
+                fake._prune_gcs_backups = _fake_prune_gcs
+                fake.run_db_backup = AsyncMock()
+                fake._record_backup_health = AsyncMock()
+
+                with patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://test-bucket"):
+                    await getattr(
+                        bot_mod.ACGNStockBot.daily_db_backup_loop,
+                        "coro",
+                        getattr(bot_mod.ACGNStockBot.daily_db_backup_loop, "fn", bot_mod.ACGNStockBot.daily_db_backup_loop),
+                    )(fake)
+
+                self.assertTrue(expired_path.exists())
+                self.assertEqual(gcs_prune_called, [])
+
+                # 直接呼叫 _prune_gcs_backups 也必須因保護鎖讀取失敗而略過，不觸發任何 gcloud 呼叫
+                with patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://test-bucket"), patch.object(
+                    bot_mod, "GCS_BACKUP_PRUNE_ENABLED", True
+                ), patch.object(
+                    bot_mod.ACGNStockBot, "_run_gcloud_subprocess", new_callable=AsyncMock
+                ) as mock_gcloud:
+                    gcs_count, gcs_err = await bot_mod.ACGNStockBot._prune_gcs_backups(fake, retention_days=7)
+                self.assertEqual(gcs_count, 0)
+                self.assertIsNone(gcs_err)
+                mock_gcloud.assert_not_awaited()
+
 if __name__ == "__main__":
     unittest.main()
