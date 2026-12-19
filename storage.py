@@ -249,6 +249,8 @@ class SubscriptionStore:
                 self._assert_existing_db_present()
         self._init_db()
         self._mark_db_initialized()
+        if self.db_path != ":memory:":
+            self._cleanup_stale_backup_tmps()
 
     def _initialized_sentinel_paths(self) -> list[Path]:
         if self.db_path == ":memory:":
@@ -384,8 +386,32 @@ class SubscriptionStore:
                     os.replace(str(src), str(dst))
         return qdir
 
+    _MAX_BACKUP_EXTRACT_BYTES = 512 * 1024 * 1024  # 512 MiB 解壓安全上限
+
+    def _cleanup_stale_backup_tmps(self, *, max_age_sec: float = 0.0) -> list[str]:
+        """啟動時清理因 SIGKILL 或意外中斷殘留於備份目錄的隱藏 .tmp 暫存檔。"""
+        if not self.backup_dir.is_dir():
+            return []
+        now = time.time()
+        removed: list[str] = []
+        for p in self.backup_dir.iterdir():
+            if not p.is_file():
+                continue
+            if not (p.name.startswith(".") and p.name.endswith(".tmp")):
+                continue
+            try:
+                if max_age_sec > 0.0 and (now - p.stat().st_mtime) < max_age_sec:
+                    continue
+                p.unlink()
+                removed.append(p.name)
+            except OSError:
+                continue
+        if removed:
+            _storage_log.info("已清理 %d 個殘留的備份暫存檔: %s", len(removed), ", ".join(removed[:5]))
+        return removed
+
     def _verify_and_extract_backup(self, gz_path: Path, tmp_out: Path) -> tuple[bool, str]:
-        """驗證 .sha256（若存在）、解壓至 tmp_out 並執行完整 PRAGMA integrity_check。"""
+        """驗證 .sha256（若存在）、受上限保護地解壓至 tmp_out 並執行完整 PRAGMA integrity_check。"""
         sha_file = gz_path.parent / f"{gz_path.name}.sha256"
         if sha_file.is_file():
             try:
@@ -395,9 +421,19 @@ class SubscriptionStore:
             actual = self._sha256_file(gz_path).lower()
             if actual != expected:
                 return (False, f"sha256 mismatch ({actual[:12]} != {expected[:12]})")
+        else:
+            _storage_log.warning("備份檔 %s 缺少對應的 .sha256 校驗檔，將改以 gzip 與 integrity_check 驗證。", gz_path.name)
         try:
+            total_written = 0
             with gzip.open(gz_path, "rb") as gfp, open(tmp_out, "wb") as out_fp:
-                shutil.copyfileobj(gfp, out_fp, length=65536)
+                while True:
+                    chunk = gfp.read(65536)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > self._MAX_BACKUP_EXTRACT_BYTES:
+                        return (False, f"gzip extract exceeded size limit ({self._MAX_BACKUP_EXTRACT_BYTES} bytes)")
+                    out_fp.write(chunk)
         except Exception as exc:
             return (False, f"gzip extract failed: {exc}")
         status, detail = self._verify_sqlite_file(tmp_out, quick=False)
@@ -484,11 +520,14 @@ class SubscriptionStore:
                 shutil.copyfile(str(tmp_out), str(staged_target))
                 qdir = self._quarantine_db_files(db_file, subdir_name=f"{ts_tag}_{os.getpid()}")
                 os.replace(str(staged_target), str(db_file))
+                now_ts = time.time()
+                backup_mtime = float(item.get("mtime") or now_ts)
                 self.last_restore_info = {
                     "backup_name": cand.name,
                     "reason": reason,
                     "quarantine_dir": str(qdir),
-                    "restored_at": time.time(),
+                    "restored_at": now_ts,
+                    "backup_age_sec": max(0.0, now_ts - backup_mtime),
                 }
                 _storage_log.warning(
                     "偵測到 SQLite 資料庫異常 (%s)，已自動從備份 %s 還原並隔離舊檔至 %s",
@@ -532,16 +571,20 @@ class SubscriptionStore:
         final_gz = bdir / f"{base_name}.db.gz"
         final_sha = bdir / f"{base_name}.db.gz.sha256"
 
+        t0 = time.monotonic()
         src_conn: sqlite3.Connection | None = None
         dst_conn: sqlite3.Connection | None = None
+        core_records = 0
         try:
             src_conn = sqlite3.connect(self.db_path, timeout=30.0)
             dst_conn = sqlite3.connect(str(tmp_db), timeout=30.0)
-            src_conn.backup(dst_conn, pages=100, sleep=0.05)
+            # WAL 模式下以單次一致快照備份（pages=-1），避免分頁步進期間被持續寫入打斷重啟
+            src_conn.backup(dst_conn, pages=-1)
             src_conn.close()
             src_conn = None
 
             check_rows = dst_conn.execute("PRAGMA integrity_check").fetchall()
+            core_records = self._count_core_records_conn(dst_conn)
             dst_conn.close()
             dst_conn = None
             if not (check_rows and len(check_rows) == 1 and str(check_rows[0][0]).strip().lower() == "ok"):
@@ -558,6 +601,12 @@ class SubscriptionStore:
                 ) as gz_fp,
             ):
                 shutil.copyfileobj(in_fp, gz_fp, length=65536)
+                gz_fp.flush()
+                raw_gz_fp.flush()
+                try:
+                    os.fsync(raw_gz_fp.fileno())
+                except OSError:
+                    pass
             digest = self._sha256_file(tmp_gz)
             tmp_sha.write_text(f"{digest}  {final_gz.name}\n", encoding="utf-8")
 
@@ -582,27 +631,111 @@ class SubscriptionStore:
                     except OSError:
                         pass
 
+        duration_sec = round(max(0.0, time.monotonic() - t0), 3)
+        if duration_sec >= 5.0:
+            _storage_log.warning("SQLite 熱備份耗時較長：%s (%.2fs, %.1f KB)", final_gz.name, duration_sec, size_bytes / 1024.0)
+        else:
+            _storage_log.info("SQLite 熱備份已寫入：%s (%.2fs, %.1f KB, core_records=%d)", final_gz.name, duration_sec, size_bytes / 1024.0, core_records)
+
         try:
             sentinel = bdir / ".db_initialized"
             if not sentinel.exists():
                 sentinel.write_text("1\n", encoding="utf-8")
         except OSError:
             pass
-        pruned_files = self.prune_all_backups(
+
+        prune_skipped_reason = self._check_backup_prune_anomaly(
             bdir,
-            retention_days=retention_days,
-            extra_prefixes=(safe_prefix,),
+            newest_path=final_gz,
+            newest_size=size_bytes,
+            core_records=core_records,
         )
+        if prune_skipped_reason:
+            _storage_log.warning("偵測到異常備份（%s），本次暫停自動清理舊備份以保留歷史健康副本。", prune_skipped_reason)
+            pruned_files: list[str] = []
+        else:
+            pruned_files = self.prune_all_backups(
+                bdir,
+                retention_days=retention_days,
+                extra_prefixes=(safe_prefix,),
+            )
         return {
             "path": str(final_gz),
             "sha256_path": str(final_sha),
             "filename": final_gz.name,
             "sha256": digest,
             "size_bytes": size_bytes,
+            "duration_sec": duration_sec,
+            "core_records": core_records,
+            "prune_skipped_reason": prune_skipped_reason,
             "pruned": len(pruned_files),
             "pruned_files": pruned_files,
             "prefix": safe_prefix,
         }
+
+    @staticmethod
+    def _count_core_records_conn(conn: sqlite3.Connection) -> int:
+        """統計關鍵使用者資料表（綁定與各類訂閱）總筆數，用於清理前防空庫異常檢查。"""
+        core_tables = (
+            "user_bindings",
+            "scheduled_subs",
+            "price_subs",
+            "target_alerts",
+            "order_alerts",
+            "trade_alerts",
+            "foundation_alerts",
+            "foundation_invest_alerts",
+            "market_event_alerts",
+            "vip_alerts",
+        )
+        existing_tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        total = 0
+        for tbl in core_tables:
+            if tbl not in existing_tables:
+                continue
+            try:
+                row = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()
+                total += int(row[0] or 0) if row else 0
+            except sqlite3.DatabaseError:
+                continue
+        return total
+
+    @staticmethod
+    def _check_backup_prune_anomaly(
+        bdir: Path,
+        *,
+        newest_path: Path,
+        newest_size: int,
+        core_records: int,
+    ) -> str | None:
+        """若新備份相較前一份健康備份體積驟降或關鍵表歸零，回傳異常原因以暫停清理舊備份。"""
+        if not bdir.is_dir():
+            return None
+        prev_sizes: list[tuple[float, int, str]] = []
+        for p in bdir.iterdir():
+            if not p.is_file() or not p.name.endswith(".db.gz") or p == newest_path:
+                continue
+            if not p.name.startswith(("daily_", "manual_", "pre_round_")):
+                continue
+            try:
+                st = p.stat()
+                prev_sizes.append((st.st_mtime, int(st.st_size), p.name))
+            except OSError:
+                continue
+        if not prev_sizes:
+            return None
+        prev_sizes.sort(key=lambda x: x[0], reverse=True)
+        _, prev_size, prev_name = prev_sizes[0]
+        # 僅在先前備份 >= 4 KiB（排除極小空測試庫）時進行驟降防呆比對
+        if prev_size >= 4096:
+            if newest_size < int(prev_size * 0.4):
+                return f"新備份體積驟降 ({newest_size} B < 前份 {prev_name} {prev_size} B 的 40%)"
+            if core_records == 0 and newest_size < int(prev_size * 0.7):
+                return f"關鍵資料表筆數為 0 且體積明顯縮水 ({newest_size} B vs {prev_name} {prev_size} B)"
+        return None
 
     NON_DAILY_BACKUP_MAX_DAYS = 30
     _BACKUP_PRUNE_LOCK = threading.RLock()
@@ -709,6 +842,7 @@ class SubscriptionStore:
                     )
                 )
             pruned_files.extend(cls._prune_pre_restore_dirs(bdir))
+            pruned_files.extend(cls._prune_corrupted_dirs(bdir))
         return pruned_files
 
     @classmethod
@@ -737,6 +871,37 @@ class SubscriptionStore:
                 if idx >= max_keep or mtime < cutoff:
                     shutil.rmtree(d)
                     pruned.append(d.name)
+            except OSError:
+                pass
+        return pruned
+
+    @classmethod
+    def _prune_corrupted_dirs(
+        cls,
+        bdir: Path,
+        *,
+        max_days: int = 7,
+        max_keep: int = 5,
+    ) -> list[str]:
+        """清理啟動自動還原隔離之 corrupted/* 目錄，比照 pre_restore_* 最多保留最新 5 份且最長 7 天。"""
+        corrupted_root = bdir / "corrupted"
+        if not corrupted_root.is_dir():
+            return []
+        cutoff = time.time() - max(1, int(max_days)) * 86400
+        dirs_with_mtime: list[tuple[Path, float]] = []
+        for p in corrupted_root.iterdir():
+            try:
+                if p.is_dir():
+                    dirs_with_mtime.append((p, p.stat().st_mtime))
+            except OSError:
+                continue
+        dirs_with_mtime.sort(key=lambda item: item[1], reverse=True)
+        pruned: list[str] = []
+        for idx, (d, mtime) in enumerate(dirs_with_mtime):
+            try:
+                if idx >= max_keep or mtime < cutoff:
+                    shutil.rmtree(d)
+                    pruned.append(f"corrupted/{d.name}")
             except OSError:
                 pass
         return pruned
@@ -1237,7 +1402,7 @@ class SubscriptionStore:
                 conn.execute("ALTER TABLE user_bindings ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
 
             # 確保 user_bindings.acgn_user_id 無重複紀錄後再升級為 UNIQUE INDEX
-            conn.execute(
+            dedup_cur = conn.execute(
                 """
                 DELETE FROM user_bindings
                 WHERE rowid NOT IN (
@@ -1253,6 +1418,11 @@ class SubscriptionStore:
                 )
                 """
             )
+            if dedup_cur.rowcount and dedup_cur.rowcount > 0:
+                _storage_log.warning(
+                    "啟動檢查偵測到 %d 筆重複的 user_bindings.acgn_user_id 紀錄，已保留最新一筆並清理舊重複項。",
+                    dedup_cur.rowcount,
+                )
             idx_row = conn.execute(
                 "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_user_bindings_acgn_user_id'"
             ).fetchone()

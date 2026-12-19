@@ -611,6 +611,7 @@ class ACGNStockClient:
         self.cache_ttl = cache_ttl
         self.timeout = timeout
         self.on_rate_limited = on_rate_limited
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._cache: dict[str, tuple[float, Any]] = {}
         self._picture_small_map: dict[str, str] = {}
         self._ddp_sem = asyncio.Semaphore(2)
@@ -1065,9 +1066,11 @@ class ACGNStockClient:
                     err = msg.get("error") or {}
                     reason_txt = str(err.get("reason") or err.get("error") or err)
                     if _is_rate_limit_error(err) and self.on_rate_limited:
-                        asyncio.create_task(
+                        _t = asyncio.create_task(
                             self.on_rate_limited("ddp_query", pub_name, reason_txt, 0.0)
                         )
+                        self._bg_tasks.add(_t)
+                        _t.add_done_callback(self._bg_tasks.discard)
                     raise RuntimeError(f"DDP 訂閱失敗 ({pub_name}): {reason_txt}")
 
             try:
@@ -1171,9 +1174,11 @@ class ACGNStockClient:
                         err_dict = err if isinstance(err, dict) else {"reason": str(err)}
                         reason_txt = str(err_dict.get("reason") or err_dict.get("error") or err)
                         if _is_rate_limit_error(err_dict) and self.on_rate_limited:
-                            asyncio.create_task(
+                            _t = asyncio.create_task(
                                 self.on_rate_limited("ddp_call", method_name, reason_txt, 0.0)
                             )
+                            self._bg_tasks.add(_t)
+                            _t.add_done_callback(self._bg_tasks.discard)
                         raise RuntimeError(f"DDP 方法呼叫失敗 ({method_name}): {reason_txt}")
                     return msg.get("result")
 
@@ -3273,6 +3278,7 @@ class DDPRealtimeWatcher:
         self._failed_subs: dict[str, str] = {}
         self._compensation_task: asyncio.Task[None] | None = None
         self._running: bool = False
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._task: asyncio.Task | None = None
         self._send_lock = asyncio.Lock()
         self._callback_worker_count: int = 10
@@ -3967,7 +3973,9 @@ class DDPRealtimeWatcher:
             except Exception as cb_exc:
                 self._log.warning("執行 DDP 連線狀態回呼 (%s) 失敗: %s", state, cb_exc)
 
-        asyncio.create_task(_runner())
+        _t = asyncio.create_task(_runner())
+        self._bg_tasks.add(_t)
+        _t.add_done_callback(self._bg_tasks.discard)
 
     async def _run_loop(self) -> None:
         backoff = 1.0

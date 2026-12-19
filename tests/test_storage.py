@@ -1728,5 +1728,71 @@ class TestSubscriptionStore(unittest.TestCase):
                 self.assertTrue(Path(info["sha256_path"]).is_file())
                 self.assertIsNotNone(SubscriptionStore._REMOTE_BACKUP_NAME_RE.match(info["filename"]))
 
+    def test_startup_cleans_stale_tmp_and_prunes_corrupted_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "acgn_bot.db"
+            bdir = Path(tmp) / "db_backups"
+            bdir.mkdir(parents=True, exist_ok=True)
+            stale1 = bdir / ".daily_20261218_000000_000_abcd1234.db.tmp"
+            stale2 = bdir / ".daily_20261218_000000_000_abcd1234.db.gz.tmp"
+            stale1.write_bytes(b"partial")
+            stale2.write_bytes(b"partial")
+
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            self.assertFalse(stale1.exists())
+            self.assertFalse(stale2.exists())
+
+            # 建立 7 個 corrupted 隔離目錄，驗證保留最新 5 份
+            croot = bdir / "corrupted"
+            croot.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            for i in range(7):
+                d = croot / f"20261218_00000{i}_100"
+                d.mkdir()
+                (d / "acgn_bot.db").write_bytes(b"bad")
+                ts = now - i * 60
+                os.utime(d, (ts, ts))
+            pruned = SubscriptionStore.prune_all_backups(bdir, retention_days=7)
+            self.assertEqual(len([x for x in pruned if x.startswith("corrupted/")]), 2)
+            self.assertEqual(len(list(croot.iterdir())), 5)
+
+    def test_backup_anomaly_and_restore_age_and_extract_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "acgn_bot.db"
+            bdir = Path(tmp) / "db_backups"
+            store = SubscriptionStore(db_path, backup_dir=bdir)
+            info = store.create_hot_backup(prefix="daily", retention_days=7)
+            self.assertIn("duration_sec", info)
+            self.assertIsNone(info["prune_skipped_reason"])
+
+            # 驗證異常體積驟降檢查會觸發暫停清理
+            big_prev = bdir / "daily_20261210_000000_000_aaaa1111.db.gz"
+            big_prev.write_bytes(b"x" * 20000)
+            reason = SubscriptionStore._check_backup_prune_anomaly(
+                bdir,
+                newest_path=Path(info["path"]),
+                newest_size=1000,
+                core_records=0,
+            )
+            self.assertIsNotNone(reason)
+            big_prev.unlink()
+
+            # 驗證解壓大小上限保護
+            orig_cap = SubscriptionStore._MAX_BACKUP_EXTRACT_BYTES
+            try:
+                SubscriptionStore._MAX_BACKUP_EXTRACT_BYTES = 128
+                ok, detail = store._verify_and_extract_backup(Path(info["path"]), bdir / ".cap_test.tmp")
+                self.assertFalse(ok)
+                self.assertIn("size limit", detail)
+            finally:
+                SubscriptionStore._MAX_BACKUP_EXTRACT_BYTES = orig_cap
+
+            # 驗證啟動自動還原會附帶 backup_age_sec
+            db_path.write_bytes(b"corrupted-not-sqlite")
+            restored = SubscriptionStore(db_path, backup_dir=bdir, auto_restore_on_startup=True)
+            self.assertIsNotNone(restored.last_restore_info)
+            self.assertIn("backup_age_sec", restored.last_restore_info)
+            self.assertGreaterEqual(float(restored.last_restore_info["backup_age_sec"]), 0.0)
+
 if __name__ == "__main__":
     unittest.main()

@@ -127,6 +127,7 @@ from acgnbot.config import (  # noqa: E402
     DDP_DISCONNECT_GRACE_SEC,
     AI_STORY_OWNER_ONLY,
     GCS_BACKUP_BUCKET,
+    GCS_BACKUP_PRUNE_ENABLED,
     VIP_WATCH_MINUTES,
 )
 from acgnbot.help_view import (  # noqa: E402
@@ -456,7 +457,15 @@ class ACGNStockBot(discord.Client):
         self._last_rate_limit_notice_ts: dict[str, float] = {}
         self._shutdown_notified: bool = False
         self._sigterm_triggered: bool = False
+        self._shutdown_signal_name: str = ""
         self._prev_alive_ts_raw: str | None = None
+        self._prev_boot_id: str | None = None
+        self._prev_git_sha: str | None = None
+        self._prev_shutdown_clean: str | None = None
+        self._prev_shutdown_reason: str | None = None
+        self._restart_marker_path: str = ".restart_reason.json"
+        self._db_backup_lock: asyncio.Lock | None = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.realtime = DDPRealtimeWatcher(
             on_company_changed=self._on_realtime_company_changed,
             on_order_added=self._on_realtime_order_added,
@@ -846,8 +855,12 @@ class ACGNStockBot(discord.Client):
             return False
 
     async def setup_hook(self) -> None:
-        # 先快照上一個進程留下的最後存活時間，避免 scheduled_push_loop 啟動後搶先覆寫 last_alive_ts
+        # 先快照上一個進程留下的存活時間與重啟追蹤中繼資料，避免排程搶先覆寫
         self._prev_alive_ts_raw = await self._run_db(self.store.get_meta, "last_alive_ts")
+        self._prev_boot_id = await self._run_db(self.store.get_meta, "last_boot_id")
+        self._prev_git_sha = await self._run_db(self.store.get_meta, "last_git_sha")
+        self._prev_shutdown_clean = await self._run_db(self.store.get_meta, "last_shutdown_clean")
+        self._prev_shutdown_reason = await self._run_db(self.store.get_meta, "last_shutdown_reason")
         await self.tree.sync()
         cfg = await self._run_db(self.apply_intervals)
         await self.sync_realtime_watchers()
@@ -878,6 +891,7 @@ class ACGNStockBot(discord.Client):
                 if self._sigterm_triggered:
                     return
                 self._sigterm_triggered = True
+                self._shutdown_signal_name = "SIGTERM"
                 log.info("收到 SIGTERM 訊號，開始執行優雅關機並發送系統關閉通知...")
                 asyncio.create_task(self.close())
             loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
@@ -1305,13 +1319,244 @@ class ACGNStockBot(discord.Client):
             log.warning("發送系統狀態通知至頻道 %s 失敗: %s", ch_id, exc)
             return False
 
+    @staticmethod
+    def _read_linux_boot_id() -> str:
+        """讀取 Linux 核心 boot_id（非 Linux 環境安全回傳空字串）。"""
+        boot_path = "/proc/sys/kernel/random/boot_id"
+        try:
+            if os.path.isfile(boot_path):
+                with open(boot_path, encoding="utf-8", errors="replace") as fh:
+                    return fh.read().strip()
+        except OSError:
+            pass
+        return ""
+
+    @staticmethod
+    def _read_git_short_sha() -> str:
+        """以純檔案讀取取得目前儲存庫 HEAD 短 SHA（免啟動子行程）。"""
+        try:
+            head_file = os.path.join(".git", "HEAD")
+            if not os.path.isfile(head_file):
+                return ""
+            with open(head_file, encoding="utf-8", errors="replace") as fh:
+                head_txt = fh.read().strip()
+            if head_txt.startswith("ref:"):
+                ref_rel = head_txt.split(":", 1)[1].strip()
+                ref_file = os.path.join(".git", ref_rel)
+                if os.path.isfile(ref_file):
+                    with open(ref_file, encoding="utf-8", errors="replace") as rfh:
+                        return rfh.read().strip()[:7]
+                packed = os.path.join(".git", "packed-refs")
+                if os.path.isfile(packed):
+                    with open(packed, encoding="utf-8", errors="replace") as pfh:
+                        for line in pfh:
+                            line = line.strip()
+                            if line.startswith("#") or " " not in line:
+                                continue
+                            sha, rname = line.split(" ", 1)
+                            if rname.strip() == ref_rel:
+                                return sha.strip()[:7]
+                return ""
+            if len(head_txt) >= 7:
+                return head_txt[:7]
+        except OSError:
+            pass
+        return ""
+
+    @staticmethod
+    def _format_restart_marker(marker: dict[str, Any]) -> str:
+        reason = str(marker.get("reason") or "").strip().lower()
+        sha = str(marker.get("sha") or "").strip()[:7]
+        bfile = str(marker.get("backup_file") or "").strip()
+        detail = str(marker.get("detail") or "").strip()[:120]
+        if reason == "auto_deploy":
+            return f"自動部署更新（deploy.yml，提交 `{sha}`）" if sha else "自動部署更新（deploy.yml）"
+        if reason == "deploy_rollback":
+            return f"自動部署失敗回滾（deploy.yml，回退至 `{sha}`）" if sha else "自動部署失敗回滾（deploy.yml）"
+        if reason == "db_restore":
+            return f"資料庫還原重啟（db-restore.yml，備份 `{bfile}`）" if bfile else "資料庫還原重啟（db-restore.yml）"
+        if detail:
+            return detail
+        return f"外部維護作業（{reason}）" if reason else ""
+
+    def _read_restart_reason_marker(self, *, consume: bool = False, max_age_sec: float = 180.0) -> dict[str, Any] | None:
+        """讀取部署或還原工作流程寫入的短時效重啟原因標記檔。"""
+        mpath = str(getattr(self, "_restart_marker_path", ".restart_reason.json") or ".restart_reason.json")
+        if not os.path.isfile(mpath):
+            return None
+        try:
+            with open(mpath, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except Exception:
+            if consume:
+                try:
+                    os.unlink(mpath)
+                except OSError:
+                    pass
+            return None
+        if consume:
+            try:
+                os.unlink(mpath)
+            except OSError:
+                pass
+        if not isinstance(raw, dict):
+            return None
+        ts = float(raw.get("ts") or 0.0)
+        if ts > 0.0 and (time.time() - ts) > max_age_sec:
+            return None
+        return raw
+
+    async def _detect_shutdown_reason(self) -> str:
+        """於優雅關機當下快速判定觸發原因（標記檔 → systemd 整機重開機／安全更新 → 訊號類型）。"""
+        marker = self._read_restart_reason_marker(consume=False)
+        if marker:
+            label = self._format_restart_marker(marker)
+            if label:
+                return label
+
+        if sys.platform.startswith("linux"):
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "systemctl",
+                    "show",
+                    "-p",
+                    "ActiveState",
+                    "reboot.target",
+                    "poweroff.target",
+                    "halt.target",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                try:
+                    stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=0.35)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except Exception:
+                        pass
+                    stdout_b = b""
+                states = [
+                    line.split("=", 1)[1].strip().lower()
+                    for line in (stdout_b or b"").decode("utf-8", errors="replace").splitlines()
+                    if line.startswith("ActiveState=")
+                ]
+                reboot_state = states[0] if len(states) > 0 else ""
+                poweroff_state = states[1] if len(states) > 1 else ""
+                halt_state = states[2] if len(states) > 2 else ""
+                if reboot_state in ("activating", "active"):
+                    if os.path.exists("/var/run/reboot-required"):
+                        pkgs: list[str] = []
+                        pkgs_p = "/var/run/reboot-required.pkgs"
+                        if os.path.isfile(pkgs_p):
+                            try:
+                                with open(pkgs_p, encoding="utf-8", errors="replace") as pfh:
+                                    pkgs = [ln.strip() for ln in pfh if ln.strip()][:3]
+                            except OSError:
+                                pkgs = []
+                        if pkgs:
+                            return f"系統安全更新自動重開機（unattended-upgrades：`{', '.join(pkgs)}`）"
+                        return "系統安全更新自動重開機（unattended-upgrades）"
+                    return "VM 主機重新開機（System Reboot）"
+                if poweroff_state in ("activating", "active") or halt_state in ("activating", "active"):
+                    return "VM 主機關機（System Poweroff）"
+            except Exception:
+                pass
+
+        if getattr(self, "_shutdown_signal_name", "") == "SIGTERM":
+            return "手動重啟或 systemd 服務停止（SIGTERM）"
+        return "手動中斷或程式關閉（SIGINT / Close）"
+
+    def _resolve_startup_restart_reason(
+        self,
+        *,
+        curr_boot_id: str,
+        curr_sha: str,
+        marker: dict[str, Any] | None,
+    ) -> str:
+        """於啟動完成時綜合標記檔、Linux boot_id、Git SHA 與上次關機狀態判定重啟來源。"""
+        prev_boot = str(self._prev_boot_id or "").strip()
+        prev_sha = str(self._prev_git_sha or "").strip()
+        prev_clean = str(self._prev_shutdown_clean or "").strip()
+        prev_reason = str(self._prev_shutdown_reason or "").strip()
+
+        if marker:
+            reason_code = str(marker.get("reason") or "").strip().lower()
+            if reason_code == "auto_deploy" and prev_sha and curr_sha and prev_sha != curr_sha:
+                return f"自動部署更新（`{prev_sha}` → `{curr_sha}`）"
+            label = self._format_restart_marker(marker)
+            if label:
+                return label
+
+        if prev_boot and curr_boot_id and prev_boot != curr_boot_id:
+            if "安全更新" in prev_reason or "unattended-upgrades" in prev_reason:
+                return "VM 整機重開機（系統安全更新）"
+            if prev_clean == "1":
+                return "VM 整機重開機（System Reboot）"
+            return "⚠️ VM 異常重開機（未經優雅關機，可能為主機重啟或異常中斷）"
+
+        if prev_sha and curr_sha and prev_sha != curr_sha:
+            return f"程式碼版本更新重啟（`{prev_sha}` → `{curr_sha}`）"
+
+        if self._prev_alive_ts_raw and prev_clean != "1":
+            return "⚠️ 異常中斷後自動拉起（未經優雅關機，可能為 OOM / SIGKILL / 閃退）"
+
+        if prev_reason:
+            return prev_reason
+        if not self._prev_alive_ts_raw:
+            return "首次啟動"
+        return "服務正常重啟（systemctl restart）"
+
     async def _notify_startup_ready(self) -> None:
         await self.wait_until_ready()
         await asyncio.sleep(2.0)
         now = time.time()
         last_alive_raw = self._prev_alive_ts_raw
-        await self._run_db(self.store.set_meta, "last_alive_ts", str(int(now)))
-        if not (await self._run_db(self.get_system_notify_config)):
+        curr_boot_id = self._read_linux_boot_id()
+        curr_sha = self._read_git_short_sha()
+        marker = self._read_restart_reason_marker(consume=True)
+        restart_reason = self._resolve_startup_restart_reason(
+            curr_boot_id=curr_boot_id,
+            curr_sha=curr_sha,
+            marker=marker,
+        )
+        await self._run_db(
+            self.store.set_meta_many,
+            {
+                "last_alive_ts": str(int(now)),
+                "last_boot_id": curr_boot_id,
+                "last_git_sha": curr_sha,
+                "last_shutdown_clean": "0",
+                "last_shutdown_reason": "",
+            },
+        )
+        sys_notify_cfg = await self._run_db(self.get_system_notify_config)
+
+        # 資料庫自動還原屬於高嚴重度警報：無論是否設定系統通知頻道，都必須私訊 Bot 擁有者
+        restore_info = self.store.last_restore_info
+        if isinstance(restore_info, dict) and "backup_name" in restore_info and restore_info["backup_name"]:
+            r_embed = discord.Embed(
+                title="⚠️ [系統警報] 啟動時偵測到資料庫異常並已自動還原",
+                color=discord.Color.orange(),
+                description="Bot 啟動前檢查到 SQLite 主資料庫異常，已自動隔離損毀檔案並從最新驗證通過的熱備份還原。",
+            )
+            r_embed.add_field(name="還原來源備份", value=f"`{restore_info['backup_name']}`", inline=False)
+            if restore_info.get("backup_age_sec") is not None:
+                try:
+                    age_txt = _fmt_uptime(float(restore_info["backup_age_sec"]))
+                    r_embed.add_field(name="備份年齡（潛在資料回溯窗口）", value=f"約 `{age_txt}`", inline=True)
+                except Exception:
+                    pass
+            r_reason = str(restore_info["reason"])[:200] if "reason" in restore_info and restore_info["reason"] else ""
+            r_qdir = str(restore_info["quarantine_dir"]) if "quarantine_dir" in restore_info and restore_info["quarantine_dir"] else ""
+            r_embed.add_field(name="觸發原因", value=f"`{r_reason}`", inline=False)
+            r_embed.add_field(name="隔離目錄", value=f"`{r_qdir}`", inline=False)
+            _set_timed_footer(r_embed, "ACGN Stock Bot 資料庫防護")
+            if sys_notify_cfg:
+                await self._send_system_status_notice(r_embed)
+            await self._notify_owners_dm(r_embed)
+
+        if not sys_notify_cfg:
             return
 
         downtime_txt = "首次啟動（尚無上次運行紀錄）"
@@ -1328,29 +1573,14 @@ class ACGNStockBot(discord.Client):
             color=discord.Color.green(),
             description="服務已恢復上線，常駐 DDP 即時推播與斷線期間通知補回檢查已自動啟動。",
         )
+        embed.add_field(name="重啟來源", value=restart_reason, inline=False)
         embed.add_field(name="推估離線時間", value=downtime_txt, inline=True)
         embed.add_field(name="常駐訂閱數", value=f"`{len(self.realtime._desired_subs)}` 項", inline=True)
         _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
         await self._send_system_status_notice(embed)
 
-        restore_info = self.store.last_restore_info
-        if isinstance(restore_info, dict) and "backup_name" in restore_info and restore_info["backup_name"]:
-            r_embed = discord.Embed(
-                title="⚠️ [系統警報] 啟動時偵測到資料庫異常並已自動還原",
-                color=discord.Color.orange(),
-                description="Bot 啟動前檢查到 SQLite 主資料庫異常，已自動隔離損毀檔案並從最新驗證通過的熱備份還原。",
-            )
-            r_embed.add_field(name="還原來源備份", value=f"`{restore_info['backup_name']}`", inline=False)
-            r_reason = str(restore_info["reason"])[:200] if "reason" in restore_info and restore_info["reason"] else ""
-            r_qdir = str(restore_info["quarantine_dir"]) if "quarantine_dir" in restore_info and restore_info["quarantine_dir"] else ""
-            r_embed.add_field(name="觸發原因", value=f"`{r_reason}`", inline=False)
-            r_embed.add_field(name="隔離目錄", value=f"`{r_qdir}`", inline=False)
-            _set_timed_footer(r_embed, "ACGN Stock Bot 資料庫防護")
-            await self._send_system_status_notice(r_embed)
-            await self._notify_owners_dm(r_embed)
-
     async def _notify_owners_dm(self, embed: discord.Embed) -> None:
-        """嘗試以私訊通知所有 Bot 擁有者（僅用於高嚴重度系統警報，例如啟動自動還原）。"""
+        """嘗試以私訊通知所有 Bot 擁有者（僅用於高嚴重度系統警報，例如啟動自動還原或備份連續失敗）。"""
         owner_ids: set[int] = set(self._get_env_owner_ids())
         cached_owners = self._owner_ids
         if cached_owners is None:
@@ -1369,28 +1599,52 @@ class ACGNStockBot(discord.Client):
             except Exception as exc:
                 log.warning("私訊通知 Bot 擁有者 %s 失敗: %s", oid, exc)
 
+    def _get_db_backup_lock(self) -> asyncio.Lock:
+        if self._db_backup_lock is None:
+            self._db_backup_lock = asyncio.Lock()
+        return self._db_backup_lock
+
+    @staticmethod
+    async def _run_gcloud_subprocess(*args: str, timeout: float = 60.0) -> tuple[int, str, str]:
+        """執行 gcloud 子行程；若逾時或取消必先 kill 並 wait 回收，避免孤兒行程殘留。"""
+        proc = await asyncio.create_subprocess_exec(
+            "gcloud",
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+            raise
+        return (
+            int(proc.returncode or 0),
+            (stdout_b or b"").decode("utf-8", errors="replace"),
+            (stderr_b or b"").decode("utf-8", errors="replace"),
+        )
+
     async def _sync_backup_to_gcs(self, gz_path: str, sha_path: str) -> tuple[bool, str | None]:
-        """若設定 GCS_BACKUP_BUCKET，使用 VM Service Account 透過 gcloud storage cp 異地同步。"""
+        """若設定 GCS_BACKUP_BUCKET，先傳 .db.gz 再傳 .sha256（以 .sha256 作為完整上傳完成標記）。"""
         bucket = str(GCS_BACKUP_BUCKET or "").strip().rstrip("/")
         if not bucket:
             return (False, None)
         dest = f"{bucket}/" if bucket.startswith("gs://") else f"gs://{bucket}/"
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "gcloud",
-                "storage",
-                "cp",
-                gz_path,
-                sha_path,
-                dest,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            _, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=60.0)
-            if proc.returncode == 0:
-                return (True, None)
-            err_txt = (stderr_b or b"").decode("utf-8", errors="replace").strip()[:300]
-            return (False, err_txt or f"exit code {proc.returncode}")
+            rc_gz, _, err_gz = await self._run_gcloud_subprocess("storage", "cp", gz_path, dest, timeout=60.0)
+            if rc_gz != 0:
+                return (False, err_gz.strip()[:300] or f"exit code {rc_gz}")
+            rc_sha, _, err_sha = await self._run_gcloud_subprocess("storage", "cp", sha_path, dest, timeout=60.0)
+            if rc_sha != 0:
+                return (False, err_sha.strip()[:300] or f"sha256 cp exit code {rc_sha}")
+            return (True, None)
         except FileNotFoundError:
             return (False, "gcloud CLI 未安裝")
         except asyncio.TimeoutError:
@@ -1404,28 +1658,24 @@ class ACGNStockBot(discord.Client):
         retention_days: int = DB_BACKUP_RETENTION_DAYS,
         non_daily_max_days: int = SubscriptionStore.NON_DAILY_BACKUP_MAX_DAYS,
     ) -> tuple[int, str | None]:
-        """若設定 GCS_BACKUP_BUCKET，列出遠端備份並依相同保留期限以 gcloud storage rm 清理過期副本。"""
+        """若設定 GCS_BACKUP_BUCKET 且啟用 GCS_BACKUP_PRUNE_ENABLED，依保留期限清理過期遠端副本。"""
         bucket = str(GCS_BACKUP_BUCKET or "").strip().rstrip("/")
-        if not bucket:
+        if not bucket or not GCS_BACKUP_PRUNE_ENABLED:
             return (0, None)
         dest = f"{bucket}/" if bucket.startswith("gs://") else f"gs://{bucket}/"
         try:
-            ls_proc = await asyncio.create_subprocess_exec(
-                "gcloud",
+            rc_ls, out_ls, err_ls = await self._run_gcloud_subprocess(
                 "storage",
                 "ls",
                 "--all-versions",
                 dest,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                timeout=60.0,
             )
-            stdout_b, stderr_b = await asyncio.wait_for(ls_proc.communicate(), timeout=60.0)
-            if ls_proc.returncode != 0:
-                err_txt = (stderr_b or b"").decode("utf-8", errors="replace").strip()[:300]
-                return (0, err_txt or f"gcloud storage ls exit code {ls_proc.returncode}")
+            if rc_ls != 0:
+                return (0, err_ls.strip()[:300] or f"gcloud storage ls exit code {rc_ls}")
             uris = [
                 line.strip()
-                for line in (stdout_b or b"").decode("utf-8", errors="replace").splitlines()
+                for line in out_ls.splitlines()
                 if line.strip().startswith("gs://")
             ]
             expired_uris = SubscriptionStore.select_expired_remote_backups(
@@ -1438,20 +1688,16 @@ class ACGNStockBot(discord.Client):
             deleted = 0
             for idx in range(0, len(expired_uris), 50):
                 chunk = expired_uris[idx : idx + 50]
-                rm_proc = await asyncio.create_subprocess_exec(
-                    "gcloud",
+                rc_rm, _, err_rm = await self._run_gcloud_subprocess(
                     "storage",
                     "rm",
                     "--all-versions",
                     "--",
                     *chunk,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
+                    timeout=60.0,
                 )
-                _, rm_err_b = await asyncio.wait_for(rm_proc.communicate(), timeout=60.0)
-                if rm_proc.returncode != 0:
-                    err_txt = (rm_err_b or b"").decode("utf-8", errors="replace").strip()[:300]
-                    return (deleted, err_txt or f"gcloud storage rm exit code {rm_proc.returncode}")
+                if rc_rm != 0:
+                    return (deleted, err_rm.strip()[:300] or f"gcloud storage rm exit code {rc_rm}")
                 deleted += len(chunk)
             return (deleted, None)
         except FileNotFoundError:
@@ -1461,36 +1707,108 @@ class ACGNStockBot(discord.Client):
         except Exception as exc:
             return (0, str(exc)[:300])
 
-    async def run_db_backup(self, *, prefix: str = "daily") -> dict[str, Any]:
-        """背景執行 SQLite 線上熱備份，並視設定同步至 GCS 與清理過期遠端副本。"""
-        info = await asyncio.to_thread(
-            self.store.create_hot_backup,
-            prefix=prefix,
-            retention_days=DB_BACKUP_RETENTION_DAYS,
-        )
-        gcs_enabled = bool(str(GCS_BACKUP_BUCKET or "").strip())
-        gcs_synced = False
-        gcs_error: str | None = None
-        gcs_pruned = 0
-        gcs_prune_error: str | None = None
-        if gcs_enabled:
-            gcs_synced, gcs_error = await self._sync_backup_to_gcs(
-                str(info["path"]),
-                str(info["sha256_path"]),
-            )
-            if not gcs_synced and gcs_error:
-                log.warning("SQLite 熱備份異地同步 GCS 失敗 (%s): %s", info["filename"], gcs_error)
-            gcs_pruned, gcs_prune_error = await self._prune_gcs_backups(
+    async def _record_backup_health(self, *, ok: bool, detail: str = "") -> None:
+        """記錄備份成功／連續失敗狀態；連續失敗達 2 次以上時每 12 小時私訊提醒擁有者。"""
+        now = time.time()
+        try:
+            if ok:
+                await self._run_db(
+                    self.store.set_meta_many,
+                    {
+                        "last_db_backup_ok_ts": str(int(now)),
+                        "db_backup_fail_streak": "0",
+                    },
+                )
+                return
+            streak_raw = await self._run_db(self.store.get_meta, "db_backup_fail_streak")
+            streak = int(streak_raw or "0") + 1
+            last_alert_raw = await self._run_db(self.store.get_meta, "db_backup_fail_alert_ts")
+            last_alert_ts = float(last_alert_raw or "0")
+            updates = {"db_backup_fail_streak": str(streak)}
+            should_alert = streak >= 2 and (now - last_alert_ts) >= 12 * 3600
+            if should_alert:
+                updates["db_backup_fail_alert_ts"] = str(int(now))
+            await self._run_db(self.store.set_meta_many, updates)
+            if should_alert:
+                embed = discord.Embed(
+                    title="⚠️ [系統警報] SQLite 備份／異地同步連續失敗",
+                    color=discord.Color.orange(),
+                    description=f"備份作業已連續失敗 `{streak}` 次，請檢查磁碟空間或 GCS 權限。",
+                )
+                if detail:
+                    embed.add_field(name="最近錯誤", value=f"`{detail[:250]}`", inline=False)
+                _set_timed_footer(embed, "ACGN Stock Bot 資料庫防護")
+                await self._notify_owners_dm(embed)
+        except Exception as exc:
+            log.debug("更新備份健康狀態失敗: %s", exc)
+
+    async def run_db_backup(
+        self,
+        *,
+        prefix: str = "daily",
+        sync_gcs: bool = True,
+        sync_gcs_in_background: bool = False,
+    ) -> dict[str, Any]:
+        """受並發鎖保護地執行 SQLite 線上熱備份，並視設定同步至 GCS 與清理過期遠端副本。"""
+        async with self._get_db_backup_lock():
+            info = await asyncio.to_thread(
+                self.store.create_hot_backup,
+                prefix=prefix,
                 retention_days=DB_BACKUP_RETENTION_DAYS,
             )
-            if gcs_prune_error:
-                log.warning("GCS 過期備份清理失敗: %s", gcs_prune_error)
-        info["gcs_enabled"] = gcs_enabled
-        info["gcs_synced"] = gcs_synced
-        info["gcs_error"] = gcs_error
-        info["gcs_pruned"] = gcs_pruned
-        info["gcs_prune_error"] = gcs_prune_error
-        return info
+            prune_skipped = info.get("prune_skipped_reason")
+            if prune_skipped:
+                warn_embed = discord.Embed(
+                    title="⚠️ [系統警報] 新備份體積異常，已暫停自動清理舊備份",
+                    color=discord.Color.orange(),
+                    description="為防止異常或空資料庫覆蓋歷史健康備份，系統已保留既有本機與遠端備份，請人工確認。",
+                )
+                warn_embed.add_field(name="新備份檔名", value=f"`{info['filename']}`", inline=False)
+                warn_embed.add_field(name="偵測原因", value=f"`{str(prune_skipped)[:250]}`", inline=False)
+                _set_timed_footer(warn_embed, "ACGN Stock Bot 資料庫防護")
+                await self._notify_owners_dm(warn_embed)
+
+            gcs_enabled = bool(sync_gcs and str(GCS_BACKUP_BUCKET or "").strip())
+            gcs_synced = False
+            gcs_error: str | None = None
+            gcs_pruned = 0
+            gcs_prune_error: str | None = None
+            if gcs_enabled and sync_gcs_in_background:
+                async def _bg_gcs_sync() -> None:
+                    ok_s, err_s = await self._sync_backup_to_gcs(str(info["path"]), str(info["sha256_path"]))
+                    if not ok_s and err_s:
+                        log.warning("背景 SQLite 熱備份異地同步 GCS 失敗 (%s): %s", info["filename"], err_s)
+                        await self._record_backup_health(ok=False, detail=f"GCS 同步失敗: {err_s}")
+                    elif not prune_skipped:
+                        _, err_p = await self._prune_gcs_backups(retention_days=DB_BACKUP_RETENTION_DAYS)
+                        if err_p:
+                            log.warning("背景 GCS 過期備份清理失敗: %s", err_p)
+                _t = asyncio.create_task(_bg_gcs_sync())
+                self._bg_tasks.add(_t)
+                _t.add_done_callback(self._bg_tasks.discard)
+            elif gcs_enabled:
+                gcs_synced, gcs_error = await self._sync_backup_to_gcs(
+                    str(info["path"]),
+                    str(info["sha256_path"]),
+                )
+                if not gcs_synced and gcs_error:
+                    log.warning("SQLite 熱備份異地同步 GCS 失敗 (%s): %s", info["filename"], gcs_error)
+                if not prune_skipped:
+                    gcs_pruned, gcs_prune_error = await self._prune_gcs_backups(
+                        retention_days=DB_BACKUP_RETENTION_DAYS,
+                    )
+                    if gcs_prune_error:
+                        log.warning("GCS 過期備份清理失敗: %s", gcs_prune_error)
+            info["gcs_enabled"] = gcs_enabled
+            info["gcs_synced"] = gcs_synced
+            info["gcs_error"] = gcs_error
+            info["gcs_pruned"] = gcs_pruned
+            info["gcs_prune_error"] = gcs_prune_error
+            if gcs_enabled and not sync_gcs_in_background and not gcs_synced:
+                await self._record_backup_health(ok=False, detail=f"GCS 同步失敗: {gcs_error}")
+            else:
+                await self._record_backup_health(ok=True)
+            return info
 
     @tasks.loop(hours=min(24, DB_BACKUP_INTERVAL_HOURS))
     async def daily_db_backup_loop(self) -> None:
@@ -1503,17 +1821,18 @@ class ACGNStockBot(discord.Client):
                 and (now - float(b.get("mtime") or 0.0)) < max(3600.0, DB_BACKUP_INTERVAL_HOURS * 1800.0)
             ]
             if recent_daily:
-                pruned_local = await self._run_db(
-                    self.store.prune_expired_backups,
-                    retention_days=DB_BACKUP_RETENTION_DAYS,
-                )
-                gcs_pruned = 0
-                if str(GCS_BACKUP_BUCKET or "").strip():
-                    gcs_pruned, gcs_prune_err = await self._prune_gcs_backups(
+                async with self._get_db_backup_lock():
+                    pruned_local = await self._run_db(
+                        self.store.prune_expired_backups,
                         retention_days=DB_BACKUP_RETENTION_DAYS,
                     )
-                    if gcs_prune_err:
-                        log.warning("排程跳過新備份後清理 GCS 過期備份失敗: %s", gcs_prune_err)
+                    gcs_pruned = 0
+                    if str(GCS_BACKUP_BUCKET or "").strip():
+                        gcs_pruned, gcs_prune_err = await self._prune_gcs_backups(
+                            retention_days=DB_BACKUP_RETENTION_DAYS,
+                        )
+                        if gcs_prune_err:
+                            log.warning("排程跳過新備份後清理 GCS 過期備份失敗: %s", gcs_prune_err)
                 if pruned_local or gcs_pruned:
                     log.info(
                         "排程跳過重複每日備份，已完成過期備份清理 (local_pruned=%d, gcs_pruned=%d)",
@@ -1523,15 +1842,17 @@ class ACGNStockBot(discord.Client):
                 return
             info = await self.run_db_backup(prefix="daily")
             log.info(
-                "每日 SQLite 熱備份完成：%s (%.1f KB, pruned=%d, gcs=%s, gcs_pruned=%d)",
+                "每日 SQLite 熱備份完成：%s (%.1f KB, %.2fs, pruned=%d, gcs=%s, gcs_pruned=%d)",
                 info["filename"],
                 float(info["size_bytes"]) / 1024.0,
+                float(info.get("duration_sec") or 0.0),
                 int(info["pruned"]),
                 "ok" if info.get("gcs_synced") else ("disabled" if not info.get("gcs_enabled") else "failed"),
                 int(info.get("gcs_pruned") or 0),
             )
         except Exception as exc:
             log.warning("每日 SQLite 熱備份排程失敗: %s", exc)
+            await self._record_backup_health(ok=False, detail=str(exc))
 
     @daily_db_backup_loop.before_loop
     async def _before_daily_db_backup_loop(self) -> None:
@@ -2211,14 +2532,23 @@ class ACGNStockBot(discord.Client):
 
     async def close(self) -> None:
         try:
-            await self._run_db(self.store.set_meta, "last_alive_ts", str(int(time.time())))
+            shutdown_reason = await self._detect_shutdown_reason()
+            await self._run_db(
+                self.store.set_meta_many,
+                {
+                    "last_alive_ts": str(int(time.time())),
+                    "last_shutdown_clean": "1",
+                    "last_shutdown_reason": shutdown_reason,
+                },
+            )
             if not self._shutdown_notified and not self.is_closed() and (await self._run_db(self.get_system_notify_config)):
                 self._shutdown_notified = True
                 embed = discord.Embed(
                     title="🛑 [系統通知] Bot 正在關閉／重啟",
                     color=discord.Color.red(),
-                    description="服務收到停止或重啟訊號（例如自動部署更新），恢復上線後將自動通知並補回期間遺漏訊息。",
+                    description="服務收到停止或重啟訊號，恢復上線後將自動通知並補回期間遺漏訊息。",
                 )
+                embed.add_field(name="觸發原因", value=shutdown_reason, inline=False)
                 _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
                 await self._send_system_status_notice(embed, timeout=3.0)
         except Exception:
@@ -2247,6 +2577,7 @@ class ACGNStockBot(discord.Client):
         self.scheduled_push_loop.cancel()
         self.ddp_sync_watchdog_loop.cancel()
         self.vip_watch_loop.cancel()
+        self.daily_db_backup_loop.cancel()
         await self.storyteller.close()
         await self.api.close()
         await super().close()
@@ -2969,12 +3300,28 @@ class ACGNStockBot(discord.Client):
             else "已開始"
         )
 
-        # 換賽季清理前先建立一份 pre_round 熱備份，避免賽季切換異常時無法回溯
-        try:
-            pre_info = await self.run_db_backup(prefix="pre_round")
-            log.info("換賽季清理前已建立熱備份：%s (%.1f KB)", pre_info["filename"], float(pre_info["size_bytes"]) / 1024.0)
-        except Exception as bk_exc:
-            log.warning("換賽季前建立熱備份失敗（不阻斷換季清理）: %s", bk_exc)
+        # 換賽季清理前先建立一份 pre_round 熱備份（失敗重試一次；GCS 改背景同步避免卡住換季流程）
+        pre_err: Exception | None = None
+        for attempt in range(2):
+            try:
+                pre_info = await self.run_db_backup(prefix="pre_round", sync_gcs_in_background=True)
+                log.info("換賽季清理前已建立熱備份：%s (%.1f KB)", pre_info["filename"], float(pre_info["size_bytes"]) / 1024.0)
+                pre_err = None
+                break
+            except Exception as bk_exc:
+                pre_err = bk_exc
+                if attempt == 0:
+                    await asyncio.sleep(1.0)
+        if pre_err is not None:
+            log.warning("換賽季前建立熱備份連續失敗（不阻斷換季清理）: %s", pre_err)
+            pre_alert = discord.Embed(
+                title="⚠️ [系統警報] 換賽季前熱備份失敗",
+                color=discord.Color.orange(),
+                description="系統嘗試建立 `pre_round` 熱備份兩次皆失敗，已繼續執行換季清理，請儘速檢查資料庫狀態。",
+            )
+            pre_alert.add_field(name="錯誤訊息", value=f"`{str(pre_err)[:250]}`", inline=False)
+            _set_timed_footer(pre_alert, "ACGN Stock Bot 資料庫防護")
+            await self._notify_owners_dm(pre_alert)
 
         # 偵測到新賽季：清理非保留資料（同交易持久化通知 outbox）並更新賽季紀錄
         stats = await self._run_db(
@@ -8615,6 +8962,11 @@ async def cmd_db_optimize(
                 pass
 
     try:
+        if not dry_run:
+            try:
+                await bot.run_db_backup(prefix="manual", sync_gcs=False)
+            except Exception as pre_opt_exc:
+                log.warning("/db_optimize 執行前自動備份失敗: %s", pre_opt_exc)
         stats = await asyncio.to_thread(
             bot.store.optimize_database,
             dead_channel_ids=dead_chs,

@@ -1173,8 +1173,8 @@ async def _sync_storyteller_owners(user_id: int) -> None:
         return
     try:
         await bot._ensure_storyteller_owners_synced(int(user_id))
-    except Exception:
-        pass
+    except Exception as exc:
+        log.warning("刷新 AI 說書人擁有者名單失敗: %s", exc)
 
 
 class MuseumStoryView(discord.ui.View):
