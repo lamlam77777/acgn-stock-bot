@@ -28,7 +28,7 @@ class TestSubscriptionStore(unittest.TestCase):
 
     @staticmethod
     @contextlib.contextmanager
-    def _open_db(path: str):
+    def _open_db(path: str | Path):
         """開啟暫時 SQLite 連線，離開區塊時自動提交並確實 close()（避免 Windows WinError 32 與 ResourceWarning）。"""
         with contextlib.closing(sqlite3.connect(path)) as conn:
             with conn:
