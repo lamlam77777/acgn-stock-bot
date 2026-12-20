@@ -96,6 +96,7 @@
 ├── bot.py                          # Discord Bot 主入口、斜線指令／右鍵選單、ACGNStockBot 核心排程、相依注入與向後相容 re-export
 ├── acgnbot/                        # 領域模組套件（嚴格單向相依，執行期禁止反向 import bot）
 │   ├── __init__.py                 # 套件標記（零執行期副作用）
+│   ├── protocols.py                # 內部 Mixin 共享之純型別主機契約（BotHost，零執行期相依）
 │   ├── logsetup.py                 # UTC+8 日誌格式器與記憶體環狀日誌緩衝（MEMORY_LOG_HANDLER）
 │   ├── config.py                   # 環境變數組態常數、市場事件與身分徽章標籤對照表
 │   ├── formatting.py               # 時間戳、數值、Discord Markdown、身分顯示與錯誤遮罩格式化工具
@@ -129,6 +130,7 @@
 │   ├── test_museum_fun.py          # 歷史博物館歷屆編年史、玩家生涯戰績牆、傳奇盲盒抽卡與 UID 嚴格隔離回歸測試
 │   ├── test_ai_storyteller.py      # AI 博物館說書人限流、快取、Single-Flight、防注入淨化與按鈕整合單元測試
 │   ├── test_backup_and_restart_hardening.py # 備份異常保護鎖、GCS 待補傳佇列、換季基準快照與 SIGTERM 優雅關機回歸測試
+│   ├── test_modularization_contracts.py # 模組化行為契約基線測試（49 指令、7 右鍵選單、6 Loop、MRO 與零反向依賴護欄）
 │   └── test_live_ddp_rpc.py        # opt-in 正式服 DDP RPC、季報與歷史博物館契約整合測試（日常 CI 略過）
 └── .github/
     ├── dependabot.yml              # Dependabot 每週相依套件與 Actions 自動更新檢查
@@ -238,8 +240,8 @@ python bot.py
 ### 5. 語法檢查與單元測試
 
 ```bash
-python -m compileall -q bot.py ddp_client.py storage.py acgnbot tests
-python -W error::ResourceWarning -m unittest discover -s tests -v
+python -W error::SyntaxWarning -m compileall -q bot.py ddp_client.py storage.py acgnbot tests
+python -W error::ResourceWarning -W error::SyntaxWarning -m unittest discover -s tests -v
 ```
 
 > 單元測試同時支援完整相依環境與零依賴離線 stub 環境（不需安裝第三方套件即可執行核心與 AST 護欄驗證）。
@@ -286,7 +288,7 @@ RUN_LIVE_ACGN_API=1 python3 -m unittest tests/test_live_ddp_rpc.py -v
 為降低 `bot.py` 單檔維護成本並確保重構過程零行為回歸，本專案採「**每期獨立 PR、先鎖定契約再逐期搬移**」的漸進式拆分流程：
 
 - **強制工程契約**：維持 `bot.py -> acgnbot/ -> ddp_client.py / storage.py` 單向依賴（執行期零反向 `import bot`）、`acgnbot/protocols.py` 僅供 `TYPE_CHECKING` 使用且不進入執行期 MRO、固定 `ACGNStockBot.__mro__[1] is discord.Client`、全繼承鏈無意外遮蔽；`bot.py` 保留 49 個 Slash commands 與 7 個 Context menus 的 AST 可見薄 wrapper（完整保留 decorator、參數簽名、checks、autocomplete 與 `__globals__`）以及 `StatusRefreshView`、`cmd_status`、`cmd_set_intervals`、`_global_view_interaction_check`、`on_app_command_error`；所有背景 Loop 統一經事件迴圈唯一入口 `apply_loop_intervals(cfg)` 套用週期後啟動（`ddp_sync_watchdog_loop` 固定 30 秒），Mixin 不定義 `__init__` 也不獨立啟動 Loop；每期搬移前先核對完整符號清單並通過 `tests/test_modularization_contracts.py` 契約測試。
-- [ ] **Phase 6A（基線與契約鎖定）**：升級 `ci.yml`／`deploy.yml` 將 `ResourceWarning` 與 `SyntaxWarning` 視為錯誤並覆蓋全專案 `compileall`、新增 `acgnbot/protocols.py`（`BotHost`）、於 `bot.py` 建立純事件迴圈 `apply_loop_intervals(cfg)`，並新增 `tests/test_modularization_contracts.py`。
+- [x] **Phase 6A（基線與契約鎖定）**：升級 `ci.yml`／`deploy.yml` 將 `ResourceWarning` 與 `SyntaxWarning` 視為錯誤並覆蓋全專案 `compileall`、新增 `acgnbot/protocols.py`（`BotHost`）、於 `bot.py` 建立純事件迴圈 `apply_loop_intervals(cfg)`，並新增 `tests/test_modularization_contracts.py`。
 - [ ] **Phase 6B（`acgnbot/operational_lifecycle.py`）**：抽出 `OperationalLifecycleMixin`（27 個方法：系統通知／重啟／啟動檢查與 SQLite 熱備份／GCS／`daily_db_backup_loop` 配對）。
 - [ ] **Phase 7（`acgnbot/admin_commands.py`）**：抽出 6 個管理指令實作（`/db_optimize`、`/db_backup`、`/blacklist`、`/force_bind`、`/force_unbind`、`/sync_rank_users`）、2 個右鍵選單（黑名單管理、強制解綁）、3 個 View／Modal 及 3 個 Helper。
 - [ ] **Phase 8（`acgnbot/foundation_runtime.py`）**：抽出 `FoundationRuntimeMixin`（32 個方法，動態注入 `_resolve_foundation_user_names`）。

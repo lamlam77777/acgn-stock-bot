@@ -779,7 +779,7 @@ class ACGNStockBot(discord.Client):
     def _get_ddp_disconnect_grace_sec(self) -> int:
         return int(self.get_current_intervals()["ddp_disconnect_grace_sec"])
 
-    def apply_intervals(
+    def _save_intervals_to_db(
         self,
         schedule_check_sec: int | None = None,
         catalog_refresh_min: int | None = None,
@@ -787,6 +787,7 @@ class ACGNStockBot(discord.Client):
         vip_watch_min: int | None = None,
         ddp_disconnect_grace_sec: int | None = None,
     ) -> dict[str, int]:
+        """將非 None 的排程週期設定寫入 SQLite 並回傳最新設定字典（純 DB 操作，可安全於執行緒池執行）。"""
         if schedule_check_sec is not None:
             self.store.set_meta(
                 "interval_schedule_check_sec", str(max(15, min(300, int(schedule_check_sec))))
@@ -808,13 +809,34 @@ class ACGNStockBot(discord.Client):
                 "interval_ddp_disconnect_grace_sec",
                 str(max(0, min(300, int(ddp_disconnect_grace_sec)))),
             )
+        return self.get_current_intervals()
 
-        cfg = self.get_current_intervals()
+    def apply_loop_intervals(self, cfg: dict[str, int]) -> dict[str, int]:
+        """唯一執行所有可變背景 Loop `.change_interval()` 的純事件迴圈入口（零 SQLite I/O；ddp_sync_watchdog_loop 固定 30 秒）。"""
         self.scheduled_push_loop.change_interval(seconds=cfg["schedule_check_sec"])
         self.refresh_company_catalog_loop.change_interval(minutes=cfg["catalog_refresh_min"])
         self.refresh_rank_users_loop.change_interval(hours=cfg["rank_sync_hours"])
         self.vip_watch_loop.change_interval(minutes=max(3, cfg["vip_watch_min"]))
+        backup_hours = max(1, min(24, int(DB_BACKUP_INTERVAL_HOURS)))
+        self.daily_db_backup_loop.change_interval(hours=backup_hours)
         return cfg
+
+    def apply_intervals(
+        self,
+        schedule_check_sec: int | None = None,
+        catalog_refresh_min: int | None = None,
+        rank_sync_hours: int | None = None,
+        vip_watch_min: int | None = None,
+        ddp_disconnect_grace_sec: int | None = None,
+    ) -> dict[str, int]:
+        cfg = self._save_intervals_to_db(
+            schedule_check_sec=schedule_check_sec,
+            catalog_refresh_min=catalog_refresh_min,
+            rank_sync_hours=rank_sync_hours,
+            vip_watch_min=vip_watch_min,
+            ddp_disconnect_grace_sec=ddp_disconnect_grace_sec,
+        )
+        return self.apply_loop_intervals(cfg)
 
     async def sync_realtime_watchers(self) -> None:
         """從 SQLite 彙整所有訂閱項目並同步到單一常駐 DDP 長連線。"""
@@ -867,7 +889,8 @@ class ACGNStockBot(discord.Client):
         self._prev_shutdown_clean = await self._run_db(self.store.get_meta, "last_shutdown_clean")
         self._prev_shutdown_reason = await self._run_db(self.store.get_meta, "last_shutdown_reason")
         await self.tree.sync()
-        cfg = await self._run_db(self.apply_intervals)
+        cfg = await self._run_db(self.get_current_intervals)
+        self.apply_loop_intervals(cfg)
         await self.sync_realtime_watchers()
         try:
             persisted_snaps = await self._run_db(self._restore_foundation_invest_snapshots_for_realtime)
@@ -9349,13 +9372,14 @@ async def cmd_set_intervals(
     )
     if changed:
         cfg = await bot._run_db(
-            bot.apply_intervals,
+            bot._save_intervals_to_db,
             schedule_check_sec=schedule_check_sec,
             catalog_refresh_min=catalog_refresh_min,
             rank_sync_hours=rank_sync_hours,
             vip_watch_min=vip_watch_min,
             ddp_disconnect_grace_sec=ddp_disconnect_grace_sec,
         )
+        bot.apply_loop_intervals(cfg)
         if ddp_disconnect_grace_sec is not None:
             bot.reschedule_ddp_disconnect_grace_timer(cfg["ddp_disconnect_grace_sec"])
         title = "✅ 已即時更新背景排程週期"
