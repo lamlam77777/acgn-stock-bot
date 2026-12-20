@@ -289,6 +289,45 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured[7]["generationConfig"]["maxOutputTokens"], 2048)
         self.assertNotIn("temperature", captured[7]["generationConfig"])
 
+    async def test_explicit_minimal_thinking_level_auto_token_budget(self) -> None:
+        captured: list[dict] = []
+
+        async def fake_post(url: str, headers: dict, body: dict, timeout: float):
+            captured.append(body)
+            return 200, {}, _ok_gemini_bytes("MINIMAL 測試講評")
+
+        # 模型預設 MINIMAL 且環境變數留空 -> 不送 thinkingConfig，自動上限維持 512
+        st_unset = MuseumAIStoryteller(
+            api_key="test-key",
+            model="gemini-3.5-flash-lite",
+            thinking_level="",
+            http_post=fake_post,
+        )
+        await st_unset.generate_story(
+            kind="gacha",
+            subject="預設Minimal",
+            payload={"company_name": "預設Minimal", "status": "complete"},
+            user_id=190,
+        )
+        self.assertNotIn("thinkingConfig", captured[0]["generationConfig"])
+        self.assertEqual(captured[0]["generationConfig"]["maxOutputTokens"], 512)
+
+        # 明確指定 GEMINI_THINKING_LEVEL=MINIMAL -> 送出 thinkingConfig 並將自動上限提升至 1024
+        st_explicit = MuseumAIStoryteller(
+            api_key="test-key",
+            model="gemini-3.5-flash-lite",
+            thinking_level="minimal",
+            http_post=fake_post,
+        )
+        await st_explicit.generate_story(
+            kind="gacha",
+            subject="明確Minimal",
+            payload={"company_name": "明確Minimal", "status": "complete"},
+            user_id=191,
+        )
+        self.assertEqual(captured[1]["generationConfig"]["thinkingConfig"], {"thinkingLevel": "MINIMAL"})
+        self.assertEqual(captured[1]["generationConfig"]["maxOutputTokens"], 1024)
+
     async def test_gemini_max_tokens_truncation_raises_and_is_not_cached(self) -> None:
         calls = 0
 

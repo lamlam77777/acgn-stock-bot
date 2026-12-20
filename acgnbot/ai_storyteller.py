@@ -787,6 +787,10 @@ class MuseumAIStoryteller:
         if raw_max_tokens > 0:
             self.max_output_tokens: int = max(256, min(8192, raw_max_tokens))
         elif self.provider == "gemini":
+            # 未指定上限時依有效思考等級自動配置：
+            # - HIGH / XHIGH（明確設定或模型預設）：2048
+            # - LOW / MEDIUM（明確設定或模型預設），或明確指定 GEMINI_THINKING_LEVEL=MINIMAL：1024
+            # - 未啟用思考，或留空且模型預設為 MINIMAL：512
             effective_thinking = self.thinking_level or get_default_gemini_thinking_level(self.model)
             if effective_thinking in ("HIGH", "XHIGH"):
                 self.max_output_tokens = 2048
