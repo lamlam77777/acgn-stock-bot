@@ -1,10 +1,12 @@
-"""AI 博物館說書人模組（串接 Google AI Studio 免費方案 Gemini Developer API）。
+"""AI 博物館說書人模組（支援通用 OpenAI 相容端點與 Google Gemini Developer API）。
 
 遵循單向依賴規範（嚴禁執行期 import bot），僅使用現有 aiohttp 呼叫
-`generativelanguage.googleapis.com` REST 端點（零新增第三方套件相依）：
-- API 金鑰僅透過 `x-goog-api-key` 標頭傳送，絕不寫入網址或日誌，且禁止重導向。
+Google Gemini API（`generativelanguage.googleapis.com`）或管理員設定之
+HTTPS 公開 OpenAI Chat Completions 相容端點（零新增第三方套件相依）：
+- 通用 OpenAI 端點強制 HTTPS、公開網域與 DNS 層公網 IP 釘選（防禦 SSRF／DNS Rebinding）；
+  API 金鑰僅透過 `Authorization: Bearer` 或 `x-goog-api-key` 標頭傳送，絕不寫入網址或日誌，且禁止重導向。
 - 內建記憶體 LRU+TTL 快取、Single-Flight 請求合併、並發 Semaphore、
-  每使用者冷卻、全域每分鐘（RPM）與滾動 24 小時（RPD）上限及 429/5xx 退避保護。
+  SQLite 持久化每使用者冷卻與滾動 24 小時（RPD）上限、全域每分鐘（RPM）上限及 429/5xx 退避保護。
 - 嚴格採用資料隔離提示詞與輸出防提及（@everyone/@here/<@...>）淨化，防禦 Prompt Injection。
 """
 
@@ -95,7 +97,7 @@ class AIStorytellerError(RuntimeError):
 
 
 class AIStorytellerDisabledError(AIStorytellerError):
-    """未設定 GEMINI_API_KEY 導致功能停用。"""
+    """未設定 AI 說書人 API 金鑰（`AI_API_KEY` 或 `GEMINI_API_KEY`）導致功能停用。"""
 
 
 class AIStorytellerRateLimitError(AIStorytellerError):

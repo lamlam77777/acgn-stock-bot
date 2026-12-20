@@ -838,6 +838,17 @@ class ACGNStockClient:
             self._log.info("已自動清理 %d 個舊版（v1）博物館本地快取檔", removed)
         return removed
 
+    async def ensure_legacy_museum_disk_cache_pruned(self) -> int:
+        """確保舊版（v1）博物館本地快取於本程序啟動後自動清理一次。"""
+        if getattr(self, "_legacy_museum_cache_pruned", False):
+            return 0
+        self._legacy_museum_cache_pruned = True
+        try:
+            return await asyncio.to_thread(self.prune_legacy_museum_disk_cache)
+        except Exception as exc:
+            self._log.debug("清理舊版博物館快取失敗: %s", exc)
+            return 0
+
     async def prefetch_museum_round(
         self,
         round_key: str,
@@ -849,12 +860,7 @@ class ACGNStockClient:
         - 新下載項目寫入本地 .json.gz 後若原本不在記憶體中則立即釋放 RAM，避免 e2-micro 記憶體上升
         - 每次網路請求間自動休眠 delay_sec 秒，對官方靜態站保持友善限流
         """
-        if not getattr(self, "_legacy_museum_cache_pruned", False):
-            self._legacy_museum_cache_pruned = True
-            try:
-                await asyncio.to_thread(self.prune_legacy_museum_disk_cache)
-            except Exception as exc:
-                self._log.debug("清理舊版博物館快取失敗: %s", exc)
+        await self.ensure_legacy_museum_disk_cache_pruned()
         results: dict[str, str] = {}
         tasks_spec = (
             ("companies", f"museum:companies:{round_key}", self.get_museum_round_companies),

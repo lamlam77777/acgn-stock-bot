@@ -9684,7 +9684,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         field_vals = " ".join(f"{f['name'] if isinstance(f, dict) else f.name} {f['value'] if isinstance(f, dict) else f.value}" for f in embed.fields)
         self.assertIn("+$2,048", field_vals)
         self.assertIn("+$1,024", field_vals)
-        self.assertIn("玩家\[二\]", field_vals)
+        self.assertIn(r"玩家\[二\]", field_vals)
         self.assertIn("還差 `3` 位達標", field_vals)
 
     async def test_foundation_invest_settlement_auto_follow_and_cleanup(self) -> None:
@@ -10732,7 +10732,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             if "新創投資追蹤" in (f["name"] if isinstance(f, dict) else f.name)
         )
         val = fi_field["value"] if isinstance(fi_field, dict) else fi_field.value
-        self.assertIn("\[點擊\](https://example.com)", val)
+        self.assertIn(r"\[點擊\](https://example.com)", val)
 
 
     async def test_settlement_db_query_failure_preserves_schedule_and_recovers(self):

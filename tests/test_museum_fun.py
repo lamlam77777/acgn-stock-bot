@@ -2497,6 +2497,65 @@ class TestLegacyMuseumCacheCleanup(unittest.TestCase):
             self.assertEqual(stats["disk_user_rounds"], 1)
             self.assertEqual(stats["disk_wealth_rounds"], 1)
             self.assertEqual(stats["disk_player_stocks_count"], 1)
+
+    def test_run_museum_disk_prefetch_prunes_legacy_v1_when_all_rounds_cached(self) -> None:
+        import asyncio as _asyncio
+        import tempfile as _tempfile
+        from pathlib import Path as _Path
+        from unittest.mock import AsyncMock as _AsyncMock
+        import bot as _bot_mod
+        from ddp_client import ACGNStockClient
+
+        with _tempfile.TemporaryDirectory() as td:
+            base = _Path(td)
+            for rel in (
+                "users/round36.json.gz",
+                "wealth/round36.json.gz",
+                "player_stocks/round36/u1.json.gz",
+            ):
+                p = base / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"v1")
+            kept_rels = (
+                "companies/round36.json.gz",
+                "users/v2/round36.json.gz",
+                "wealth/v2/round36.json.gz",
+                "player_stocks/v2/round36/u1.json.gz",
+            )
+            for rel in kept_rels:
+                p = base / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"v2")
+
+            client = ACGNStockClient(cache_ttl=0, museum_cache_dir=base)
+            client.prefetch_museum_round = _AsyncMock()  # type: ignore[method-assign]
+
+            class _FakeBot:
+                def __init__(self) -> None:
+                    self.api = client
+                    self._museum_prefetch_state = ""
+
+                async def get_verified_museum_rounds(self):
+                    return [{"round": "round36"}]
+
+            fake_bot = _FakeBot()
+            _asyncio.run(_bot_mod.ACGNStockBot._run_museum_disk_prefetch(fake_bot, initial_delay=0.0))
+
+            # 全賽季皆已快取時雖略過 prefetch_museum_round，但仍必須已清掉舊版 v1 殘留檔
+            client.prefetch_museum_round.assert_not_awaited()
+            self.assertFalse((base / "users/round36.json.gz").exists())
+            self.assertFalse((base / "wealth/round36.json.gz").exists())
+            self.assertFalse((base / "player_stocks/round36").exists())
+            for rel in kept_rels:
+                self.assertTrue((base / rel).is_file())
+
+            stats = client.get_museum_disk_cache_stats()
+            self.assertEqual(stats["disk_company_rounds"], 1)
+            self.assertEqual(stats["disk_user_rounds"], 1)
+            self.assertEqual(stats["disk_wealth_rounds"], 1)
+            self.assertEqual(stats["disk_player_stocks_count"], 1)
+
+
 class TestMuseumHotfix404AndAutocomplete(unittest.IsolatedAsyncioTestCase):
     async def test_player_detail_strict_treats_http_404_as_not_found_and_500_as_error(self) -> None:
         from ddp_client import ACGNStockClient
