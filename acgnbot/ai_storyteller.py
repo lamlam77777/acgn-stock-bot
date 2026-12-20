@@ -141,6 +141,7 @@ _LEVELS_LMHX = frozenset({"LOW", "MEDIUM", "HIGH", "XHIGH"})
 # 僅收錄文字生成說書功能實際支援且仍在服務中之 Gemini 模型（排除影像生成、機器人與已下線模型）；
 # 未列於表中或未確認支援範圍之模型採保守策略（回傳空集合，略過 thinkingConfig）。
 _GEMINI_MODEL_THINKING_LEVELS: dict[str, frozenset[str]] = {
+    "gemini-4-argon": _LEVELS_LMH,
     "gemini-4-carbon": _LEVELS_LMH,
     "gemini-4-neon": _LEVELS_LMHX,
     "gemini-4-hydrogen": _LEVELS_LMHX,
@@ -152,6 +153,21 @@ _GEMINI_MODEL_THINKING_LEVELS: dict[str, frozenset[str]] = {
     "gemini-3.1-flash-lite": _LEVELS_MLMH,
     "gemini-3-flash-preview": _LEVELS_MLMH,
     "gemini-2.5-flash-lite": _LEVELS_LMH,
+}
+# 各模型未傳送 thinkingConfig 時之官方預設思考等級（用於自動推算 maxOutputTokens 避免思考耗盡額度）
+_GEMINI_MODEL_DEFAULT_THINKING_LEVEL: dict[str, str] = {
+    "gemini-4-argon": "MEDIUM",
+    "gemini-4-carbon": "MEDIUM",
+    "gemini-4-neon": "HIGH",
+    "gemini-4-hydrogen": "HIGH",
+    "gemini-3.8-flash": "MEDIUM",
+    "gemini-3.6-flash": "MEDIUM",
+    "gemini-3.5-flash": "MEDIUM",
+    "gemini-3.5-flash-lite": "MINIMAL",
+    "gemini-3.1-pro-preview": "HIGH",
+    "gemini-3.1-flash-lite": "MINIMAL",
+    "gemini-3-flash-preview": "HIGH",
+    "gemini-2.5-flash-lite": "",
 }
 _DEPRECATED_GEMINI_MODELS: dict[str, str] = {
     "gemini-3-pro-preview": "gemini-3.1-pro-preview",
@@ -194,6 +210,17 @@ def get_supported_gemini_thinking_levels(model: str | None) -> frozenset[str]:
         return _VALID_GEMINI_THINKING_LEVELS
     effective = _resolve_effective_gemini_model(m)
     return _GEMINI_MODEL_THINKING_LEVELS.get(effective, frozenset())
+
+
+def get_default_gemini_thinking_level(model: str | None) -> str:
+    """回傳 Gemini 模型未指定 thinkingConfig 時之預設思考等級（用於自動推算 maxOutputTokens）。"""
+    m = str(model or "").strip().lower()
+    if m.startswith("models/"):
+        m = m[len("models/") :].strip()
+    if not m:
+        return ""
+    effective = _resolve_effective_gemini_model(m)
+    return _GEMINI_MODEL_DEFAULT_THINKING_LEVEL.get(effective, "")
 
 
 def normalize_gemini_thinking_level(raw: str | None, *, model: str | None = None) -> str:
@@ -727,10 +754,16 @@ class MuseumAIStoryteller:
         raw_max_tokens = AI_STORY_MAX_OUTPUT_TOKENS if max_output_tokens is None else int(max_output_tokens)
         if raw_max_tokens > 0:
             self.max_output_tokens: int = max(256, min(8192, raw_max_tokens))
-        elif self.provider == "gemini" and self.thinking_level in ("HIGH", "XHIGH"):
-            self.max_output_tokens = 2048
-        elif self.provider == "gemini" and self.thinking_level:
-            self.max_output_tokens = 1024
+        elif self.provider == "gemini":
+            effective_thinking = self.thinking_level or get_default_gemini_thinking_level(self.model)
+            if effective_thinking in ("HIGH", "XHIGH"):
+                self.max_output_tokens = 2048
+            elif effective_thinking in ("LOW", "MEDIUM") or (
+                effective_thinking == "MINIMAL" and bool(self.thinking_level)
+            ):
+                self.max_output_tokens = 1024
+            else:
+                self.max_output_tokens = 512
         else:
             self.max_output_tokens = 512
 

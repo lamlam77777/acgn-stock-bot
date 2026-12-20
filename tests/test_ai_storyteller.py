@@ -136,6 +136,11 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-4-hydrogen"), "")
         self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-4-carbon"), "HIGH")
         self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-4-carbon"), "")
+        self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-4-argon"), "LOW")
+        self.assertEqual(normalize_gemini_thinking_level("medium", model="gemini-4-argon"), "MEDIUM")
+        self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-4-argon"), "HIGH")
+        self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-4-argon"), "")
+        self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-4-argon"), "")
 
         # 影像生成、非文字與未確認模型一律拒絕（不得列入文字說書白名單）
         self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.1-flash-lite-image"), "")
@@ -186,7 +191,8 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("thinkingConfig", gen_cfg_default)
         self.assertEqual(gen_cfg_default["maxOutputTokens"], 512)
 
-        # 不相容的模型與思考等級組合（gemini-3.8-flash 不支援 MINIMAL）應自動略過 thinkingConfig
+        # 不相容的模型與思考等級組合（gemini-3.8-flash 不支援 MINIMAL）應自動略過 thinkingConfig，
+        # 但因 gemini-3.8-flash 預設思考等級為 MEDIUM，maxOutputTokens 仍須自動配置為 1024
         st_incompat = MuseumAIStoryteller(
             api_key="test-key",
             model="gemini-3.8-flash",
@@ -202,7 +208,7 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         )
         gen_cfg_incompat = captured[2]["generationConfig"]
         self.assertNotIn("thinkingConfig", gen_cfg_incompat)
-        self.assertEqual(gen_cfg_incompat["maxOutputTokens"], 512)
+        self.assertEqual(gen_cfg_incompat["maxOutputTokens"], 1024)
 
         # HIGH / XHIGH 自動提升 maxOutputTokens 至 2048，並支援明確覆寫 max_output_tokens
         st_high = MuseumAIStoryteller(
@@ -235,6 +241,53 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
             user_id=105,
         )
         self.assertEqual(captured[4]["generationConfig"]["maxOutputTokens"], 3072)
+
+        # 未設定 thinking_level 時，應依模型官方預設思考等級自動推算 maxOutputTokens
+        st_38_unset = MuseumAIStoryteller(
+            api_key="test-key",
+            model="gemini-3.8-flash",
+            thinking_level="",
+            http_post=fake_post,
+        )
+        await st_38_unset.generate_story(
+            kind="gacha",
+            subject="角色F",
+            payload={"company_name": "角色F", "status": "complete"},
+            user_id=106,
+        )
+        self.assertNotIn("thinkingConfig", captured[5]["generationConfig"])
+        self.assertEqual(captured[5]["generationConfig"]["maxOutputTokens"], 1024)
+
+        st_4h_unset = MuseumAIStoryteller(
+            api_key="test-key",
+            model="gemini-4-hydrogen",
+            thinking_level="",
+            http_post=fake_post,
+        )
+        await st_4h_unset.generate_story(
+            kind="gacha",
+            subject="角色G",
+            payload={"company_name": "角色G", "status": "complete"},
+            user_id=107,
+        )
+        self.assertNotIn("thinkingConfig", captured[6]["generationConfig"])
+        self.assertEqual(captured[6]["generationConfig"]["maxOutputTokens"], 2048)
+
+        # Gemini 4 Argon 支援 HIGH 並應正確寫入 thinkingConfig 與 2048 token 上限
+        st_argon = MuseumAIStoryteller(
+            api_key="test-key",
+            model="gemini-4-argon",
+            thinking_level="high",
+            http_post=fake_post,
+        )
+        await st_argon.generate_story(
+            kind="gacha",
+            subject="角色H",
+            payload={"company_name": "角色H", "status": "complete"},
+            user_id=108,
+        )
+        self.assertEqual(captured[7]["generationConfig"]["thinkingConfig"], {"thinkingLevel": "HIGH"})
+        self.assertEqual(captured[7]["generationConfig"]["maxOutputTokens"], 2048)
 
     async def test_gemini_max_tokens_truncation_raises_and_is_not_cached(self) -> None:
         calls = 0
