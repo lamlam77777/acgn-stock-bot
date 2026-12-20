@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+import json
 import sys
 import types
 import unittest
@@ -22,6 +23,7 @@ from unittest.mock import patch
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BOT_PATH = REPO_ROOT / "bot.py"
 ACGNBOT_DIR = REPO_ROOT / "acgnbot"
+COMMAND_MANIFEST_PATH = REPO_ROOT / "tests" / "command_signature_manifest.json"
 
 EXPECTED_SLASH_COMMANDS: list[tuple[str, str, tuple[str, ...]]] = [
     ("chart", "cmd_chart", ("interaction", "company", "chart_type", "timeframe")),
@@ -147,44 +149,84 @@ def _is_type_checking_guard(test: ast.expr) -> bool:
 class TestModularizationStaticContracts(unittest.TestCase):
     """AST 與靜態結構契約：確保指令、右鍵選單、Loop 與依賴方向在 Phase 6–11 期間零漂移。"""
 
-    def test_slash_commands_parity_49(self) -> None:
-        tree = _parse_ast(BOT_PATH)
-        found: list[tuple[str, str, tuple[str, ...]]] = []
+    @staticmethod
+    def _extract_args_manifest(args: ast.arguments) -> dict:
+        def _arg(a: ast.arg) -> dict:
+            return {"name": a.arg, "annotation": ast.unparse(a.annotation) if a.annotation else None}
+
+        return {
+            "posonlyargs": [_arg(a) for a in args.posonlyargs],
+            "args": [_arg(a) for a in args.args],
+            "vararg": _arg(args.vararg) if args.vararg else None,
+            "kwonlyargs": [_arg(a) for a in args.kwonlyargs],
+            "kw_defaults": [ast.unparse(d) if d is not None else None for d in args.kw_defaults],
+            "kwarg": _arg(args.kwarg) if args.kwarg else None,
+            "defaults": [ast.unparse(d) for d in args.defaults],
+        }
+
+    @classmethod
+    def _extract_commands_manifest(cls, tree: ast.Module) -> dict:
+        slash: list[dict] = []
+        ctx: list[dict] = []
         for node in tree.body:
             if not isinstance(node, ast.AsyncFunctionDef):
                 continue
+            decs = [ast.unparse(d) for d in node.decorator_list]
+            entry_base = {
+                "func": node.name,
+                "args": cls._extract_args_manifest(node.args),
+                "returns": ast.unparse(node.returns) if node.returns else None,
+                "decorators": decs,
+            }
             for dec in node.decorator_list:
                 if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr == "command":
-                    cmd_name = None
-                    for kw in dec.keywords:
-                        if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-                            cmd_name = kw.value.value
-                    params = tuple(arg.arg for arg in node.args.args)
-                    found.append((cmd_name or "", node.name, params))
-        self.assertEqual(len(found), 49)
-        self.assertEqual(found, EXPECTED_SLASH_COMMANDS)
+                    cmd_name = next(
+                        (
+                            kw.value.value
+                            for kw in dec.keywords
+                            if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str)
+                        ),
+                        "",
+                    )
+                    slash.append({"name": cmd_name, **entry_base})
+                elif isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr == "context_menu":
+                    menu_name = next(
+                        (
+                            kw.value.value
+                            for kw in dec.keywords
+                            if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str)
+                        ),
+                        "",
+                    )
+                    ctx.append({"name": menu_name, **entry_base})
+        return {"slash_commands": slash, "context_menus": ctx}
+
+    def test_slash_commands_parity_49(self) -> None:
+        self.assertTrue(COMMAND_MANIFEST_PATH.is_file(), "tests/command_signature_manifest.json 必須存在")
+        expected = json.loads(COMMAND_MANIFEST_PATH.read_text(encoding="utf-8"))["slash_commands"]
+        actual = self._extract_commands_manifest(_parse_ast(BOT_PATH))["slash_commands"]
+        self.assertEqual(len(actual), 49)
+        self.assertEqual(actual, expected)
+        self.assertEqual(
+            [(c["name"], c["func"], tuple(a["name"] for a in c["args"]["args"])) for c in actual],
+            EXPECTED_SLASH_COMMANDS,
+        )
 
     def test_context_menus_parity_7(self) -> None:
-        tree = _parse_ast(BOT_PATH)
-        found: list[tuple[str, str, tuple[str, ...]]] = []
-        for node in tree.body:
-            if not isinstance(node, ast.AsyncFunctionDef):
-                continue
-            for dec in node.decorator_list:
-                if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr == "context_menu":
-                    menu_name = None
-                    for kw in dec.keywords:
-                        if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-                            menu_name = kw.value.value
-                    params = tuple(arg.arg for arg in node.args.args)
-                    found.append((menu_name or "", node.name, params))
-        self.assertEqual(len(found), 7)
-        self.assertEqual(found, EXPECTED_CONTEXT_MENUS)
+        self.assertTrue(COMMAND_MANIFEST_PATH.is_file(), "tests/command_signature_manifest.json 必須存在")
+        expected = json.loads(COMMAND_MANIFEST_PATH.read_text(encoding="utf-8"))["context_menus"]
+        actual = self._extract_commands_manifest(_parse_ast(BOT_PATH))["context_menus"]
+        self.assertEqual(len(actual), 7)
+        self.assertEqual(actual, expected)
+        self.assertEqual(
+            [(c["name"], c["func"], tuple(a["name"] for a in c["args"]["args"])) for c in actual],
+            EXPECTED_CONTEXT_MENUS,
+        )
 
     def test_loops_and_before_loops_parity_and_setup_hook_order(self) -> None:
         loop_defs: dict[str, tuple[str, str]] = {}
         before_defs: dict[str, str] = {}
-        paths = [BOT_PATH, *sorted(ACGNBOT_DIR.glob("*.py"))]
+        paths = [BOT_PATH, *sorted(ACGNBOT_DIR.rglob("*.py"))]
         for path in paths:
             tree = _parse_ast(path)
             for node in tree.body:
@@ -233,25 +275,64 @@ class TestModularizationStaticContracts(unittest.TestCase):
             self.assertEqual(len(lines), 1, f"setup_hook() 中 {loop_name}.start() 必須剛好呼叫一次，實際: {lines}")
             self.assertGreater(lines[0], apply_line, f"{loop_name}.start() 必須位於 apply_loop_intervals() 之後")
 
+    @staticmethod
+    def _find_disallowed_protocol_runtime_imports(tree: ast.AST) -> list[str]:
+        violations: list[str] = []
+
+        def _visit_node(node: ast.AST, in_tc: bool = False) -> None:
+            if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+                for child in node.body:
+                    _visit_node(child, in_tc=True)
+                for child in node.orelse:
+                    _visit_node(child, in_tc=in_tc)
+                return
+            if not in_tc:
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name != "typing":
+                            violations.append(f"L{node.lineno}: import {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module == "__future__":
+                        if not any(a.name == "annotations" for a in node.names):
+                            violations.append(f"L{node.lineno}: from __future__ import ...")
+                    elif node.module != "typing":
+                        violations.append(f"L{node.lineno}: from {node.module} import ...")
+            for child in ast.iter_child_nodes(node):
+                _visit_node(child, in_tc=in_tc)
+
+        _visit_node(tree)
+        return violations
+
     def test_protocols_module_pure_type_checking_zero_runtime_deps(self) -> None:
+        # 自我檢測：函式／控制流內的執行期外部匯入必須被攔截，TYPE_CHECKING 與 typing 須放行
+        sample = ast.parse(
+            "from __future__ import annotations\n"
+            "from typing import TYPE_CHECKING, Protocol\n"
+            "if TYPE_CHECKING:\n"
+            "    import discord\n"
+            "def helper():\n"
+            "    import discord\n"
+            "    from storage import Storage\n"
+        )
+        self.assertEqual(len(self._find_disallowed_protocol_runtime_imports(sample)), 2)
+
         proto_path = ACGNBOT_DIR / "protocols.py"
         self.assertTrue(proto_path.is_file(), "acgnbot/protocols.py 必須存在")
         tree = _parse_ast(proto_path)
 
-        has_future_annotations = False
+        has_future_annotations = any(
+            isinstance(node, ast.ImportFrom)
+            and node.module == "__future__"
+            and any(a.name == "annotations" for a in node.names)
+            for node in tree.body
+        )
+        self.assertTrue(has_future_annotations, "protocols.py 必須啟用 from __future__ import annotations")
         for node in tree.body:
-            if isinstance(node, ast.ImportFrom) and node.module == "__future__":
-                if any(a.name == "annotations" for a in node.names):
-                    has_future_annotations = True
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    self.assertIn(alias.name, {"typing"}, f"protocols.py 執行期不應匯入外部模組: {alias.name}")
-            elif isinstance(node, ast.ImportFrom):
-                self.assertIn(node.module, {"typing"}, f"protocols.py 執行期不應匯入外部模組: {node.module}")
-            elif isinstance(node, ast.If):
+            if isinstance(node, ast.If):
                 self.assertTrue(_is_type_checking_guard(node.test), "protocols.py 頂層僅允許 if TYPE_CHECKING: 分支")
 
-        self.assertTrue(has_future_annotations, "protocols.py 必須啟用 from __future__ import annotations")
+        violations = self._find_disallowed_protocol_runtime_imports(tree)
+        self.assertEqual(violations, [], f"protocols.py 偵測到禁止的執行期匯入: {violations}")
 
     @staticmethod
     def _find_runtime_bot_imports(tree: ast.AST, rel: str) -> list[str]:

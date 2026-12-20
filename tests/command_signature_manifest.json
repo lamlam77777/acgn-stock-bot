@@ -1,0 +1,1905 @@
+{
+  "slash_commands": [
+    {
+      "name": "chart",
+      "func": "cmd_chart",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "company",
+            "annotation": "str"
+          },
+          {
+            "name": "chart_type",
+            "annotation": "app_commands.Choice[str] | None"
+          },
+          {
+            "name": "timeframe",
+            "annotation": "app_commands.Choice[str] | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None",
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='chart', description='繪製公司股價走勢圖或 K 線圖（支援互動切換時間區間）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(company='從下拉選單選取公司（支援模糊搜尋、ID 或貼上網址）', chart_type='圖表類型（預設：股價走勢圖）', timeframe='時間區間（預設：24 小時）')",
+        "app_commands.choices(chart_type=[app_commands.Choice(name='股價走勢圖 (Line)', value='line'), app_commands.Choice(name='K 線圖 (Candlestick)', value='candlestick')], timeframe=[app_commands.Choice(name='1 小時 (1分K)', value='1h'), app_commands.Choice(name='6 小時 (5分K)', value='6h'), app_commands.Choice(name='24 小時 (1小時K)', value='24h'), app_commands.Choice(name='7 天 (4小時K)', value='7d'), app_commands.Choice(name='30 天 (日K)', value='30d'), app_commands.Choice(name='全賽季 (日K)', value='season')])",
+        "app_commands.autocomplete(company=company_autocomplete)",
+        "app_commands.checks.cooldown(1, 5.0)"
+      ]
+    },
+    {
+      "name": "stock",
+      "func": "cmd_stock",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "company",
+            "annotation": "str"
+          },
+          {
+            "name": "vip_level",
+            "annotation": "app_commands.Range[int, 0, 5] | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='stock', description='整合查詢公司股價、本益比、即時買賣單、股東排行、角色簡介與經理人競選')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(company='從下拉選單選取公司（支援模糊搜尋名稱／標籤／跳字／錯字容錯、ID 或貼上網址）', vip_level='選填：手動指定模擬 VIP 等級（0~5，預設 0）；個人持股請點卡片下方「🔒 我的持股」私密查看')",
+        "app_commands.autocomplete(company=company_autocomplete)",
+        "app_commands.checks.cooldown(1, 5.0)"
+      ]
+    },
+    {
+      "name": "bind",
+      "func": "cmd_bind",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "user",
+            "annotation": "str"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": []
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='bind', description='透過個人簡介驗證碼綁定你的 ACGN 帳號（1 對 1 唯一綁定）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(user='輸入 ACGN User ID、貼上個人頁網址，或從下拉選單選取你的帳號')",
+        "app_commands.autocomplete(user=user_autocomplete)"
+      ]
+    },
+    {
+      "name": "unbind",
+      "func": "cmd_unbind",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": []
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='unbind', description='解除目前 Discord 帳號與 ACGN 帳號的綁定')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)"
+      ]
+    },
+    {
+      "name": "set_display_name",
+      "func": "cmd_set_display_name",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "name",
+            "annotation": "str"
+          },
+          {
+            "name": "use_discord_name",
+            "annotation": "bool"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "''",
+          "False"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='set_display_name', description='為已綁定的 ACGN 帳號設定公開顯示名稱（可一鍵套用 Discord 暱稱，取代雜湊信箱）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(name='選填：自訂公開顯示名稱（最多 40 字、不可含網址；留空且不勾選套用 Discord 暱稱則清除並恢復官方名稱）', use_discord_name='選填：若為 True 且未填 name，直接套用你目前的 Discord 顯示名稱')"
+      ]
+    },
+    {
+      "name": "me",
+      "func": "cmd_me",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "limit",
+            "annotation": "app_commands.Range[int, 1, 20]"
+          },
+          {
+            "name": "public",
+            "annotation": "bool"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "10",
+          "False"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='me', description='快速查看自己已綁定 ACGN 帳號的財富、餘額、消費券與持股（預設僅自己可見）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(limit='持股顯示筆數（1~20，預設 10）', public='是否公開顯示於頻道（預設為否，僅自己可見）')",
+        "app_commands.checks.cooldown(1, 5.0)"
+      ]
+    },
+    {
+      "name": "dividends",
+      "func": "cmd_dividends",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "user",
+            "annotation": "str | None"
+          },
+          {
+            "name": "max_companies",
+            "annotation": "app_commands.Range[int, 1, 30]"
+          },
+          {
+            "name": "include_vip_dilution",
+            "annotation": "bool"
+          },
+          {
+            "name": "public",
+            "annotation": "bool"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None",
+          "15",
+          "True",
+          "False"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='dividends', description='一次統計所有持股公司的本季預估總分紅（含各公司個人 VIP 加權）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(user='選填：從下拉選單選取玩家、貼上玩家網址／User ID（留空則統計已綁定帳號，預設僅自己可見）', max_companies='最多統計前幾大持股公司（1~30，預設 15，避免觸發限速）', include_vip_dilution='是否一併估算各公司全體 VIP 稀釋股數（預設為是；關閉可加快速度）', public='查詢自己已綁定帳號時是否公開顯示於頻道（預設為否，僅自己可見）')",
+        "app_commands.autocomplete(user=user_autocomplete)",
+        "app_commands.checks.cooldown(1, 15.0)"
+      ]
+    },
+    {
+      "name": "vip_plan",
+      "func": "cmd_vip_plan",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "user",
+            "annotation": "str | None"
+          },
+          {
+            "name": "company",
+            "annotation": "str | None"
+          },
+          {
+            "name": "mode",
+            "annotation": "app_commands.Choice[str] | None"
+          },
+          {
+            "name": "max_companies",
+            "annotation": "app_commands.Range[int, 1, 30]"
+          },
+          {
+            "name": "public",
+            "annotation": "bool"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None",
+          "None",
+          "None",
+          "15",
+          "False"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='vip_plan', description='查看本季產品已購狀態、10% 剩餘額度、VIP 超額／缺額與下季消費預估')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(user='選填：選取玩家、貼上玩家網址／User ID（留空則試算已綁定帳號，預設僅自己可見）', company='選填：指定單一公司（關鍵字／ID／網址），直接試算該公司 Lv.1～5 完整門檻與超額／缺額', mode='試算目標模式：保級（預設）、升下一級或本季購買明細（未指定 company 時適用）', max_companies='最多統計前幾家 VIP／持股公司（1~30，預設 15，避免觸發限速）', public='查詢自己已綁定帳號時是否公開顯示於頻道（預設為否，僅自己可見）')",
+        "app_commands.choices(mode=[app_commands.Choice(name='🛡️ 保級模式（維持目前 VIP 等級）', value='maintain'), app_commands.Choice(name='⬆️ 升下一級模式（挑戰下一階 VIP）', value='upgrade'), app_commands.Choice(name='📈 逐階升級試算（Lv.1～Lv.5 每階需購額）', value='ladder'), app_commands.Choice(name='🧾 本季購買明細（已購清單＋券／現金分拆）', value='purchases')])",
+        "app_commands.autocomplete(user=user_autocomplete, company=company_autocomplete)",
+        "app_commands.checks.cooldown(1, 10.0)"
+      ]
+    },
+    {
+      "name": "player",
+      "func": "cmd_player",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "user",
+            "annotation": "str | None"
+          },
+          {
+            "name": "limit",
+            "annotation": "app_commands.Range[int, 1, 20]"
+          },
+          {
+            "name": "public",
+            "annotation": "bool"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None",
+          "10",
+          "False"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='player', description='查詢玩家上季度財富、帳號餘額、剩餘消費券與持股清單（支援模糊搜尋）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(user='選填：從下拉選單選取玩家，或模糊搜尋名稱／別稱、貼上網址／User ID（留空查已綁定帳號，預設僅自己可見）', limit='持股顯示筆數（1~20，預設 10）', public='留空查詢自己已綁定帳號時是否公開顯示於頻道（預設為否，僅自己可見）')",
+        "app_commands.autocomplete(user=user_autocomplete)",
+        "app_commands.checks.cooldown(1, 5.0)"
+      ]
+    },
+    {
+      "name": "user_add",
+      "func": "cmd_user_add",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "user",
+            "annotation": "str"
+          },
+          {
+            "name": "alias",
+            "annotation": "str"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "''"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='user_add', description='為個人名冊獨立釘選玩家置頂並設定別稱（亦支援直接貼上 User ID）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(user='從排行榜／名冊下拉選單選取玩家（或直接貼上玩家網址／User ID）', alias='選填：僅對你本人可見的自訂備註或別稱（跨伺服器與私訊同步）')",
+        "app_commands.autocomplete(user=user_autocomplete)"
+      ]
+    },
+    {
+      "name": "user_remove",
+      "func": "cmd_user_remove",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "user",
+            "annotation": "str"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": []
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='user_remove', description='取消個人名冊中的玩家釘選與自訂別稱（不影響其他使用者）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(user='從下拉選單選取要取消釘選／移除別稱的玩家')",
+        "app_commands.autocomplete(user=user_autocomplete)"
+      ]
+    },
+    {
+      "name": "sync_rank_users",
+      "func": "cmd_sync_rank_users",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "limit",
+            "annotation": "app_commands.Range[int, 10, 100]"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "100"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='sync_rank_users', description='從最新一季財富排行榜批次匯入玩家至下拉選單（全域 10 分鐘冷卻）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(limit='匯入前幾名玩家（10~100，預設 100）')"
+      ]
+    },
+    {
+      "name": "sub_schedule",
+      "func": "cmd_sub_schedule",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "company",
+            "annotation": "str"
+          },
+          {
+            "name": "interval_minutes",
+            "annotation": "app_commands.Range[int, 1, 1440]"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "60"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='sub_schedule', description='從選單選取公司，訂閱此頻道的定時推播通知（會 @通知你）')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
+        "app_commands.describe(company='從下拉選單選取公司（可輸入關鍵字篩選）', interval_minutes='推播間隔分鐘數（1~1440，預設 60 分鐘）')",
+        "app_commands.autocomplete(company=company_autocomplete)"
+      ]
+    },
+    {
+      "name": "unsub_schedule",
+      "func": "cmd_unsub_schedule",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "company",
+            "annotation": "str | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='unsub_schedule', description='取消你的定時推播通知（留空將彈出互動多選選單）')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
+        "app_commands.describe(company='選填：從下拉選單選取公司；留空則彈出互動多選選單')",
+        "app_commands.autocomplete(company=channel_schedule_autocomplete)"
+      ]
+    },
+    {
+      "name": "sub_price",
+      "func": "cmd_sub_price",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "company",
+            "annotation": "str"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": []
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='sub_price', description='從選單選取公司，訂閱股價更新通知（變動時會 @通知你）')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
+        "app_commands.describe(company='從下拉選單選取公司（可輸入關鍵字篩選）')",
+        "app_commands.autocomplete(company=company_autocomplete)"
+      ]
+    },
+    {
+      "name": "unsub_price",
+      "func": "cmd_unsub_price",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "company",
+            "annotation": "str | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='unsub_price', description='取消你的股價更新通知（留空將彈出互動多選選單）')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
+        "app_commands.describe(company='選填：從下拉選單選取公司；留空則彈出互動多選選單')",
+        "app_commands.autocomplete(company=channel_price_alert_autocomplete)"
+      ]
+    },
+    {
+      "name": "sub_target",
+      "func": "cmd_sub_target",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "company",
+            "annotation": "str"
+          },
+          {
+            "name": "direction",
+            "annotation": "app_commands.Choice[str]"
+          },
+          {
+            "name": "target_price",
+            "annotation": "app_commands.Range[int, 1, 100000000]"
+          },
+          {
+            "name": "price_type",
+            "annotation": "app_commands.Choice[str] | None"
+          },
+          {
+            "name": "one_shot",
+            "annotation": "bool"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None",
+          "True"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='sub_target', description='從選單選取公司，訂閱指定價位通知（達標時會 @通知你）')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
+        "app_commands.describe(company='從下拉選單選取公司（可輸入關鍵字篩選）', direction='觸發方向（高於等於 / 低於等於）', target_price='目標價格（正整數）', price_type='監控價格欄位（預設為最後價格）', one_shot='觸發一次後是否自動取消（預設為是）')",
+        "app_commands.autocomplete(company=company_autocomplete)",
+        "app_commands.choices(direction=[app_commands.Choice(name='高於等於 (≥)', value='above'), app_commands.Choice(name='低於等於 (≤)', value='below')], price_type=[app_commands.Choice(name='最後價格 (lastPrice)', value='lastPrice'), app_commands.Choice(name='參考價格 (listPrice)', value='listPrice')])"
+      ]
+    },
+    {
+      "name": "unsub_target",
+      "func": "cmd_unsub_target",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "alert_id",
+            "annotation": "int | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='unsub_target', description='取消你的指定價位通知（留空將彈出互動多選選單）')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
+        "app_commands.describe(alert_id='選填：從下拉選單選取通知；留空則彈出互動多選選單')",
+        "app_commands.autocomplete(alert_id=channel_target_alert_autocomplete)"
+      ]
+    },
+    {
+      "name": "sub_orders",
+      "func": "cmd_sub_orders",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "company",
+            "annotation": "str"
+          },
+          {
+            "name": "order_type",
+            "annotation": "app_commands.Choice[str] | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='sub_orders', description='從選單選取公司，追蹤新掛出的買單／賣單通知（會 @通知你）')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
+        "app_commands.describe(company='從下拉選單選取公司（可輸入關鍵字篩選）', order_type='要追蹤的掛單類型（預設同時追蹤買單與賣單）')",
+        "app_commands.autocomplete(company=company_autocomplete)",
+        "app_commands.choices(order_type=[app_commands.Choice(name='買單與賣單', value='both'), app_commands.Choice(name='僅買單', value='buy'), app_commands.Choice(name='僅賣單', value='sell')])"
+      ]
+    },
+    {
+      "name": "unsub_orders",
+      "func": "cmd_unsub_orders",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "company",
+            "annotation": "str | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='unsub_orders', description='取消你的新買賣單追蹤通知（留空將彈出互動多選選單）')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
+        "app_commands.describe(company='選填：從下拉選單選取公司；留空則彈出互動多選選單')",
+        "app_commands.autocomplete(company=channel_order_alert_autocomplete)"
+      ]
+    },
+    {
+      "name": "foundations",
+      "func": "cmd_foundations",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "foundation",
+            "annotation": "str | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='foundations', description='查看進行中的新創計畫清單，或模糊搜尋特定新創查看完整簡介與投資人明細')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(foundation='選填：從下拉選單選取特定新創（支援模糊搜尋名稱／標籤／跳字／錯字容錯、ID 或網址）；留空顯示清單')",
+        "app_commands.autocomplete(foundation=foundation_autocomplete)",
+        "app_commands.checks.cooldown(1, 5.0)"
+      ]
+    },
+    {
+      "name": "sub_foundation",
+      "func": "cmd_sub_foundation",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": []
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='sub_foundation', description='訂閱本頻道的新創計畫通知（有新公司發起新創時自動 @通知你）')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)"
+      ]
+    },
+    {
+      "name": "unsub_foundation",
+      "func": "cmd_unsub_foundation",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": []
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='unsub_foundation', description='取消本頻道的新創計畫通知')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)"
+      ]
+    },
+    {
+      "name": "sub_foundation_invest",
+      "func": "cmd_sub_foundation_invest",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "foundation",
+            "annotation": "str"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": []
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='sub_foundation_invest', description='追蹤特定新創計畫的即時投資異動，並可設定上市後自動轉追蹤（股價／買賣單／成交／VIP）')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
+        "app_commands.describe(foundation='從下拉選單選取進行中的新創計畫（支援模糊搜尋名稱／標籤、ID 或網址）')",
+        "app_commands.autocomplete(foundation=foundation_autocomplete)"
+      ]
+    },
+    {
+      "name": "unsub_foundation_invest",
+      "func": "cmd_unsub_foundation_invest",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "foundation",
+            "annotation": "str | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='unsub_foundation_invest', description='取消本頻道的新創投資即時追蹤（可指定特定新創，或留空開啟多選取消選單）')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
+        "app_commands.describe(foundation='選填：指定要取消追蹤的新創；留空則開啟本頻道的多選取消選單')",
+        "app_commands.autocomplete(foundation=channel_foundation_invest_autocomplete)"
+      ]
+    },
+    {
+      "name": "sub_trades",
+      "func": "cmd_sub_trades",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "company",
+            "annotation": "str"
+          },
+          {
+            "name": "min_total",
+            "annotation": "app_commands.Range[int, 0, 1000000000]"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "0"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='sub_trades', description='從選單選取公司，即時追蹤每一筆實際成交紀錄（會 @通知你）')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
+        "app_commands.describe(company='從下拉選單選取公司（可輸入關鍵字篩選）', min_total='選填：最低成交總金額門檻（預設 0＝全部成交皆通知；可設例如 100000 只追大單）')",
+        "app_commands.autocomplete(company=company_autocomplete)"
+      ]
+    },
+    {
+      "name": "unsub_trades",
+      "func": "cmd_unsub_trades",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "company",
+            "annotation": "str | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='unsub_trades', description='取消你的即時成交追蹤通知（留空將彈出互動多選選單）')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
+        "app_commands.describe(company='選填：從下拉選單選取公司；留空則彈出互動多選選單')",
+        "app_commands.autocomplete(company=channel_trade_alert_autocomplete)"
+      ]
+    },
+    {
+      "name": "market_events",
+      "func": "cmd_market_events",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": []
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='market_events', description='查看目前股價更新、高價釋股與低量釋股區間倒數及高低價門檻')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)"
+      ]
+    },
+    {
+      "name": "sub_market_events",
+      "func": "cmd_sub_market_events",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "event",
+            "annotation": "app_commands.Choice[str]"
+          },
+          {
+            "name": "notify_mode",
+            "annotation": "app_commands.Choice[str] | None"
+          },
+          {
+            "name": "lead_minutes",
+            "annotation": "app_commands.Range[int, 0, 60]"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None",
+          "0"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='sub_market_events', description='訂閱股價更新、高價釋股或低量釋股通知（支援剛觸發通知與進入區間提醒）')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
+        "app_commands.describe(event='選擇要訂閱的系統市場事件', notify_mode='選擇通知時機（預設：剛觸發＋進入區間皆通知）', lead_minutes='選填：進入區間前提前幾分鐘預警（0～60，預設 0＝準時進入區間時提醒）')",
+        "app_commands.choices(event=[app_commands.Choice(name='全部（股價更新＋高價釋股＋低量釋股）', value='all'), app_commands.Choice(name='📈 股價更新（參考價結算）', value='price_update'), app_commands.Choice(name='⬆️ 高價釋股', value='high_release'), app_commands.Choice(name='⬇️ 低量釋股', value='low_release')], notify_mode=[app_commands.Choice(name='觸發＋進區間（兩者皆通知）', value='both'), app_commands.Choice(name='僅剛觸發（完成結算／釋股並回報下次區間）', value='triggered'), app_commands.Choice(name='僅進區間提醒（進入區間前／開始時提醒）', value='window_start')])"
+      ]
+    },
+    {
+      "name": "unsub_market_events",
+      "func": "cmd_unsub_market_events",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "event",
+            "annotation": "app_commands.Choice[str] | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='unsub_market_events', description='取消你的系統市場事件通知（留空將彈出互動多選選單）')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
+        "app_commands.describe(event='選填：指定要取消的事件（留空開啟互動選單）')",
+        "app_commands.choices(event=[app_commands.Choice(name='全部系統市場事件', value='all'), app_commands.Choice(name='📈 股價更新', value='price_update'), app_commands.Choice(name='⬆️ 高價釋股', value='high_release'), app_commands.Choice(name='⬇️ 低量釋股', value='low_release')])"
+      ]
+    },
+    {
+      "name": "sub_vip",
+      "func": "cmd_sub_vip",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "scope",
+            "annotation": "app_commands.Choice[str]"
+          },
+          {
+            "name": "company",
+            "annotation": "str | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='sub_vip', description='訂閱 VIP 升級／Lv.5 降級通知、公司 Lv.5 名單異動與第 7 名專屬全數 Lv.4 威脅提醒')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
+        "app_commands.describe(scope='選擇監察範圍：全部 VIP 公司（需先 /bind）、全部持股公司（需先 /bind）或指定單一公司', company='當 scope 為「指定單一公司」時必填：從下拉選單選取公司（支援關鍵字模糊搜尋）')",
+        "app_commands.choices(scope=[app_commands.Choice(name='全部 VIP 公司（需先 /bind，動態追蹤）', value='all_vip'), app_commands.Choice(name='全部持股公司（需先 /bind，動態追蹤）', value='all_holdings'), app_commands.Choice(name='指定單一公司（未 /bind 僅監察 Lv.5 名單）', value='company')])",
+        "app_commands.autocomplete(company=company_autocomplete)"
+      ]
+    },
+    {
+      "name": "unsub_vip",
+      "func": "cmd_unsub_vip",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "target",
+            "annotation": "str | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='unsub_vip', description='取消你的 VIP 監察通知（留空將彈出互動多選選單）')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
+        "app_commands.describe(target='選填：從下拉選單選取要取消的 VIP 訂閱；留空則彈出互動多選選單')",
+        "app_commands.autocomplete(target=channel_vip_alert_autocomplete)"
+      ]
+    },
+    {
+      "name": "unsubscribe",
+      "func": "cmd_unsubscribe",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "member",
+            "annotation": "discord.Member | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='unsubscribe', description='開啟私密多選選單取消本頻道訂閱（管理人員可管理非管理成員的訂閱）')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
+        "app_commands.describe(member='選填（限管理人員）：指定要取消訂閱的非管理成員，留空則開啟個人（及管理人員私密）選單')"
+      ]
+    },
+    {
+      "name": "help",
+      "func": "cmd_help",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "topic",
+            "annotation": "app_commands.Choice[str] | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='help', description='開啟互動式指令指南與功能分類導覽（私密顯示）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(topic='直接跳至指定功能分類（預設顯示總覽與快速上手）')",
+        "app_commands.choices(topic=[app_commands.Choice(name='🧭 總覽與快速上手', value='overview'), app_commands.Choice(name='📈 行情查詢與圖表', value='market'), app_commands.Choice(name='👤 帳號綁定、持股與 VIP', value='account'), app_commands.Choice(name='🔔 即時警報與訂閱管理', value='alerts'), app_commands.Choice(name='🏛️ 賽季報表與歷史博物館', value='museum'), app_commands.Choice(name='🖱️ 右鍵選單與進階技巧', value='menus')])"
+      ]
+    },
+    {
+      "name": "subscriptions",
+      "func": "cmd_subscriptions",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "scope",
+            "annotation": "app_commands.Choice[str] | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='subscriptions', description='列出本頻道訂閱，或以私密面板查看並管理自己的跨頻道全部訂閱')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(scope='查看範圍：channel=本頻道所有訂閱（預設）；mine=我的全部跨頻道訂閱（僅自己可見）')",
+        "app_commands.choices(scope=[app_commands.Choice(name='本頻道所有訂閱（公開）', value='channel'), app_commands.Choice(name='我的全部跨頻道訂閱（私密）', value='mine')])"
+      ]
+    },
+    {
+      "name": "set_intervals",
+      "func": "cmd_set_intervals",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "schedule_check_sec",
+            "annotation": "app_commands.Range[int, 15, 300] | None"
+          },
+          {
+            "name": "catalog_refresh_min",
+            "annotation": "app_commands.Range[int, 5, 120] | None"
+          },
+          {
+            "name": "rank_sync_hours",
+            "annotation": "app_commands.Range[int, 1, 48] | None"
+          },
+          {
+            "name": "vip_watch_min",
+            "annotation": "app_commands.Range[int, 3, 180] | None"
+          },
+          {
+            "name": "ddp_disconnect_grace_sec",
+            "annotation": "app_commands.Range[int, 0, 300] | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None",
+          "None",
+          "None",
+          "None",
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='set_intervals', description='查看或即時調整定時背景排程週期（限 Bot 擁有者）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(schedule_check_sec='定時推播檢查間隔（秒，15~300，預設 30）', catalog_refresh_min='公司下拉選單快取更新間隔（分鐘，5~120，預設 15）', rank_sync_hours='財富排行榜玩家名冊同步間隔（小時，1~48，預設 6）', vip_watch_min='VIP 升級與 Lv.5／第 7 名威脅輪詢間隔（分鐘，3~180，預設 15）', ddp_disconnect_grace_sec='DDP 斷線通知寬限期（秒，0~300，預設 30；0 為立即通知）')"
+      ]
+    },
+    {
+      "name": "status",
+      "func": "cmd_status",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": []
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='status', description='查看 Bot 連線狀態、記憶體、背景排程健康度與資料庫統計（限 Bot 擁有者）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)"
+      ]
+    },
+    {
+      "name": "db_optimize",
+      "func": "cmd_db_optimize",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "dry_run",
+            "annotation": "bool"
+          },
+          {
+            "name": "prune_dead_channels",
+            "annotation": "bool"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "False",
+          "False"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='db_optimize', description='清理過期資料、補齊索引並執行 SQLite VACUUM 壓縮優化（限 Bot 擁有者）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(dry_run='設為 True 僅預覽可清理筆數，不實際修改資料庫（預設 False）', prune_dead_channels='是否順便掃描並移除已無法存取（404/403）頻道的幽靈訂閱（預設 False）')"
+      ]
+    },
+    {
+      "name": "db_backup",
+      "func": "cmd_db_backup",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "attach_file",
+            "annotation": "bool"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "False"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='db_backup', description='立即建立 SQLite 線上熱備份（.db.gz + SHA-256）並可下載副本（限 Bot 擁有者）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(attach_file='是否將備份壓縮檔（.db.gz）作為私密附件回傳供下載（預設 False；超過 8 MB 時略過附件）')"
+      ]
+    },
+    {
+      "name": "blacklist",
+      "func": "cmd_blacklist",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "action",
+            "annotation": "app_commands.Choice[str]"
+          },
+          {
+            "name": "user_id",
+            "annotation": "str | None"
+          },
+          {
+            "name": "reason",
+            "annotation": "str | None"
+          },
+          {
+            "name": "clear_subs",
+            "annotation": "bool"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None",
+          "None",
+          "True"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='blacklist', description='管理 Bot 全域黑名單（限 Bot 擁有者／管理員，被封鎖者跨伺服器無法使用任何功能）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.choices(action=[app_commands.Choice(name='加入黑名單（跨伺服器封鎖）', value='add'), app_commands.Choice(name='移出黑名單（解除封鎖）', value='remove'), app_commands.Choice(name='查看目前黑名單', value='list')])",
+        "app_commands.describe(action='要執行的操作：加入、移出或查看黑名單', user_id='目標 Discord User ID（可直接貼上數字 ID 或 @提及；移出時可由選單挑選）', reason='封鎖原因備註（選填，最多 200 字，僅加入時使用）', clear_subs='加入黑名單時是否順便清除該使用者跨所有伺服器的既有訂閱（預設 True）')",
+        "app_commands.autocomplete(user_id=blacklist_user_autocomplete)"
+      ]
+    },
+    {
+      "name": "force_bind",
+      "func": "cmd_force_bind",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "discord_user_id",
+            "annotation": "str"
+          },
+          {
+            "name": "acgn_user",
+            "annotation": "str"
+          },
+          {
+            "name": "overwrite",
+            "annotation": "bool"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "False"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='force_bind', description='強制綁定指定 Discord 帳號與 ACGN 帳號，略過簡介驗證（限 Bot 擁有者／管理員）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(discord_user_id='目標 Discord User ID 或 @提及', acgn_user='目標 ACGN User ID、個人頁網址或從選單選取', overwrite='若雙方已有衝突綁定，是否強制覆蓋舊紀錄（預設 False）')",
+        "app_commands.autocomplete(acgn_user=user_autocomplete)"
+      ]
+    },
+    {
+      "name": "force_unbind",
+      "func": "cmd_force_unbind",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "target",
+            "annotation": "str"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": []
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='force_unbind', description='強制解除指定 Discord 或 ACGN 帳號的綁定紀錄（限 Bot 擁有者／管理員）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(target='從選單挑選，或直接輸入 Discord User ID／@提及、ACGN User ID 或個人頁網址')",
+        "app_commands.autocomplete(target=bound_account_autocomplete)"
+      ]
+    },
+    {
+      "name": "season_report",
+      "func": "cmd_season_report",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "board",
+            "annotation": "app_commands.Choice[str] | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='season_report', description='查看最新一期商業季度報告（營利、股價、市值、資本額與大富翁五榜切換）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(board='選填：預設開啟哪一張排行榜（預設為營利排行）')",
+        "app_commands.choices(board=[app_commands.Choice(name='公司營利排行', value='profit'), app_commands.Choice(name='熱門交易排行', value='price'), app_commands.Choice(name='公司市值排行', value='value'), app_commands.Choice(name='公司資本額排行', value='capital'), app_commands.Choice(name='玩家財富排行（大富翁）', value='wealth')])",
+        "app_commands.checks.cooldown(1, 10.0)"
+      ]
+    },
+    {
+      "name": "museum_top3",
+      "func": "cmd_museum_top3",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "round",
+            "annotation": "str | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='museum_top3', description='查看 ACGN 股市歷史博物館各賽季歷史前 3 名（總市值／股價／營利／資本額／玩家財富）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(round='選填：從下拉選單選取歷史賽季（留空預設顯示最新一期歷史賽季）')",
+        "app_commands.autocomplete(round=museum_round_autocomplete)",
+        "app_commands.checks.cooldown(1, 5.0)"
+      ]
+    },
+    {
+      "name": "museum_stock",
+      "func": "cmd_museum_stock",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "company",
+            "annotation": "str"
+          },
+          {
+            "name": "round",
+            "annotation": "str | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='museum_stock', description='跨賽季模糊查詢 ACGN 股市歷史博物館公司資料（支援名稱／別名／標籤／錯字或貼網址）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(company='輸入公司名稱、別名／作品標籤、ID（支援跨賽季模糊搜尋），或直接貼上博物館公司網址', round='選填：指定歷史賽季（留空或選 all 會自動跨全部歷史賽季搜尋；貼網址會自動辨識賽季）')",
+        "app_commands.autocomplete(round=museum_round_autocomplete, company=museum_company_autocomplete)",
+        "app_commands.checks.cooldown(1, 5.0)"
+      ]
+    },
+    {
+      "name": "museum_player",
+      "func": "cmd_museum_player",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "player",
+            "annotation": "str | None"
+          },
+          {
+            "name": "round",
+            "annotation": "str | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None",
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='museum_player', description='跨賽季模糊查詢 ACGN 股市歷史博物館玩家資料（財富排行、董事長／經理紀錄）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(player='選填：輸入玩家名稱、User ID 或貼上玩家網址（留空則查詢已綁定帳號）', round='選填：指定歷史賽季（留空或選 all 會自動跨全部歷史賽季搜尋；貼博物館網址會自動辨識賽季）')",
+        "app_commands.autocomplete(round=museum_round_autocomplete, player=museum_player_autocomplete)",
+        "app_commands.checks.cooldown(1, 5.0)"
+      ]
+    },
+    {
+      "name": "museum_history",
+      "func": "cmd_museum_history",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "company",
+            "annotation": "str"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": []
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='museum_history', description='查看歷史博物館角色的「歷屆身價編年史」跨賽季股價／市值走勢圖與戰績里程碑')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(company='輸入角色／公司名稱、別名標籤、錯字或直接貼上博物館公司網址')",
+        "app_commands.autocomplete(company=museum_company_autocomplete)",
+        "app_commands.checks.cooldown(1, 5.0)"
+      ]
+    },
+    {
+      "name": "museum_career",
+      "func": "cmd_museum_career",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "player",
+            "annotation": "str | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='museum_career', description='查看玩家在歷史博物館的「歷屆生涯戰績牆」（財富排名走勢、董監履歷與常駐愛股）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(player='選填：輸入玩家名稱、User ID 或貼上玩家網址（留空則查詢已綁定帳號）')",
+        "app_commands.autocomplete(player=museum_player_autocomplete)",
+        "app_commands.checks.cooldown(1, 5.0)"
+      ]
+    },
+    {
+      "name": "museum_gacha",
+      "func": "cmd_museum_gacha",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "mode",
+            "annotation": "app_commands.Choice[str] | None"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": [
+          "None"
+        ]
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.command(name='museum_gacha', description='開啟歷史博物館「傳奇角色盲盒」隨機抽卡（全角色池／歷屆三強傳奇）')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.describe(mode='選填：抽卡池模式（預設全歷史角色隨機抽，或切換為僅抽歷屆三強傳奇）')",
+        "app_commands.choices(mode=[app_commands.Choice(name='🎲 全歷史角色池（隨機探索各屆角色）', value=GACHA_MODE_ALL), app_commands.Choice(name='🏆 僅抽歷屆三強傳奇（市值／股價／營利 Top 3）', value=GACHA_MODE_TOP3)])",
+        "app_commands.checks.cooldown(1, 3.0)"
+      ]
+    }
+  ],
+  "context_menus": [
+    {
+      "name": "解析 ACGN 連結",
+      "func": "ctx_parse_acgn_links",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "message",
+            "annotation": "discord.Message"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": []
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.context_menu(name='解析 ACGN 連結')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.checks.cooldown(1, 5.0)"
+      ]
+    },
+    {
+      "name": "管理 Bot 黑名單",
+      "func": "ctx_manage_blacklist",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "member",
+            "annotation": "discord.User"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": []
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.context_menu(name='管理 Bot 黑名單')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)"
+      ]
+    },
+    {
+      "name": "強制解除 ACGN 綁定",
+      "func": "ctx_force_unbind",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "member",
+            "annotation": "discord.User"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": []
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.context_menu(name='強制解除 ACGN 綁定')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)"
+      ]
+    },
+    {
+      "name": "查詢 ACGN 玩家檔案",
+      "func": "ctx_lookup_player_profile",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "user",
+            "annotation": "discord.User"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": []
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.context_menu(name='查詢 ACGN 玩家檔案')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.checks.cooldown(1, 5.0)"
+      ]
+    },
+    {
+      "name": "管理此成員本頻道訂閱",
+      "func": "ctx_manage_member_channel_subs",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "member",
+            "annotation": "discord.Member"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": []
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.context_menu(name='管理此成員本頻道訂閱')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)"
+      ]
+    },
+    {
+      "name": "查看此訊息股價圖表",
+      "func": "ctx_view_message_chart",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "message",
+            "annotation": "discord.Message"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": []
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.context_menu(name='查看此訊息股價圖表')",
+        "app_commands.allowed_installs(guilds=True, users=True)",
+        "app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)",
+        "app_commands.checks.cooldown(1, 5.0)"
+      ]
+    },
+    {
+      "name": "快速訂閱此訊息標的",
+      "func": "ctx_quick_subscribe_message_target",
+      "args": {
+        "posonlyargs": [],
+        "args": [
+          {
+            "name": "interaction",
+            "annotation": "discord.Interaction"
+          },
+          {
+            "name": "message",
+            "annotation": "discord.Message"
+          }
+        ],
+        "vararg": null,
+        "kwonlyargs": [],
+        "kw_defaults": [],
+        "kwarg": null,
+        "defaults": []
+      },
+      "returns": "None",
+      "decorators": [
+        "bot.tree.context_menu(name='快速訂閱此訊息標的')",
+        "app_commands.allowed_installs(guilds=True, users=False)",
+        "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
+        "app_commands.checks.cooldown(1, 5.0)"
+      ]
+    }
+  ]
+}
