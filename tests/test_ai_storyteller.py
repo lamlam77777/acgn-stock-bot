@@ -31,6 +31,7 @@ from acgnbot.ai_storyteller import (
     normalize_gemini_model,
     normalize_gemini_thinking_level,
     sanitize_story_output,
+    supports_gemini_temperature,
 )
 
 
@@ -136,11 +137,9 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-4-hydrogen"), "")
         self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-4-carbon"), "HIGH")
         self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-4-carbon"), "")
-        self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-4-argon"), "LOW")
-        self.assertEqual(normalize_gemini_thinking_level("medium", model="gemini-4-argon"), "MEDIUM")
-        self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-4-argon"), "HIGH")
-        self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-4-argon"), "")
-        self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-4-argon"), "")
+        # gemini-4-argon 已於 2026-12-15 退役，不得直接列為活躍白名單（建構器會自動遷移至 gemini-4-carbon）
+        self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-4-argon"), "")
+        self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-4-argon"), "")
 
         # 影像生成、非文字與未確認模型一律拒絕（不得列入文字說書白名單）
         self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.1-flash-lite-image"), "")
@@ -273,14 +272,14 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("thinkingConfig", captured[6]["generationConfig"])
         self.assertEqual(captured[6]["generationConfig"]["maxOutputTokens"], 2048)
 
-        # Gemini 4 Argon 支援 HIGH 並應正確寫入 thinkingConfig 與 2048 token 上限
-        st_argon = MuseumAIStoryteller(
+        # Gemini 4 Carbon 支援 HIGH 並應正確寫入 thinkingConfig 與 2048 token 上限，且略過 temperature
+        st_carbon = MuseumAIStoryteller(
             api_key="test-key",
-            model="gemini-4-argon",
+            model="gemini-4-carbon",
             thinking_level="high",
             http_post=fake_post,
         )
-        await st_argon.generate_story(
+        await st_carbon.generate_story(
             kind="gacha",
             subject="角色H",
             payload={"company_name": "角色H", "status": "complete"},
@@ -288,6 +287,7 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(captured[7]["generationConfig"]["thinkingConfig"], {"thinkingLevel": "HIGH"})
         self.assertEqual(captured[7]["generationConfig"]["maxOutputTokens"], 2048)
+        self.assertNotIn("temperature", captured[7]["generationConfig"])
 
     async def test_gemini_max_tokens_truncation_raises_and_is_not_cached(self) -> None:
         calls = 0
@@ -361,10 +361,10 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(st._cache), 0)
 
     async def test_deprecated_gemini_model_auto_migrates_to_replacement(self) -> None:
-        seen_urls: list[str] = []
+        seen_calls: list[tuple[str, dict]] = []
 
         async def fake_post(url: str, headers: dict, body: dict, timeout: float):
-            seen_urls.append(url)
+            seen_calls.append((url, body))
             return 200, {}, _ok_gemini_bytes("已自動遷移至替代模型之講評")
 
         st = MuseumAIStoryteller(
@@ -382,8 +382,98 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
             user_id=203,
         )
         self.assertEqual(res.text, "已自動遷移至替代模型之講評")
-        self.assertIn("gemini-3.1-pro-preview", seen_urls[0])
-        self.assertNotIn("gemini-3-pro-preview", seen_urls[0])
+        self.assertEqual(res.model, "gemini-3.1-pro-preview")
+        self.assertIn("gemini-3.1-pro-preview", seen_calls[0][0])
+        self.assertNotIn("gemini-3-pro-preview", seen_calls[0][0])
+        self.assertEqual(seen_calls[0][1]["generationConfig"].get("temperature"), 0.85)
+
+        # gemini-4-argon 已於 2026-12-15 退役，應明確遷移至 gemini-4-carbon 並反映於統計、結果與請求網址
+        st_argon = MuseumAIStoryteller(
+            api_key="test-key",
+            model="gemini-4-argon",
+            thinking_level="high",
+            http_post=fake_post,
+        )
+        self.assertEqual(st_argon.model, "gemini-4-carbon")
+        self.assertEqual(st_argon.get_stats()["model"], "gemini-4-carbon")
+        self.assertEqual(st_argon.thinking_level, "HIGH")
+        self.assertEqual(st_argon.max_output_tokens, 2048)
+        res_argon = await st_argon.generate_story(
+            kind="gacha",
+            subject="遷移Argon",
+            payload={"company_name": "遷移Argon", "status": "complete"},
+            user_id=204,
+        )
+        self.assertEqual(res_argon.model, "gemini-4-carbon")
+        self.assertIn("gemini-4-carbon", seen_calls[1][0])
+        self.assertNotIn("gemini-4-argon", seen_calls[1][0])
+        self.assertEqual(seen_calls[1][1]["generationConfig"]["thinkingConfig"], {"thinkingLevel": "HIGH"})
+        self.assertNotIn("temperature", seen_calls[1][1]["generationConfig"])
+
+    async def test_routed_gemini_aliases_and_temperature_capability(self) -> None:
+        # Gemini 3.5+ / 3.6+ / 4 忽略自訂 temperature；3.1 及 2.5-flash-lite 仍支援
+        for no_temp in (
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
+            "gemini-3.6-flash",
+            "gemini-3.8-flash",
+            "gemini-4-carbon",
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-4-argon",
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+        ):
+            self.assertFalse(supports_gemini_temperature(no_temp), msg=no_temp)
+        for with_temp in (
+            "gemini-2.5-flash-lite",
+            "gemini-3-flash-preview",
+            "gemini-3.1-pro-preview",
+            "gemini-3.1-flash-lite",
+        ):
+            self.assertTrue(supports_gemini_temperature(with_temp), msg=with_temp)
+
+        seen_calls: list[tuple[str, dict]] = []
+
+        async def fake_post(url: str, headers: dict, body: dict, timeout: float):
+            seen_calls.append((url, body))
+            return 200, {}, _ok_gemini_bytes("路由與參數相容性講評")
+
+        # gemini-3.5-flash 應統一解析為實際服務模型 gemini-3.6-flash，並省略 temperature
+        st_35 = MuseumAIStoryteller(
+            api_key="test-key",
+            model="gemini-3.5-flash",
+            thinking_level="",
+            http_post=fake_post,
+        )
+        self.assertEqual(st_35.model, "gemini-3.6-flash")
+        self.assertEqual(st_35.get_stats()["model"], "gemini-3.6-flash")
+        self.assertEqual(st_35.max_output_tokens, 1024)
+        res_35 = await st_35.generate_story(
+            kind="gacha",
+            subject="路由35",
+            payload={"company_name": "路由35", "status": "complete"},
+            user_id=205,
+        )
+        self.assertEqual(res_35.model, "gemini-3.6-flash")
+        self.assertIn("gemini-3.6-flash", seen_calls[0][0])
+        self.assertNotIn("gemini-3.5-flash", seen_calls[0][0])
+        self.assertNotIn("temperature", seen_calls[0][1]["generationConfig"])
+
+        # 仍支援 temperature 之模型（如 gemini-3.1-flash-lite）應繼續帶入 temperature=0.85
+        st_31 = MuseumAIStoryteller(
+            api_key="test-key",
+            model="gemini-3.1-flash-lite",
+            thinking_level="low",
+            http_post=fake_post,
+        )
+        await st_31.generate_story(
+            kind="gacha",
+            subject="支援溫度31",
+            payload={"company_name": "支援溫度31", "status": "complete"},
+            user_id=206,
+        )
+        self.assertEqual(seen_calls[1][1]["generationConfig"].get("temperature"), 0.85)
 
     def test_sanitize_story_output_neutralizes_mentions_and_fences(self) -> None:
         raw = "```markdown\n大家好 @everyone 與 @here！請看 <@123456> 和 <@!789> 與 <@&555> 及 <#999>\n\n\n\n第二段。\n```"

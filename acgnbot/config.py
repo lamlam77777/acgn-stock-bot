@@ -202,6 +202,7 @@ AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
 AI_MODEL = os.getenv("AI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+# Gemini 思考等級（Gemini 3.5+/4 會忽略自訂 temperature/topP/topK，風格與推理深度改由提示詞與 thinkingLevel 控制）
 GEMINI_THINKING_LEVEL = os.getenv("GEMINI_THINKING_LEVEL", "").strip().upper()
 # 0 = 依實際有效思考等級（含模型預設思考模式）自動決定（無思考／預設 MINIMAL 512；LOW/MEDIUM 1024；HIGH/XHIGH 2048）
 AI_STORY_MAX_OUTPUT_TOKENS = _env_int("AI_STORY_MAX_OUTPUT_TOKENS", 0, min_value=0, max_value=8192)

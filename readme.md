@@ -213,7 +213,7 @@ USER_SUB_QUOTA_PER_TYPE=30
 # AI_MODEL=gpt-4o-mini
 # GEMINI_API_KEY=
 # GEMINI_MODEL=gemini-3.5-flash-lite
-# 選填：Gemini 思考等級（依模型支援：gemini-3.8-flash 支援 LOW/MEDIUM/HIGH，建議設 LOW；不相容值會自動略過）
+# 選填：Gemini 思考等級（依模型支援：gemini-3.8-flash 支援 LOW/MEDIUM/HIGH，建議設 LOW；不相容值會自動略過；註：Gemini 3.5+/4 忽略自訂 temperature，本 Bot 會自動略過不送出）
 # GEMINI_THINKING_LEVEL=
 # 選填：AI 說書人最大輸出 Token 上限（0=自動依有效思考等級含模型預設思考：無思考／預設 MINIMAL 512、LOW/MEDIUM 1024、HIGH/XHIGH 2048；可設 256~8192）
 # AI_STORY_MAX_OUTPUT_TOKENS=0

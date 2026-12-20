@@ -141,13 +141,11 @@ _LEVELS_LMHX = frozenset({"LOW", "MEDIUM", "HIGH", "XHIGH"})
 # 僅收錄文字生成說書功能實際支援且仍在服務中之 Gemini 模型（排除影像生成、機器人與已下線模型）；
 # 未列於表中或未確認支援範圍之模型採保守策略（回傳空集合，略過 thinkingConfig）。
 _GEMINI_MODEL_THINKING_LEVELS: dict[str, frozenset[str]] = {
-    "gemini-4-argon": _LEVELS_LMH,
     "gemini-4-carbon": _LEVELS_LMH,
     "gemini-4-neon": _LEVELS_LMHX,
     "gemini-4-hydrogen": _LEVELS_LMHX,
     "gemini-3.8-flash": _LEVELS_LMH,
     "gemini-3.6-flash": _LEVELS_MLMH,
-    "gemini-3.5-flash": _LEVELS_MLMH,
     "gemini-3.5-flash-lite": _LEVELS_MLMH,
     "gemini-3.1-pro-preview": _LEVELS_LMH,
     "gemini-3.1-flash-lite": _LEVELS_MLMH,
@@ -156,31 +154,33 @@ _GEMINI_MODEL_THINKING_LEVELS: dict[str, frozenset[str]] = {
 }
 # 各模型未傳送 thinkingConfig 時之官方預設思考等級（用於自動推算 maxOutputTokens 避免思考耗盡額度）
 _GEMINI_MODEL_DEFAULT_THINKING_LEVEL: dict[str, str] = {
-    "gemini-4-argon": "MEDIUM",
     "gemini-4-carbon": "MEDIUM",
     "gemini-4-neon": "HIGH",
     "gemini-4-hydrogen": "HIGH",
     "gemini-3.8-flash": "MEDIUM",
     "gemini-3.6-flash": "MEDIUM",
-    "gemini-3.5-flash": "MEDIUM",
     "gemini-3.5-flash-lite": "MINIMAL",
     "gemini-3.1-pro-preview": "HIGH",
     "gemini-3.1-flash-lite": "MINIMAL",
     "gemini-3-flash-preview": "HIGH",
     "gemini-2.5-flash-lite": "",
 }
+# 已退役或新專案無法呼叫之 Gemini 模型遷移表（自動改用官方建議替代模型）
 _DEPRECATED_GEMINI_MODELS: dict[str, str] = {
+    "gemini-4-argon": "gemini-4-carbon",
     "gemini-3-pro-preview": "gemini-3.1-pro-preview",
 }
-# Google 已確認自動轉送至目標模型之別名表（先解析實際服務模型再驗證 thinkingLevel）
+# Google 已確認自動轉送至目標模型之別名表（統一解析為實際服務模型以確保等級、額度與顯示一致）
 _ROUTED_GEMINI_MODEL_ALIASES: dict[str, str] = {
     "gemini-3.7-flash": "gemini-3.8-flash",
+    "gemini-3.5-flash": "gemini-3.6-flash",
     "gemini-2.5-flash": "gemini-3.5-flash-lite",
     "gemini-2.5-pro": "gemini-3.8-flash",
 }
 _GEMINI_VERSION_SUFFIX_RE = re.compile(
     r"^(?P<base>.+?)(?:-(?:latest|preview(?:-\d{2}-\d{2})?|\d{3}|\d{2}-\d{2}))$"
 )
+_GEMINI_SERIES_VERSION_RE = re.compile(r"^gemini-(\d+)(?:\.(\d+))?(?:-|$)")
 
 
 def _resolve_effective_gemini_model(model_lc: str) -> str:
@@ -212,6 +212,17 @@ def get_supported_gemini_thinking_levels(model: str | None) -> frozenset[str]:
     return _GEMINI_MODEL_THINKING_LEVELS.get(effective, frozenset())
 
 
+def _lookup_gemini_model_mapping(model_lc: str, mapping: dict[str, str]) -> str | None:
+    """查詢退役遷移或自動轉送映射表（同時支援帶版本後綴之模型名稱）。"""
+    target = mapping.get(model_lc)
+    if target is not None:
+        return target
+    match = _GEMINI_VERSION_SUFFIX_RE.fullmatch(model_lc)
+    if match:
+        return mapping.get(match.group("base"))
+    return None
+
+
 def get_default_gemini_thinking_level(model: str | None) -> str:
     """回傳 Gemini 模型未指定 thinkingConfig 時之預設思考等級（用於自動推算 maxOutputTokens）。"""
     m = str(model or "").strip().lower()
@@ -221,6 +232,25 @@ def get_default_gemini_thinking_level(model: str | None) -> str:
         return ""
     effective = _resolve_effective_gemini_model(m)
     return _GEMINI_MODEL_DEFAULT_THINKING_LEVEL.get(effective, "")
+
+
+def supports_gemini_temperature(model: str | None) -> bool:
+    """檢查 Gemini 模型是否仍支援自訂 temperature（Gemini 3.5+ / 3.6+ 與 Gemini 4 系列會靜默忽略取樣參數）。"""
+    m = str(model or "").strip().lower()
+    if m.startswith("models/"):
+        m = m[len("models/") :].strip()
+    if not m:
+        return True
+    deprecated_target = _lookup_gemini_model_mapping(m, _DEPRECATED_GEMINI_MODELS)
+    if deprecated_target is not None:
+        m = deprecated_target
+    effective = _resolve_effective_gemini_model(m)
+    match = _GEMINI_SERIES_VERSION_RE.match(effective)
+    if not match:
+        return True
+    major = int(match.group(1))
+    minor = int(match.group(2) or 0)
+    return (major, minor) < (3, 5)
 
 
 def normalize_gemini_thinking_level(raw: str | None, *, model: str | None = None) -> str:
@@ -725,23 +755,25 @@ class MuseumAIStoryteller:
             self.api_key = str(GEMINI_API_KEY if api_key is None else api_key).strip()
             self.model = normalize_gemini_model(GEMINI_MODEL if model is None else model)
             model_lc = self.model.lower()
-            replacement = _DEPRECATED_GEMINI_MODELS.get(model_lc)
+            replacement = _lookup_gemini_model_mapping(model_lc, _DEPRECATED_GEMINI_MODELS)
             if replacement:
                 log.warning(
-                    "GEMINI_MODEL=%s 已停止服務，已自動遷移至替代模型 %s；請同步更新環境變數。",
+                    "GEMINI_MODEL=%s 已退役，已自動遷移至替代模型 %s；請同步更新環境變數。",
                     self.model,
                     replacement,
                 )
                 self.model = replacement
                 model_lc = self.model.lower()
-            routed_target = _ROUTED_GEMINI_MODEL_ALIASES.get(model_lc)
+            routed_target = _lookup_gemini_model_mapping(model_lc, _ROUTED_GEMINI_MODEL_ALIASES)
             if routed_target:
                 log.info(
-                    "GEMINI_MODEL=%s 由 Google 自動轉送至 %s，建議直接改設為 %s。",
+                    "GEMINI_MODEL=%s 由 Google 自動轉送至 %s，已統一改用 %s（建議同步更新環境變數）。",
                     self.model,
                     routed_target,
                     routed_target,
                 )
+                self.model = routed_target
+                model_lc = self.model.lower()
             raw_tl = str(GEMINI_THINKING_LEVEL if thinking_level is None else thinking_level).strip()
             self.thinking_level = normalize_gemini_thinking_level(raw_tl, model=self.model)
             if raw_tl and not self.thinking_level:
@@ -1100,9 +1132,10 @@ class MuseumAIStoryteller:
                 "x-goog-api-key": self.api_key,
             }
             generation_config: dict[str, Any] = {
-                "temperature": 0.85,
                 "maxOutputTokens": self.max_output_tokens,
             }
+            if supports_gemini_temperature(self.model):
+                generation_config["temperature"] = 0.85
             if self.thinking_level:
                 generation_config["thinkingConfig"] = {
                     "thinkingLevel": self.thinking_level,
