@@ -135,10 +135,38 @@ def normalize_gemini_model(raw: str | None) -> str:
 _VALID_GEMINI_THINKING_LEVELS = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"})
 
 
-def normalize_gemini_thinking_level(raw: str | None) -> str:
-    """驗證並正規化 Gemini thinkingLevel（無效或留空時回傳空字串，不送出 thinkingConfig）。"""
+def get_supported_gemini_thinking_levels(model: str | None) -> frozenset[str]:
+    """依 Gemini 模型家族回傳合法的 thinkingLevel 集合（不支援 thinkingConfig 之模型回傳空集合）。"""
+    m = str(model or "").strip().lower()
+    if m.startswith("models/"):
+        m = m[len("models/") :].strip()
+    if not m:
+        return _VALID_GEMINI_THINKING_LEVELS
+    if (
+        m.startswith("gemma-")
+        or m.startswith("gemini-1.")
+        or m.startswith("gemini-2.")
+        or m.startswith("gemini-decision-")
+    ):
+        return frozenset()
+    if m.startswith("gemini-4-hydrogen"):
+        return frozenset({"LOW", "MEDIUM", "HIGH", "XHIGH"})
+    if m.startswith("gemini-4-"):
+        return frozenset({"LOW", "MEDIUM", "HIGH"})
+    if m.startswith("gemini-3.") and "flash-lite" in m:
+        return frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH"})
+    if m.startswith("gemini-3."):
+        return frozenset({"LOW", "MEDIUM", "HIGH"})
+    return frozenset({"LOW", "MEDIUM", "HIGH"})
+
+
+def normalize_gemini_thinking_level(raw: str | None, *, model: str | None = None) -> str:
+    """驗證並正規化 Gemini thinkingLevel（無效、留空或與目標模型不相容時回傳空字串，不送出 thinkingConfig）。"""
     candidate = str(raw or "").strip().upper()
-    if candidate in _VALID_GEMINI_THINKING_LEVELS:
+    if not candidate:
+        return ""
+    allowed = get_supported_gemini_thinking_levels(model)
+    if candidate in allowed:
         return candidate
     return ""
 
@@ -624,9 +652,14 @@ class MuseumAIStoryteller:
             self.base_url = ""
             self.api_key = str(GEMINI_API_KEY if api_key is None else api_key).strip()
             self.model = normalize_gemini_model(GEMINI_MODEL if model is None else model)
-            self.thinking_level = normalize_gemini_thinking_level(
-                GEMINI_THINKING_LEVEL if thinking_level is None else thinking_level
-            )
+            raw_tl = str(GEMINI_THINKING_LEVEL if thinking_level is None else thinking_level).strip()
+            self.thinking_level = normalize_gemini_thinking_level(raw_tl, model=self.model)
+            if raw_tl and not self.thinking_level:
+                log.warning(
+                    "GEMINI_THINKING_LEVEL=%s 與模型 %s 不相容或無效，已略過 thinkingConfig。",
+                    raw_tl,
+                    self.model,
+                )
 
         self.user_cooldown_sec: int = max(5, int(user_cooldown_sec))
         self.global_rpm: int = max(1, int(global_rpm))

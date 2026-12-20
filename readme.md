@@ -213,7 +213,7 @@ USER_SUB_QUOTA_PER_TYPE=30
 # AI_MODEL=gpt-4o-mini
 # GEMINI_API_KEY=
 # GEMINI_MODEL=gemini-3.5-flash-lite
-# 選填：Gemini 思考等級（LOW / MEDIUM / HIGH / MINIMAL；使用 gemini-3.8-flash 建議設為 LOW 以大幅降低延遲）
+# 選填：Gemini 思考等級（依模型支援：gemini-3.8-flash 支援 LOW/MEDIUM/HIGH，建議設 LOW；不相容值會自動略過）
 # GEMINI_THINKING_LEVEL=
 # AI_STORY_OWNER_ONLY=true
 # AI_STORY_USER_COOLDOWN_SEC=30

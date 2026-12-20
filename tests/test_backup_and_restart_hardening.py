@@ -485,6 +485,60 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(store.get_meta("last_shutdown_clean"), "1")
             shim.close.assert_not_awaited()
 
+    async def test_sigterm_during_aexit_close_shares_single_close_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+            fake = _FakeBotForHardening(store, str(Path(tmp) / ".restart_reason.json"))
+            shim = object.__new__(bot_mod.ACGNStockBot)
+            shim.__dict__.update(fake.__dict__)
+            shim._detect_shutdown_reason = AsyncMock(return_value="sigterm_race")
+            shim._run_db = fake._run_db
+            shim._shutdown_notified = True
+            shim._close_task = None
+            shim._close_completed = False
+            shim.is_closed = lambda: False
+
+            started = asyncio.Event()
+            release = asyncio.Event()
+            stop_calls = 0
+
+            async def _slow_stop():
+                nonlocal stop_calls
+                stop_calls += 1
+                started.set()
+                await release.wait()
+
+            shim.realtime = SimpleNamespace(stop=_slow_stop)
+            shim.refresh_company_catalog_loop = SimpleNamespace(cancel=lambda: None)
+            shim.refresh_rank_users_loop = SimpleNamespace(cancel=lambda: None)
+            shim._round_scheduler_task = None
+            shim._museum_prefetch_task = None
+            shim._cancel_ddp_disconnect_grace_task = lambda: None
+            shim._ddp_recovery_tasks = set()
+            shim._foundation_end_tasks = {}
+            shim._market_window_tasks = {}
+            shim.scheduled_push_loop = SimpleNamespace(cancel=lambda: None)
+            shim.ddp_sync_watchdog_loop = SimpleNamespace(cancel=lambda: None)
+            shim.vip_watch_loop = SimpleNamespace(cancel=lambda: None)
+            shim.daily_db_backup_loop = SimpleNamespace(cancel=lambda: None)
+            shim.storyteller = SimpleNamespace(close=AsyncMock())
+            shim.api = SimpleNamespace(close=AsyncMock())
+
+            async def _fake_super_close(_self):
+                return None
+
+            with patch.object(bot_mod.ACGNStockBot.__mro__[1], "close", new=_fake_super_close, create=True):
+                aexit_task = asyncio.create_task(shim.__aexit__(None, None, None))
+                await started.wait()
+                # 模擬 __aexit__ 已開始執行 close() 後 SIGTERM 才到達
+                sigterm_task = shim._ensure_close_task()
+                self.assertIs(sigterm_task, shim._close_task)
+                release.set()
+                await asyncio.gather(aexit_task, sigterm_task)
+
+            self.assertEqual(stop_calls, 1)
+            self.assertEqual(store.get_meta("last_shutdown_clean"), "1")
+
     async def test_restart_reason_marker_handles_invalid_ts_safely(self):
         with tempfile.TemporaryDirectory() as tmp:
             marker_p = Path(tmp) / ".restart_reason.json"

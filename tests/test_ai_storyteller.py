@@ -88,6 +88,16 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(normalize_gemini_thinking_level("invalid"), "")
         self.assertEqual(normalize_gemini_thinking_level(""), "")
         self.assertEqual(normalize_gemini_thinking_level(None), "")
+        # 依模型相容性驗證
+        self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-3.8-flash"), "LOW")
+        self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.8-flash"), "")
+        self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-3.8-flash"), "")
+        self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.5-flash-lite"), "MINIMAL")
+        self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-4-hydrogen"), "XHIGH")
+        self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-4-hydrogen"), "")
+        self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-4-carbon"), "")
+        self.assertEqual(normalize_gemini_thinking_level("low", model="gemma-4-31b-it"), "")
+        self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-2.5-flash"), "")
 
     async def test_gemini_thinking_level_passed_in_generation_config(self) -> None:
         captured: list[dict] = []
@@ -128,6 +138,24 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         gen_cfg_default = captured[1]["generationConfig"]
         self.assertNotIn("thinkingConfig", gen_cfg_default)
         self.assertEqual(gen_cfg_default["maxOutputTokens"], 512)
+
+        # 不相容的模型與思考等級組合（gemini-3.8-flash 不支援 MINIMAL）應自動略過 thinkingConfig
+        st_incompat = MuseumAIStoryteller(
+            api_key="test-key",
+            model="gemini-3.8-flash",
+            thinking_level="minimal",
+            http_post=fake_post,
+        )
+        self.assertEqual(st_incompat.thinking_level, "")
+        await st_incompat.generate_story(
+            kind="gacha",
+            subject="角色C",
+            payload={"company_name": "角色C", "status": "complete"},
+            user_id=103,
+        )
+        gen_cfg_incompat = captured[2]["generationConfig"]
+        self.assertNotIn("thinkingConfig", gen_cfg_incompat)
+        self.assertEqual(gen_cfg_incompat["maxOutputTokens"], 512)
 
     def test_sanitize_story_output_neutralizes_mentions_and_fences(self) -> None:
         raw = "```markdown\n大家好 @everyone 與 @here！請看 <@123456> 和 <@!789> 與 <@&555> 及 <#999>\n\n\n\n第二段。\n```"

@@ -348,6 +348,8 @@ class ACGNCommandTree(app_commands.CommandTree):
 class ACGNStockBot(discord.Client):
     storyteller: Optional[MuseumAIStoryteller] = None
     _ddp_disconnect_grace_task: asyncio.Task | None = None
+    _close_task: asyncio.Task[None] | None = None
+    _close_completed: bool = False
     _ddp_disconnect_grace_gen: int | None = None
     _ddp_disconnect_started_mono: float = 0.0
     _ddp_disconnect_latest_reason: str = ""
@@ -895,7 +897,7 @@ class ACGNStockBot(discord.Client):
                 self._sigterm_triggered = True
                 self._shutdown_signal_name = "SIGTERM"
                 log.info("收到 SIGTERM 訊號，開始執行優雅關機並發送系統關閉通知...")
-                self._close_task = asyncio.create_task(self.close())
+                self._ensure_close_task()
             loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
         except (NotImplementedError, RuntimeError):
             pass
@@ -2876,18 +2878,33 @@ class ACGNStockBot(discord.Client):
         _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
         await self._send_system_status_notice(embed)
 
+    def _ensure_close_task(self) -> asyncio.Task[None]:
+        """建立或重用單一共用的優雅關機任務，避免 SIGTERM 與 __aexit__ 競態重複執行 close()。"""
+        existing = self._close_task
+        if existing is not None and not existing.done():
+            return existing
+        task: asyncio.Task[None] = asyncio.create_task(self._close_impl())
+        self._close_task = task
+        return task
+
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        close_task = getattr(self, "_close_task", None)
+        close_task = self._close_task
         if close_task is not None and not close_task.done():
             try:
                 await close_task
             except Exception as exc:
                 log.warning("等待優雅關機任務完成時發生錯誤: %s", exc)
-        if not self.is_closed():
+            return
+        if not self.is_closed() and not self._close_completed:
             await self.close()
 
     async def close(self) -> None:
-        if getattr(self, "_close_completed", False):
+        if self._close_completed:
+            return
+        await self._ensure_close_task()
+
+    async def _close_impl(self) -> None:
+        if self._close_completed:
             return
         shutdown_reason = "未知原因"
         try:
@@ -2953,12 +2970,13 @@ class ACGNStockBot(discord.Client):
         await self.api.close()
         await super().close()
         try:
-            self.store.set_meta_many(
+            await self._run_db(
+                self.store.set_meta_many,
                 {
                     "last_alive_ts": str(int(time.time())),
                     "last_shutdown_clean": "1",
                     "last_shutdown_reason": shutdown_reason,
-                }
+                },
             )
             self._close_completed = True
         except Exception as exc:
