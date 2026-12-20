@@ -716,17 +716,34 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
                 closed_state["super_close_calls"] += 1
                 closed_state["closed"] = True
 
+            async def _top_level_runner():
+                try:
+                    await asyncio.Future()
+                finally:
+                    await shim.__aexit__(None, None, None)
+
             with patch.object(bot_mod.ACGNStockBot.__mro__[1], "close", new=_fake_super_close, create=True):
                 shared_task = shim._ensure_close_task()
-                aexit_task = asyncio.create_task(shim.__aexit__(None, None, None))
+                runner_task = asyncio.create_task(_top_level_runner())
                 await started.wait()
-                # 外部取消正在等待的 __aexit__()，不得連帶取消共用關機任務
-                aexit_task.cancel()
-                with self.assertRaises(asyncio.CancelledError):
-                    await aexit_task
+                # 模擬頂層 coroutine 進入 __aexit__() 後再遭外部連續取消
+                runner_task.cancel()
+                await asyncio.sleep(0.01)
+                runner_task.cancel()
+                await asyncio.sleep(0.01)
+                # 共用關機任務尚未完成前，__aexit__() 不得提前退出，避免事件迴圈收尾取消 _close_task
+                self.assertFalse(runner_task.done())
                 self.assertFalse(shared_task.cancelled())
+
                 release.set()
-                await shared_task
+                with self.assertRaises(asyncio.CancelledError):
+                    await runner_task
+
+                # 模擬 asyncio.run() 在頂層 coroutine 結束後立即取消事件迴圈剩餘任務
+                if not shared_task.done():
+                    shared_task.cancel()
+                self.assertTrue(shared_task.done())
+                self.assertFalse(shared_task.cancelled())
 
             shim.storyteller.close.assert_awaited_once()
             shim.api.close.assert_awaited_once()

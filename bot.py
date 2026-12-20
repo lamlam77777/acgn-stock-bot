@@ -2887,39 +2887,47 @@ class ACGNStockBot(discord.Client):
         self._close_task = task
         return task
 
+    async def _await_close_task_uninterruptibly(self, close_task: asyncio.Task[None]) -> None:
+        """等候共用關機任務完成；若等候期間遭外部取消，仍待清理完成後再重拋 CancelledError。"""
+        cancelled_exc: asyncio.CancelledError | None = None
+        while not close_task.done():
+            try:
+                await asyncio.shield(close_task)
+            except asyncio.CancelledError as exc:
+                cancelled_exc = exc
+            except Exception as exc:
+                log.warning("等待優雅關機任務完成時發生錯誤: %s", exc)
+                break
+        if cancelled_exc is not None:
+            raise cancelled_exc
+
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         close_task = self._close_task
         if close_task is not None and not close_task.done():
             try:
-                await asyncio.shield(close_task)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                log.warning("等待優雅關機任務完成時發生錯誤: %s", exc)
-            if not self.is_closed():
-                try:
-                    await super().close()
-                except Exception as exc:
-                    log.warning("優雅關機後備關閉 Discord Client 失敗: %s", exc)
+                await self._await_close_task_uninterruptibly(close_task)
+            finally:
+                if not self.is_closed():
+                    try:
+                        await super().close()
+                    except Exception as exc:
+                        log.warning("優雅關機後備關閉 Discord Client 失敗: %s", exc)
             return
         if not self.is_closed() and not self._close_completed:
             close_task = self._ensure_close_task()
             try:
-                await asyncio.shield(close_task)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                log.warning("執行優雅關機任務時發生錯誤: %s", exc)
-            if not self.is_closed():
-                try:
-                    await super().close()
-                except Exception as exc:
-                    log.warning("優雅關機後備關閉 Discord Client 失敗: %s", exc)
+                await self._await_close_task_uninterruptibly(close_task)
+            finally:
+                if not self.is_closed():
+                    try:
+                        await super().close()
+                    except Exception as exc:
+                        log.warning("優雅關機後備關閉 Discord Client 失敗: %s", exc)
 
     async def close(self) -> None:
         if self._close_completed:
             return
-        await asyncio.shield(self._ensure_close_task())
+        await self._await_close_task_uninterruptibly(self._ensure_close_task())
 
     async def _close_impl(self) -> None:
         if self._close_completed:
