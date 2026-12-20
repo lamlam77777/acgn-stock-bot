@@ -131,7 +131,10 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.8-flash"), "")
         self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-3.8-flash"), "")
 
-        # Gemini 4 文字模型系列
+        # Gemini 4 / Helium 文字模型系列
+        for lv in ("minimal", "low", "medium", "high", "xhigh"):
+            self.assertEqual(normalize_gemini_thinking_level(lv, model="gemini-helium"), lv.upper(), msg=f"helium+{lv}")
+        self.assertEqual(normalize_gemini_thinking_level("invalid", model="gemini-helium"), "")
         self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-4-hydrogen"), "XHIGH")
         self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-4-neon"), "XHIGH")
         self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-4-hydrogen"), "")
@@ -288,6 +291,50 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured[7]["generationConfig"]["thinkingConfig"], {"thinkingLevel": "HIGH"})
         self.assertEqual(captured[7]["generationConfig"]["maxOutputTokens"], 2048)
         self.assertNotIn("temperature", captured[7]["generationConfig"])
+
+    async def test_gemini_helium_thinking_budget_and_sampling_params(self) -> None:
+        captured: list[dict] = []
+
+        async def fake_post(url: str, headers: dict, body: dict, timeout: float):
+            captured.append(body)
+            return 200, {}, _ok_gemini_bytes("Helium 說書測試講評")
+
+        # 未設定 thinking_level 時，Helium 預設思考等級為 HIGH -> 自動上限 2048（不得落入 512）且省略 temperature
+        st_unset = MuseumAIStoryteller(
+            api_key="test-key",
+            model="gemini-helium",
+            thinking_level="",
+            http_post=fake_post,
+        )
+        await st_unset.generate_story(
+            kind="gacha",
+            subject="Helium預設",
+            payload={"company_name": "Helium預設", "status": "complete"},
+            user_id=180,
+        )
+        cfg0 = captured[0]["generationConfig"]
+        self.assertNotIn("thinkingConfig", cfg0)
+        self.assertEqual(cfg0["maxOutputTokens"], 2048)
+        self.assertNotIn("temperature", cfg0)
+
+        # 明確指定 HIGH / LOW / MINIMAL 均應寫入 thinkingConfig、套用對應上限且省略 temperature
+        for idx, (lv, expected_tokens) in enumerate((("high", 2048), ("low", 1024), ("minimal", 1024)), start=1):
+            st = MuseumAIStoryteller(
+                api_key="test-key",
+                model="gemini-helium",
+                thinking_level=lv,
+                http_post=fake_post,
+            )
+            await st.generate_story(
+                kind="gacha",
+                subject=f"Helium-{lv}",
+                payload={"company_name": f"Helium-{lv}", "status": "complete"},
+                user_id=180 + idx,
+            )
+            cfg = captured[idx]["generationConfig"]
+            self.assertEqual(cfg["thinkingConfig"], {"thinkingLevel": lv.upper()})
+            self.assertEqual(cfg["maxOutputTokens"], expected_tokens)
+            self.assertNotIn("temperature", cfg)
 
     async def test_explicit_minimal_thinking_level_auto_token_budget(self) -> None:
         captured: list[dict] = []
@@ -459,6 +506,7 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
             "gemini-3.5-flash",
             "gemini-3.6-flash",
             "gemini-3.8-flash",
+            "gemini-helium",
             "gemini-4-carbon",
             "gemini-4-neon",
             "gemini-4-hydrogen",

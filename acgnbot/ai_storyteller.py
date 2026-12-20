@@ -141,6 +141,7 @@ _LEVELS_LMHX = frozenset({"LOW", "MEDIUM", "HIGH", "XHIGH"})
 # 僅收錄文字生成說書功能實際支援且仍在服務中之 Gemini 模型（排除影像生成、機器人與已下線模型）；
 # 未列於表中或未確認支援範圍之模型採保守策略（回傳空集合，略過 thinkingConfig）。
 _GEMINI_MODEL_THINKING_LEVELS: dict[str, frozenset[str]] = {
+    "gemini-helium": _VALID_GEMINI_THINKING_LEVELS,
     "gemini-4-carbon": _LEVELS_LMH,
     "gemini-4-neon": _LEVELS_LMHX,
     "gemini-4-hydrogen": _LEVELS_LMHX,
@@ -154,6 +155,7 @@ _GEMINI_MODEL_THINKING_LEVELS: dict[str, frozenset[str]] = {
 }
 # 各模型未傳送 thinkingConfig 時之官方預設思考等級（用於自動推算 maxOutputTokens 避免思考耗盡額度）
 _GEMINI_MODEL_DEFAULT_THINKING_LEVEL: dict[str, str] = {
+    "gemini-helium": "HIGH",
     "gemini-4-carbon": "MEDIUM",
     "gemini-4-neon": "HIGH",
     "gemini-4-hydrogen": "HIGH",
@@ -235,7 +237,7 @@ def get_default_gemini_thinking_level(model: str | None) -> str:
 
 
 def supports_gemini_temperature(model: str | None) -> bool:
-    """檢查 Gemini 模型是否應傳送自訂 temperature（Gemini 3.x 官方建議維持預設 1.0，3.5+/4 則靜默忽略取樣參數，皆不送出）。"""
+    """檢查 Gemini 模型是否應傳送自訂 temperature（Gemini 3.x 建議維持預設 1.0，3.5+/4/Helium 等新代號模型忽略取樣參數，皆不送出）。"""
     m = str(model or "").strip().lower()
     if m.startswith("models/"):
         m = m[len("models/") :].strip()
@@ -247,7 +249,7 @@ def supports_gemini_temperature(model: str | None) -> bool:
     effective = _resolve_effective_gemini_model(m)
     match = _GEMINI_SERIES_VERSION_RE.match(effective)
     if not match:
-        return True
+        return not effective.startswith("gemini-")
     major = int(match.group(1))
     return major < 3
 
