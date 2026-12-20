@@ -2697,6 +2697,100 @@ class TestLegacyMuseumCacheCleanup(unittest.TestCase):
             self.assertIsNone(getattr(client, "_legacy_museum_cache_prune_task", None))
             self.assertFalse(legacy_file.exists())
 
+    def test_ensure_legacy_museum_disk_cache_pruned_retries_after_users_dir_scan_error(self) -> None:
+        import asyncio as _asyncio
+        import os as _os
+        import tempfile as _tempfile
+        from pathlib import Path as _Path
+        from unittest.mock import patch as _patch
+        from ddp_client import ACGNStockClient
+
+        with _tempfile.TemporaryDirectory() as td:
+            base = _Path(td)
+            users_legacy = base / "users/round36.json.gz"
+            wealth_legacy = base / "wealth/round36.json.gz"
+            kept_v2 = base / "users/v2/round36.json.gz"
+            for p, content in (
+                (users_legacy, b"v1"),
+                (wealth_legacy, b"v1"),
+                (kept_v2, b"v2"),
+            ):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(content)
+
+            client = ACGNStockClient(cache_ttl=0, museum_cache_dir=base)
+            real_scandir = _os.scandir
+            blocked_once = {"done": False}
+            users_dir = base / "users"
+
+            def _flaky_scandir(path="."):
+                if _Path(path) == users_dir and not blocked_once["done"]:
+                    blocked_once["done"] = True
+                    raise PermissionError("users dir unreadable")
+                return real_scandir(path)
+
+            async def _run() -> tuple[int, int, int]:
+                with _patch("ddp_client.os.scandir", side_effect=_flaky_scandir):
+                    first = await client.ensure_legacy_museum_disk_cache_pruned()
+                    self.assertFalse(getattr(client, "_legacy_museum_cache_pruned", False))
+                    self.assertTrue(users_legacy.exists())
+                    self.assertFalse(wealth_legacy.exists())
+
+                    second = await client.ensure_legacy_museum_disk_cache_pruned()
+                    self.assertTrue(getattr(client, "_legacy_museum_cache_pruned", False))
+                    self.assertFalse(users_legacy.exists())
+
+                    third = await client.ensure_legacy_museum_disk_cache_pruned()
+                return first, second, third
+
+            first, second, third = _asyncio.run(_run())
+            self.assertEqual((first, second, third), (1, 1, 0))
+            self.assertTrue(kept_v2.is_file())
+
+    def test_ensure_legacy_museum_disk_cache_pruned_retries_after_player_stocks_round_scan_error(self) -> None:
+        import asyncio as _asyncio
+        import os as _os
+        import tempfile as _tempfile
+        from pathlib import Path as _Path
+        from unittest.mock import patch as _patch
+        from ddp_client import ACGNStockClient
+
+        with _tempfile.TemporaryDirectory() as td:
+            base = _Path(td)
+            ps_legacy = base / "player_stocks/round36/u1.json.gz"
+            ps_kept = base / "player_stocks/v2/round36/u1.json.gz"
+            for p, content in ((ps_legacy, b"v1"), (ps_kept, b"v2")):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(content)
+
+            client = ACGNStockClient(cache_ttl=0, museum_cache_dir=base)
+            real_scandir = _os.scandir
+            blocked_once = {"done": False}
+            round_dir = base / "player_stocks/round36"
+
+            def _flaky_scandir(path="."):
+                if _Path(path) == round_dir and not blocked_once["done"]:
+                    blocked_once["done"] = True
+                    raise PermissionError("round dir unreadable")
+                return real_scandir(path)
+
+            async def _run() -> tuple[int, int, int]:
+                with _patch("ddp_client.os.scandir", side_effect=_flaky_scandir):
+                    first = await client.ensure_legacy_museum_disk_cache_pruned()
+                    self.assertFalse(getattr(client, "_legacy_museum_cache_pruned", False))
+                    self.assertTrue(ps_legacy.exists())
+
+                    second = await client.ensure_legacy_museum_disk_cache_pruned()
+                    self.assertTrue(getattr(client, "_legacy_museum_cache_pruned", False))
+                    self.assertFalse(round_dir.exists())
+
+                    third = await client.ensure_legacy_museum_disk_cache_pruned()
+                return first, second, third
+
+            first, second, third = _asyncio.run(_run())
+            self.assertEqual((first, second, third), (0, 1, 0))
+            self.assertTrue(ps_kept.is_file())
+
 
 class TestMuseumHotfix404AndAutocomplete(unittest.IsolatedAsyncioTestCase):
     async def test_player_detail_strict_treats_http_404_as_not_found_and_500_as_error(self) -> None:

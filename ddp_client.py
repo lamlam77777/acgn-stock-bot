@@ -812,28 +812,57 @@ class ACGNStockClient:
                 cat_dir = base / cat
                 if not cat_dir.is_dir():
                     continue
-                for p in list(cat_dir.glob("*.json.gz")):
+                try:
+                    with os.scandir(cat_dir) as it:
+                        entries = list(it)
+                except OSError:
+                    failed += 1
+                    continue
+                for entry in entries:
+                    if not entry.name.endswith(".json.gz"):
+                        continue
                     try:
-                        if p.is_file():
-                            p.unlink()
+                        if entry.is_file():
+                            Path(entry.path).unlink()
                             removed += 1
                     except OSError:
                         failed += 1
             ps_dir = base / "player_stocks"
             if ps_dir.is_dir():
-                for child in list(ps_dir.iterdir()):
-                    if not child.is_dir() or re.fullmatch(r"v\d+", child.name):
+                try:
+                    with os.scandir(ps_dir) as it:
+                        ps_children = list(it)
+                except OSError:
+                    failed += 1
+                    ps_children = []
+                for child_entry in ps_children:
+                    try:
+                        if not child_entry.is_dir() or re.fullmatch(r"v\d+", child_entry.name):
+                            continue
+                    except OSError:
+                        failed += 1
                         continue
-                    for p in list(child.glob("*.json.gz")):
+                    child_path = Path(child_entry.path)
+                    try:
+                        with os.scandir(child_path) as it:
+                            round_entries = list(it)
+                    except OSError:
+                        failed += 1
+                        continue
+                    for entry in round_entries:
+                        if not entry.name.endswith(".json.gz"):
+                            continue
                         try:
-                            if p.is_file():
-                                p.unlink()
+                            if entry.is_file():
+                                Path(entry.path).unlink()
                                 removed += 1
                         except OSError:
                             failed += 1
                     try:
-                        if not any(child.iterdir()):
-                            child.rmdir()
+                        with os.scandir(child_path) as it:
+                            is_empty = next(it, None) is None
+                        if is_empty:
+                            child_path.rmdir()
                     except OSError:
                         failed += 1
         self._legacy_museum_cache_last_prune_failed = failed
