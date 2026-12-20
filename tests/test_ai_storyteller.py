@@ -89,8 +89,14 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(normalize_gemini_thinking_level(""), "")
         self.assertEqual(normalize_gemini_thinking_level(None), "")
         # 依 Google 官方模型支援表驗證各世代模型相容性
-        # Gemini 2.5 系列：LOW / MEDIUM / HIGH
-        for m25 in ("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite", "gemini-2.5-flash-001"):
+        # Gemini 2.5 系列：
+        # gemini-2.5-flash 已由 Google 自動轉送至 gemini-3.5-flash-lite（支援 MINIMAL/LOW/MEDIUM/HIGH）
+        for m25f in ("gemini-2.5-flash", "gemini-2.5-flash-001"):
+            for lv in ("minimal", "low", "medium", "high"):
+                self.assertEqual(normalize_gemini_thinking_level(lv, model=m25f), lv.upper(), msg=f"{m25f}+{lv}")
+            self.assertEqual(normalize_gemini_thinking_level("xhigh", model=m25f), "", msg=m25f)
+        # gemini-2.5-pro（轉送至 gemini-3.8-flash）與 gemini-2.5-flash-lite：LOW / MEDIUM / HIGH
+        for m25 in ("gemini-2.5-pro", "gemini-2.5-flash-lite"):
             for lv in ("low", "medium", "high"):
                 self.assertEqual(normalize_gemini_thinking_level(lv, model=m25), lv.upper(), msg=f"{m25}+{lv}")
             self.assertEqual(normalize_gemini_thinking_level("minimal", model=m25), "", msg=m25)
@@ -264,6 +270,67 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         self.assertIn("MAX_TOKENS", str(cm.exception))
         self.assertEqual(calls, 1)
         self.assertEqual(len(st._cache), 0)
+
+    async def test_openai_length_truncation_raises_and_is_not_cached(self) -> None:
+        calls = 0
+
+        async def fake_post(url: str, headers: dict, body: dict, timeout: float):
+            nonlocal calls
+            calls += 1
+            return 200, {}, json.dumps(
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "length",
+                            "message": {"content": "這是一段 OpenAI 被截斷到一半的講評…"},
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+
+        st = MuseumAIStoryteller(
+            provider="openai",
+            base_url="https://api.openai.com/v1",
+            api_key="sk-test",
+            model="gpt-4o-mini",
+            http_post=fake_post,
+        )
+        with self.assertRaises(AIStorytellerError) as cm:
+            await st.generate_story(
+                kind="gacha",
+                subject="截斷角色OpenAI",
+                payload={"company_name": "截斷角色OpenAI", "status": "complete"},
+                user_id=202,
+            )
+        self.assertIn("length", str(cm.exception))
+        self.assertEqual(calls, 1)
+        self.assertEqual(len(st._cache), 0)
+
+    async def test_deprecated_gemini_model_auto_migrates_to_replacement(self) -> None:
+        seen_urls: list[str] = []
+
+        async def fake_post(url: str, headers: dict, body: dict, timeout: float):
+            seen_urls.append(url)
+            return 200, {}, _ok_gemini_bytes("已自動遷移至替代模型之講評")
+
+        st = MuseumAIStoryteller(
+            api_key="test-key",
+            model="gemini-3-pro-preview",
+            thinking_level="high",
+            http_post=fake_post,
+        )
+        self.assertEqual(st.model, "gemini-3.1-pro-preview")
+        self.assertEqual(st.thinking_level, "HIGH")
+        res = await st.generate_story(
+            kind="gacha",
+            subject="遷移角色",
+            payload={"company_name": "遷移角色", "status": "complete"},
+            user_id=203,
+        )
+        self.assertEqual(res.text, "已自動遷移至替代模型之講評")
+        self.assertIn("gemini-3.1-pro-preview", seen_urls[0])
+        self.assertNotIn("gemini-3-pro-preview", seen_urls[0])
 
     def test_sanitize_story_output_neutralizes_mentions_and_fences(self) -> None:
         raw = "```markdown\n大家好 @everyone 與 @here！請看 <@123456> 和 <@!789> 與 <@&555> 及 <#999>\n\n\n\n第二段。\n```"

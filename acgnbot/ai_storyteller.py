@@ -145,44 +145,55 @@ _GEMINI_MODEL_THINKING_LEVELS: dict[str, frozenset[str]] = {
     "gemini-4-neon": _LEVELS_LMHX,
     "gemini-4-hydrogen": _LEVELS_LMHX,
     "gemini-3.8-flash": _LEVELS_LMH,
-    "gemini-3.7-flash": _LEVELS_LMH,
     "gemini-3.6-flash": _LEVELS_MLMH,
     "gemini-3.5-flash": _LEVELS_MLMH,
     "gemini-3.5-flash-lite": _LEVELS_MLMH,
     "gemini-3.1-pro-preview": _LEVELS_LMH,
     "gemini-3.1-flash-lite": _LEVELS_MLMH,
     "gemini-3-flash-preview": _LEVELS_MLMH,
-    "gemini-2.5-pro": _LEVELS_LMH,
-    "gemini-2.5-flash": _LEVELS_LMH,
     "gemini-2.5-flash-lite": _LEVELS_LMH,
 }
 _DEPRECATED_GEMINI_MODELS: dict[str, str] = {
     "gemini-3-pro-preview": "gemini-3.1-pro-preview",
 }
+# Google 已確認自動轉送至目標模型之別名表（先解析實際服務模型再驗證 thinkingLevel）
 _ROUTED_GEMINI_MODEL_ALIASES: dict[str, str] = {
     "gemini-3.7-flash": "gemini-3.8-flash",
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-2.5-pro": "gemini-3.8-flash",
 }
 _GEMINI_VERSION_SUFFIX_RE = re.compile(
     r"^(?P<base>.+?)(?:-(?:latest|preview(?:-\d{2}-\d{2})?|\d{3}|\d{2}-\d{2}))$"
 )
 
 
+def _resolve_effective_gemini_model(model_lc: str) -> str:
+    """解析版本後綴與 Google 自動轉送別名，回傳實際服務之目標模型名稱（小寫）。"""
+    routed = _ROUTED_GEMINI_MODEL_ALIASES.get(model_lc)
+    if routed is not None:
+        return routed
+    if model_lc in _GEMINI_MODEL_THINKING_LEVELS:
+        return model_lc
+    match = _GEMINI_VERSION_SUFFIX_RE.fullmatch(model_lc)
+    if match:
+        base = match.group("base")
+        base_routed = _ROUTED_GEMINI_MODEL_ALIASES.get(base)
+        if base_routed is not None:
+            return base_routed
+        if base in _GEMINI_MODEL_THINKING_LEVELS:
+            return base
+    return model_lc
+
+
 def get_supported_gemini_thinking_levels(model: str | None) -> frozenset[str]:
-    """依 Google 官方模型對照表回傳合法的 thinkingLevel 集合（不支援或未確認模型回傳空集合）。"""
+    """依 Google 官方模型對照表與自動轉送別名回傳合法的 thinkingLevel 集合（不支援或未確認模型回傳空集合）。"""
     m = str(model or "").strip().lower()
     if m.startswith("models/"):
         m = m[len("models/") :].strip()
     if not m:
         return _VALID_GEMINI_THINKING_LEVELS
-    direct = _GEMINI_MODEL_THINKING_LEVELS.get(m)
-    if direct is not None:
-        return direct
-    match = _GEMINI_VERSION_SUFFIX_RE.fullmatch(m)
-    if match:
-        base_levels = _GEMINI_MODEL_THINKING_LEVELS.get(match.group("base"))
-        if base_levels is not None:
-            return base_levels
-    return frozenset()
+    effective = _resolve_effective_gemini_model(m)
+    return _GEMINI_MODEL_THINKING_LEVELS.get(effective, frozenset())
 
 
 def normalize_gemini_thinking_level(raw: str | None, *, model: str | None = None) -> str:
@@ -592,6 +603,10 @@ def _extract_openai_text(resp_data: Any) -> str:
     finish_reason = str(first.get("finish_reason") or "").lower()
     if finish_reason == "content_filter":
         raise AIStorytellerError("AI 說書人因安全政策限制無法生成此筆講評。")
+    if finish_reason == "length":
+        raise AIStorytellerError(
+            "AI 說書人輸出內容超過上限（length），請調高 AI_STORY_MAX_OUTPUT_TOKENS 後再試。"
+        )
 
     message = first.get("message")
     content = message.get("content") if isinstance(message, dict) else None
@@ -686,10 +701,12 @@ class MuseumAIStoryteller:
             replacement = _DEPRECATED_GEMINI_MODELS.get(model_lc)
             if replacement:
                 log.warning(
-                    "GEMINI_MODEL=%s 已停止服務，建議遷移至 %s。",
+                    "GEMINI_MODEL=%s 已停止服務，已自動遷移至替代模型 %s；請同步更新環境變數。",
                     self.model,
                     replacement,
                 )
+                self.model = replacement
+                model_lc = self.model.lower()
             routed_target = _ROUTED_GEMINI_MODEL_ALIASES.get(model_lc)
             if routed_target:
                 log.info(

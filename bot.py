@@ -2891,7 +2891,9 @@ class ACGNStockBot(discord.Client):
         close_task = self._close_task
         if close_task is not None and not close_task.done():
             try:
-                await close_task
+                await asyncio.shield(close_task)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 log.warning("等待優雅關機任務完成時發生錯誤: %s", exc)
             if not self.is_closed():
@@ -2901,19 +2903,23 @@ class ACGNStockBot(discord.Client):
                     log.warning("優雅關機後備關閉 Discord Client 失敗: %s", exc)
             return
         if not self.is_closed() and not self._close_completed:
+            close_task = self._ensure_close_task()
             try:
-                await self.close()
-            finally:
-                if not self.is_closed():
-                    try:
-                        await super().close()
-                    except Exception as exc:
-                        log.warning("優雅關機後備關閉 Discord Client 失敗: %s", exc)
+                await asyncio.shield(close_task)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("執行優雅關機任務時發生錯誤: %s", exc)
+            if not self.is_closed():
+                try:
+                    await super().close()
+                except Exception as exc:
+                    log.warning("優雅關機後備關閉 Discord Client 失敗: %s", exc)
 
     async def close(self) -> None:
         if self._close_completed:
             return
-        await self._ensure_close_task()
+        await asyncio.shield(self._ensure_close_task())
 
     async def _close_impl(self) -> None:
         if self._close_completed:
