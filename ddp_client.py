@@ -801,10 +801,12 @@ class ACGNStockClient:
 
     def prune_legacy_museum_disk_cache(self) -> int:
         """清理舊版無版本號（v1）的 users／wealth／player_stocks 本地快取殘留檔，避免磁碟膨脹與統計重複計數。"""
+        self._legacy_museum_cache_last_prune_failed = 0
         base = self.museum_cache_dir
         if not base or not base.is_dir():
             return 0
         removed = 0
+        failed = 0
         with self._museum_disk_lock:
             for cat in ("users", "wealth"):
                 cat_dir = base / cat
@@ -816,7 +818,7 @@ class ACGNStockClient:
                             p.unlink()
                             removed += 1
                     except OSError:
-                        pass
+                        failed += 1
             ps_dir = base / "player_stocks"
             if ps_dir.is_dir():
                 for child in list(ps_dir.iterdir()):
@@ -828,32 +830,42 @@ class ACGNStockClient:
                                 p.unlink()
                                 removed += 1
                         except OSError:
-                            pass
+                            failed += 1
                     try:
                         if not any(child.iterdir()):
                             child.rmdir()
                     except OSError:
-                        pass
+                        failed += 1
+        self._legacy_museum_cache_last_prune_failed = failed
         if removed > 0:
             self._log.info("已自動清理 %d 個舊版（v1）博物館本地快取檔", removed)
+        if failed > 0:
+            self._log.debug("清理舊版（v1）博物館本地快取時有 %d 個項目失敗，將於後續重試", failed)
         return removed
 
     async def ensure_legacy_museum_disk_cache_pruned(self) -> int:
-        """確保舊版（v1）博物館本地快取於本程序啟動後自動清理一次；失敗時允許後續重試。"""
-        if getattr(self, "_legacy_museum_cache_pruned", False) or getattr(
-            self, "_legacy_museum_cache_pruning", False
-        ):
+        """確保舊版（v1）博物館本地快取於本程序啟動後自動清理一次；逐檔或整體失敗時允許重試，並發呼叫共用同一任務。"""
+        if getattr(self, "_legacy_museum_cache_pruned", False):
             return 0
-        self._legacy_museum_cache_pruning = True
-        try:
-            removed = await asyncio.to_thread(self.prune_legacy_museum_disk_cache)
-            self._legacy_museum_cache_pruned = True
-            return removed
-        except Exception as exc:
-            self._log.debug("清理舊版博物館快取失敗: %s", exc)
-            return 0
-        finally:
-            self._legacy_museum_cache_pruning = False
+        task: asyncio.Task[int] | None = getattr(self, "_legacy_museum_cache_prune_task", None)
+        if task is None or task.done():
+            async def _run_prune() -> int:
+                self._legacy_museum_cache_last_prune_failed = 0
+                try:
+                    removed = await asyncio.to_thread(self.prune_legacy_museum_disk_cache)
+                    if getattr(self, "_legacy_museum_cache_last_prune_failed", 0) == 0:
+                        self._legacy_museum_cache_pruned = True
+                    return removed
+                except Exception as exc:
+                    self._log.debug("清理舊版博物館快取失敗: %s", exc)
+                    return 0
+                finally:
+                    if getattr(self, "_legacy_museum_cache_prune_task", None) is asyncio.current_task():
+                        self._legacy_museum_cache_prune_task = None
+
+            task = asyncio.create_task(_run_prune())
+            self._legacy_museum_cache_prune_task = task
+        return await asyncio.shield(task)
 
     async def prefetch_museum_round(
         self,

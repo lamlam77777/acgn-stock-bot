@@ -2586,12 +2586,12 @@ class TestLegacyMuseumCacheCleanup(unittest.TestCase):
             async def _run() -> tuple[int, int, int]:
                 first = await client.ensure_legacy_museum_disk_cache_pruned()
                 self.assertFalse(getattr(client, "_legacy_museum_cache_pruned", False))
-                self.assertFalse(getattr(client, "_legacy_museum_cache_pruning", False))
+                self.assertIsNone(getattr(client, "_legacy_museum_cache_prune_task", None))
                 self.assertTrue(legacy_file.exists())
 
                 second = await client.ensure_legacy_museum_disk_cache_pruned()
                 self.assertTrue(getattr(client, "_legacy_museum_cache_pruned", False))
-                self.assertFalse(getattr(client, "_legacy_museum_cache_pruning", False))
+                self.assertIsNone(getattr(client, "_legacy_museum_cache_prune_task", None))
 
                 third = await client.ensure_legacy_museum_disk_cache_pruned()
                 return first, second, third
@@ -2601,6 +2601,101 @@ class TestLegacyMuseumCacheCleanup(unittest.TestCase):
             self.assertEqual(calls, 2)
             self.assertFalse(legacy_file.exists())
             self.assertTrue(kept_file.is_file())
+
+    def test_ensure_legacy_museum_disk_cache_pruned_retries_after_per_file_permission_error(self) -> None:
+        import asyncio as _asyncio
+        import tempfile as _tempfile
+        from pathlib import Path as _Path
+        from unittest.mock import patch as _patch
+        from ddp_client import ACGNStockClient
+
+        with _tempfile.TemporaryDirectory() as td:
+            base = _Path(td)
+            locked_file = base / "users/round36.json.gz"
+            other_legacy = base / "wealth/round36.json.gz"
+            kept_file = base / "users/v2/round36.json.gz"
+            for p, content in (
+                (locked_file, b"v1"),
+                (other_legacy, b"v1"),
+                (kept_file, b"v2"),
+            ):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(content)
+
+            client = ACGNStockClient(cache_ttl=0, museum_cache_dir=base)
+            real_unlink = _Path.unlink
+            blocked_once = {"done": False}
+
+            def _flaky_unlink(path_self: _Path, missing_ok: bool = False) -> None:
+                if path_self == locked_file and not blocked_once["done"]:
+                    blocked_once["done"] = True
+                    raise PermissionError("file temporarily locked")
+                return real_unlink(path_self, missing_ok=missing_ok)
+
+            async def _run() -> tuple[int, int, int]:
+                with _patch.object(_Path, "unlink", _flaky_unlink):
+                    first = await client.ensure_legacy_museum_disk_cache_pruned()
+                    # 逐檔刪除失敗時不可標記為已完成，讓下一次仍可重試
+                    self.assertFalse(getattr(client, "_legacy_museum_cache_pruned", False))
+                    self.assertTrue(locked_file.exists())
+                    self.assertFalse(other_legacy.exists())
+
+                    second = await client.ensure_legacy_museum_disk_cache_pruned()
+                    self.assertTrue(getattr(client, "_legacy_museum_cache_pruned", False))
+                    self.assertFalse(locked_file.exists())
+
+                    third = await client.ensure_legacy_museum_disk_cache_pruned()
+                return first, second, third
+
+            first, second, third = _asyncio.run(_run())
+            self.assertEqual((first, second, third), (1, 1, 0))
+            self.assertTrue(kept_file.is_file())
+
+    def test_ensure_legacy_museum_disk_cache_pruned_shares_inflight_task_concurrently(self) -> None:
+        import asyncio as _asyncio
+        import tempfile as _tempfile
+        import threading as _threading
+        from pathlib import Path as _Path
+        from ddp_client import ACGNStockClient
+
+        with _tempfile.TemporaryDirectory() as td:
+            base = _Path(td)
+            legacy_file = base / "users/round36.json.gz"
+            legacy_file.parent.mkdir(parents=True, exist_ok=True)
+            legacy_file.write_bytes(b"v1")
+
+            client = ACGNStockClient(cache_ttl=0, museum_cache_dir=base)
+            real_prune = client.prune_legacy_museum_disk_cache
+            started = _threading.Event()
+            release = _threading.Event()
+            calls = 0
+
+            def _blocking_prune() -> int:
+                nonlocal calls
+                calls += 1
+                started.set()
+                release.wait(timeout=5.0)
+                return real_prune()
+
+            client.prune_legacy_museum_disk_cache = _blocking_prune  # type: ignore[method-assign]
+
+            async def _run() -> list[int]:
+                t1 = _asyncio.create_task(client.ensure_legacy_museum_disk_cache_pruned())
+                await _asyncio.to_thread(started.wait, 5.0)
+                t2 = _asyncio.create_task(client.ensure_legacy_museum_disk_cache_pruned())
+                await _asyncio.sleep(0.02)
+                # 兩者都必須等待進行中的清理完成，而非第二位直接回傳 0
+                self.assertFalse(t1.done())
+                self.assertFalse(t2.done())
+                release.set()
+                return list(await _asyncio.gather(t1, t2))
+
+            results = _asyncio.run(_run())
+            self.assertEqual(results, [1, 1])
+            self.assertEqual(calls, 1)
+            self.assertTrue(getattr(client, "_legacy_museum_cache_pruned", False))
+            self.assertIsNone(getattr(client, "_legacy_museum_cache_prune_task", None))
+            self.assertFalse(legacy_file.exists())
 
 
 class TestMuseumHotfix404AndAutocomplete(unittest.IsolatedAsyncioTestCase):
