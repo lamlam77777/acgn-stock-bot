@@ -2062,5 +2062,36 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(gcs_err)
                 mock_gcloud.assert_not_awaited()
 
+    async def test_detect_shutdown_reason_sigterm_on_linux_no_nameerror(self):
+        class _DummyShutdownBot:
+            _shutdown_signal_name = "SIGTERM"
+
+            def _read_restart_reason_marker(self, *, consume: bool = False):
+                return None
+
+        class _FakeProc:
+            async def communicate(self):
+                return (
+                    b"ActiveState=inactive\nActiveState=inactive\nActiveState=inactive\n",
+                    b"",
+                )
+
+            def kill(self):
+                return None
+
+            async def wait(self):
+                return 0
+
+        mock_exec = AsyncMock(return_value=_FakeProc())
+        with patch.object(bot_mod.sys, "platform", "linux"), patch.object(
+            bot_mod.asyncio,
+            "create_subprocess_exec",
+            new=mock_exec,
+        ):
+            reason = await bot_mod.ACGNStockBot._detect_shutdown_reason(_DummyShutdownBot())
+
+        mock_exec.assert_awaited_once()
+        self.assertEqual(reason, "手動重啟或 systemd 服務停止（SIGTERM）")
+
 if __name__ == "__main__":
     unittest.main()
