@@ -1231,7 +1231,7 @@ class MuseumStoryView(discord.ui.View):
         reply_ephemeral = self.ephemeral_reply or owner_only
         deferred = False
         if owner_only:
-            await interaction.response.defer(ephemeral=reply_ephemeral)
+            await interaction.response.defer(ephemeral=reply_ephemeral, thinking=True)
             deferred = True
             await _sync_storyteller_owners(interaction.user.id)
         if not _storyteller_allows_user(st, interaction.user.id):
@@ -1245,7 +1245,7 @@ class MuseumStoryView(discord.ui.View):
         self._generating = True
         try:
             if not deferred:
-                await interaction.response.defer(ephemeral=reply_ephemeral)
+                await interaction.response.defer(ephemeral=reply_ephemeral, thinking=True)
             result = await st.generate_story(
                 kind=self.kind,
                 subject=self.subject,
@@ -1258,10 +1258,11 @@ class MuseumStoryView(discord.ui.View):
                 self._completed = True
                 self.story_btn.disabled = True
                 self.story_btn.label = "🎙️ 已生成 AI 講評"
-                try:
-                    await interaction.edit_original_response(view=self)
-                except Exception:
-                    pass
+                if interaction.message is not None:
+                    try:
+                        await interaction.message.edit(view=self)
+                    except Exception:
+                        pass
         except AIStorytellerError as exc:
             await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
         except Exception as exc:
@@ -1399,7 +1400,7 @@ class MuseumGachaView(discord.ui.View):
         if not self.last_company_name:
             await interaction.response.send_message("尚無可查詢的角色名稱。", ephemeral=True)
             return
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             embed, file, story_data = await build_museum_history_with_data(
                 bot.api,
@@ -1443,7 +1444,7 @@ class MuseumGachaView(discord.ui.View):
         reply_ephemeral = owner_only
         deferred = False
         if owner_only:
-            await interaction.response.defer(ephemeral=reply_ephemeral)
+            await interaction.response.defer(ephemeral=reply_ephemeral, thinking=True)
             deferred = True
             await _sync_storyteller_owners(interaction.user.id)
         if not _storyteller_allows_user(st, interaction.user.id):
@@ -1458,7 +1459,7 @@ class MuseumGachaView(discord.ui.View):
         self._story_generating_seq = seq
         try:
             if not deferred:
-                await interaction.response.defer(ephemeral=reply_ephemeral)
+                await interaction.response.defer(ephemeral=reply_ephemeral, thinking=True)
             result = await st.generate_story(
                 kind="gacha",
                 subject=subject,
@@ -1470,10 +1471,11 @@ class MuseumGachaView(discord.ui.View):
             if self.story_btn is not None and self._draw_seq == seq:
                 self.story_btn.disabled = True
                 self.story_btn.label = "🎙️ 已生成 AI 講評"
-                try:
-                    await interaction.edit_original_response(view=self)
-                except Exception:
-                    pass
+                if interaction.message is not None:
+                    try:
+                        await interaction.message.edit(view=self)
+                    except Exception:
+                        pass
         except AIStorytellerError as exc:
             await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
         except Exception as exc:

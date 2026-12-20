@@ -459,6 +459,32 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(seen_clean_during_super_close, "0")
             self.assertEqual(store.get_meta("last_shutdown_clean"), "1")
 
+            # 第二次重複呼叫 close() 不得將 last_shutdown_clean 覆寫回 "0"
+            with patch.object(bot_mod.ACGNStockBot.__mro__[1], "close", new=_fake_super_close, create=True):
+                await shim.close()
+            self.assertEqual(store.get_meta("last_shutdown_clean"), "1")
+
+    async def test_aexit_awaits_inflight_sigterm_close_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+            shim = object.__new__(bot_mod.ACGNStockBot)
+            shim.store = store
+            shim.is_closed = lambda: True
+            shim.close = AsyncMock()
+            finished = False
+
+            async def _delayed_close():
+                nonlocal finished
+                await asyncio.sleep(0.02)
+                store.set_meta("last_shutdown_clean", "1")
+                finished = True
+
+            shim._close_task = asyncio.create_task(_delayed_close())
+            await shim.__aexit__(None, None, None)
+            self.assertTrue(finished)
+            self.assertEqual(store.get_meta("last_shutdown_clean"), "1")
+            shim.close.assert_not_awaited()
+
     async def test_restart_reason_marker_handles_invalid_ts_safely(self):
         with tempfile.TemporaryDirectory() as tmp:
             marker_p = Path(tmp) / ".restart_reason.json"

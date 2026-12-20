@@ -458,6 +458,8 @@ class ACGNStockBot(discord.Client):
         self._shutdown_notified: bool = False
         self._sigterm_triggered: bool = False
         self._shutdown_signal_name: str = ""
+        self._close_task: asyncio.Task[None] | None = None
+        self._close_completed: bool = False
         self._prev_alive_ts_raw: str | None = None
         self._prev_boot_id: str | None = None
         self._prev_git_sha: str | None = None
@@ -893,7 +895,7 @@ class ACGNStockBot(discord.Client):
                 self._sigterm_triggered = True
                 self._shutdown_signal_name = "SIGTERM"
                 log.info("收到 SIGTERM 訊號，開始執行優雅關機並發送系統關閉通知...")
-                asyncio.create_task(self.close())
+                self._close_task = asyncio.create_task(self.close())
             loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
         except (NotImplementedError, RuntimeError):
             pass
@@ -2874,7 +2876,19 @@ class ACGNStockBot(discord.Client):
         _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
         await self._send_system_status_notice(embed)
 
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        close_task = getattr(self, "_close_task", None)
+        if close_task is not None and not close_task.done():
+            try:
+                await close_task
+            except Exception as exc:
+                log.warning("等待優雅關機任務完成時發生錯誤: %s", exc)
+        if not self.is_closed():
+            await self.close()
+
     async def close(self) -> None:
+        if getattr(self, "_close_completed", False):
+            return
         shutdown_reason = "未知原因"
         try:
             shutdown_reason = await self._detect_shutdown_reason()
@@ -2896,8 +2910,8 @@ class ACGNStockBot(discord.Client):
                 embed.add_field(name="觸發原因", value=shutdown_reason, inline=False)
                 _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
                 await self._send_system_status_notice(embed, timeout=3.0)
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("優雅關機前置通知或狀態記錄失敗: %s", exc)
         await self.realtime.stop()
         self.refresh_company_catalog_loop.cancel()
         self.refresh_rank_users_loop.cancel()
@@ -2939,16 +2953,16 @@ class ACGNStockBot(discord.Client):
         await self.api.close()
         await super().close()
         try:
-            await self._run_db(
-                self.store.set_meta_many,
+            self.store.set_meta_many(
                 {
                     "last_alive_ts": str(int(time.time())),
                     "last_shutdown_clean": "1",
                     "last_shutdown_reason": shutdown_reason,
-                },
+                }
             )
-        except Exception:
-            pass
+            self._close_completed = True
+        except Exception as exc:
+            log.warning("寫入優雅關機完成標記失敗: %s", exc)
 
     # ---------- 背景任務 0A：定期更新公司選單快取（提前結束分頁＋寫入 SQLite 秒開） ----------
     async def _refresh_company_catalog_once(self) -> int:

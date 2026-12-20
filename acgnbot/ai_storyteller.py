@@ -41,6 +41,7 @@ from acgnbot.config import (
     AI_STORY_USER_COOLDOWN_SEC,
     GEMINI_API_KEY,
     GEMINI_MODEL,
+    GEMINI_THINKING_LEVEL,
 )
 from acgnbot.formatting import _set_timed_footer, truncate_label
 
@@ -129,6 +130,17 @@ def normalize_gemini_model(raw: str | None) -> str:
     if candidate and _MODEL_NAME_RE.fullmatch(candidate):
         return candidate
     return DEFAULT_GEMINI_MODEL
+
+
+_VALID_GEMINI_THINKING_LEVELS = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"})
+
+
+def normalize_gemini_thinking_level(raw: str | None) -> str:
+    """驗證並正規化 Gemini thinkingLevel（無效或留空時回傳空字串，不送出 thinkingConfig）。"""
+    candidate = str(raw or "").strip().upper()
+    if candidate in _VALID_GEMINI_THINKING_LEVELS:
+        return candidate
+    return ""
 
 
 def normalize_openai_model(raw: str | None) -> str:
@@ -565,6 +577,7 @@ class MuseumAIStoryteller:
         base_url: str | None = None,
         api_key: str | None = None,
         model: str | None = None,
+        thinking_level: str | None = None,
         user_cooldown_sec: int = AI_STORY_USER_COOLDOWN_SEC,
         global_rpm: int = AI_STORY_GLOBAL_RPM,
         daily_limit: int = AI_STORY_DAILY_LIMIT,
@@ -606,10 +619,14 @@ class MuseumAIStoryteller:
             )
             self.api_key: str = str(AI_API_KEY if api_key is None else api_key).strip()
             self.model: str = normalize_openai_model(AI_MODEL if model is None else model)
+            self.thinking_level: str = ""
         else:
             self.base_url = ""
             self.api_key = str(GEMINI_API_KEY if api_key is None else api_key).strip()
             self.model = normalize_gemini_model(GEMINI_MODEL if model is None else model)
+            self.thinking_level = normalize_gemini_thinking_level(
+                GEMINI_THINKING_LEVEL if thinking_level is None else thinking_level
+            )
 
         self.user_cooldown_sec: int = max(5, int(user_cooldown_sec))
         self.global_rpm: int = max(1, int(global_rpm))
@@ -813,7 +830,15 @@ class MuseumAIStoryteller:
 
     def _cache_key(self, kind: str, payload: dict[str, Any]) -> str:
         raw = json.dumps(
-            {"v": 2, "provider": self.provider, "base_url": self.base_url, "model": self.model, "kind": kind, "payload": payload},
+            {
+                "v": 2,
+                "provider": self.provider,
+                "base_url": self.base_url,
+                "model": self.model,
+                "thinking_level": self.thinking_level,
+                "kind": kind,
+                "payload": payload,
+            },
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
@@ -854,6 +879,7 @@ class MuseumAIStoryteller:
             "enabled": self.is_enabled,
             "provider": self.provider,
             "model": self.model,
+            "thinking_level": self.thinking_level,
             "cache_size": len(self._cache),
             "rpm_used": len(self._minute_ts),
             "rpm_limit": self.global_rpm,
@@ -934,6 +960,14 @@ class MuseumAIStoryteller:
                 "Content-Type": "application/json",
                 "x-goog-api-key": self.api_key,
             }
+            generation_config: dict[str, Any] = {
+                "temperature": 0.85,
+                "maxOutputTokens": 1024 if self.thinking_level else 512,
+            }
+            if self.thinking_level:
+                generation_config["thinkingConfig"] = {
+                    "thinkingLevel": self.thinking_level,
+                }
             body = {
                 "systemInstruction": {
                     "parts": [{"text": _SYSTEM_INSTRUCTION}],
@@ -944,10 +978,7 @@ class MuseumAIStoryteller:
                         "parts": [{"text": user_prompt}],
                     }
                 ],
-                "generationConfig": {
-                    "temperature": 0.85,
-                    "maxOutputTokens": 512,
-                },
+                "generationConfig": generation_config,
             }
             provider_label = "Gemini AI"
             model_env_hint = "GEMINI_MODEL"

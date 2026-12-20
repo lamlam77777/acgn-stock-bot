@@ -29,6 +29,7 @@ from acgnbot.ai_storyteller import (
     build_history_story_payload,
     build_story_embed,
     normalize_gemini_model,
+    normalize_gemini_thinking_level,
     sanitize_story_output,
 )
 
@@ -77,6 +78,56 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(normalize_gemini_model("gemini-3.5?key=abc"), DEFAULT_GEMINI_MODEL)
         self.assertEqual(normalize_gemini_model(""), DEFAULT_GEMINI_MODEL)
         self.assertEqual(normalize_gemini_model("   "), DEFAULT_GEMINI_MODEL)
+
+    def test_normalize_gemini_thinking_level(self) -> None:
+        self.assertEqual(normalize_gemini_thinking_level("low"), "LOW")
+        self.assertEqual(normalize_gemini_thinking_level(" MEDIUM "), "MEDIUM")
+        self.assertEqual(normalize_gemini_thinking_level("minimal"), "MINIMAL")
+        self.assertEqual(normalize_gemini_thinking_level("high"), "HIGH")
+        self.assertEqual(normalize_gemini_thinking_level("xhigh"), "XHIGH")
+        self.assertEqual(normalize_gemini_thinking_level("invalid"), "")
+        self.assertEqual(normalize_gemini_thinking_level(""), "")
+        self.assertEqual(normalize_gemini_thinking_level(None), "")
+
+    async def test_gemini_thinking_level_passed_in_generation_config(self) -> None:
+        captured: list[dict] = []
+
+        async def fake_post(url: str, headers: dict, body: dict, timeout: float):
+            captured.append(body)
+            return 200, {}, json.dumps({"candidates": [{"content": {"parts": [{"text": "說書測試內容"}]}}]}).encode("utf-8")
+
+        st_low = MuseumAIStoryteller(
+            api_key="test-key",
+            model="gemini-3.8-flash",
+            thinking_level="low",
+            http_post=fake_post,
+        )
+        res_low = await st_low.generate_story(
+            kind="gacha",
+            subject="角色A",
+            payload={"company_name": "角色A", "status": "complete"},
+            user_id=101,
+        )
+        self.assertEqual(res_low.text, "說書測試內容")
+        gen_cfg_low = captured[0]["generationConfig"]
+        self.assertEqual(gen_cfg_low["thinkingConfig"], {"thinkingLevel": "LOW"})
+        self.assertEqual(gen_cfg_low["maxOutputTokens"], 1024)
+
+        st_default = MuseumAIStoryteller(
+            api_key="test-key",
+            model="gemini-3.5-flash-lite",
+            thinking_level="",
+            http_post=fake_post,
+        )
+        await st_default.generate_story(
+            kind="gacha",
+            subject="角色B",
+            payload={"company_name": "角色B", "status": "complete"},
+            user_id=102,
+        )
+        gen_cfg_default = captured[1]["generationConfig"]
+        self.assertNotIn("thinkingConfig", gen_cfg_default)
+        self.assertEqual(gen_cfg_default["maxOutputTokens"], 512)
 
     def test_sanitize_story_output_neutralizes_mentions_and_fences(self) -> None:
         raw = "```markdown\n大家好 @everyone 與 @here！請看 <@123456> 和 <@!789> 與 <@&555> 及 <#999>\n\n\n\n第二段。\n```"
@@ -373,10 +424,13 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         interaction.response.send_message = AsyncMock()
         interaction.followup = MagicMock()
         interaction.followup.send = AsyncMock()
-        interaction.edit_original_response = AsyncMock()
+        interaction.message = MagicMock()
+        interaction.message.edit = AsyncMock()
 
         await view._on_story(interaction)
+        interaction.response.defer.assert_awaited_once_with(ephemeral=False, thinking=True)
         interaction.followup.send.assert_awaited_once()
+        interaction.message.edit.assert_awaited_once_with(view=view)
         sent_embed = interaction.followup.send.call_args.kwargs["embed"]
         self.assertIn("初音未來", sent_embed.title)
         self.assertIn("依部分可讀賽季資料", _footer_text(sent_embed))
@@ -411,10 +465,13 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         g_inter.response.send_message = AsyncMock()
         g_inter.followup = MagicMock()
         g_inter.followup.send = AsyncMock()
-        g_inter.edit_original_response = AsyncMock()
+        g_inter.message = MagicMock()
+        g_inter.message.edit = AsyncMock()
 
         await gview_on._on_story(g_inter)
+        g_inter.response.defer.assert_awaited_once_with(ephemeral=False, thinking=True)
         g_inter.followup.send.assert_awaited_once()
+        g_inter.message.edit.assert_awaited_once_with(view=gview_on)
         self.assertTrue(gview_on.story_btn.disabled)
 
         # 重設按鈕（模擬重抽新角色）
@@ -743,7 +800,7 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         it.followup = MagicMock()
         it.followup.send = AsyncMock()
         await view._on_story(it)
-        it.response.defer.assert_awaited_once_with(ephemeral=True)
+        it.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
         self.assertTrue(it.followup.send.call_args.kwargs.get("ephemeral"))
 
     async def test_get_stats_prune_marks_dirty_and_prune_persisted_state_flushes_sqlite(self) -> None:
