@@ -28,7 +28,7 @@ class TestSubscriptionStore(unittest.TestCase):
 
     @staticmethod
     @contextlib.contextmanager
-    def _open_db(path: str):
+    def _open_db(path: str | Path):
         """開啟暫時 SQLite 連線，離開區塊時自動提交並確實 close()（避免 Windows WinError 32 與 ResourceWarning）。"""
         with contextlib.closing(sqlite3.connect(path)) as conn:
             with conn:
@@ -1800,7 +1800,7 @@ class TestSubscriptionStore(unittest.TestCase):
             db_path = Path(tmp) / "acgn_bot.db"
             bdir = Path(tmp) / "db_backups"
             store = SubscriptionStore(db_path, backup_dir=bdir)
-            with sqlite3.connect(db_path) as conn:
+            with self._open_db(db_path) as conn:
                 tables = {
                     str(r[0])
                     for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -1812,7 +1812,7 @@ class TestSubscriptionStore(unittest.TestCase):
             store.bind_account(1001, "uid_1", "Alice")
             store.upsert_price_alert(1001, 2001, "c1", "Comp1", 100.0, 5.0)
             store.add_target_price_alert(1001, 2001, "c1", "Comp1", "lastPrice", "above", 120)
-            with sqlite3.connect(db_path) as conn:
+            with self._open_db(db_path) as conn:
                 self.assertEqual(SubscriptionStore._count_core_records_conn(conn), 3)
 
     def test_backup_prune_hold_persists_across_second_anomaly_and_restart(self):
@@ -1834,7 +1834,7 @@ class TestSubscriptionStore(unittest.TestCase):
             os.utime(old_healthy, (old_ts, old_ts))
 
             # 2. 模擬資料庫關鍵資料表異常歸零 -> 第 1 次異常備份觸發持久化保護鎖
-            with sqlite3.connect(db_path) as conn:
+            with self._open_db(db_path) as conn:
                 conn.execute("DELETE FROM user_bindings")
                 conn.execute("DELETE FROM price_alerts")
                 conn.commit()
@@ -1888,7 +1888,7 @@ class TestSubscriptionStore(unittest.TestCase):
             # 保護鎖存在但健康基準檔遺失或損壞時，即使新備份體積未低於 70% 也不可自動解除保護鎖
             base_file = bdir / SubscriptionStore._HEALTHY_BASELINE_FILENAME
             base_file.unlink(missing_ok=True)
-            with sqlite3.connect(db_path) as conn:
+            with self._open_db(db_path) as conn:
                 conn.execute("DELETE FROM user_bindings")
                 conn.commit()
             info_missing_base = store.create_hot_backup(prefix="daily", retention_days=7)
@@ -1918,7 +1918,7 @@ class TestSubscriptionStore(unittest.TestCase):
             self.assertFalse(base_file.exists())
 
             # 刪除關鍵資料列（SQLite 檔案大小未必大幅縮水），首次建基準必須探查舊備份 core_records 並攔截
-            with sqlite3.connect(db_path) as conn:
+            with self._open_db(db_path) as conn:
                 conn.execute("DELETE FROM user_bindings")
                 conn.execute("DELETE FROM price_alerts")
                 conn.commit()
@@ -1958,7 +1958,7 @@ class TestSubscriptionStore(unittest.TestCase):
             store = SubscriptionStore(db_path, backup_dir=bdir)
 
             # 寫入 1,000 筆 price_alerts 與 20 筆 user_bindings
-            with sqlite3.connect(db_path) as conn:
+            with self._open_db(db_path) as conn:
                 conn.executemany(
                     """
                     INSERT INTO price_alerts (
@@ -1982,7 +1982,7 @@ class TestSubscriptionStore(unittest.TestCase):
             os.utime(old_healthy, (old_ts, old_ts))
 
             # 1. 模擬 1,000 筆驟降至 1 筆（未執行 VACUUM，SQLite 檔大小幾乎不變）
-            with sqlite3.connect(db_path) as conn:
+            with self._open_db(db_path) as conn:
                 conn.execute("DELETE FROM price_alerts WHERE company_id != 'c0'")
                 conn.execute("DELETE FROM user_bindings")
                 conn.commit()
@@ -1998,7 +1998,7 @@ class TestSubscriptionStore(unittest.TestCase):
             self.assertEqual(base_after["core_records"], 1020)
 
             # 2. 模擬單一核心表（user_bindings）由 20 歸零，但總筆數仍有 1,000 筆 -> 逐表檢查仍須攔截
-            with sqlite3.connect(db_path) as conn:
+            with self._open_db(db_path) as conn:
                 conn.executemany(
                     """
                     INSERT OR IGNORE INTO price_alerts (

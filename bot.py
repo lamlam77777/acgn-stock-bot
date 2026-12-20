@@ -1134,6 +1134,7 @@ class ACGNStockBot(discord.Client):
         try:
             if initial_delay > 0:
                 await asyncio.sleep(initial_delay)
+            await self.api.ensure_legacy_museum_disk_cache_pruned()
             rounds = await self.get_verified_museum_rounds()
             if not rounds:
                 self._museum_prefetch_state = "查無賽季清單"

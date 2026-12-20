@@ -801,42 +801,100 @@ class ACGNStockClient:
 
     def prune_legacy_museum_disk_cache(self) -> int:
         """清理舊版無版本號（v1）的 users／wealth／player_stocks 本地快取殘留檔，避免磁碟膨脹與統計重複計數。"""
+        self._legacy_museum_cache_last_prune_failed = 0
         base = self.museum_cache_dir
         if not base or not base.is_dir():
             return 0
         removed = 0
+        failed = 0
         with self._museum_disk_lock:
             for cat in ("users", "wealth"):
                 cat_dir = base / cat
                 if not cat_dir.is_dir():
                     continue
-                for p in list(cat_dir.glob("*.json.gz")):
+                try:
+                    with os.scandir(cat_dir) as it:
+                        entries = list(it)
+                except OSError:
+                    failed += 1
+                    continue
+                for entry in entries:
+                    if not entry.name.endswith(".json.gz"):
+                        continue
                     try:
-                        if p.is_file():
-                            p.unlink()
+                        if entry.is_file():
+                            Path(entry.path).unlink()
                             removed += 1
                     except OSError:
-                        pass
+                        failed += 1
             ps_dir = base / "player_stocks"
             if ps_dir.is_dir():
-                for child in list(ps_dir.iterdir()):
-                    if not child.is_dir() or re.fullmatch(r"v\d+", child.name):
+                try:
+                    with os.scandir(ps_dir) as it:
+                        ps_children = list(it)
+                except OSError:
+                    failed += 1
+                    ps_children = []
+                for child_entry in ps_children:
+                    try:
+                        if not child_entry.is_dir() or re.fullmatch(r"v\d+", child_entry.name):
+                            continue
+                    except OSError:
+                        failed += 1
                         continue
-                    for p in list(child.glob("*.json.gz")):
+                    child_path = Path(child_entry.path)
+                    try:
+                        with os.scandir(child_path) as it:
+                            round_entries = list(it)
+                    except OSError:
+                        failed += 1
+                        continue
+                    for entry in round_entries:
+                        if not entry.name.endswith(".json.gz"):
+                            continue
                         try:
-                            if p.is_file():
-                                p.unlink()
+                            if entry.is_file():
+                                Path(entry.path).unlink()
                                 removed += 1
                         except OSError:
-                            pass
+                            failed += 1
                     try:
-                        if not any(child.iterdir()):
-                            child.rmdir()
+                        with os.scandir(child_path) as it:
+                            is_empty = next(it, None) is None
+                        if is_empty:
+                            child_path.rmdir()
                     except OSError:
-                        pass
+                        failed += 1
+        self._legacy_museum_cache_last_prune_failed = failed
         if removed > 0:
             self._log.info("已自動清理 %d 個舊版（v1）博物館本地快取檔", removed)
+        if failed > 0:
+            self._log.debug("清理舊版（v1）博物館本地快取時有 %d 個項目失敗，將於後續重試", failed)
         return removed
+
+    async def ensure_legacy_museum_disk_cache_pruned(self) -> int:
+        """確保舊版（v1）博物館本地快取於本程序啟動後自動清理一次；逐檔或整體失敗時允許重試，並發呼叫共用同一任務。"""
+        if getattr(self, "_legacy_museum_cache_pruned", False):
+            return 0
+        task: asyncio.Task[int] | None = getattr(self, "_legacy_museum_cache_prune_task", None)
+        if task is None or task.done():
+            async def _run_prune() -> int:
+                self._legacy_museum_cache_last_prune_failed = 0
+                try:
+                    removed = await asyncio.to_thread(self.prune_legacy_museum_disk_cache)
+                    if getattr(self, "_legacy_museum_cache_last_prune_failed", 0) == 0:
+                        self._legacy_museum_cache_pruned = True
+                    return removed
+                except Exception as exc:
+                    self._log.debug("清理舊版博物館快取失敗: %s", exc)
+                    return 0
+                finally:
+                    if getattr(self, "_legacy_museum_cache_prune_task", None) is asyncio.current_task():
+                        self._legacy_museum_cache_prune_task = None
+
+            task = asyncio.create_task(_run_prune())
+            self._legacy_museum_cache_prune_task = task
+        return await asyncio.shield(task)
 
     async def prefetch_museum_round(
         self,
@@ -849,12 +907,7 @@ class ACGNStockClient:
         - 新下載項目寫入本地 .json.gz 後若原本不在記憶體中則立即釋放 RAM，避免 e2-micro 記憶體上升
         - 每次網路請求間自動休眠 delay_sec 秒，對官方靜態站保持友善限流
         """
-        if not getattr(self, "_legacy_museum_cache_pruned", False):
-            self._legacy_museum_cache_pruned = True
-            try:
-                await asyncio.to_thread(self.prune_legacy_museum_disk_cache)
-            except Exception as exc:
-                self._log.debug("清理舊版博物館快取失敗: %s", exc)
+        await self.ensure_legacy_museum_disk_cache_pruned()
         results: dict[str, str] = {}
         tasks_spec = (
             ("companies", f"museum:companies:{round_key}", self.get_museum_round_companies),
