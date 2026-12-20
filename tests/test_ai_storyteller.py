@@ -88,16 +88,53 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(normalize_gemini_thinking_level("invalid"), "")
         self.assertEqual(normalize_gemini_thinking_level(""), "")
         self.assertEqual(normalize_gemini_thinking_level(None), "")
-        # 依模型相容性驗證
+        # 依 Google 官方模型支援表驗證各世代模型相容性
+        # Gemini 2.5 系列：LOW / MEDIUM / HIGH
+        for m25 in ("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite", "gemini-2.5-flash-001"):
+            for lv in ("low", "medium", "high"):
+                self.assertEqual(normalize_gemini_thinking_level(lv, model=m25), lv.upper(), msg=f"{m25}+{lv}")
+            self.assertEqual(normalize_gemini_thinking_level("minimal", model=m25), "", msg=m25)
+            self.assertEqual(normalize_gemini_thinking_level("xhigh", model=m25), "", msg=m25)
+
+        # Gemini 3 preview 系列
+        self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-3-pro-preview"), "LOW")
+        self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-3-pro-preview"), "HIGH")
+        self.assertEqual(normalize_gemini_thinking_level("medium", model="gemini-3-pro-preview"), "")
+        self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3-pro-preview"), "")
+        self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3-flash-preview"), "MINIMAL")
+        self.assertEqual(normalize_gemini_thinking_level("medium", model="gemini-3-flash-preview"), "MEDIUM")
+        self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-3-flash-preview"), "")
+
+        # Gemini 3.1 / 3.5 / 3.6 / 3.8 系列
+        self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.1-flash-lite"), "MINIMAL")
+        self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-3.1-flash-lite"), "LOW")
+        self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.1-flash-lite-image"), "MINIMAL")
+        self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-3.1-flash-lite-image"), "HIGH")
+        self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-3.1-flash-lite-image"), "")
+        self.assertEqual(normalize_gemini_thinking_level("medium", model="gemini-3.1-flash-lite-image"), "")
+        self.assertEqual(normalize_gemini_thinking_level("medium", model="gemini-3.1-pro-preview"), "MEDIUM")
+        self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.1-pro-preview"), "")
+        self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.5-flash-lite"), "MINIMAL")
+        self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.6-flash"), "MINIMAL")
+        self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-3.6-flash"), "HIGH")
+        self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-3.6-flash"), "")
         self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-3.8-flash"), "LOW")
+        self.assertEqual(normalize_gemini_thinking_level("medium", model="gemini-3.8-flash"), "MEDIUM")
+        self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-3.8-flash"), "HIGH")
         self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.8-flash"), "")
         self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-3.8-flash"), "")
-        self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.5-flash-lite"), "MINIMAL")
+
+        # Gemini 4 系列
         self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-4-hydrogen"), "XHIGH")
+        self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-4-neon"), "XHIGH")
         self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-4-hydrogen"), "")
+        self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-4-carbon"), "HIGH")
         self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-4-carbon"), "")
+
+        # 不支援或未確認模型採保守策略（拒絕並略過 thinkingConfig）
         self.assertEqual(normalize_gemini_thinking_level("low", model="gemma-4-31b-it"), "")
-        self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-2.5-flash"), "")
+        self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-2.0-flash"), "")
+        self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-99-unconfirmed"), "")
 
     async def test_gemini_thinking_level_passed_in_generation_config(self) -> None:
         captured: list[dict] = []

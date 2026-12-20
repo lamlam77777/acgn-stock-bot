@@ -133,31 +133,55 @@ def normalize_gemini_model(raw: str | None) -> str:
 
 
 _VALID_GEMINI_THINKING_LEVELS = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"})
+_LEVELS_LMH = frozenset({"LOW", "MEDIUM", "HIGH"})
+_LEVELS_MLMH = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH"})
+_LEVELS_LMHX = frozenset({"LOW", "MEDIUM", "HIGH", "XHIGH"})
+_LEVELS_LH = frozenset({"LOW", "HIGH"})
+_LEVELS_MH = frozenset({"MINIMAL", "HIGH"})
+_LEVELS_MMH = frozenset({"MINIMAL", "MEDIUM", "HIGH"})
+
+# 依 Google 官方 Gemini Thinking 文件對照各模型支援的 thinkingLevel；
+# 未列於表中或未確認支援範圍之模型採保守策略（回傳空集合，略過 thinkingConfig）。
+_GEMINI_MODEL_THINKING_LEVELS: dict[str, frozenset[str]] = {
+    "gemini-4-carbon": _LEVELS_LMH,
+    "gemini-4-neon": _LEVELS_LMHX,
+    "gemini-4-hydrogen": _LEVELS_LMHX,
+    "gemini-3.8-flash": _LEVELS_LMH,
+    "gemini-3.6-flash": _LEVELS_MLMH,
+    "gemini-3.5-flash-lite": _LEVELS_MLMH,
+    "gemini-3.1-pro-preview": _LEVELS_LMH,
+    "gemini-3.1-flash-lite": _LEVELS_MLMH,
+    "gemini-3.1-flash-lite-image": _LEVELS_MH,
+    "gemini-nano-banana-3": _LEVELS_MMH,
+    "gemini-nano-banana-2.1": _LEVELS_MMH,
+    "gemini-3-flash-preview": _LEVELS_MLMH,
+    "gemini-3-pro-preview": _LEVELS_LH,
+    "gemini-2.5-pro": _LEVELS_LMH,
+    "gemini-2.5-flash": _LEVELS_LMH,
+    "gemini-2.5-flash-lite": _LEVELS_LMH,
+    "gemini-robotics-er-2-preview": _LEVELS_MLMH,
+}
+_GEMINI_VERSION_SUFFIX_RE = re.compile(
+    r"^(?P<base>.+?)(?:-(?:latest|preview(?:-\d{2}-\d{2})?|\d{3}|\d{2}-\d{2}))$"
+)
 
 
 def get_supported_gemini_thinking_levels(model: str | None) -> frozenset[str]:
-    """依 Gemini 模型家族回傳合法的 thinkingLevel 集合（不支援 thinkingConfig 之模型回傳空集合）。"""
+    """依 Google 官方模型對照表回傳合法的 thinkingLevel 集合（不支援或未確認模型回傳空集合）。"""
     m = str(model or "").strip().lower()
     if m.startswith("models/"):
         m = m[len("models/") :].strip()
     if not m:
         return _VALID_GEMINI_THINKING_LEVELS
-    if (
-        m.startswith("gemma-")
-        or m.startswith("gemini-1.")
-        or m.startswith("gemini-2.")
-        or m.startswith("gemini-decision-")
-    ):
-        return frozenset()
-    if m.startswith("gemini-4-hydrogen"):
-        return frozenset({"LOW", "MEDIUM", "HIGH", "XHIGH"})
-    if m.startswith("gemini-4-"):
-        return frozenset({"LOW", "MEDIUM", "HIGH"})
-    if m.startswith("gemini-3.") and "flash-lite" in m:
-        return frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH"})
-    if m.startswith("gemini-3."):
-        return frozenset({"LOW", "MEDIUM", "HIGH"})
-    return frozenset({"LOW", "MEDIUM", "HIGH"})
+    direct = _GEMINI_MODEL_THINKING_LEVELS.get(m)
+    if direct is not None:
+        return direct
+    match = _GEMINI_VERSION_SUFFIX_RE.fullmatch(m)
+    if match:
+        base_levels = _GEMINI_MODEL_THINKING_LEVELS.get(match.group("base"))
+        if base_levels is not None:
+            return base_levels
+    return frozenset()
 
 
 def normalize_gemini_thinking_level(raw: str | None, *, model: str | None = None) -> str:

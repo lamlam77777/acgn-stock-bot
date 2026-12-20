@@ -539,6 +539,79 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(stop_calls, 1)
             self.assertEqual(store.get_meta("last_shutdown_clean"), "1")
 
+    async def test_aexit_closes_client_and_keeps_unclean_when_realtime_stop_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+            fake = _FakeBotForHardening(store, str(Path(tmp) / ".restart_reason.json"))
+            shim = object.__new__(bot_mod.ACGNStockBot)
+            shim.__dict__.update(fake.__dict__)
+            shim._detect_shutdown_reason = AsyncMock(return_value="sigterm_err")
+            shim._run_db = fake._run_db
+            shim._shutdown_notified = True
+            shim._close_task = None
+            shim._close_completed = False
+
+            closed_state = {"closed": False, "super_close_calls": 0}
+            shim.is_closed = lambda: closed_state["closed"]
+
+            async def _failing_stop():
+                raise RuntimeError("realtime stop exploded")
+
+            shim.realtime = SimpleNamespace(stop=_failing_stop)
+            shim.refresh_company_catalog_loop = SimpleNamespace(cancel=lambda: None)
+            shim.refresh_rank_users_loop = SimpleNamespace(cancel=lambda: None)
+            shim._round_scheduler_task = None
+            shim._museum_prefetch_task = None
+            shim._cancel_ddp_disconnect_grace_task = lambda: None
+            shim._ddp_recovery_tasks = set()
+            shim._foundation_end_tasks = {}
+            shim._market_window_tasks = {}
+            shim.scheduled_push_loop = SimpleNamespace(cancel=lambda: None)
+            shim.ddp_sync_watchdog_loop = SimpleNamespace(cancel=lambda: None)
+            shim.vip_watch_loop = SimpleNamespace(cancel=lambda: None)
+            shim.daily_db_backup_loop = SimpleNamespace(cancel=lambda: None)
+            shim.storyteller = SimpleNamespace(close=AsyncMock())
+            shim.api = SimpleNamespace(close=AsyncMock())
+
+            async def _fake_super_close(_self):
+                closed_state["super_close_calls"] += 1
+                closed_state["closed"] = True
+
+            with patch.object(bot_mod.ACGNStockBot.__mro__[1], "close", new=_fake_super_close, create=True):
+                # 情境 A：SIGTERM 先啟動 _close_task，realtime.stop() 拋出例外，__aexit__ 等待該 task
+                shim._ensure_close_task()
+                await shim.__aexit__(None, None, None)
+
+            self.assertEqual(closed_state["super_close_calls"], 1)
+            self.assertTrue(closed_state["closed"])
+            shim.storyteller.close.assert_awaited_once()
+            shim.api.close.assert_awaited_once()
+            self.assertFalse(shim._close_completed)
+            self.assertEqual(store.get_meta("last_shutdown_clean"), "0")
+
+            # 情境 B：若既有 _close_task 直接異常中止而尚未關閉 Client，__aexit__ 仍須執行後備 super().close()
+            closed_state2 = {"closed": False, "super_close_calls": 0}
+            shim2 = object.__new__(bot_mod.ACGNStockBot)
+            shim2.store = store
+            shim2._close_completed = False
+            shim2.is_closed = lambda: closed_state2["closed"]
+
+            async def _crashing_task():
+                await asyncio.sleep(0.01)
+                raise RuntimeError("close task crashed")
+
+            async def _fake_super_close2(_self):
+                closed_state2["super_close_calls"] += 1
+                closed_state2["closed"] = True
+
+            shim2._close_task = asyncio.create_task(_crashing_task())
+            with patch.object(bot_mod.ACGNStockBot.__mro__[1], "close", new=_fake_super_close2, create=True):
+                await shim2.__aexit__(None, None, None)
+
+            self.assertEqual(closed_state2["super_close_calls"], 1)
+            self.assertTrue(closed_state2["closed"])
+            self.assertEqual(store.get_meta("last_shutdown_clean"), "0")
+
     async def test_restart_reason_marker_handles_invalid_ts_safely(self):
         with tempfile.TemporaryDirectory() as tmp:
             marker_p = Path(tmp) / ".restart_reason.json"
