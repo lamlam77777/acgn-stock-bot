@@ -128,6 +128,7 @@
 │   ├── test_charts.py              # 原生股價走勢圖／K 線圖與各項分析圖表渲染、DDP RPC 查詢與互動切換面板單元測試
 │   ├── test_museum_fun.py          # 歷史博物館歷屆編年史、玩家生涯戰績牆、傳奇盲盒抽卡與 UID 嚴格隔離回歸測試
 │   ├── test_ai_storyteller.py      # AI 博物館說書人限流、快取、Single-Flight、防注入淨化與按鈕整合單元測試
+│   ├── test_backup_and_restart_hardening.py # 備份異常保護鎖、GCS 待補傳佇列、換季基準快照與 SIGTERM 優雅關機回歸測試
 │   └── test_live_ddp_rpc.py        # opt-in 正式服 DDP RPC、季報與歷史博物館契約整合測試（日常 CI 略過）
 └── .github/
     ├── dependabot.yml              # Dependabot 每週相依套件與 Actions 自動更新檢查
@@ -201,6 +202,8 @@ DB_AUTO_RESTORE_ON_STARTUP=true
 # 正式環境建議設為 true；主資料庫遺失或為空檔且無可用備份時中止啟動，避免靜默建立空庫
 # DB_REQUIRE_EXISTING_ON_STARTUP=true
 # GCS_BACKUP_BUCKET=gs://你的-bucket-名稱
+# 選填：是否自動清理 GCS 過期備份（預設 true；設為 false 可停用遠端清理並交由 Bucket 生命週期規則管理）
+# GCS_BACKUP_PRUNE_ENABLED=true
 
 # 選填：每位使用者各類訂閱跨頻道上限（預設 30，設為 0 表示不限制，Bot 擁有者自動豁免）
 USER_SUB_QUOTA_PER_TYPE=30
@@ -263,6 +266,8 @@ RUN_LIVE_ACGN_API=1 python3 -m unittest tests/test_live_ddp_rpc.py -v
   - [x] 支援同步至 GCP Cloud Storage（`us-west1` 單一區域 Standard 免費層，透過 VM Service Account 驗證）。
   - [x] 啟動階段（`_init_db()` 前）僅於明確損毀（`PRAGMA quick_check` 失敗、`malformed` 或空檔且已有備份）時自動隔離壞檔連同 `-wal`/`-shm`，由新到舊驗證備份還原並於上線後通知 Owner。
   - [x] 新增手動還原 GitHub Action（`.github/workflows/db-restore.yml`，`workflow_dispatch` 限 `main`、共用部署鎖、`list_only`／本機／GCS 還原、`RESTORE` 二次確認、`bot_health.json` 驗收與失敗自動回滾）。
+- [x] **異常備份保護鎖與 GCS 待補傳佇列**：偵測到關鍵資料表筆數驟降或歸零時自動持久化鎖定本機與遠端過期備份清理，搭配換季基準快照與 GCS 上傳失敗自動補傳佇列。
+- [x] **SIGTERM 優雅關機與精準重啟來源辨識**：以共用單一關機清理任務（含 `asyncio.shield` 防外部取消與例外隔離）處理 `SIGTERM`／`close()`，於 Linux 區分 `systemd` 服務重啟、整機重開機與安全更新並發送關閉前通知。
 
 ### 功能與使用體驗
 
@@ -275,6 +280,12 @@ RUN_LIVE_ACGN_API=1 python3 -m unittest tests/test_live_ddp_rpc.py -v
 - [x] **股權集中度圖表納入「掛賣中」股數**：於股權集中度甜甜圈圖查詢市場未成交賣單（`orders` 中 `orderType == "賣出"` 之 `amount - done` 合計），將「掛賣中」獨立切為一個區塊，與實際「其他股東」持股區分（買單鎖定現金、不計入股權分母）。
 - [x] **歷史博物館歷屆編年史、生涯戰績牆與傳奇盲盒**：新增 `/museum_history`（角色跨賽季股價／市值雙面板走勢圖與里程碑）、`/museum_career`（玩家跨賽季財富／排名走勢、董監履歷與常駐愛股）與 `/museum_gacha`（全角色池／歷屆三強傳奇盲盒抽卡）。
 - [x] **AI 博物館說書人（支援通用 OpenAI 相容端點／Gemini API）**：支援自訂 HTTPS 公開端點（`AI_PROVIDER=openai`、`AI_API_BASE_URL`、`AI_API_KEY`、`AI_MODEL`，含 URL 與 DNS 層 SSRF 驗證）及向下相容 `GEMINI_API_KEY`（支援選填 `GEMINI_THINKING_LEVEL` 控制思考延遲），搭配 LRU+TTL 快取、Single-Flight 合併、並發 Semaphore、SQLite 持久化限流與 429/5xx 退避保護，預設 `AI_STORY_OWNER_ONLY=true` 並整合至 `/museum_history`、`/museum_career` 與 `/museum_gacha` 提供「🎙️ AI 說書人講評」按鈕（含 Discord 思考中狀態提示）。
+
+### 後續維護方向
+
+- [ ] **Gemini 3.1 Flash-Lite 退役清理（2027-05-07 前）**：`acgnbot/ai_storyteller.py` 目前仍保留 `gemini-3.1-flash-lite` 支援與思考等級對照；Google 官方預定最早關閉日期為 2027-05-07（建議替代模型為 `gemini-3.5-flash-lite`），屆時應移入退役自動遷移表或移除舊設定。
+- [ ] **Gemini `HIGH`／`XHIGH` 思考模式輸出 Token 預算實測**：Gemini 官方 `max_output_tokens` 包含思考 Token 與最終輸出（目前 `HIGH`／`XHIGH` 自動預設 `2048`）；若未來於正式環境改用 `HIGH`／`XHIGH`（例如 Gemini 4 或 `gemini-helium`），需以實際 API 觀察截斷率並視情況調整 `AI_STORY_MAX_OUTPUT_TOKENS` 或預設上限。
+- [ ] **GitHub Branch Protection 審查治理檢視**：`protect-main` 規則集目前已啟用 CI、CodeQL 與審查要求，但仍保留單一管理員 `always bypass` 權限；若未來轉為多人協作或需強制落實雙人審查，應重新檢視並收斂繞過權限。
 
 ## 相關開源專案
 
