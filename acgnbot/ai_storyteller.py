@@ -235,7 +235,7 @@ def get_default_gemini_thinking_level(model: str | None) -> str:
 
 
 def supports_gemini_temperature(model: str | None) -> bool:
-    """檢查 Gemini 模型是否仍支援自訂 temperature（Gemini 3.5+ / 3.6+ 與 Gemini 4 系列會靜默忽略取樣參數）。"""
+    """檢查 Gemini 模型是否應傳送自訂 temperature（Gemini 3.x 官方建議維持預設 1.0，3.5+/4 則靜默忽略取樣參數，皆不送出）。"""
     m = str(model or "").strip().lower()
     if m.startswith("models/"):
         m = m[len("models/") :].strip()
@@ -249,8 +249,7 @@ def supports_gemini_temperature(model: str | None) -> bool:
     if not match:
         return True
     major = int(match.group(1))
-    minor = int(match.group(2) or 0)
-    return (major, minor) < (3, 5)
+    return major < 3
 
 
 def normalize_gemini_thinking_level(raw: str | None, *, model: str | None = None) -> str:

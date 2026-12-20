@@ -424,7 +424,7 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res.model, "gemini-3.1-pro-preview")
         self.assertIn("gemini-3.1-pro-preview", seen_calls[0][0])
         self.assertNotIn("gemini-3-pro-preview", seen_calls[0][0])
-        self.assertEqual(seen_calls[0][1]["generationConfig"].get("temperature"), 0.85)
+        self.assertNotIn("temperature", seen_calls[0][1]["generationConfig"])
 
         # gemini-4-argon 已於 2026-12-15 退役，應明確遷移至 gemini-4-carbon 並反映於統計、結果與請求網址
         st_argon = MuseumAIStoryteller(
@@ -450,8 +450,11 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("temperature", seen_calls[1][1]["generationConfig"])
 
     async def test_routed_gemini_aliases_and_temperature_capability(self) -> None:
-        # Gemini 3.5+ / 3.6+ / 4 忽略自訂 temperature；3.1 及 2.5-flash-lite 仍支援
+        # Gemini 3+ / 4 一律省略自訂 temperature（3.x 官方建議維持預設 1.0，3.5+/4 靜默忽略）；僅 2.5-flash-lite 等舊世代保留
         for no_temp in (
+            "gemini-3-flash-preview",
+            "gemini-3.1-pro-preview",
+            "gemini-3.1-flash-lite",
             "gemini-3.5-flash-lite",
             "gemini-3.5-flash",
             "gemini-3.6-flash",
@@ -466,9 +469,6 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(supports_gemini_temperature(no_temp), msg=no_temp)
         for with_temp in (
             "gemini-2.5-flash-lite",
-            "gemini-3-flash-preview",
-            "gemini-3.1-pro-preview",
-            "gemini-3.1-flash-lite",
         ):
             self.assertTrue(supports_gemini_temperature(with_temp), msg=with_temp)
 
@@ -499,7 +499,7 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("gemini-3.5-flash", seen_calls[0][0])
         self.assertNotIn("temperature", seen_calls[0][1]["generationConfig"])
 
-        # 仍支援 temperature 之模型（如 gemini-3.1-flash-lite）應繼續帶入 temperature=0.85
+        # Gemini 3.1 依官方建議維持預設 temperature 1.0，不應送出 temperature=0.85
         st_31 = MuseumAIStoryteller(
             api_key="test-key",
             model="gemini-3.1-flash-lite",
@@ -508,11 +508,26 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         )
         await st_31.generate_story(
             kind="gacha",
-            subject="支援溫度31",
-            payload={"company_name": "支援溫度31", "status": "complete"},
+            subject="省略溫度31",
+            payload={"company_name": "省略溫度31", "status": "complete"},
             user_id=206,
         )
-        self.assertEqual(seen_calls[1][1]["generationConfig"].get("temperature"), 0.85)
+        self.assertNotIn("temperature", seen_calls[1][1]["generationConfig"])
+
+        # 舊世代模型（gemini-2.5-flash-lite）仍繼續帶入 temperature=0.85
+        st_25l = MuseumAIStoryteller(
+            api_key="test-key",
+            model="gemini-2.5-flash-lite",
+            thinking_level="low",
+            http_post=fake_post,
+        )
+        await st_25l.generate_story(
+            kind="gacha",
+            subject="保留溫度25",
+            payload={"company_name": "保留溫度25", "status": "complete"},
+            user_id=207,
+        )
+        self.assertEqual(seen_calls[2][1]["generationConfig"].get("temperature"), 0.85)
 
     def test_sanitize_story_output_neutralizes_mentions_and_fences(self) -> None:
         raw = "```markdown\n大家好 @everyone 與 @here！請看 <@123456> 和 <@!789> 與 <@&555> 及 <#999>\n\n\n\n第二段。\n```"
