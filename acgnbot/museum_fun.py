@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import math
 import random
 import time
@@ -47,6 +48,9 @@ bot: ACGNStockBot = cast("ACGNStockBot", None)
 GACHA_MODE_ALL = "all"
 GACHA_MODE_TOP3 = "top3"
 _GACHA_COOLDOWN_SEC = 2.0
+
+
+log = logging.getLogger("acgn-bot")
 
 
 def install(*, bot: ACGNStockBot) -> None:
@@ -1261,8 +1265,8 @@ class MuseumStoryView(discord.ui.View):
                 if interaction.message is not None:
                     try:
                         await interaction.message.edit(view=self)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        log.debug("更新博物館 AI 說書按鈕狀態略過: %s", exc)
         except AIStorytellerError as exc:
             await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
         except Exception as exc:
@@ -1474,8 +1478,8 @@ class MuseumGachaView(discord.ui.View):
                 if interaction.message is not None:
                     try:
                         await interaction.message.edit(view=self)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        log.debug("更新博物館 AI 說書按鈕狀態略過: %s", exc)
         except AIStorytellerError as exc:
             await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
         except Exception as exc:

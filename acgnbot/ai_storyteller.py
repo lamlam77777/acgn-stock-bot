@@ -203,11 +203,17 @@ def _resolve_effective_gemini_model(model_lc: str) -> str:
     return model_lc
 
 
-def get_supported_gemini_thinking_levels(model: str | None) -> frozenset[str]:
-    """依 Google 官方模型對照表與自動轉送別名回傳合法的 thinkingLevel 集合（不支援或未確認模型回傳空集合）。"""
+def _clean_gemini_model_lc(model: str | None) -> str:
+    """去除前後空白與 models/ 前綴並轉為小寫，供模型能力查詢共用。"""
     m = str(model or "").strip().lower()
     if m.startswith("models/"):
         m = m[len("models/") :].strip()
+    return m
+
+
+def get_supported_gemini_thinking_levels(model: str | None) -> frozenset[str]:
+    """依 Google 官方模型對照表與自動轉送別名回傳合法的 thinkingLevel 集合（不支援或未確認模型回傳空集合）。"""
+    m = _clean_gemini_model_lc(model)
     if not m:
         return _VALID_GEMINI_THINKING_LEVELS
     effective = _resolve_effective_gemini_model(m)
@@ -227,9 +233,7 @@ def _lookup_gemini_model_mapping(model_lc: str, mapping: dict[str, str]) -> str 
 
 def get_default_gemini_thinking_level(model: str | None) -> str:
     """回傳 Gemini 模型未指定 thinkingConfig 時之預設思考等級（用於自動推算 maxOutputTokens）。"""
-    m = str(model or "").strip().lower()
-    if m.startswith("models/"):
-        m = m[len("models/") :].strip()
+    m = _clean_gemini_model_lc(model)
     if not m:
         return ""
     effective = _resolve_effective_gemini_model(m)
@@ -238,9 +242,7 @@ def get_default_gemini_thinking_level(model: str | None) -> str:
 
 def supports_gemini_temperature(model: str | None) -> bool:
     """檢查 Gemini 模型是否應傳送自訂 temperature（Gemini 3.x 建議維持預設 1.0，3.5+/4/Helium 等新代號模型忽略取樣參數，皆不送出）。"""
-    m = str(model or "").strip().lower()
-    if m.startswith("models/"):
-        m = m[len("models/") :].strip()
+    m = _clean_gemini_model_lc(model)
     if not m:
         return True
     deprecated_target = _lookup_gemini_model_mapping(m, _DEPRECATED_GEMINI_MODELS)

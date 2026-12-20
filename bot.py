@@ -2903,26 +2903,18 @@ class ACGNStockBot(discord.Client):
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         close_task = self._close_task
-        if close_task is not None and not close_task.done():
-            try:
-                await self._await_close_task_uninterruptibly(close_task)
-            finally:
-                if not self.is_closed():
-                    try:
-                        await super().close()
-                    except Exception as exc:
-                        log.warning("優雅關機後備關閉 Discord Client 失敗: %s", exc)
-            return
-        if not self.is_closed() and not self._close_completed:
+        if close_task is None or close_task.done():
+            if self.is_closed() or self._close_completed:
+                return
             close_task = self._ensure_close_task()
-            try:
-                await self._await_close_task_uninterruptibly(close_task)
-            finally:
-                if not self.is_closed():
-                    try:
-                        await super().close()
-                    except Exception as exc:
-                        log.warning("優雅關機後備關閉 Discord Client 失敗: %s", exc)
+        try:
+            await self._await_close_task_uninterruptibly(close_task)
+        finally:
+            if not self.is_closed():
+                try:
+                    await super().close()
+                except Exception as exc:
+                    log.warning("優雅關機後備關閉 Discord Client 失敗: %s", exc)
 
     async def close(self) -> None:
         if self._close_completed:
