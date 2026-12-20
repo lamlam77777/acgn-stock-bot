@@ -612,6 +612,68 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(closed_state2["closed"])
             self.assertEqual(store.get_meta("last_shutdown_clean"), "0")
 
+    async def test_close_isolates_loop_cancel_and_bg_task_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+            fake = _FakeBotForHardening(store, str(Path(tmp) / ".restart_reason.json"))
+            shim = object.__new__(bot_mod.ACGNStockBot)
+            shim.__dict__.update(fake.__dict__)
+            shim._detect_shutdown_reason = AsyncMock(return_value="teardown_err")
+            shim._run_db = fake._run_db
+            shim._shutdown_notified = True
+            shim._close_task = None
+            shim._close_completed = False
+
+            closed_state = {"closed": False, "super_close_calls": 0}
+            shim.is_closed = lambda: closed_state["closed"]
+            shim.realtime = SimpleNamespace(stop=AsyncMock())
+
+            def _boom_cancel():
+                raise RuntimeError("loop cancel failed")
+
+            class _BrokenTask:
+                def done(self):
+                    return False
+
+                def cancel(self):
+                    raise RuntimeError("task cancel failed")
+
+            class _BrokenBgSet:
+                def __iter__(self):
+                    raise RuntimeError("bg_tasks iteration failed")
+
+            shim.refresh_company_catalog_loop = SimpleNamespace(cancel=_boom_cancel)
+            shim.refresh_rank_users_loop = SimpleNamespace(cancel=lambda: None)
+            shim._round_scheduler_task = _BrokenTask()
+            shim._museum_prefetch_task = None
+            shim._cancel_ddp_disconnect_grace_task = _boom_cancel
+            shim._ddp_recovery_tasks = {_BrokenTask()}
+            shim._foundation_end_tasks = {"f1": _BrokenTask()}
+            shim._market_window_tasks = {"m1": _BrokenTask()}
+            shim.scheduled_push_loop = SimpleNamespace(cancel=lambda: None)
+            shim.ddp_sync_watchdog_loop = SimpleNamespace(cancel=lambda: None)
+            shim.vip_watch_loop = SimpleNamespace(cancel=lambda: None)
+            shim.daily_db_backup_loop = SimpleNamespace(cancel=lambda: None)
+            shim._bg_tasks = _BrokenBgSet()
+            shim.storyteller = SimpleNamespace(close=AsyncMock())
+            shim.api = SimpleNamespace(close=AsyncMock())
+
+            async def _fake_super_close(_self):
+                closed_state["super_close_calls"] += 1
+                closed_state["closed"] = True
+
+            with patch.object(bot_mod.ACGNStockBot.__mro__[1], "close", new=_fake_super_close, create=True):
+                await shim.__aexit__(None, None, None)
+
+            # 即使多個迴圈／任務取消與 _bg_tasks 清理拋錯，後續 storyteller/api/Client 仍須全數完成關閉且不標記 clean=1
+            shim.realtime.stop.assert_awaited_once()
+            shim.storyteller.close.assert_awaited_once()
+            shim.api.close.assert_awaited_once()
+            self.assertEqual(closed_state["super_close_calls"], 1)
+            self.assertTrue(closed_state["closed"])
+            self.assertFalse(shim._close_completed)
+            self.assertEqual(store.get_meta("last_shutdown_clean"), "0")
+
     async def test_restart_reason_marker_handles_invalid_ts_safely(self):
         with tempfile.TemporaryDirectory() as tmp:
             marker_p = Path(tmp) / ".restart_reason.json"

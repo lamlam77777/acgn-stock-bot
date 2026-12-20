@@ -2948,42 +2948,77 @@ class ACGNStockBot(discord.Client):
             except Exception as exc:
                 cleanup_ok = False
                 log.warning("優雅關機停止即時監聽失敗: %s", exc)
-            self.refresh_company_catalog_loop.cancel()
-            self.refresh_rank_users_loop.cancel()
-            if self._round_scheduler_task and not self._round_scheduler_task.done():
-                self._round_scheduler_task.cancel()
-            if self._museum_prefetch_task and not self._museum_prefetch_task.done():
-                self._museum_prefetch_task.cancel()
-            self._cancel_ddp_disconnect_grace_task()
-            if self._ddp_recovery_tasks:
-                for rt in list(self._ddp_recovery_tasks):
-                    if not rt.done():
-                        rt.cancel()
-                self._ddp_recovery_tasks.clear()
-            for t in list(self._foundation_end_tasks.values()):
-                if not t.done():
-                    t.cancel()
-            self._foundation_end_tasks.clear()
-            for t in list(self._market_window_tasks.values()):
-                if not t.done():
-                    t.cancel()
-            self._market_window_tasks.clear()
-            self.scheduled_push_loop.cancel()
-            self.ddp_sync_watchdog_loop.cancel()
-            self.vip_watch_loop.cancel()
-            self.daily_db_backup_loop.cancel()
-            pending_bg = [t for t in list(getattr(self, "_bg_tasks", set())) if not t.done()]
-            if pending_bg:
+            for loop_name, loop_obj in (
+                ("refresh_company_catalog_loop", self.refresh_company_catalog_loop),
+                ("refresh_rank_users_loop", self.refresh_rank_users_loop),
+                ("scheduled_push_loop", self.scheduled_push_loop),
+                ("ddp_sync_watchdog_loop", self.ddp_sync_watchdog_loop),
+                ("vip_watch_loop", self.vip_watch_loop),
+                ("daily_db_backup_loop", self.daily_db_backup_loop),
+            ):
                 try:
-                    await asyncio.wait_for(
-                        asyncio.gather(*pending_bg, return_exceptions=True),
-                        timeout=5.0,
-                    )
-                except asyncio.TimeoutError:
-                    log.warning("等待 %d 個背景任務完成超時 (5s)，將取消剩餘任務", len(pending_bg))
-                    for t in pending_bg:
-                        if not t.done():
-                            t.cancel()
+                    loop_obj.cancel()
+                except Exception as exc:
+                    cleanup_ok = False
+                    log.warning("優雅關機停止排程迴圈失敗 (%s): %s", loop_name, exc)
+            for task_name, task_obj in (
+                ("round_scheduler_task", self._round_scheduler_task),
+                ("museum_prefetch_task", self._museum_prefetch_task),
+            ):
+                try:
+                    if task_obj and not task_obj.done():
+                        task_obj.cancel()
+                except Exception as exc:
+                    cleanup_ok = False
+                    log.warning("優雅關機取消背景任務失敗 (%s): %s", task_name, exc)
+            try:
+                self._cancel_ddp_disconnect_grace_task()
+            except Exception as exc:
+                cleanup_ok = False
+                log.warning("優雅關機取消斷線寬限計時器失敗: %s", exc)
+            for col_name, col_obj in (
+                ("ddp_recovery_tasks", self._ddp_recovery_tasks),
+                ("foundation_end_tasks", self._foundation_end_tasks),
+                ("market_window_tasks", self._market_window_tasks),
+            ):
+                try:
+                    col_items = list(col_obj.values()) if isinstance(col_obj, dict) else list(col_obj)
+                except Exception as exc:
+                    cleanup_ok = False
+                    log.warning("優雅關機列舉任務集合失敗 (%s): %s", col_name, exc)
+                    col_items = []
+                for task_item in col_items:
+                    try:
+                        if task_item and not task_item.done():
+                            task_item.cancel()
+                    except Exception as exc:
+                        cleanup_ok = False
+                        log.warning("優雅關機取消任務項目失敗 (%s): %s", col_name, exc)
+                try:
+                    col_obj.clear()
+                except Exception as exc:
+                    cleanup_ok = False
+                    log.warning("優雅關機清空任務集合失敗 (%s): %s", col_name, exc)
+            try:
+                pending_bg = [t for t in list(getattr(self, "_bg_tasks", set())) if not t.done()]
+                if pending_bg:
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.gather(*pending_bg, return_exceptions=True),
+                            timeout=5.0,
+                        )
+                    except asyncio.TimeoutError:
+                        log.warning("等待 %d 個背景任務完成超時 (5s)，將取消剩餘任務", len(pending_bg))
+                        for t in pending_bg:
+                            try:
+                                if not t.done():
+                                    t.cancel()
+                            except Exception as exc:
+                                cleanup_ok = False
+                                log.warning("優雅關機取消逾時背景任務失敗: %s", exc)
+            except Exception as exc:
+                cleanup_ok = False
+                log.warning("優雅關機等待或清理背景任務失敗: %s", exc)
             try:
                 await self.storyteller.close()
             except Exception as exc:

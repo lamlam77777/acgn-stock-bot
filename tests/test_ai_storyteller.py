@@ -96,42 +96,46 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(normalize_gemini_thinking_level("minimal", model=m25), "", msg=m25)
             self.assertEqual(normalize_gemini_thinking_level("xhigh", model=m25), "", msg=m25)
 
-        # Gemini 3 preview 系列
-        self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-3-pro-preview"), "LOW")
-        self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-3-pro-preview"), "HIGH")
-        self.assertEqual(normalize_gemini_thinking_level("medium", model="gemini-3-pro-preview"), "")
-        self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3-pro-preview"), "")
+        # Gemini 3 preview 系列（gemini-3-pro-preview 已停服應拒絕）
+        self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-3-pro-preview"), "")
+        self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-3-pro-preview"), "")
         self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3-flash-preview"), "MINIMAL")
         self.assertEqual(normalize_gemini_thinking_level("medium", model="gemini-3-flash-preview"), "MEDIUM")
         self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-3-flash-preview"), "")
 
-        # Gemini 3.1 / 3.5 / 3.6 / 3.8 系列
+        # Gemini 3.1 / 3.5 / 3.6 / 3.7 / 3.8 文字模型系列
         self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.1-flash-lite"), "MINIMAL")
         self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-3.1-flash-lite"), "LOW")
-        self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.1-flash-lite-image"), "MINIMAL")
-        self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-3.1-flash-lite-image"), "HIGH")
-        self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-3.1-flash-lite-image"), "")
-        self.assertEqual(normalize_gemini_thinking_level("medium", model="gemini-3.1-flash-lite-image"), "")
         self.assertEqual(normalize_gemini_thinking_level("medium", model="gemini-3.1-pro-preview"), "MEDIUM")
         self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.1-pro-preview"), "")
+        self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.5-flash"), "MINIMAL")
+        self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-3.5-flash"), "HIGH")
+        self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-3.5-flash"), "")
         self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.5-flash-lite"), "MINIMAL")
         self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.6-flash"), "MINIMAL")
         self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-3.6-flash"), "HIGH")
         self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-3.6-flash"), "")
+        self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-3.7-flash"), "LOW")
+        self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-3.7-flash"), "HIGH")
+        self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.7-flash"), "")
         self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-3.8-flash"), "LOW")
         self.assertEqual(normalize_gemini_thinking_level("medium", model="gemini-3.8-flash"), "MEDIUM")
         self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-3.8-flash"), "HIGH")
         self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.8-flash"), "")
         self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-3.8-flash"), "")
 
-        # Gemini 4 系列
+        # Gemini 4 文字模型系列
         self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-4-hydrogen"), "XHIGH")
         self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-4-neon"), "XHIGH")
         self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-4-hydrogen"), "")
         self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-4-carbon"), "HIGH")
         self.assertEqual(normalize_gemini_thinking_level("xhigh", model="gemini-4-carbon"), "")
 
-        # 不支援或未確認模型採保守策略（拒絕並略過 thinkingConfig）
+        # 影像生成、非文字與未確認模型一律拒絕（不得列入文字說書白名單）
+        self.assertEqual(normalize_gemini_thinking_level("minimal", model="gemini-3.1-flash-lite-image"), "")
+        self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-3.1-flash-lite-image"), "")
+        self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-nano-banana-3"), "")
+        self.assertEqual(normalize_gemini_thinking_level("high", model="gemini-nano-banana-2.1"), "")
         self.assertEqual(normalize_gemini_thinking_level("low", model="gemma-4-31b-it"), "")
         self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-2.0-flash"), "")
         self.assertEqual(normalize_gemini_thinking_level("low", model="gemini-99-unconfirmed"), "")
@@ -193,6 +197,73 @@ class TestAIStorytellerUnit(unittest.IsolatedAsyncioTestCase):
         gen_cfg_incompat = captured[2]["generationConfig"]
         self.assertNotIn("thinkingConfig", gen_cfg_incompat)
         self.assertEqual(gen_cfg_incompat["maxOutputTokens"], 512)
+
+        # HIGH / XHIGH 自動提升 maxOutputTokens 至 2048，並支援明確覆寫 max_output_tokens
+        st_high = MuseumAIStoryteller(
+            api_key="test-key",
+            model="gemini-4-hydrogen",
+            thinking_level="xhigh",
+            http_post=fake_post,
+        )
+        await st_high.generate_story(
+            kind="gacha",
+            subject="角色D",
+            payload={"company_name": "角色D", "status": "complete"},
+            user_id=104,
+        )
+        gen_cfg_high = captured[3]["generationConfig"]
+        self.assertEqual(gen_cfg_high["thinkingConfig"], {"thinkingLevel": "XHIGH"})
+        self.assertEqual(gen_cfg_high["maxOutputTokens"], 2048)
+
+        st_custom = MuseumAIStoryteller(
+            api_key="test-key",
+            model="gemini-3.8-flash",
+            thinking_level="high",
+            max_output_tokens=3072,
+            http_post=fake_post,
+        )
+        await st_custom.generate_story(
+            kind="gacha",
+            subject="角色E",
+            payload={"company_name": "角色E", "status": "complete"},
+            user_id=105,
+        )
+        self.assertEqual(captured[4]["generationConfig"]["maxOutputTokens"], 3072)
+
+    async def test_gemini_max_tokens_truncation_raises_and_is_not_cached(self) -> None:
+        calls = 0
+
+        async def fake_post(url: str, headers: dict, body: dict, timeout: float):
+            nonlocal calls
+            calls += 1
+            return 200, {}, json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "finishReason": "MAX_TOKENS",
+                            "content": {"parts": [{"text": "這是一段被截斷到一半的講評…"}]},
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+
+        st = MuseumAIStoryteller(
+            api_key="test-key",
+            model="gemini-3.8-flash",
+            thinking_level="high",
+            http_post=fake_post,
+        )
+        with self.assertRaises(AIStorytellerError) as cm:
+            await st.generate_story(
+                kind="gacha",
+                subject="截斷角色",
+                payload={"company_name": "截斷角色", "status": "complete"},
+                user_id=201,
+            )
+        self.assertIn("MAX_TOKENS", str(cm.exception))
+        self.assertEqual(calls, 1)
+        self.assertEqual(len(st._cache), 0)
 
     def test_sanitize_story_output_neutralizes_mentions_and_fences(self) -> None:
         raw = "```markdown\n大家好 @everyone 與 @here！請看 <@123456> 和 <@!789> 與 <@&555> 及 <#999>\n\n\n\n第二段。\n```"

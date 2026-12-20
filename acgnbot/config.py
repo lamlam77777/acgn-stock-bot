@@ -203,6 +203,8 @@ AI_MODEL = os.getenv("AI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 GEMINI_THINKING_LEVEL = os.getenv("GEMINI_THINKING_LEVEL", "").strip().upper()
+# 0 = 依模型與思考等級自動決定（未設定思考等級 512；MINIMAL/LOW/MEDIUM 1024；HIGH/XHIGH 2048）
+AI_STORY_MAX_OUTPUT_TOKENS = _env_int("AI_STORY_MAX_OUTPUT_TOKENS", 0, min_value=0, max_value=8192)
 AI_STORY_USER_COOLDOWN_SEC = _env_int("AI_STORY_USER_COOLDOWN_SEC", 30, min_value=5, max_value=3600)
 AI_STORY_GLOBAL_RPM = _env_int("AI_STORY_GLOBAL_RPM", 8, min_value=1, max_value=60)
 AI_STORY_DAILY_LIMIT = _env_int("AI_STORY_DAILY_LIMIT", 200, min_value=1, max_value=5000)

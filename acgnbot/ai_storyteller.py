@@ -37,6 +37,7 @@ from acgnbot.config import (
     AI_STORY_DAILY_LIMIT,
     AI_STORY_GLOBAL_RPM,
     AI_STORY_MAX_CONCURRENT,
+    AI_STORY_MAX_OUTPUT_TOKENS,
     AI_STORY_TIMEOUT_SEC,
     AI_STORY_USER_COOLDOWN_SEC,
     GEMINI_API_KEY,
@@ -136,30 +137,30 @@ _VALID_GEMINI_THINKING_LEVELS = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH", "
 _LEVELS_LMH = frozenset({"LOW", "MEDIUM", "HIGH"})
 _LEVELS_MLMH = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH"})
 _LEVELS_LMHX = frozenset({"LOW", "MEDIUM", "HIGH", "XHIGH"})
-_LEVELS_LH = frozenset({"LOW", "HIGH"})
-_LEVELS_MH = frozenset({"MINIMAL", "HIGH"})
-_LEVELS_MMH = frozenset({"MINIMAL", "MEDIUM", "HIGH"})
 
-# 依 Google 官方 Gemini Thinking 文件對照各模型支援的 thinkingLevel；
+# 僅收錄文字生成說書功能實際支援且仍在服務中之 Gemini 模型（排除影像生成、機器人與已下線模型）；
 # 未列於表中或未確認支援範圍之模型採保守策略（回傳空集合，略過 thinkingConfig）。
 _GEMINI_MODEL_THINKING_LEVELS: dict[str, frozenset[str]] = {
     "gemini-4-carbon": _LEVELS_LMH,
     "gemini-4-neon": _LEVELS_LMHX,
     "gemini-4-hydrogen": _LEVELS_LMHX,
     "gemini-3.8-flash": _LEVELS_LMH,
+    "gemini-3.7-flash": _LEVELS_LMH,
     "gemini-3.6-flash": _LEVELS_MLMH,
+    "gemini-3.5-flash": _LEVELS_MLMH,
     "gemini-3.5-flash-lite": _LEVELS_MLMH,
     "gemini-3.1-pro-preview": _LEVELS_LMH,
     "gemini-3.1-flash-lite": _LEVELS_MLMH,
-    "gemini-3.1-flash-lite-image": _LEVELS_MH,
-    "gemini-nano-banana-3": _LEVELS_MMH,
-    "gemini-nano-banana-2.1": _LEVELS_MMH,
     "gemini-3-flash-preview": _LEVELS_MLMH,
-    "gemini-3-pro-preview": _LEVELS_LH,
     "gemini-2.5-pro": _LEVELS_LMH,
     "gemini-2.5-flash": _LEVELS_LMH,
     "gemini-2.5-flash-lite": _LEVELS_LMH,
-    "gemini-robotics-er-2-preview": _LEVELS_MLMH,
+}
+_DEPRECATED_GEMINI_MODELS: dict[str, str] = {
+    "gemini-3-pro-preview": "gemini-3.1-pro-preview",
+}
+_ROUTED_GEMINI_MODEL_ALIASES: dict[str, str] = {
+    "gemini-3.7-flash": "gemini-3.8-flash",
 }
 _GEMINI_VERSION_SUFFIX_RE = re.compile(
     r"^(?P<base>.+?)(?:-(?:latest|preview(?:-\d{2}-\d{2})?|\d{3}|\d{2}-\d{2}))$"
@@ -551,6 +552,10 @@ def _extract_gemini_text(resp_data: Any) -> str:
     finish_reason = str(first.get("finishReason") or "").upper()
     if finish_reason in ("SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"):
         raise AIStorytellerError("AI 說書人因安全政策限制無法生成此筆講評。")
+    if finish_reason == "MAX_TOKENS":
+        raise AIStorytellerError(
+            "AI 說書人思考或輸出內容超過上限（MAX_TOKENS），請降低 GEMINI_THINKING_LEVEL 或調高 AI_STORY_MAX_OUTPUT_TOKENS 後再試。"
+        )
 
     content = first.get("content")
     parts = content.get("parts") if isinstance(content, dict) else None
@@ -630,6 +635,7 @@ class MuseumAIStoryteller:
         api_key: str | None = None,
         model: str | None = None,
         thinking_level: str | None = None,
+        max_output_tokens: int | None = None,
         user_cooldown_sec: int = AI_STORY_USER_COOLDOWN_SEC,
         global_rpm: int = AI_STORY_GLOBAL_RPM,
         daily_limit: int = AI_STORY_DAILY_LIMIT,
@@ -676,6 +682,22 @@ class MuseumAIStoryteller:
             self.base_url = ""
             self.api_key = str(GEMINI_API_KEY if api_key is None else api_key).strip()
             self.model = normalize_gemini_model(GEMINI_MODEL if model is None else model)
+            model_lc = self.model.lower()
+            replacement = _DEPRECATED_GEMINI_MODELS.get(model_lc)
+            if replacement:
+                log.warning(
+                    "GEMINI_MODEL=%s 已停止服務，建議遷移至 %s。",
+                    self.model,
+                    replacement,
+                )
+            routed_target = _ROUTED_GEMINI_MODEL_ALIASES.get(model_lc)
+            if routed_target:
+                log.info(
+                    "GEMINI_MODEL=%s 由 Google 自動轉送至 %s，建議直接改設為 %s。",
+                    self.model,
+                    routed_target,
+                    routed_target,
+                )
             raw_tl = str(GEMINI_THINKING_LEVEL if thinking_level is None else thinking_level).strip()
             self.thinking_level = normalize_gemini_thinking_level(raw_tl, model=self.model)
             if raw_tl and not self.thinking_level:
@@ -684,6 +706,16 @@ class MuseumAIStoryteller:
                     raw_tl,
                     self.model,
                 )
+
+        raw_max_tokens = AI_STORY_MAX_OUTPUT_TOKENS if max_output_tokens is None else int(max_output_tokens)
+        if raw_max_tokens > 0:
+            self.max_output_tokens: int = max(256, min(8192, raw_max_tokens))
+        elif self.provider == "gemini" and self.thinking_level in ("HIGH", "XHIGH"):
+            self.max_output_tokens = 2048
+        elif self.provider == "gemini" and self.thinking_level:
+            self.max_output_tokens = 1024
+        else:
+            self.max_output_tokens = 512
 
         self.user_cooldown_sec: int = max(5, int(user_cooldown_sec))
         self.global_rpm: int = max(1, int(global_rpm))
@@ -1007,7 +1039,7 @@ class MuseumAIStoryteller:
                     {"role": "user", "content": user_prompt},
                 ],
                 "temperature": 0.85,
-                "max_tokens": 512,
+                "max_tokens": self.max_output_tokens,
             }
             provider_label = "OpenAI-Compatible AI"
             model_env_hint = "AI_MODEL"
@@ -1019,7 +1051,7 @@ class MuseumAIStoryteller:
             }
             generation_config: dict[str, Any] = {
                 "temperature": 0.85,
-                "maxOutputTokens": 1024 if self.thinking_level else 512,
+                "maxOutputTokens": self.max_output_tokens,
             }
             if self.thinking_level:
                 generation_config["thinkingConfig"] = {
