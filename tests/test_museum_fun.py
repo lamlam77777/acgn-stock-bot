@@ -2555,6 +2555,53 @@ class TestLegacyMuseumCacheCleanup(unittest.TestCase):
             self.assertEqual(stats["disk_wealth_rounds"], 1)
             self.assertEqual(stats["disk_player_stocks_count"], 1)
 
+    def test_ensure_legacy_museum_disk_cache_pruned_retries_after_failure(self) -> None:
+        import asyncio as _asyncio
+        import tempfile as _tempfile
+        from pathlib import Path as _Path
+        from ddp_client import ACGNStockClient
+
+        with _tempfile.TemporaryDirectory() as td:
+            base = _Path(td)
+            legacy_file = base / "users/round36.json.gz"
+            kept_file = base / "users/v2/round36.json.gz"
+            legacy_file.parent.mkdir(parents=True, exist_ok=True)
+            kept_file.parent.mkdir(parents=True, exist_ok=True)
+            legacy_file.write_bytes(b"v1")
+            kept_file.write_bytes(b"v2")
+
+            client = ACGNStockClient(cache_ttl=0, museum_cache_dir=base)
+            real_prune = client.prune_legacy_museum_disk_cache
+            calls = 0
+
+            def _flaky_prune() -> int:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise RuntimeError("transient disk error")
+                return real_prune()
+
+            client.prune_legacy_museum_disk_cache = _flaky_prune  # type: ignore[method-assign]
+
+            async def _run() -> tuple[int, int, int]:
+                first = await client.ensure_legacy_museum_disk_cache_pruned()
+                self.assertFalse(getattr(client, "_legacy_museum_cache_pruned", False))
+                self.assertFalse(getattr(client, "_legacy_museum_cache_pruning", False))
+                self.assertTrue(legacy_file.exists())
+
+                second = await client.ensure_legacy_museum_disk_cache_pruned()
+                self.assertTrue(getattr(client, "_legacy_museum_cache_pruned", False))
+                self.assertFalse(getattr(client, "_legacy_museum_cache_pruning", False))
+
+                third = await client.ensure_legacy_museum_disk_cache_pruned()
+                return first, second, third
+
+            first, second, third = _asyncio.run(_run())
+            self.assertEqual((first, second, third), (0, 1, 0))
+            self.assertEqual(calls, 2)
+            self.assertFalse(legacy_file.exists())
+            self.assertTrue(kept_file.is_file())
+
 
 class TestMuseumHotfix404AndAutocomplete(unittest.IsolatedAsyncioTestCase):
     async def test_player_detail_strict_treats_http_404_as_not_found_and_500_as_error(self) -> None:

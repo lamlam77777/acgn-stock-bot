@@ -839,15 +839,21 @@ class ACGNStockClient:
         return removed
 
     async def ensure_legacy_museum_disk_cache_pruned(self) -> int:
-        """確保舊版（v1）博物館本地快取於本程序啟動後自動清理一次。"""
-        if getattr(self, "_legacy_museum_cache_pruned", False):
+        """確保舊版（v1）博物館本地快取於本程序啟動後自動清理一次；失敗時允許後續重試。"""
+        if getattr(self, "_legacy_museum_cache_pruned", False) or getattr(
+            self, "_legacy_museum_cache_pruning", False
+        ):
             return 0
-        self._legacy_museum_cache_pruned = True
+        self._legacy_museum_cache_pruning = True
         try:
-            return await asyncio.to_thread(self.prune_legacy_museum_disk_cache)
+            removed = await asyncio.to_thread(self.prune_legacy_museum_disk_cache)
+            self._legacy_museum_cache_pruned = True
+            return removed
         except Exception as exc:
             self._log.debug("清理舊版博物館快取失敗: %s", exc)
             return 0
+        finally:
+            self._legacy_museum_cache_pruning = False
 
     async def prefetch_museum_round(
         self,
