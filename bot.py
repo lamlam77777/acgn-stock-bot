@@ -348,6 +348,8 @@ class ACGNCommandTree(app_commands.CommandTree):
 class ACGNStockBot(discord.Client):
     storyteller: Optional[MuseumAIStoryteller] = None
     _ddp_disconnect_grace_task: asyncio.Task | None = None
+    _close_task: asyncio.Task[None] | None = None
+    _close_completed: bool = False
     _ddp_disconnect_grace_gen: int | None = None
     _ddp_disconnect_started_mono: float = 0.0
     _ddp_disconnect_latest_reason: str = ""
@@ -458,6 +460,8 @@ class ACGNStockBot(discord.Client):
         self._shutdown_notified: bool = False
         self._sigterm_triggered: bool = False
         self._shutdown_signal_name: str = ""
+        self._close_task: asyncio.Task[None] | None = None
+        self._close_completed: bool = False
         self._prev_alive_ts_raw: str | None = None
         self._prev_boot_id: str | None = None
         self._prev_git_sha: str | None = None
@@ -893,7 +897,7 @@ class ACGNStockBot(discord.Client):
                 self._sigterm_triggered = True
                 self._shutdown_signal_name = "SIGTERM"
                 log.info("收到 SIGTERM 訊號，開始執行優雅關機並發送系統關閉通知...")
-                asyncio.create_task(self.close())
+                self._ensure_close_task()
             loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
         except (NotImplementedError, RuntimeError):
             pass
@@ -2874,81 +2878,182 @@ class ACGNStockBot(discord.Client):
         _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
         await self._send_system_status_notice(embed)
 
-    async def close(self) -> None:
-        shutdown_reason = "未知原因"
-        try:
-            shutdown_reason = await self._detect_shutdown_reason()
-            await self._run_db(
-                self.store.set_meta_many,
-                {
-                    "last_alive_ts": str(int(time.time())),
-                    "last_shutdown_clean": "0",
-                    "last_shutdown_reason": shutdown_reason,
-                },
-            )
-            if not self._shutdown_notified and not self.is_closed() and (await self._run_db(self.get_system_notify_config)):
-                self._shutdown_notified = True
-                embed = discord.Embed(
-                    title="🛑 [系統通知] Bot 正在關閉／重啟",
-                    color=discord.Color.red(),
-                    description="服務收到停止或重啟訊號，恢復上線後將自動通知並補回期間遺漏訊息。",
-                )
-                embed.add_field(name="觸發原因", value=shutdown_reason, inline=False)
-                _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
-                await self._send_system_status_notice(embed, timeout=3.0)
-        except Exception:
-            pass
-        await self.realtime.stop()
-        self.refresh_company_catalog_loop.cancel()
-        self.refresh_rank_users_loop.cancel()
-        if self._round_scheduler_task and not self._round_scheduler_task.done():
-            self._round_scheduler_task.cancel()
-        if self._museum_prefetch_task and not self._museum_prefetch_task.done():
-            self._museum_prefetch_task.cancel()
-        self._cancel_ddp_disconnect_grace_task()
-        if self._ddp_recovery_tasks:
-            for rt in list(self._ddp_recovery_tasks):
-                if not rt.done():
-                    rt.cancel()
-            self._ddp_recovery_tasks.clear()
-        for t in list(self._foundation_end_tasks.values()):
-            if not t.done():
-                t.cancel()
-        self._foundation_end_tasks.clear()
-        for t in list(self._market_window_tasks.values()):
-            if not t.done():
-                t.cancel()
-        self._market_window_tasks.clear()
-        self.scheduled_push_loop.cancel()
-        self.ddp_sync_watchdog_loop.cancel()
-        self.vip_watch_loop.cancel()
-        self.daily_db_backup_loop.cancel()
-        pending_bg = [t for t in list(getattr(self, "_bg_tasks", set())) if not t.done()]
-        if pending_bg:
+    def _ensure_close_task(self) -> asyncio.Task[None]:
+        """建立或重用單一共用的優雅關機任務，避免 SIGTERM 與 __aexit__ 競態重複執行 close()。"""
+        existing = self._close_task
+        if existing is not None and not existing.done():
+            return existing
+        task: asyncio.Task[None] = asyncio.create_task(self._close_impl())
+        self._close_task = task
+        return task
+
+    async def _await_close_task_uninterruptibly(self, close_task: asyncio.Task[None]) -> None:
+        """等候共用關機任務完成；若等候期間遭外部取消，仍待清理完成後再重拋 CancelledError。"""
+        cancelled_exc: asyncio.CancelledError | None = None
+        while not close_task.done():
             try:
-                await asyncio.wait_for(
-                    asyncio.gather(*pending_bg, return_exceptions=True),
-                    timeout=5.0,
-                )
-            except asyncio.TimeoutError:
-                log.warning("等待 %d 個背景任務完成超時 (5s)，將取消剩餘任務", len(pending_bg))
-                for t in pending_bg:
-                    if not t.done():
-                        t.cancel()
-        await self.storyteller.close()
-        await self.api.close()
-        await super().close()
+                await asyncio.shield(close_task)
+            except asyncio.CancelledError as exc:
+                cancelled_exc = exc
+            except Exception as exc:
+                log.warning("等待優雅關機任務完成時發生錯誤: %s", exc)
+                break
+        if cancelled_exc is not None:
+            raise cancelled_exc
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        close_task = self._close_task
+        if close_task is None or close_task.done():
+            if self.is_closed() or self._close_completed:
+                return
+            close_task = self._ensure_close_task()
         try:
-            await self._run_db(
-                self.store.set_meta_many,
-                {
-                    "last_alive_ts": str(int(time.time())),
-                    "last_shutdown_clean": "1",
-                    "last_shutdown_reason": shutdown_reason,
-                },
-            )
-        except Exception:
-            pass
+            await self._await_close_task_uninterruptibly(close_task)
+        finally:
+            if not self.is_closed():
+                try:
+                    await super().close()
+                except Exception as exc:
+                    log.warning("優雅關機後備關閉 Discord Client 失敗: %s", exc)
+
+    async def close(self) -> None:
+        if self._close_completed:
+            return
+        await self._await_close_task_uninterruptibly(self._ensure_close_task())
+
+    async def _close_impl(self) -> None:
+        if self._close_completed:
+            return
+        shutdown_reason = "未知原因"
+        cleanup_ok = True
+        try:
+            try:
+                shutdown_reason = await self._detect_shutdown_reason()
+                await self._run_db(
+                    self.store.set_meta_many,
+                    {
+                        "last_alive_ts": str(int(time.time())),
+                        "last_shutdown_clean": "0",
+                        "last_shutdown_reason": shutdown_reason,
+                    },
+                )
+                if not self._shutdown_notified and not self.is_closed() and (await self._run_db(self.get_system_notify_config)):
+                    self._shutdown_notified = True
+                    embed = discord.Embed(
+                        title="🛑 [系統通知] Bot 正在關閉／重啟",
+                        color=discord.Color.red(),
+                        description="服務收到停止或重啟訊號，恢復上線後將自動通知並補回期間遺漏訊息。",
+                    )
+                    embed.add_field(name="觸發原因", value=shutdown_reason, inline=False)
+                    _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
+                    await self._send_system_status_notice(embed, timeout=3.0)
+            except Exception as exc:
+                log.warning("優雅關機前置通知或狀態記錄失敗: %s", exc)
+            try:
+                await self.realtime.stop()
+            except Exception as exc:
+                cleanup_ok = False
+                log.warning("優雅關機停止即時監聽失敗: %s", exc)
+            for loop_name, loop_obj in (
+                ("refresh_company_catalog_loop", self.refresh_company_catalog_loop),
+                ("refresh_rank_users_loop", self.refresh_rank_users_loop),
+                ("scheduled_push_loop", self.scheduled_push_loop),
+                ("ddp_sync_watchdog_loop", self.ddp_sync_watchdog_loop),
+                ("vip_watch_loop", self.vip_watch_loop),
+                ("daily_db_backup_loop", self.daily_db_backup_loop),
+            ):
+                try:
+                    loop_obj.cancel()
+                except Exception as exc:
+                    cleanup_ok = False
+                    log.warning("優雅關機停止排程迴圈失敗 (%s): %s", loop_name, exc)
+            for task_name, task_obj in (
+                ("round_scheduler_task", self._round_scheduler_task),
+                ("museum_prefetch_task", self._museum_prefetch_task),
+            ):
+                try:
+                    if task_obj and not task_obj.done():
+                        task_obj.cancel()
+                except Exception as exc:
+                    cleanup_ok = False
+                    log.warning("優雅關機取消背景任務失敗 (%s): %s", task_name, exc)
+            try:
+                self._cancel_ddp_disconnect_grace_task()
+            except Exception as exc:
+                cleanup_ok = False
+                log.warning("優雅關機取消斷線寬限計時器失敗: %s", exc)
+            for col_name, col_obj in (
+                ("ddp_recovery_tasks", self._ddp_recovery_tasks),
+                ("foundation_end_tasks", self._foundation_end_tasks),
+                ("market_window_tasks", self._market_window_tasks),
+            ):
+                try:
+                    col_items = list(col_obj.values()) if isinstance(col_obj, dict) else list(col_obj)
+                except Exception as exc:
+                    cleanup_ok = False
+                    log.warning("優雅關機列舉任務集合失敗 (%s): %s", col_name, exc)
+                    col_items = []
+                for task_item in col_items:
+                    try:
+                        if task_item and not task_item.done():
+                            task_item.cancel()
+                    except Exception as exc:
+                        cleanup_ok = False
+                        log.warning("優雅關機取消任務項目失敗 (%s): %s", col_name, exc)
+                try:
+                    col_obj.clear()
+                except Exception as exc:
+                    cleanup_ok = False
+                    log.warning("優雅關機清空任務集合失敗 (%s): %s", col_name, exc)
+            try:
+                pending_bg = [t for t in list(getattr(self, "_bg_tasks", set())) if not t.done()]
+                if pending_bg:
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.gather(*pending_bg, return_exceptions=True),
+                            timeout=5.0,
+                        )
+                    except asyncio.TimeoutError:
+                        log.warning("等待 %d 個背景任務完成超時 (5s)，將取消剩餘任務", len(pending_bg))
+                        for t in pending_bg:
+                            try:
+                                if not t.done():
+                                    t.cancel()
+                            except Exception as exc:
+                                cleanup_ok = False
+                                log.warning("優雅關機取消逾時背景任務失敗: %s", exc)
+            except Exception as exc:
+                cleanup_ok = False
+                log.warning("優雅關機等待或清理背景任務失敗: %s", exc)
+            try:
+                await self.storyteller.close()
+            except Exception as exc:
+                cleanup_ok = False
+                log.warning("優雅關機關閉 AI 說書人連線失敗: %s", exc)
+            try:
+                await self.api.close()
+            except Exception as exc:
+                cleanup_ok = False
+                log.warning("優雅關機關閉 API 連線失敗: %s", exc)
+        finally:
+            try:
+                await super().close()
+            except Exception as exc:
+                cleanup_ok = False
+                log.warning("優雅關機關閉 Discord Client 失敗: %s", exc)
+        if cleanup_ok:
+            try:
+                await self._run_db(
+                    self.store.set_meta_many,
+                    {
+                        "last_alive_ts": str(int(time.time())),
+                        "last_shutdown_clean": "1",
+                        "last_shutdown_reason": shutdown_reason,
+                    },
+                )
+                self._close_completed = True
+            except Exception as exc:
+                log.warning("寫入優雅關機完成標記失敗: %s", exc)
 
     # ---------- 背景任務 0A：定期更新公司選單快取（提前結束分頁＋寫入 SQLite 秒開） ----------
     async def _refresh_company_catalog_once(self) -> int:

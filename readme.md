@@ -213,6 +213,10 @@ USER_SUB_QUOTA_PER_TYPE=30
 # AI_MODEL=gpt-4o-mini
 # GEMINI_API_KEY=
 # GEMINI_MODEL=gemini-3.5-flash-lite
+# 選填：Gemini 思考等級（依模型支援：gemini-3.8-flash 支援 LOW/MEDIUM/HIGH，建議設 LOW；不相容值會自動略過；註：Gemini 3+/4 依官方建議維持預設或忽略取樣參數，本 Bot 會自動省略 temperature）
+# GEMINI_THINKING_LEVEL=
+# 選填：AI 說書人最大輸出 Token 上限（0=自動依有效思考等級含模型預設思考：留空且無思考／預設 MINIMAL 512、明確設 MINIMAL 或 LOW/MEDIUM 1024、HIGH/XHIGH 2048；可設 256~8192）
+# AI_STORY_MAX_OUTPUT_TOKENS=0
 # AI_STORY_OWNER_ONLY=true
 # AI_STORY_USER_COOLDOWN_SEC=30
 # AI_STORY_GLOBAL_RPM=8
@@ -270,7 +274,7 @@ RUN_LIVE_ACGN_API=1 python3 -m unittest tests/test_live_ddp_rpc.py -v
   - [x] 訊息右鍵：`查看此訊息股價圖表`、`快速訂閱此訊息標的`（或於 `解析 ACGN 連結` 面板延伸快捷按鈕）。
 - [x] **股權集中度圖表納入「掛賣中」股數**：於股權集中度甜甜圈圖查詢市場未成交賣單（`orders` 中 `orderType == "賣出"` 之 `amount - done` 合計），將「掛賣中」獨立切為一個區塊，與實際「其他股東」持股區分（買單鎖定現金、不計入股權分母）。
 - [x] **歷史博物館歷屆編年史、生涯戰績牆與傳奇盲盒**：新增 `/museum_history`（角色跨賽季股價／市值雙面板走勢圖與里程碑）、`/museum_career`（玩家跨賽季財富／排名走勢、董監履歷與常駐愛股）與 `/museum_gacha`（全角色池／歷屆三強傳奇盲盒抽卡）。
-- [x] **AI 博物館說書人（支援通用 OpenAI 相容端點／Gemini API）**：支援自訂 HTTPS 公開端點（`AI_PROVIDER=openai`、`AI_API_BASE_URL`、`AI_API_KEY`、`AI_MODEL`，含 URL 與 DNS 層 SSRF 驗證）及向下相容 `GEMINI_API_KEY`，搭配 LRU+TTL 快取、Single-Flight 合併、並發 Semaphore、SQLite 持久化限流與 429/5xx 退避保護，預設 `AI_STORY_OWNER_ONLY=true` 並整合至 `/museum_history`、`/museum_career` 與 `/museum_gacha` 提供「🎙️ AI 說書人講評」按鈕。
+- [x] **AI 博物館說書人（支援通用 OpenAI 相容端點／Gemini API）**：支援自訂 HTTPS 公開端點（`AI_PROVIDER=openai`、`AI_API_BASE_URL`、`AI_API_KEY`、`AI_MODEL`，含 URL 與 DNS 層 SSRF 驗證）及向下相容 `GEMINI_API_KEY`（支援選填 `GEMINI_THINKING_LEVEL` 控制思考延遲），搭配 LRU+TTL 快取、Single-Flight 合併、並發 Semaphore、SQLite 持久化限流與 429/5xx 退避保護，預設 `AI_STORY_OWNER_ONLY=true` 並整合至 `/museum_history`、`/museum_career` 與 `/museum_gacha` 提供「🎙️ AI 說書人講評」按鈕（含 Discord 思考中狀態提示）。
 
 ## 相關開源專案
 
