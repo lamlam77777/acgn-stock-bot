@@ -253,30 +253,49 @@ class TestModularizationStaticContracts(unittest.TestCase):
 
         self.assertTrue(has_future_annotations, "protocols.py 必須啟用 from __future__ import annotations")
 
-    def test_acgnbot_has_zero_runtime_import_bot(self) -> None:
+    @staticmethod
+    def _find_runtime_bot_imports(tree: ast.AST, rel: str) -> list[str]:
         violations: list[str] = []
 
-        def _visit(nodes: list[ast.stmt], rel: str, in_tc: bool = False) -> None:
-            for stmt in nodes:
-                if isinstance(stmt, ast.If) and _is_type_checking_guard(stmt.test):
-                    _visit(stmt.body, rel, in_tc=True)
-                    _visit(stmt.orelse, rel, in_tc=in_tc)
-                    continue
-                if not in_tc:
-                    if isinstance(stmt, ast.Import):
-                        for a in stmt.names:
-                            if a.name == "bot" or a.name.startswith("bot."):
-                                violations.append(f"{rel}:{stmt.lineno} import {a.name}")
-                    elif isinstance(stmt, ast.ImportFrom):
-                        if stmt.module == "bot" or (stmt.module and stmt.module.startswith("bot.")):
-                            violations.append(f"{rel}:{stmt.lineno} from {stmt.module} import ...")
-                for child in ast.iter_child_nodes(stmt):
-                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                        _visit(child.body, rel, in_tc=in_tc)
+        def _visit_node(node: ast.AST, in_tc: bool = False) -> None:
+            if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+                for child in node.body:
+                    _visit_node(child, in_tc=True)
+                for child in node.orelse:
+                    _visit_node(child, in_tc=in_tc)
+                return
+            if not in_tc:
+                if isinstance(node, ast.Import):
+                    for a in node.names:
+                        if a.name == "bot" or a.name.startswith("bot."):
+                            violations.append(f"{rel}:{node.lineno} import {a.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module == "bot" or (node.module and node.module.startswith("bot.")):
+                        violations.append(f"{rel}:{node.lineno} from {node.module} import ...")
+            for child in ast.iter_child_nodes(node):
+                _visit_node(child, in_tc=in_tc)
 
+        _visit_node(tree)
+        return violations
+
+    def test_acgnbot_has_zero_runtime_import_bot(self) -> None:
+        # 驗證掃描器本身能攔截函式／控制流內的延遲匯入，同時放行 TYPE_CHECKING
+        sample = ast.parse(
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    import bot\n"
+            "def f():\n"
+            "    try:\n"
+            "        from bot import ACGNStockBot\n"
+            "    except Exception:\n"
+            "        import bot\n"
+        )
+        self.assertEqual(len(self._find_runtime_bot_imports(sample, "<sample>")), 2)
+
+        violations: list[str] = []
         for path in sorted(ACGNBOT_DIR.rglob("*.py")):
             tree = _parse_ast(path)
-            _visit(tree.body, str(path.relative_to(REPO_ROOT)))
+            violations.extend(self._find_runtime_bot_imports(tree, str(path.relative_to(REPO_ROOT))))
 
         self.assertEqual(violations, [], f"偵測到 acgnbot/ 執行期反向 import bot: {violations}")
 
@@ -407,12 +426,13 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
             self.assertEqual(bot_cls.ddp_sync_watchdog_loop.seconds, 30)
             inst = bot_mod.bot
             orig_cfg = {
-                "schedule_check_sec": 60,
-                "catalog_refresh_min": 15,
-                "rank_sync_hours": 6,
-                "vip_watch_min": 15,
+                "schedule_check_sec": int(inst.scheduled_push_loop.seconds),
+                "catalog_refresh_min": int(inst.refresh_company_catalog_loop.minutes),
+                "rank_sync_hours": int(inst.refresh_rank_users_loop.hours),
+                "vip_watch_min": int(inst.vip_watch_loop.minutes),
                 "ddp_disconnect_grace_sec": 30,
             }
+            orig_backup_hours = int(inst.daily_db_backup_loop.hours)
             test_cfg = {
                 "schedule_check_sec": 50,
                 "catalog_refresh_min": 25,
@@ -431,6 +451,7 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
                 self.assertEqual(inst.ddp_sync_watchdog_loop.seconds, 30)
             finally:
                 inst.apply_loop_intervals(orig_cfg)
+                inst.daily_db_backup_loop.change_interval(hours=orig_backup_hours)
 
 
 if __name__ == "__main__":
