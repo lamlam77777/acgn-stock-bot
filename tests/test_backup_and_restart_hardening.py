@@ -2082,13 +2082,15 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             async def wait(self):
                 return 0
 
+        mock_exec = AsyncMock(return_value=_FakeProc())
         with patch.object(bot_mod.sys, "platform", "linux"), patch.object(
             bot_mod.asyncio,
             "create_subprocess_exec",
-            new=AsyncMock(return_value=_FakeProc()),
+            new=mock_exec,
         ):
             reason = await bot_mod.ACGNStockBot._detect_shutdown_reason(_DummyShutdownBot())
 
+        mock_exec.assert_awaited_once()
         self.assertEqual(reason, "手動重啟或 systemd 服務停止（SIGTERM）")
 
 if __name__ == "__main__":
