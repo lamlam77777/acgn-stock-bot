@@ -224,10 +224,17 @@ def _collect_direct_scope_non_typing_rebinds(body: list[ast.stmt]) -> set[str]:
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             for item in stmt.items:
                 _mark_target(item.optional_vars)
-        elif isinstance(stmt, ast.Try):
+        elif isinstance(stmt, (ast.Try, ast.TryStar)):
             for h in stmt.handlers:
                 if h.name:
                     rebound.add(h.name)
+        elif isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                for pat in ast.walk(case.pattern):
+                    if isinstance(pat, (ast.MatchAs, ast.MatchStar)) and pat.name:
+                        rebound.add(pat.name)
+                    elif isinstance(pat, ast.MatchMapping) and pat.rest:
+                        rebound.add(pat.rest)
         for sub in ast.walk(stmt):
             if isinstance(sub, ast.NamedExpr):
                 _mark_target(sub.target)
@@ -237,9 +244,13 @@ def _collect_direct_scope_non_typing_rebinds(body: list[ast.stmt]) -> set[str]:
                 for s in sub_stmts:
                     if isinstance(s, ast.stmt):
                         _walk_stmt(s)
-        if isinstance(stmt, ast.Try):
+        if isinstance(stmt, (ast.Try, ast.TryStar)):
             for h in stmt.handlers:
                 for s in h.body:
+                    _walk_stmt(s)
+        elif isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                for s in case.body:
                     _walk_stmt(s)
 
     for s in body:
@@ -343,14 +354,29 @@ def _iter_lexical_nodes(
                 _walk_node(item, scopes, in_tc, blocked)
             _walk_body(node.body, scopes, in_tc, blocked)
             return
-        if isinstance(node, ast.Try):
+        if isinstance(node, (ast.Try, ast.TryStar)):
             _walk_body(node.body, scopes, in_tc, blocked)
             for h in node.handlers:
                 if h.type is not None:
                     _walk_node(h.type, scopes, in_tc, blocked)
+                if h.name:
+                    scopes[-1][h.name] = "other"
                 _walk_body(h.body, scopes, in_tc, blocked)
             _walk_body(node.orelse, scopes, in_tc, blocked)
             _walk_body(node.finalbody, scopes, in_tc, blocked)
+            return
+        if isinstance(node, ast.Match):
+            _walk_node(node.subject, scopes, in_tc, blocked)
+            for case in node.cases:
+                _walk_node(case.pattern, scopes, in_tc, blocked)
+                for pat in ast.walk(case.pattern):
+                    if isinstance(pat, (ast.MatchAs, ast.MatchStar)) and pat.name:
+                        scopes[-1][pat.name] = "other"
+                    elif isinstance(pat, ast.MatchMapping) and pat.rest:
+                        scopes[-1][pat.rest] = "other"
+                if case.guard is not None:
+                    _walk_node(case.guard, scopes, in_tc, blocked)
+                _walk_body(case.body, scopes, in_tc, blocked)
             return
         for child in ast.iter_child_nodes(node):
             _walk_node(child, scopes, in_tc, blocked)
@@ -437,6 +463,105 @@ class TestModularizationStaticContracts(unittest.TestCase):
             EXPECTED_CONTEXT_MENUS,
         )
 
+    @staticmethod
+    def _scan_loop_lifecycle_calls(
+        mod_tree: ast.Module,
+        rel: str,
+    ) -> tuple[list[tuple[str, str, str, int]], list[tuple[str, str, str, int]], list[str]]:
+        start_sites: list[tuple[str, str, str, int]] = []
+        change_sites: list[tuple[str, str, str, int]] = []
+        dynamic_lookups: list[str] = []
+
+        def _extract_getattr_loop(expr: ast.AST) -> str | None:
+            if (
+                isinstance(expr, ast.Call)
+                and isinstance(expr.func, ast.Name)
+                and expr.func.id == "getattr"
+                and len(expr.args) >= 2
+                and isinstance(expr.args[1], ast.Constant)
+                and isinstance(expr.args[1].value, str)
+                and expr.args[1].value in EXPECTED_LOOPS
+            ):
+                return expr.args[1].value
+            return None
+
+        def _resolve_loop_expr(expr: ast.AST | None, aliases: dict[str, str]) -> str | None:
+            if expr is None:
+                return None
+            if isinstance(expr, ast.Attribute) and expr.attr in EXPECTED_LOOPS:
+                return expr.attr
+            if isinstance(expr, ast.Name):
+                if expr.id in EXPECTED_LOOPS:
+                    return expr.id
+                return aliases.get(expr.id)
+            if isinstance(expr, ast.NamedExpr):
+                return _resolve_loop_expr(expr.value, aliases)
+            return _extract_getattr_loop(expr)
+
+        def _scan_node(node: ast.AST, owner: str, aliases: dict[str, str]) -> None:
+            if isinstance(node, ast.ClassDef):
+                next_owner = f"{owner}.{node.name}" if owner else node.name
+                cls_aliases: dict[str, str] = {}
+                for child in node.body:
+                    _scan_node(child, next_owner, cls_aliases)
+                return
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                next_owner = f"{owner}.{node.name}" if owner else node.name
+                fn_aliases: dict[str, str] = {}
+                for child in node.body:
+                    _scan_node(child, next_owner, fn_aliases)
+                return
+            if isinstance(node, ast.Assign):
+                _scan_node(node.value, owner, aliases)
+                resolved = _resolve_loop_expr(node.value, aliases)
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        if resolved is not None:
+                            aliases[target.id] = resolved
+                        else:
+                            aliases.pop(target.id, None)
+                    else:
+                        _scan_node(target, owner, aliases)
+                return
+            if isinstance(node, ast.AnnAssign):
+                if node.value is not None:
+                    _scan_node(node.value, owner, aliases)
+                resolved = _resolve_loop_expr(node.value, aliases)
+                if isinstance(node.target, ast.Name):
+                    if resolved is not None:
+                        aliases[node.target.id] = resolved
+                    else:
+                        aliases.pop(node.target.id, None)
+                return
+            if isinstance(node, ast.NamedExpr):
+                _scan_node(node.value, owner, aliases)
+                resolved = _resolve_loop_expr(node.value, aliases)
+                if isinstance(node.target, ast.Name):
+                    if resolved is not None:
+                        aliases[node.target.id] = resolved
+                    else:
+                        aliases.pop(node.target.id, None)
+                return
+            if isinstance(node, ast.Call):
+                dyn_loop = _extract_getattr_loop(node)
+                if dyn_loop is not None:
+                    dynamic_lookups.append(f"{rel}:{node.lineno} ({owner}): getattr(..., {dyn_loop!r})")
+                if isinstance(node.func, ast.Attribute) and node.func.attr in {"start", "change_interval"}:
+                    target_loop = _resolve_loop_expr(node.func.value, aliases)
+                    if target_loop is not None:
+                        rec = (rel, owner, target_loop, node.lineno)
+                        if node.func.attr == "start":
+                            start_sites.append(rec)
+                        else:
+                            change_sites.append(rec)
+            for child in ast.iter_child_nodes(node):
+                _scan_node(child, owner, aliases)
+
+        mod_aliases: dict[str, str] = {}
+        for stmt in mod_tree.body:
+            _scan_node(stmt, "", mod_aliases)
+        return start_sites, change_sites, dynamic_lookups
+
     def test_loops_and_before_loops_parity_and_setup_hook_order(self) -> None:
         loop_defs: dict[str, tuple[str, str]] = {}
         before_defs: dict[str, str] = {}
@@ -489,47 +614,43 @@ class TestModularizationStaticContracts(unittest.TestCase):
             self.assertEqual(len(lines), 1, f"setup_hook() 中 {loop_name}.start() 必須剛好呼叫一次，實際: {lines}")
             self.assertGreater(lines[0], apply_line, f"{loop_name}.start() 必須位於 apply_loop_intervals() 之後")
 
+        # 自我檢測：區域變數別名與 getattr 動態取得 Loop 後呼叫 .start()／.change_interval() 皆須被攔截
+        sample_loop_abuse = ast.parse(
+            "class BadMixin:\n"
+            "    async def f1(self):\n"
+            "        loop = self.scheduled_push_loop\n"
+            "        loop.start()\n"
+            "    async def f2(self):\n"
+            "        loop = self.scheduled_push_loop\n"
+            "        l2 = loop\n"
+            "        l2.change_interval(seconds=60)\n"
+            "    async def f3(self):\n"
+            "        getattr(self, 'ddp_sync_watchdog_loop').start()\n"
+            "        lp = getattr(self, 'vip_watch_loop')\n"
+            "        lp.change_interval(minutes=5)\n"
+        )
+        s_starts, s_changes, s_dyn = self._scan_loop_lifecycle_calls(sample_loop_abuse, "<sample>")
+        self.assertEqual({x[2] for x in s_starts}, {"scheduled_push_loop", "ddp_sync_watchdog_loop"}, s_starts)
+        self.assertEqual({x[2] for x in s_changes}, {"scheduled_push_loop", "vip_watch_loop"}, s_changes)
+        self.assertEqual(len(s_dyn), 2, s_dyn)
+
         # 全專案掃描：強制 6 個 Loop 的 .start() 僅出現在 ACGNStockBot.setup_hook，
         # 5 個可變 Loop 的 .change_interval() 僅出現在 ACGNStockBot.apply_loop_intervals，
-        # 且 ddp_sync_watchdog_loop 全專案禁止呼叫 .change_interval()。
+        # 且禁止對 6 個 Loop 使用 getattr(..., '<loop_name>') 動態取得或修改 ddp_sync_watchdog_loop。
         variable_loops = set(EXPECTED_LOOPS.keys()) - {"ddp_sync_watchdog_loop"}
         start_sites: list[tuple[str, str, str, int]] = []
         change_sites: list[tuple[str, str, str, int]] = []
+        dynamic_lookups: list[str] = []
 
         for path in paths:
             rel = str(path.relative_to(REPO_ROOT))
             mod_tree = _parse_ast(path)
+            st, ch, dyn = self._scan_loop_lifecycle_calls(mod_tree, rel)
+            start_sites.extend(st)
+            change_sites.extend(ch)
+            dynamic_lookups.extend(dyn)
 
-            def _scan_calls(node: ast.AST, owner: str) -> None:
-                if isinstance(node, ast.ClassDef):
-                    next_owner = f"{owner}.{node.name}" if owner else node.name
-                    for child in node.body:
-                        _scan_calls(child, next_owner)
-                    return
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    next_owner = f"{owner}.{node.name}" if owner else node.name
-                    for child in node.body:
-                        _scan_calls(child, next_owner)
-                    return
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                    method = node.func.attr
-                    if method in {"start", "change_interval"}:
-                        target_loop = None
-                        if isinstance(node.func.value, ast.Attribute) and node.func.value.attr in EXPECTED_LOOPS:
-                            target_loop = node.func.value.attr
-                        elif isinstance(node.func.value, ast.Name) and node.func.value.id in EXPECTED_LOOPS:
-                            target_loop = node.func.value.id
-                        if target_loop is not None:
-                            rec = (rel, owner, target_loop, node.lineno)
-                            if method == "start":
-                                start_sites.append(rec)
-                            else:
-                                change_sites.append(rec)
-                for child in ast.iter_child_nodes(node):
-                    _scan_calls(child, owner)
-
-            for stmt in mod_tree.body:
-                _scan_calls(stmt, "")
+        self.assertEqual(dynamic_lookups, [], f"禁止以 getattr 動態存取背景 Loop 屬性: {dynamic_lookups}")
 
         bad_starts = [s for s in start_sites if not (s[0] == "bot.py" and s[1] == "ACGNStockBot.setup_hook")]
         self.assertEqual(bad_starts, [], f"偵測到 setup_hook() 以外的 Loop .start() 呼叫: {bad_starts}")
@@ -700,6 +821,30 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "        import bot\n"
         )
         self.assertEqual(len(self._find_runtime_bot_imports(sample, "<sample>")), 2)
+
+        sample_match_trystar = ast.parse(
+            "from typing import TYPE_CHECKING as TC\n"
+            "def h1(value):\n"
+            "    match value:\n"
+            "        case 1:\n"
+            "            import unrelated_module as TC\n"
+            "    if TC:\n"
+            "        import bot\n"
+            "def h2(value):\n"
+            "    match value:\n"
+            "        case TC:\n"
+            "            pass\n"
+            "    if TC:\n"
+            "        from bot import bot as b\n"
+            "def h3():\n"
+            "    try:\n"
+            "        pass\n"
+            "    except* Exception as TC:\n"
+            "        pass\n"
+            "    if TC:\n"
+            "        import bot\n"
+        )
+        self.assertEqual(len(self._find_runtime_bot_imports(sample_match_trystar, "<match_trystar>")), 3)
 
         violations: list[str] = []
         for path in sorted(ACGNBOT_DIR.rglob("*.py")):
