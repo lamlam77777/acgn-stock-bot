@@ -472,6 +472,17 @@ class TestModularizationStaticContracts(unittest.TestCase):
         change_sites: list[tuple[str, str, str, int]] = []
         dynamic_lookups: list[str] = []
 
+        def _copy_aliases(aliases: dict[str, set[str]]) -> dict[str, set[str]]:
+            return {k: set(v) for k, v in aliases.items()}
+
+        def _merge_aliases(*branch_maps: dict[str, set[str]]) -> dict[str, set[str]]:
+            merged: dict[str, set[str]] = {}
+            for bm in branch_maps:
+                for k, vals in bm.items():
+                    if vals:
+                        merged.setdefault(k, set()).update(vals)
+            return merged
+
         def _extract_getattr_loop(expr: ast.AST) -> str | None:
             if (
                 isinstance(expr, ast.Call)
@@ -485,81 +496,125 @@ class TestModularizationStaticContracts(unittest.TestCase):
                 return expr.args[1].value
             return None
 
-        def _resolve_loop_expr(expr: ast.AST | None, aliases: dict[str, str]) -> str | None:
+        def _resolve_loop_expr(expr: ast.AST | None, aliases: dict[str, set[str]]) -> set[str]:
             if expr is None:
-                return None
+                return set()
             if isinstance(expr, ast.Attribute) and expr.attr in EXPECTED_LOOPS:
-                return expr.attr
+                return {expr.attr}
             if isinstance(expr, ast.Name):
                 if expr.id in EXPECTED_LOOPS:
-                    return expr.id
-                return aliases.get(expr.id)
+                    return {expr.id}
+                return set(aliases.get(expr.id, ()))
             if isinstance(expr, ast.NamedExpr):
                 return _resolve_loop_expr(expr.value, aliases)
-            return _extract_getattr_loop(expr)
+            if isinstance(expr, ast.IfExp):
+                return _resolve_loop_expr(expr.body, aliases) | _resolve_loop_expr(expr.orelse, aliases)
+            dyn = _extract_getattr_loop(expr)
+            return {dyn} if dyn is not None else set()
 
-        def _scan_node(node: ast.AST, owner: str, aliases: dict[str, str]) -> None:
+        def _scan_stmts(stmts: list[ast.stmt], owner: str, aliases: dict[str, set[str]]) -> dict[str, set[str]]:
+            cur = _copy_aliases(aliases)
+            for s in stmts:
+                cur = _scan_node(s, owner, cur)
+            return cur
+
+        def _scan_node(node: ast.AST, owner: str, aliases: dict[str, set[str]]) -> dict[str, set[str]]:
             if isinstance(node, ast.ClassDef):
                 next_owner = f"{owner}.{node.name}" if owner else node.name
-                cls_aliases: dict[str, str] = {}
-                for child in node.body:
-                    _scan_node(child, next_owner, cls_aliases)
-                return
+                _scan_stmts(node.body, next_owner, {})
+                return aliases
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 next_owner = f"{owner}.{node.name}" if owner else node.name
-                fn_aliases: dict[str, str] = {}
-                for child in node.body:
-                    _scan_node(child, next_owner, fn_aliases)
-                return
+                _scan_stmts(node.body, next_owner, {})
+                return aliases
+            if isinstance(node, ast.If):
+                aliases = _scan_node(node.test, owner, aliases)
+                body_out = _scan_stmts(node.body, owner, aliases)
+                else_out = _scan_stmts(node.orelse, owner, aliases) if node.orelse else _copy_aliases(aliases)
+                return _merge_aliases(body_out, else_out)
+            if isinstance(node, (ast.For, ast.AsyncFor)):
+                aliases = _scan_node(node.iter, owner, aliases)
+                body_out = _scan_stmts(node.body, owner, aliases)
+                else_out = _scan_stmts(node.orelse, owner, aliases) if node.orelse else _copy_aliases(aliases)
+                return _merge_aliases(aliases, body_out, else_out)
+            if isinstance(node, ast.While):
+                aliases = _scan_node(node.test, owner, aliases)
+                body_out = _scan_stmts(node.body, owner, aliases)
+                else_out = _scan_stmts(node.orelse, owner, aliases) if node.orelse else _copy_aliases(aliases)
+                return _merge_aliases(aliases, body_out, else_out)
+            if isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    aliases = _scan_node(item, owner, aliases)
+                return _scan_stmts(node.body, owner, aliases)
+            if isinstance(node, (ast.Try, ast.TryStar)):
+                body_out = _scan_stmts(node.body, owner, aliases)
+                branches = [body_out]
+                handler_in = _merge_aliases(aliases, body_out)
+                for h in node.handlers:
+                    branches.append(_scan_stmts(h.body, owner, handler_in))
+                if node.orelse:
+                    branches.append(_scan_stmts(node.orelse, owner, body_out))
+                merged = _merge_aliases(*branches)
+                if node.finalbody:
+                    merged = _scan_stmts(node.finalbody, owner, merged)
+                return merged
+            if isinstance(node, ast.Match):
+                aliases = _scan_node(node.subject, owner, aliases)
+                branches = [_copy_aliases(aliases)]
+                for case in node.cases:
+                    case_in = _copy_aliases(aliases)
+                    if case.guard is not None:
+                        case_in = _scan_node(case.guard, owner, case_in)
+                    branches.append(_scan_stmts(case.body, owner, case_in))
+                return _merge_aliases(*branches)
             if isinstance(node, ast.Assign):
-                _scan_node(node.value, owner, aliases)
+                aliases = _scan_node(node.value, owner, aliases)
                 resolved = _resolve_loop_expr(node.value, aliases)
                 for target in node.targets:
                     if isinstance(target, ast.Name):
-                        if resolved is not None:
-                            aliases[target.id] = resolved
+                        if resolved:
+                            aliases[target.id] = set(resolved)
                         else:
                             aliases.pop(target.id, None)
                     else:
-                        _scan_node(target, owner, aliases)
-                return
+                        aliases = _scan_node(target, owner, aliases)
+                return aliases
             if isinstance(node, ast.AnnAssign):
                 if node.value is not None:
-                    _scan_node(node.value, owner, aliases)
+                    aliases = _scan_node(node.value, owner, aliases)
                 resolved = _resolve_loop_expr(node.value, aliases)
                 if isinstance(node.target, ast.Name):
-                    if resolved is not None:
-                        aliases[node.target.id] = resolved
+                    if resolved:
+                        aliases[node.target.id] = set(resolved)
                     else:
                         aliases.pop(node.target.id, None)
-                return
+                return aliases
             if isinstance(node, ast.NamedExpr):
-                _scan_node(node.value, owner, aliases)
+                aliases = _scan_node(node.value, owner, aliases)
                 resolved = _resolve_loop_expr(node.value, aliases)
                 if isinstance(node.target, ast.Name):
-                    if resolved is not None:
-                        aliases[node.target.id] = resolved
+                    if resolved:
+                        aliases[node.target.id] = set(resolved)
                     else:
                         aliases.pop(node.target.id, None)
-                return
+                return aliases
             if isinstance(node, ast.Call):
                 dyn_loop = _extract_getattr_loop(node)
                 if dyn_loop is not None:
                     dynamic_lookups.append(f"{rel}:{node.lineno} ({owner}): getattr(..., {dyn_loop!r})")
                 if isinstance(node.func, ast.Attribute) and node.func.attr in {"start", "change_interval"}:
-                    target_loop = _resolve_loop_expr(node.func.value, aliases)
-                    if target_loop is not None:
+                    target_loops = _resolve_loop_expr(node.func.value, aliases)
+                    for target_loop in sorted(target_loops):
                         rec = (rel, owner, target_loop, node.lineno)
                         if node.func.attr == "start":
                             start_sites.append(rec)
                         else:
                             change_sites.append(rec)
             for child in ast.iter_child_nodes(node):
-                _scan_node(child, owner, aliases)
+                aliases = _scan_node(child, owner, aliases)
+            return aliases
 
-        mod_aliases: dict[str, str] = {}
-        for stmt in mod_tree.body:
-            _scan_node(stmt, "", mod_aliases)
+        _scan_stmts(mod_tree.body, "", {})
         return start_sites, change_sites, dynamic_lookups
 
     def test_loops_and_before_loops_parity_and_setup_hook_order(self) -> None:
@@ -628,9 +683,18 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "        getattr(self, 'ddp_sync_watchdog_loop').start()\n"
             "        lp = getattr(self, 'vip_watch_loop')\n"
             "        lp.change_interval(minutes=5)\n"
+            "    async def f4(self, use_proxy):\n"
+            "        loop = self.refresh_rank_users_loop\n"
+            "        if use_proxy:\n"
+            "            loop = self.proxy\n"
+            "        loop.start()\n"
         )
         s_starts, s_changes, s_dyn = self._scan_loop_lifecycle_calls(sample_loop_abuse, "<sample>")
-        self.assertEqual({x[2] for x in s_starts}, {"scheduled_push_loop", "ddp_sync_watchdog_loop"}, s_starts)
+        self.assertEqual(
+            {x[2] for x in s_starts},
+            {"scheduled_push_loop", "ddp_sync_watchdog_loop", "refresh_rank_users_loop"},
+            s_starts,
+        )
         self.assertEqual({x[2] for x in s_changes}, {"scheduled_push_loop", "vip_watch_loop"}, s_changes)
         self.assertEqual(len(s_dyn), 2, s_dyn)
 
@@ -793,6 +857,24 @@ class TestModularizationStaticContracts(unittest.TestCase):
     @staticmethod
     def _find_runtime_bot_imports(tree: ast.Module, rel: str) -> list[str]:
         violations: list[str] = []
+        dyn_import_names: set[str] = {"__import__", "import_module"}
+
+        def _is_dyn_import_expr(expr: ast.AST | None) -> bool:
+            if expr is None:
+                return False
+            if isinstance(expr, ast.Name) and expr.id in dyn_import_names:
+                return True
+            if isinstance(expr, ast.Attribute) and expr.attr in {"__import__", "import_module"}:
+                return True
+            return False
+
+        def _extract_call_target_arg(call: ast.Call) -> ast.expr | None:
+            if call.args:
+                return call.args[0]
+            for kw in call.keywords:
+                if kw.arg == "name":
+                    return kw.value
+            return None
 
         def _on_node(node: ast.AST, in_tc: bool, _scopes: list[dict[str, str]]) -> None:
             if in_tc:
@@ -804,6 +886,27 @@ class TestModularizationStaticContracts(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 if node.module == "bot" or (node.module and node.module.startswith("bot.")):
                     violations.append(f"{rel}:{node.lineno} from {node.module} import ...")
+                elif node.module == "importlib":
+                    for a in node.names:
+                        if a.name == "import_module":
+                            dyn_import_names.add(a.asname or a.name)
+            elif isinstance(node, ast.Assign):
+                if _is_dyn_import_expr(node.value):
+                    for t in node.targets:
+                        if isinstance(t, ast.Name):
+                            dyn_import_names.add(t.id)
+            elif isinstance(node, ast.AnnAssign):
+                if _is_dyn_import_expr(node.value) and isinstance(node.target, ast.Name):
+                    dyn_import_names.add(node.target.id)
+            elif isinstance(node, ast.Call):
+                if _is_dyn_import_expr(node.func):
+                    target_arg = _extract_call_target_arg(node)
+                    if isinstance(target_arg, ast.Constant) and isinstance(target_arg.value, str):
+                        mod = target_arg.value
+                        if mod == "bot" or mod.startswith("bot."):
+                            violations.append(f"{rel}:{node.lineno} dynamic import {mod!r}")
+                    else:
+                        violations.append(f"{rel}:{node.lineno} dynamic import with non-literal target")
 
         _iter_lexical_nodes(tree, _on_node)
         return violations
@@ -845,6 +948,21 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "        import bot\n"
         )
         self.assertEqual(len(self._find_runtime_bot_imports(sample_match_trystar, "<match_trystar>")), 3)
+
+        sample_dynamic = ast.parse(
+            "import importlib\n"
+            "from importlib import import_module as im\n"
+            "loader = __import__\n"
+            "def f1():\n"
+            "    __import__('bot')\n"
+            "    importlib.import_module('bot.sub')\n"
+            "    loader('bot')\n"
+            "    im('bot')\n"
+            "    mod = 'bot'\n"
+            "    importlib.import_module(mod)\n"
+            "    importlib.import_module('json')\n"
+        )
+        self.assertEqual(len(self._find_runtime_bot_imports(sample_dynamic, "<dynamic>")), 5)
 
         violations: list[str] = []
         for path in sorted(ACGNBOT_DIR.rglob("*.py")):
