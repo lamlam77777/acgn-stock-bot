@@ -288,11 +288,13 @@ def _install_minimal_stubs() -> None:
             def __init__(self, fn, *, seconds=None):
                 self.fn = fn
                 self.seconds = seconds
+                self._before_loop = None
 
             def __call__(self, *args, **kwargs):
                 return self.fn(*args, **kwargs)
 
             def before_loop(self, fn):
+                self._before_loop = fn
                 return fn
 
             def after_loop(self, fn):

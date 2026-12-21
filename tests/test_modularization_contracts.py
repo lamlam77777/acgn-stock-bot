@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+import inspect
 import json
 import sys
 import types
@@ -123,6 +124,24 @@ ALLOWED_CLIENT_OVERRIDES: set[str] = {
     "on_raw_thread_delete",
 }
 
+# Python type.__new__ 自動產生的類別中繼屬性（不含任何執行期魔術方法）
+ALLOWED_CLASS_METADATA_DUNDERS: frozenset[str] = frozenset({
+    "__module__",
+    "__qualname__",
+    "__doc__",
+    "__dict__",
+    "__weakref__",
+    "__annotations__",
+    "__firstlineno__",
+    "__static_attributes__",
+    "__orig_bases__",
+    "__parameters__",
+    "__slots__",
+})
+
+# Mixin 僅允許純中繼屬性，禁止定義任何行為型魔術方法（如 __init__、__getattribute__、__setattr__ 等）
+ALLOWED_MIXIN_DUNDERS: frozenset[str] = ALLOWED_CLASS_METADATA_DUNDERS
+
 
 def _load_bot_module():
     if "bot" in sys.modules:
@@ -138,10 +157,57 @@ def _parse_ast(path: Path) -> ast.Module:
     return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
 
-def _is_type_checking_guard(test: ast.expr) -> bool:
-    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
-        return True
-    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+def _collect_verified_typing_guards(tree: ast.AST) -> tuple[set[str], set[str]]:
+    """收集確實源自 typing 且全模組未被覆寫或遮蔽的 typing 模組別名與 TYPE_CHECKING 別名。"""
+    typing_mod_names: set[str] = set()
+    tc_flag_names: set[str] = set()
+    rebound_names: set[str] = set()
+
+    if isinstance(tree, ast.Module):
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    bound = alias.asname or alias.name.split(".", 1)[0]
+                    if alias.name == "typing":
+                        typing_mod_names.add(bound)
+                    else:
+                        rebound_names.add(bound)
+            elif isinstance(stmt, ast.ImportFrom):
+                for alias in stmt.names:
+                    if alias.name == "*":
+                        continue
+                    bound = alias.asname or alias.name
+                    if stmt.level == 0 and stmt.module == "typing" and alias.name == "TYPE_CHECKING":
+                        tc_flag_names.add(bound)
+                    else:
+                        rebound_names.add(bound)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            rebound_names.add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            rebound_names.add(node.name)
+        elif isinstance(node, ast.arg):
+            rebound_names.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            rebound_names.add(node.name)
+
+    return typing_mod_names - rebound_names, tc_flag_names - rebound_names
+
+
+def _is_verified_type_checking_guard(
+    test: ast.expr,
+    typing_mod_names: set[str],
+    tc_flag_names: set[str],
+) -> bool:
+    if isinstance(test, ast.Name):
+        return test.id in tc_flag_names
+    if (
+        isinstance(test, ast.Attribute)
+        and isinstance(test.value, ast.Name)
+        and test.value.id in typing_mod_names
+        and test.attr == "TYPE_CHECKING"
+    ):
         return True
     return False
 
@@ -277,10 +343,11 @@ class TestModularizationStaticContracts(unittest.TestCase):
 
     @staticmethod
     def _find_disallowed_protocol_runtime_imports(tree: ast.AST) -> list[str]:
+        typing_mod_names, tc_flag_names = _collect_verified_typing_guards(tree)
         violations: list[str] = []
 
         def _visit_node(node: ast.AST, in_tc: bool = False) -> None:
-            if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+            if isinstance(node, ast.If) and _is_verified_type_checking_guard(node.test, typing_mod_names, tc_flag_names):
                 for child in node.body:
                     _visit_node(child, in_tc=True)
                 for child in node.orelse:
@@ -292,11 +359,18 @@ class TestModularizationStaticContracts(unittest.TestCase):
                         if alias.name != "typing":
                             violations.append(f"L{node.lineno}: import {alias.name}")
                 elif isinstance(node, ast.ImportFrom):
-                    if node.module == "__future__":
+                    if node.level != 0:
+                        violations.append(f"L{node.lineno}: relative import")
+                    elif node.module == "__future__":
                         if not any(a.name == "annotations" for a in node.names):
                             violations.append(f"L{node.lineno}: from __future__ import ...")
                     elif node.module != "typing":
                         violations.append(f"L{node.lineno}: from {node.module} import ...")
+                elif isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Name) and node.func.id in {"__import__", "import_module", "exec", "eval"}:
+                        violations.append(f"L{node.lineno}: dynamic call {node.func.id}()")
+                    elif isinstance(node.func, ast.Attribute) and node.func.attr in {"__import__", "import_module"}:
+                        violations.append(f"L{node.lineno}: dynamic call .{node.func.attr}()")
             for child in ast.iter_child_nodes(node):
                 _visit_node(child, in_tc=in_tc)
 
@@ -304,21 +378,39 @@ class TestModularizationStaticContracts(unittest.TestCase):
         return violations
 
     def test_protocols_module_pure_type_checking_zero_runtime_deps(self) -> None:
-        # 自我檢測：函式／控制流內的執行期外部匯入必須被攔截，TYPE_CHECKING 與 typing 須放行
-        sample = ast.parse(
+        # 自我檢測 1：合法 typing.TYPE_CHECKING 與別名放行；函式／控制流內的靜態與動態匯入必攔截
+        sample_ok_and_bad = ast.parse(
             "from __future__ import annotations\n"
-            "from typing import TYPE_CHECKING, Protocol\n"
-            "if TYPE_CHECKING:\n"
+            "import typing as t\n"
+            "from typing import TYPE_CHECKING as TC, Protocol\n"
+            "if t.TYPE_CHECKING:\n"
+            "    import asyncio\n"
+            "if TC:\n"
             "    import discord\n"
             "def helper():\n"
             "    import discord\n"
             "    from storage import Storage\n"
+            "    __import__('discord')\n"
+            "    importlib.import_module('discord')\n"
         )
-        self.assertEqual(len(self._find_disallowed_protocol_runtime_imports(sample)), 2)
+        self.assertEqual(len(self._find_disallowed_protocol_runtime_imports(sample_ok_and_bad)), 4)
+
+        # 自我檢測 2：非 typing 來源的 .TYPE_CHECKING 與被覆寫的 TYPE_CHECKING 不可放行
+        sample_spoofed = ast.parse(
+            "from __future__ import annotations\n"
+            "from typing import TYPE_CHECKING\n"
+            "TYPE_CHECKING = True\n"
+            "if TYPE_CHECKING:\n"
+            "    import discord\n"
+            "if unrelated.TYPE_CHECKING:\n"
+            "    import storage\n"
+        )
+        self.assertEqual(len(self._find_disallowed_protocol_runtime_imports(sample_spoofed)), 2)
 
         proto_path = ACGNBOT_DIR / "protocols.py"
         self.assertTrue(proto_path.is_file(), "acgnbot/protocols.py 必須存在")
         tree = _parse_ast(proto_path)
+        typing_mod_names, tc_flag_names = _collect_verified_typing_guards(tree)
 
         has_future_annotations = any(
             isinstance(node, ast.ImportFrom)
@@ -329,17 +421,21 @@ class TestModularizationStaticContracts(unittest.TestCase):
         self.assertTrue(has_future_annotations, "protocols.py 必須啟用 from __future__ import annotations")
         for node in tree.body:
             if isinstance(node, ast.If):
-                self.assertTrue(_is_type_checking_guard(node.test), "protocols.py 頂層僅允許 if TYPE_CHECKING: 分支")
+                self.assertTrue(
+                    _is_verified_type_checking_guard(node.test, typing_mod_names, tc_flag_names),
+                    "protocols.py 頂層僅允許來自 typing 的 if TYPE_CHECKING: 分支",
+                )
 
         violations = self._find_disallowed_protocol_runtime_imports(tree)
         self.assertEqual(violations, [], f"protocols.py 偵測到禁止的執行期匯入: {violations}")
 
     @staticmethod
     def _find_runtime_bot_imports(tree: ast.AST, rel: str) -> list[str]:
+        typing_mod_names, tc_flag_names = _collect_verified_typing_guards(tree)
         violations: list[str] = []
 
         def _visit_node(node: ast.AST, in_tc: bool = False) -> None:
-            if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+            if isinstance(node, ast.If) and _is_verified_type_checking_guard(node.test, typing_mod_names, tc_flag_names):
                 for child in node.body:
                     _visit_node(child, in_tc=True)
                 for child in node.orelse:
@@ -393,54 +489,69 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
         self.assertIs(mro[1], discord.Client, "ACGNStockBot.__mro__[1] 必須維持為 discord.Client")
         self.assertNotIn(BotHost, mro, "BotHost 不可進入執行期 MRO")
 
+    @staticmethod
+    def _audit_mro_collisions(bot_cls: type, client_cls: type) -> list[str]:
+        issues: list[str] = []
+        client_mro_set = set(client_cls.__mro__)
+        mixins = [c for c in bot_cls.__mro__[1:] if c not in client_mro_set]
+
+        client_attrs: set[str] = set()
+        for c in client_cls.__mro__:
+            if c is object:
+                continue
+            for name in c.__dict__:
+                if name not in ALLOWED_CLASS_METADATA_DUNDERS:
+                    client_attrs.add(name)
+
+        bot_own_attrs = {
+            name for name in bot_cls.__dict__ if name not in ALLOWED_CLASS_METADATA_DUNDERS
+        }
+        unexpected_bot_overrides = (bot_own_attrs & client_attrs) - ALLOWED_CLIENT_OVERRIDES
+        for name in sorted(unexpected_bot_overrides):
+            issues.append(f"ACGNStockBot 未預期覆寫 {client_cls.__name__}.{name}")
+
+        seen_by_mixin: dict[str, str] = {}
+        for mixin in mixins:
+            for name in mixin.__dict__:
+                if name in ALLOWED_CLASS_METADATA_DUNDERS:
+                    continue
+                if name.startswith("__") and name.endswith("__") and name not in ALLOWED_MIXIN_DUNDERS:
+                    issues.append(f"Mixin {mixin.__name__} 禁止定義特殊方法 {name}")
+                if name in client_attrs:
+                    issues.append(f"Mixin {mixin.__name__}.{name} 與 {client_cls.__name__} 撞名")
+                if name in bot_own_attrs:
+                    issues.append(f"Mixin {mixin.__name__}.{name} 與 {bot_cls.__name__} 同名，會被靜默遮蔽")
+                if name in seen_by_mixin:
+                    issues.append(f"Mixin 方法撞名: {mixin.__name__}.{name} 與 {seen_by_mixin[name]}.{name}")
+                else:
+                    seen_by_mixin[name] = mixin.__name__
+        return issues
+
     def test_full_inheritance_chain_no_unexpected_shadowing(self) -> None:
         bot_mod = _load_bot_module()
         import discord
 
-        bot_cls = bot_mod.ACGNStockBot
-        client_mro_set = set(discord.Client.__mro__)
-        mixins = [c for c in bot_cls.__mro__[1:] if c not in client_mro_set]
+        # 自我檢測：Mixin 定義 __getattribute__ 或 __setattr__ 時必須被攔截
+        class _FakeClient:
+            def close(self):
+                pass
 
-        client_attrs: set[str] = set()
-        for c in discord.Client.__mro__:
-            if c is object:
-                continue
-            for name in c.__dict__:
-                if not (name.startswith("__") and name.endswith("__")):
-                    client_attrs.add(name)
+        class _BadMixin:
+            def __getattribute__(self, name):
+                return super().__getattribute__(name)
 
-        bot_own_attrs = {
-            name for name in bot_cls.__dict__
-            if not (name.startswith("__") and name.endswith("__")) or name in {"__init__", "__aexit__"}
-        }
-        unexpected_bot_overrides = (bot_own_attrs & client_attrs) - ALLOWED_CLIENT_OVERRIDES
-        self.assertEqual(
-            unexpected_bot_overrides,
-            set(),
-            f"ACGNStockBot 出現未預期覆寫 discord.Client 的方法: {sorted(unexpected_bot_overrides)}",
-        )
+            def __setattr__(self, name, value):
+                super().__setattr__(name, value)
 
-        seen_by_mixin: dict[str, str] = {}
-        for mixin in mixins:
-            self.assertNotIn("__init__", mixin.__dict__, f"Mixin {mixin.__name__} 不可定義 __init__")
-            for name in mixin.__dict__:
-                if name.startswith("__") and name.endswith("__"):
-                    continue
-                self.assertNotIn(
-                    name,
-                    client_attrs,
-                    f"Mixin {mixin.__name__}.{name} 與 discord.Client 撞名",
-                )
-                self.assertNotIn(
-                    name,
-                    bot_own_attrs,
-                    f"Mixin {mixin.__name__}.{name} 與 ACGNStockBot 同名，會被靜默遮蔽",
-                )
-                if name in seen_by_mixin:
-                    self.fail(
-                        f"Mixin 方法撞名: {mixin.__name__}.{name} 與 {seen_by_mixin[name]}.{name}"
-                    )
-                seen_by_mixin[name] = mixin.__name__
+        class _BadBot(_FakeClient, _BadMixin):
+            pass
+
+        bad_issues = self._audit_mro_collisions(_BadBot, _FakeClient)
+        self.assertTrue(any("__getattribute__" in msg for msg in bad_issues), f"未攔截 __getattribute__: {bad_issues}")
+        self.assertTrue(any("__setattr__" in msg for msg in bad_issues), f"未攔截 __setattr__: {bad_issues}")
+
+        issues = self._audit_mro_collisions(bot_mod.ACGNStockBot, discord.Client)
+        self.assertEqual(issues, [], f"繼承鏈存在未預期衝突或禁止的特殊方法: {issues}")
 
     def test_apply_loop_intervals_updates_variable_loops_and_keeps_watchdog_fixed(self) -> None:
         bot_mod = _load_bot_module()
@@ -496,16 +607,56 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
     def test_real_loop_descriptors_and_post_apply_intervals(self) -> None:
         bot_mod = _load_bot_module()
         bot_cls = bot_mod.ACGNStockBot
+        inst = bot_mod.bot
 
-        for loop_name in EXPECTED_LOOPS:
+        def _defining_class(cls: type, attr: str) -> type | None:
+            for base in cls.__mro__:
+                if attr in base.__dict__:
+                    return base
+            return None
+
+        for loop_name, before_name in EXPECTED_LOOPS.items():
             desc = getattr(bot_cls, loop_name, None)
             self.assertIsNotNone(desc, f"ACGNStockBot 缺少 Loop: {loop_name}")
+            self.assertIs(getattr(bot_cls, loop_name), desc, f"{loop_name} descriptor 身分不穩定")
+
+            loop_owner = _defining_class(bot_cls, loop_name)
+            before_owner = _defining_class(bot_cls, before_name)
+            self.assertIsNotNone(loop_owner, f"找不到 {loop_name} 的定義類別")
+            self.assertIs(
+                loop_owner,
+                before_owner,
+                f"{loop_name}（定義於 {loop_owner}）與 {before_name}（定義於 {before_owner}）必須成對位於同一類別",
+            )
+
             coro = getattr(desc, "coro", getattr(desc, "fn", None))
-            self.assertTrue(callable(coro), f"{loop_name} 缺少可呼叫的 coro/fn")
+            self.assertTrue(inspect.iscoroutinefunction(coro), f"{loop_name} 的 coro 必須為 async 函式")
+            self.assertEqual(coro.__name__, loop_name, f"{loop_name} 的 coro 名稱不符: {coro.__name__}")
+
+            before_attr = getattr(bot_cls, before_name, None)
+            self.assertTrue(inspect.iscoroutinefunction(before_attr), f"{before_name} 必須為 async 函式")
+            self.assertEqual(before_attr.__name__, before_name)
+
+            before_cb = getattr(desc, "_before_loop", None)
+            self.assertIs(before_cb, before_attr, f"{loop_name}._before_loop 必須綁定原始 {before_name} 函式")
+
+            inst_loop = getattr(inst, loop_name)
+            self.assertIs(getattr(inst, loop_name), inst_loop, f"實例上的 {loop_name} 不可重複重建")
+            inst_coro = getattr(inst_loop, "coro", getattr(inst_loop, "fn", None))
+            self.assertIs(inst_coro, coro, f"實例上的 {loop_name} coro 與類別 descriptor 身分不一致")
+            self.assertIs(
+                getattr(inst_loop, "_before_loop", None),
+                before_attr,
+                f"實例上的 {loop_name}._before_loop 與 {before_name} 身分不一致",
+            )
 
         if hasattr(bot_cls.ddp_sync_watchdog_loop, "coro"):
+            from discord.ext import tasks
+
+            for loop_name in EXPECTED_LOOPS:
+                self.assertIsInstance(getattr(bot_cls, loop_name), tasks.Loop)
+                self.assertIsInstance(getattr(inst, loop_name), tasks.Loop)
             self.assertEqual(bot_cls.ddp_sync_watchdog_loop.seconds, 30)
-            inst = bot_mod.bot
             orig_cfg = {
                 "schedule_check_sec": int(inst.scheduled_push_loop.seconds),
                 "catalog_refresh_min": int(inst.refresh_company_catalog_loop.minutes),
