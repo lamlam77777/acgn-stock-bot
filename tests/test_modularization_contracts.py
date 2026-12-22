@@ -548,6 +548,29 @@ class TestModularizationStaticContracts(unittest.TestCase):
             elif isinstance(target, ast.Starred):
                 _bind_target_expr(target.value, resolved, aliases)
 
+        def _bind_assign_target(target: ast.AST, value: ast.AST | None, aliases: dict[str, set[str]]) -> None:
+            if isinstance(target, ast.Name):
+                res = _resolve_loop_expr(value, aliases)
+                if res:
+                    aliases[target.id] = set(res)
+                else:
+                    aliases.pop(target.id, None)
+                return
+            if isinstance(target, (ast.Tuple, ast.List)):
+                if (
+                    isinstance(value, (ast.Tuple, ast.List))
+                    and len(target.elts) == len(value.elts)
+                    and not any(isinstance(e, ast.Starred) for e in target.elts)
+                    and not any(isinstance(e, ast.Starred) for e in value.elts)
+                ):
+                    for t_elt, v_elt in zip(target.elts, value.elts):
+                        _bind_assign_target(t_elt, v_elt, aliases)
+                    return
+                _bind_target_expr(target, _resolve_iter_elements(value, aliases), aliases)
+                return
+            if isinstance(target, ast.Starred):
+                _bind_target_expr(target.value, _resolve_iter_elements(value, aliases), aliases)
+
         def _scan_stmts(stmts: list[ast.stmt], owner: str, aliases: dict[str, set[str]]) -> dict[str, set[str]]:
             cur = _copy_aliases(aliases)
             for s in stmts:
@@ -620,13 +643,9 @@ class TestModularizationStaticContracts(unittest.TestCase):
                 return _merge_aliases(*branches)
             if isinstance(node, ast.Assign):
                 aliases = _scan_node(node.value, owner, aliases)
-                resolved = _resolve_loop_expr(node.value, aliases)
                 for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        if resolved:
-                            aliases[target.id] = set(resolved)
-                        else:
-                            aliases.pop(target.id, None)
+                    if isinstance(target, (ast.Name, ast.Tuple, ast.List, ast.Starred)):
+                        _bind_assign_target(target, node.value, aliases)
                     else:
                         aliases = _scan_node(target, owner, aliases)
                 return aliases
@@ -746,11 +765,24 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "        match self.daily_db_backup_loop:\n"
             "            case lp:\n"
             "                lp.change_interval(hours=12)\n"
+            "    async def f7(self):\n"
+            "        (loop,) = (self.scheduled_push_loop,)\n"
+            "        loop.start()\n"
+            "        a, (b, c) = (self.other, (self.vip_watch_loop, self.other2))\n"
+            "        b.change_interval(minutes=5)\n"
+            "        first, *rest = [self.daily_db_backup_loop, self.other]\n"
+            "        first.start()\n"
         )
         s_starts, s_changes, s_dyn = self._scan_loop_lifecycle_calls(sample_loop_abuse, "<sample>")
         self.assertEqual(
             {x[2] for x in s_starts},
-            {"scheduled_push_loop", "ddp_sync_watchdog_loop", "refresh_rank_users_loop", "refresh_company_catalog_loop"},
+            {
+                "scheduled_push_loop",
+                "ddp_sync_watchdog_loop",
+                "refresh_rank_users_loop",
+                "refresh_company_catalog_loop",
+                "daily_db_backup_loop",
+            },
             s_starts,
         )
         self.assertEqual(
@@ -1104,6 +1136,54 @@ class TestModularizationStaticContracts(unittest.TestCase):
                 return _is_dyn_import_expr(expr.body, dyn_scopes) or _is_dyn_import_expr(expr.orelse, dyn_scopes)
             return False
 
+        def _expr_has_dyn_import(expr: ast.AST | None, dyn_scopes: list[dict[str, set[str]]]) -> bool:
+            if expr is None:
+                return False
+            if _is_dyn_import_expr(expr, dyn_scopes):
+                return True
+            if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+                return any(
+                    _expr_has_dyn_import(e.value if isinstance(e, ast.Starred) else e, dyn_scopes)
+                    for e in expr.elts
+                )
+            if isinstance(expr, ast.Dict):
+                return any(_expr_has_dyn_import(v, dyn_scopes) for v in expr.values)
+            if isinstance(expr, ast.Call):
+                if isinstance(expr.func, ast.Name) and expr.func.id in {"tuple", "list", "set", "iter", "reversed", "enumerate"} and expr.args:
+                    return _expr_has_dyn_import(expr.args[0], dyn_scopes)
+                if isinstance(expr.func, ast.Attribute) and expr.func.attr in {"values", "items"}:
+                    return _expr_has_dyn_import(expr.func.value, dyn_scopes)
+            return False
+
+        def _bind_dyn_flag(target: ast.AST, is_dyn: bool, cur_dyn: dict[str, set[str]]) -> None:
+            tag = {"dyn_import"} if is_dyn else {"other"}
+            if isinstance(target, ast.Name):
+                cur_dyn[target.id] = set(tag)
+            elif isinstance(target, (ast.Tuple, ast.List)):
+                for elt in target.elts:
+                    _bind_dyn_flag(elt, is_dyn, cur_dyn)
+            elif isinstance(target, ast.Starred):
+                _bind_dyn_flag(target.value, is_dyn, cur_dyn)
+
+        def _bind_dyn_assign(target: ast.AST, value: ast.AST | None, cur_dyn: dict[str, set[str]], dyn_scopes: list[dict[str, set[str]]]) -> None:
+            if isinstance(target, ast.Name):
+                cur_dyn[target.id] = {"dyn_import"} if _is_dyn_import_expr(value, dyn_scopes) else {"other"}
+                return
+            if isinstance(target, (ast.Tuple, ast.List)):
+                if (
+                    isinstance(value, (ast.Tuple, ast.List))
+                    and len(target.elts) == len(value.elts)
+                    and not any(isinstance(e, ast.Starred) for e in target.elts)
+                    and not any(isinstance(e, ast.Starred) for e in value.elts)
+                ):
+                    for t_elt, v_elt in zip(target.elts, value.elts):
+                        _bind_dyn_assign(t_elt, v_elt, cur_dyn, dyn_scopes)
+                    return
+                _bind_dyn_flag(target, _expr_has_dyn_import(value, dyn_scopes), cur_dyn)
+                return
+            if isinstance(target, ast.Starred):
+                _bind_dyn_flag(target.value, _expr_has_dyn_import(value, dyn_scopes), cur_dyn)
+
         def _extract_call_target_arg(call: ast.Call) -> ast.expr | None:
             if call.args:
                 return call.args[0]
@@ -1158,10 +1238,8 @@ class TestModularizationStaticContracts(unittest.TestCase):
                         else:
                             cur_dyn[bound] = {"other"}
                 elif isinstance(node, ast.Assign):
-                    is_dyn = _is_dyn_import_expr(node.value, dyn_scopes)
                     for t in node.targets:
-                        if isinstance(t, ast.Name):
-                            cur_dyn[t.id] = {"dyn_import"} if is_dyn else {"other"}
+                        _bind_dyn_assign(t, node.value, cur_dyn, dyn_scopes)
                 elif isinstance(node, ast.AnnAssign):
                     if isinstance(node.target, ast.Name):
                         is_dyn = _is_dyn_import_expr(node.value, dyn_scopes)
@@ -1233,7 +1311,10 @@ class TestModularizationStaticContracts(unittest.TestCase):
             if isinstance(node, (ast.For, ast.AsyncFor)):
                 cur_dyn = _walk_node(node.iter, tc_scopes, dyn_scopes, in_tc, blocked)
                 dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
-                b_out = _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked)
+                iter_has_dyn = (not in_tc) and _expr_has_dyn_import(node.iter, dyn_scopes)
+                b_in = _copy_map(cur_dyn)
+                _bind_dyn_flag(node.target, iter_has_dyn, b_in)
+                b_out = _walk_body(node.body, tc_scopes, [*dyn_scopes[:-1], b_in], in_tc, blocked)
                 e_out = _walk_body(node.orelse, tc_scopes, dyn_scopes, in_tc, blocked) if node.orelse else _copy_map(cur_dyn)
                 return _merge_maps(cur_dyn, b_out, e_out)
             if isinstance(node, ast.While):
@@ -1268,16 +1349,18 @@ class TestModularizationStaticContracts(unittest.TestCase):
             if isinstance(node, ast.Match):
                 cur_dyn = _walk_node(node.subject, tc_scopes, dyn_scopes, in_tc, blocked)
                 dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
+                subj_has_dyn = (not in_tc) and _expr_has_dyn_import(node.subject, dyn_scopes)
+                cap_tag = {"dyn_import"} if subj_has_dyn else {"other"}
                 branches = [_copy_map(cur_dyn)]
                 for case in node.cases:
                     c_scope = _copy_map(cur_dyn)
                     for pat in ast.walk(case.pattern):
                         if isinstance(pat, (ast.MatchAs, ast.MatchStar)) and pat.name:
                             tc_scopes[-1][pat.name] = "other"
-                            c_scope[pat.name] = {"other"}
+                            c_scope[pat.name] = set(cap_tag)
                         elif isinstance(pat, ast.MatchMapping) and pat.rest:
                             tc_scopes[-1][pat.rest] = "other"
-                            c_scope[pat.rest] = {"other"}
+                            c_scope[pat.rest] = set(cap_tag)
                     if case.guard is not None:
                         _walk_node(case.guard, tc_scopes, [*dyn_scopes[:-1], c_scope], in_tc, blocked)
                     branches.append(_walk_body(case.body, tc_scopes, [*dyn_scopes[:-1], c_scope], in_tc, blocked))
@@ -1368,8 +1451,18 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "    except Exception:\n"
             "        fn = safe_function\n"
             "    fn('bot')\n"
+            "def via_for():\n"
+            "    for loader in (__import__,):\n"
+            "        loader('bot')\n"
+            "def via_match():\n"
+            "    match __import__:\n"
+            "        case loader:\n"
+            "            loader('bot')\n"
+            "def via_unpack():\n"
+            "    (loader,) = (__import__,)\n"
+            "    loader('bot')\n"
         )
-        self.assertEqual(len(self._find_runtime_bot_imports(sample_dynamic, "<dynamic>")), 9)
+        self.assertEqual(len(self._find_runtime_bot_imports(sample_dynamic, "<dynamic>")), 12)
 
         violations: list[str] = []
         for path in sorted(ACGNBOT_DIR.rglob("*.py")):
