@@ -386,6 +386,122 @@ def _iter_lexical_nodes(
     _walk_body(tree.body, [mod_scope], False, mod_blocked)
 
 
+def _collect_direct_scope_locals(body: list[ast.stmt]) -> set[str]:
+    """收集單一函式詞法作用域內（不跨巢狀函式／類別）的區域綁定名稱，排除 global／nonlocal 宣告。"""
+    bound: set[str] = set()
+    declared_outer: set[str] = set()
+
+    def _mark_target(target: ast.AST | None) -> None:
+        if target is None:
+            return
+        for sub in ast.walk(target):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, (ast.Store, ast.Del)):
+                bound.add(sub.id)
+
+    def _collect_walrus(expr: ast.AST | None) -> None:
+        if expr is None:
+            return
+        if isinstance(expr, ast.Lambda):
+            for d in expr.args.defaults:
+                _collect_walrus(d)
+            for d in expr.args.kw_defaults:
+                _collect_walrus(d)
+            return
+        if isinstance(expr, ast.NamedExpr) and isinstance(expr.target, ast.Name):
+            bound.add(expr.target.id)
+        for child in ast.iter_child_nodes(expr):
+            _collect_walrus(child)
+
+    def _walk_stmt(stmt: ast.stmt) -> None:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            bound.add(stmt.name)
+            for dec in stmt.decorator_list:
+                _collect_walrus(dec)
+            for d in stmt.args.defaults:
+                _collect_walrus(d)
+            for d in stmt.args.kw_defaults:
+                _collect_walrus(d)
+            return
+        if isinstance(stmt, ast.ClassDef):
+            bound.add(stmt.name)
+            for dec in stmt.decorator_list:
+                _collect_walrus(dec)
+            for b in stmt.bases:
+                _collect_walrus(b)
+            for kw in stmt.keywords:
+                _collect_walrus(kw.value)
+            return
+        if isinstance(stmt, (ast.Global, ast.Nonlocal)):
+            declared_outer.update(stmt.names)
+            return
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                bound.add(alias.asname or alias.name.split(".", 1)[0])
+            return
+        if isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                if alias.name != "*":
+                    bound.add(alias.asname or alias.name)
+            return
+        if isinstance(stmt, ast.Assign):
+            for t in stmt.targets:
+                _mark_target(t)
+            _collect_walrus(stmt.value)
+        elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+            _mark_target(stmt.target)
+            _collect_walrus(stmt.value)
+        elif isinstance(stmt, ast.Delete):
+            for t in stmt.targets:
+                _mark_target(t)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            _mark_target(stmt.target)
+            _collect_walrus(stmt.iter)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                _mark_target(item.optional_vars)
+                _collect_walrus(item.context_expr)
+        elif isinstance(stmt, (ast.Try, ast.TryStar)):
+            for h in stmt.handlers:
+                if h.name:
+                    bound.add(h.name)
+        elif isinstance(stmt, ast.Match):
+            _collect_walrus(stmt.subject)
+            for case in stmt.cases:
+                for pat in ast.walk(case.pattern):
+                    if isinstance(pat, (ast.MatchAs, ast.MatchStar)) and pat.name:
+                        bound.add(pat.name)
+                    elif isinstance(pat, ast.MatchMapping) and pat.rest:
+                        bound.add(pat.rest)
+                _collect_walrus(case.guard)
+        else:
+            for field, val in ast.iter_fields(stmt):
+                if field not in {"body", "orelse", "finalbody", "handlers", "cases"}:
+                    if isinstance(val, ast.AST):
+                        _collect_walrus(val)
+                    elif isinstance(val, list):
+                        for item in val:
+                            if isinstance(item, ast.AST):
+                                _collect_walrus(item)
+        for field in ("body", "orelse", "finalbody"):
+            sub_stmts = getattr(stmt, field, None)
+            if isinstance(sub_stmts, list):
+                for s in sub_stmts:
+                    if isinstance(s, ast.stmt):
+                        _walk_stmt(s)
+        if isinstance(stmt, (ast.Try, ast.TryStar)):
+            for h in stmt.handlers:
+                for s in h.body:
+                    _walk_stmt(s)
+        elif isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                for s in case.body:
+                    _walk_stmt(s)
+
+    for s in body:
+        _walk_stmt(s)
+    return bound - declared_outer
+
+
 def _is_statically_nonempty_iter(expr: ast.AST) -> bool:
     """僅對不可遮蔽的語法常值判定必定非空；函式呼叫（含 range()）一律保守視為可能為空。"""
     if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
@@ -632,15 +748,71 @@ class TestModularizationStaticContracts(unittest.TestCase):
             if isinstance(target, ast.Starred):
                 _bind_target_expr(target.value, _resolve_iter_elements(value, aliases), aliases)
 
+        def _record_summary(summary: dict[str, set[str]] | None, aliases: dict[str, set[str]]) -> None:
+            if summary is None:
+                return
+            for k, vals in aliases.items():
+                if vals:
+                    summary.setdefault(k, set()).update(vals)
+
+        def _scan_scope(stmts: list[ast.stmt], owner: str, initial_aliases: dict[str, set[str]]) -> None:
+            pending_fns: list[tuple[ast.AST, str]] = []
+            scope_summary: dict[str, set[str]] = _copy_aliases(initial_aliases)
+            _scan_stmts(
+                stmts,
+                owner,
+                initial_aliases,
+                closure_aliases=None,
+                scope_summary=scope_summary,
+                pending_fns=pending_fns,
+            )
+            for fn_node, fn_owner in pending_fns:
+                if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    all_args = (
+                        *fn_node.args.posonlyargs,
+                        *fn_node.args.args,
+                        *fn_node.args.kwonlyargs,
+                        *([fn_node.args.vararg] if fn_node.args.vararg else []),
+                        *([fn_node.args.kwarg] if fn_node.args.kwarg else []),
+                    )
+                    fn_aliases = _copy_aliases(scope_summary)
+                    for arg in all_args:
+                        fn_aliases.pop(arg.arg, None)
+                    for local_name in _collect_direct_scope_locals(fn_node.body):
+                        fn_aliases.pop(local_name, None)
+                    _scan_scope(fn_node.body, fn_owner, fn_aliases)
+                elif isinstance(fn_node, ast.Lambda):
+                    lam_aliases = _copy_aliases(scope_summary)
+                    for arg in (
+                        *fn_node.args.posonlyargs,
+                        *fn_node.args.args,
+                        *fn_node.args.kwonlyargs,
+                        *([fn_node.args.vararg] if fn_node.args.vararg else []),
+                        *([fn_node.args.kwarg] if fn_node.args.kwarg else []),
+                    ):
+                        lam_aliases.pop(arg.arg, None)
+                    _scan_node(fn_node.body, fn_owner, lam_aliases, None, True, None, None, None)
+
         def _scan_stmts(
             stmts: list[ast.stmt],
             owner: str,
             aliases: dict[str, set[str]],
             closure_aliases: dict[str, set[str]] | None = None,
+            scope_summary: dict[str, set[str]] | None = None,
+            pending_fns: list[tuple[ast.AST, str]] | None = None,
         ) -> dict[str, set[str]]:
             cur = _copy_aliases(aliases)
+            _record_summary(scope_summary, cur)
             for s in stmts:
-                cur = _scan_node(s, owner, cur, closure_aliases=closure_aliases)
+                cur = _scan_node(
+                    s,
+                    owner,
+                    cur,
+                    closure_aliases=closure_aliases,
+                    scope_summary=scope_summary,
+                    pending_fns=pending_fns,
+                )
+                _record_summary(scope_summary, cur)
             return cur
 
         def _scan_node(
@@ -650,30 +822,40 @@ class TestModularizationStaticContracts(unittest.TestCase):
             walrus_ctx: tuple[dict[str, set[str]], dict[str, set[str]]] | None = None,
             walrus_definite: bool = True,
             closure_aliases: dict[str, set[str]] | None = None,
+            scope_summary: dict[str, set[str]] | None = None,
+            pending_fns: list[tuple[ast.AST, str]] | None = None,
         ) -> dict[str, set[str]]:
             if isinstance(node, ast.ClassDef):
                 def_owner = f"{owner}.<def:{node.name}>" if owner else f"<def:{node.name}>"
                 for dec in node.decorator_list:
-                    aliases = _scan_node(dec, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases)
+                    aliases = _scan_node(dec, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases, scope_summary, pending_fns)
                 for base in node.bases:
-                    aliases = _scan_node(base, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases)
+                    aliases = _scan_node(base, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases, scope_summary, pending_fns)
                 for kw in node.keywords:
-                    aliases = _scan_node(kw.value, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases)
+                    aliases = _scan_node(kw.value, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases, scope_summary, pending_fns)
                 outer_for_methods = _copy_aliases(closure_aliases if closure_aliases is not None else aliases)
                 next_owner = f"{owner}.{node.name}" if owner else node.name
-                _scan_stmts(node.body, next_owner, _copy_aliases(aliases), closure_aliases=outer_for_methods)
+                # 類別主體變數不寫入外層 scope_summary，但類別內方法仍延後至外層 scope 完成後以完整外層摘要掃描
+                _scan_stmts(
+                    node.body,
+                    next_owner,
+                    _copy_aliases(aliases),
+                    closure_aliases=outer_for_methods,
+                    scope_summary=None,
+                    pending_fns=pending_fns,
+                )
                 aliases = _copy_aliases(aliases)
                 aliases.pop(node.name, None)
                 return aliases
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 def_owner = f"{owner}.<def:{node.name}>" if owner else f"<def:{node.name}>"
                 for dec in node.decorator_list:
-                    aliases = _scan_node(dec, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases)
+                    aliases = _scan_node(dec, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases, scope_summary, pending_fns)
                 for default in node.args.defaults:
-                    aliases = _scan_node(default, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases)
+                    aliases = _scan_node(default, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases, scope_summary, pending_fns)
                 for default in node.args.kw_defaults:
                     if default is not None:
-                        aliases = _scan_node(default, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases)
+                        aliases = _scan_node(default, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases, scope_summary, pending_fns)
                 all_args = (
                     *node.args.posonlyargs,
                     *node.args.args,
@@ -683,53 +865,58 @@ class TestModularizationStaticContracts(unittest.TestCase):
                 )
                 for arg in all_args:
                     if arg.annotation is not None:
-                        aliases = _scan_node(arg.annotation, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases)
+                        aliases = _scan_node(arg.annotation, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases, scope_summary, pending_fns)
                 if node.returns is not None:
-                    aliases = _scan_node(node.returns, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases)
-                fn_aliases = _copy_aliases(closure_aliases if closure_aliases is not None else aliases)
-                for arg in all_args:
-                    fn_aliases.pop(arg.arg, None)
+                    aliases = _scan_node(node.returns, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases, scope_summary, pending_fns)
                 next_owner = f"{owner}.{node.name}" if owner else node.name
-                _scan_stmts(node.body, next_owner, fn_aliases, closure_aliases=None)
+                if pending_fns is not None:
+                    pending_fns.append((node, next_owner))
+                else:
+                    fn_aliases = _copy_aliases(closure_aliases if closure_aliases is not None else aliases)
+                    for arg in all_args:
+                        fn_aliases.pop(arg.arg, None)
+                    for local_name in _collect_direct_scope_locals(node.body):
+                        fn_aliases.pop(local_name, None)
+                    _scan_scope(node.body, next_owner, fn_aliases)
                 aliases = _copy_aliases(aliases)
                 aliases.pop(node.name, None)
                 return aliases
             if isinstance(node, ast.If):
-                aliases = _scan_node(node.test, owner, aliases, closure_aliases=closure_aliases)
-                body_out = _scan_stmts(node.body, owner, aliases, closure_aliases=closure_aliases)
-                else_out = _scan_stmts(node.orelse, owner, aliases, closure_aliases=closure_aliases) if node.orelse else _copy_aliases(aliases)
+                aliases = _scan_node(node.test, owner, aliases, closure_aliases=closure_aliases, scope_summary=scope_summary, pending_fns=pending_fns)
+                body_out = _scan_stmts(node.body, owner, aliases, closure_aliases=closure_aliases, scope_summary=scope_summary, pending_fns=pending_fns)
+                else_out = _scan_stmts(node.orelse, owner, aliases, closure_aliases=closure_aliases, scope_summary=scope_summary, pending_fns=pending_fns) if node.orelse else _copy_aliases(aliases)
                 return _merge_aliases(body_out, else_out)
             if isinstance(node, (ast.For, ast.AsyncFor)):
-                aliases = _scan_node(node.iter, owner, aliases, closure_aliases=closure_aliases)
+                aliases = _scan_node(node.iter, owner, aliases, closure_aliases=closure_aliases, scope_summary=scope_summary, pending_fns=pending_fns)
                 iter_loops = _resolve_iter_elements(node.iter, aliases)
                 body_in = _copy_aliases(aliases)
                 _bind_target_expr(node.target, iter_loops, body_in)
-                body_out = _scan_stmts(node.body, owner, body_in, closure_aliases=closure_aliases)
-                else_out = _scan_stmts(node.orelse, owner, aliases, closure_aliases=closure_aliases) if node.orelse else _copy_aliases(aliases)
+                body_out = _scan_stmts(node.body, owner, body_in, closure_aliases=closure_aliases, scope_summary=scope_summary, pending_fns=pending_fns)
+                else_out = _scan_stmts(node.orelse, owner, aliases, closure_aliases=closure_aliases, scope_summary=scope_summary, pending_fns=pending_fns) if node.orelse else _copy_aliases(aliases)
                 return _merge_aliases(aliases, body_out, else_out)
             if isinstance(node, ast.While):
-                aliases = _scan_node(node.test, owner, aliases, closure_aliases=closure_aliases)
-                body_out = _scan_stmts(node.body, owner, aliases, closure_aliases=closure_aliases)
-                else_out = _scan_stmts(node.orelse, owner, aliases, closure_aliases=closure_aliases) if node.orelse else _copy_aliases(aliases)
+                aliases = _scan_node(node.test, owner, aliases, closure_aliases=closure_aliases, scope_summary=scope_summary, pending_fns=pending_fns)
+                body_out = _scan_stmts(node.body, owner, aliases, closure_aliases=closure_aliases, scope_summary=scope_summary, pending_fns=pending_fns)
+                else_out = _scan_stmts(node.orelse, owner, aliases, closure_aliases=closure_aliases, scope_summary=scope_summary, pending_fns=pending_fns) if node.orelse else _copy_aliases(aliases)
                 return _merge_aliases(aliases, body_out, else_out)
             if isinstance(node, (ast.With, ast.AsyncWith)):
                 for item in node.items:
-                    aliases = _scan_node(item, owner, aliases, closure_aliases=closure_aliases)
-                return _scan_stmts(node.body, owner, aliases, closure_aliases=closure_aliases)
+                    aliases = _scan_node(item, owner, aliases, closure_aliases=closure_aliases, scope_summary=scope_summary, pending_fns=pending_fns)
+                return _scan_stmts(node.body, owner, aliases, closure_aliases=closure_aliases, scope_summary=scope_summary, pending_fns=pending_fns)
             if isinstance(node, (ast.Try, ast.TryStar)):
-                body_out = _scan_stmts(node.body, owner, aliases, closure_aliases=closure_aliases)
+                body_out = _scan_stmts(node.body, owner, aliases, closure_aliases=closure_aliases, scope_summary=scope_summary, pending_fns=pending_fns)
                 branches = [body_out]
                 handler_in = _merge_aliases(aliases, body_out)
                 for h in node.handlers:
-                    branches.append(_scan_stmts(h.body, owner, handler_in, closure_aliases=closure_aliases))
+                    branches.append(_scan_stmts(h.body, owner, handler_in, closure_aliases=closure_aliases, scope_summary=scope_summary, pending_fns=pending_fns))
                 if node.orelse:
-                    branches.append(_scan_stmts(node.orelse, owner, body_out, closure_aliases=closure_aliases))
+                    branches.append(_scan_stmts(node.orelse, owner, body_out, closure_aliases=closure_aliases, scope_summary=scope_summary, pending_fns=pending_fns))
                 merged = _merge_aliases(*branches)
                 if node.finalbody:
-                    merged = _scan_stmts(node.finalbody, owner, merged, closure_aliases=closure_aliases)
+                    merged = _scan_stmts(node.finalbody, owner, merged, closure_aliases=closure_aliases, scope_summary=scope_summary, pending_fns=pending_fns)
                 return merged
             if isinstance(node, ast.Match):
-                aliases = _scan_node(node.subject, owner, aliases, closure_aliases=closure_aliases)
+                aliases = _scan_node(node.subject, owner, aliases, closure_aliases=closure_aliases, scope_summary=scope_summary, pending_fns=pending_fns)
                 subj_loops = _resolve_loop_expr(node.subject, aliases) | _resolve_iter_elements(node.subject, aliases)
                 branches = [_copy_aliases(aliases)]
                 for case in node.cases:
@@ -746,25 +933,28 @@ class TestModularizationStaticContracts(unittest.TestCase):
                             else:
                                 case_in.pop(pat.rest, None)
                     if case.guard is not None:
-                        case_in = _scan_node(case.guard, owner, case_in, closure_aliases=closure_aliases)
-                    branches.append(_scan_stmts(case.body, owner, case_in, closure_aliases=closure_aliases))
+                        case_in = _scan_node(case.guard, owner, case_in, closure_aliases=closure_aliases, scope_summary=scope_summary, pending_fns=pending_fns)
+                    branches.append(_scan_stmts(case.body, owner, case_in, closure_aliases=closure_aliases, scope_summary=scope_summary, pending_fns=pending_fns))
                 return _merge_aliases(*branches)
             if isinstance(node, ast.Lambda):
                 for default in node.args.defaults:
-                    aliases = _scan_node(default, owner, aliases, walrus_ctx, walrus_definite)
+                    aliases = _scan_node(default, owner, aliases, walrus_ctx, walrus_definite, closure_aliases, scope_summary, pending_fns)
                 for default in node.args.kw_defaults:
                     if default is not None:
-                        aliases = _scan_node(default, owner, aliases, walrus_ctx, walrus_definite)
-                lam_aliases = _copy_aliases(aliases)
-                for arg in (
-                    *node.args.posonlyargs,
-                    *node.args.args,
-                    *node.args.kwonlyargs,
-                    *([node.args.vararg] if node.args.vararg else []),
-                    *([node.args.kwarg] if node.args.kwarg else []),
-                ):
-                    lam_aliases.pop(arg.arg, None)
-                _scan_node(node.body, owner, lam_aliases, None)
+                        aliases = _scan_node(default, owner, aliases, walrus_ctx, walrus_definite, closure_aliases, scope_summary, pending_fns)
+                if pending_fns is not None:
+                    pending_fns.append((node, owner))
+                else:
+                    lam_aliases = _copy_aliases(closure_aliases if closure_aliases is not None else aliases)
+                    for arg in (
+                        *node.args.posonlyargs,
+                        *node.args.args,
+                        *node.args.kwonlyargs,
+                        *([node.args.vararg] if node.args.vararg else []),
+                        *([node.args.kwarg] if node.args.kwarg else []),
+                    ):
+                        lam_aliases.pop(arg.arg, None)
+                    _scan_node(node.body, owner, lam_aliases, None)
                 return aliases
             if isinstance(node, ast.IfExp):
                 aliases = _scan_node(node.test, owner, aliases, walrus_ctx, walrus_definite)
@@ -856,10 +1046,10 @@ class TestModularizationStaticContracts(unittest.TestCase):
                         else:
                             change_sites.append(rec)
             for child in ast.iter_child_nodes(node):
-                aliases = _scan_node(child, owner, aliases, walrus_ctx, walrus_definite)
+                aliases = _scan_node(child, owner, aliases, walrus_ctx, walrus_definite, closure_aliases, scope_summary, pending_fns)
             return aliases
 
-        _scan_stmts(mod_tree.body, "", {})
+        _scan_scope(mod_tree.body, "", {})
         return start_sites, change_sites, dynamic_lookups
 
     def test_loops_and_before_loops_parity_and_setup_hook_order(self) -> None:
@@ -1009,6 +1199,16 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "    cls_only_lp = bot.daily_db_backup_loop\n"
             "    def method_cannot_see_cls_var(self):\n"
             "        cls_only_lp.start()\n"
+            "def via_late_global_alias():\n"
+            "    late_mod_loop.start()\n"
+            "def via_late_global_shadowed():\n"
+            "    late_mod_loop = other_task\n"
+            "    late_mod_loop.start()\n"
+            "late_mod_loop = bot.scheduled_push_loop\n"
+            "def outer_late_closure(self):\n"
+            "    def inner_late_closure():\n"
+            "        late_lp.change_interval(minutes=5)\n"
+            "    late_lp = self.vip_watch_loop\n"
         )
         s_starts, s_changes, s_dyn = self._scan_loop_lifecycle_calls(sample_loop_abuse, "<sample>")
         self.assertEqual(
@@ -1087,6 +1287,10 @@ class TestModularizationStaticContracts(unittest.TestCase):
             {("outer_closure.inner_closure", "vip_watch_loop")},
             scope_changes,
         )
+        late_starts = {(x[1], x[2]) for x in s_starts if x[1] in {"via_late_global_alias", "via_late_global_shadowed"}}
+        late_changes = {(x[1], x[2]) for x in s_changes if x[1].startswith("outer_late_closure.")}
+        self.assertEqual(late_starts, {("via_late_global_alias", "scheduled_push_loop")}, late_starts)
+        self.assertEqual(late_changes, {("outer_late_closure.inner_late_closure", "vip_watch_loop")}, late_changes)
 
         # 全專案掃描：強制 6 個 Loop 的 .start() 僅出現在 ACGNStockBot.setup_hook，
         # 5 個可變 Loop 的 .change_interval() 僅出現在 ACGNStockBot.apply_loop_intervals，
@@ -1526,20 +1730,96 @@ class TestModularizationStaticContracts(unittest.TestCase):
                     return kw.value
             return None
 
+        def _record_dyn_summary(summary: dict[str, set[str]] | None, cur: dict[str, set[str]]) -> None:
+            if summary is None:
+                return
+            for k, v in cur.items():
+                if v:
+                    summary.setdefault(k, set()).update(v)
+
+        def _walk_scope(
+            stmts: list[ast.stmt],
+            tc_scopes: list[dict[str, str]],
+            dyn_scopes: list[dict[str, set[str]]],
+            in_tc: bool,
+            blocked: set[str],
+        ) -> None:
+            scope_summary = _copy_map(dyn_scopes[-1])
+            pending_fns: list[tuple[ast.AST, bool]] = []
+            _walk_body(
+                stmts,
+                tc_scopes,
+                dyn_scopes,
+                in_tc,
+                blocked,
+                scope_summary=scope_summary,
+                pending_fns=pending_fns,
+            )
+            settled_dyn_scopes = [*dyn_scopes[:-1], scope_summary]
+            for fn_node, fn_in_tc in pending_fns:
+                if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    fn_tc: dict[str, str] = {}
+                    fn_dyn: dict[str, set[str]] = {}
+                    all_args = [
+                        *fn_node.args.posonlyargs,
+                        *fn_node.args.args,
+                        *fn_node.args.kwonlyargs,
+                        *([fn_node.args.vararg] if fn_node.args.vararg else []),
+                        *([fn_node.args.kwarg] if fn_node.args.kwarg else []),
+                    ]
+                    for arg in all_args:
+                        fn_tc[arg.arg] = "other"
+                        fn_dyn[arg.arg] = {"other"}
+                    for local_name in _collect_direct_scope_locals(fn_node.body):
+                        fn_dyn[local_name] = {"other"}
+                    fn_blocked = _collect_direct_scope_non_typing_rebinds(fn_node.body) | set(fn_tc.keys())
+                    for name in fn_blocked:
+                        fn_tc[name] = "other"
+                    _walk_scope(
+                        fn_node.body,
+                        [*tc_scopes, fn_tc],
+                        [*settled_dyn_scopes, fn_dyn],
+                        fn_in_tc,
+                        fn_blocked,
+                    )
+                elif isinstance(fn_node, ast.Lambda):
+                    lam_dyn: dict[str, set[str]] = {}
+                    for arg in (
+                        *fn_node.args.posonlyargs,
+                        *fn_node.args.args,
+                        *fn_node.args.kwonlyargs,
+                        *([fn_node.args.vararg] if fn_node.args.vararg else []),
+                        *([fn_node.args.kwarg] if fn_node.args.kwarg else []),
+                    ):
+                        lam_dyn[arg.arg] = {"other"}
+                    _walk_node(fn_node.body, tc_scopes, [*settled_dyn_scopes, lam_dyn], fn_in_tc, blocked, None, True, None, None)
+
         def _walk_body(
             stmts: list[ast.stmt],
             tc_scopes: list[dict[str, str]],
             dyn_scopes: list[dict[str, set[str]]],
             in_tc: bool,
             blocked: set[str],
+            scope_summary: dict[str, set[str]] | None = None,
+            pending_fns: list[tuple[ast.AST, bool]] | None = None,
         ) -> dict[str, set[str]]:
             cur_tc = tc_scopes[-1]
             cur_dyn = _copy_map(dyn_scopes[-1])
+            _record_dyn_summary(scope_summary, cur_dyn)
             active_dyn = [*dyn_scopes[:-1], cur_dyn]
             for stmt in stmts:
                 _bind_stmt_in_scope(stmt, cur_tc, blocked)
-                cur_dyn = _walk_node(stmt, tc_scopes, active_dyn, in_tc, blocked)
+                cur_dyn = _walk_node(
+                    stmt,
+                    tc_scopes,
+                    active_dyn,
+                    in_tc,
+                    blocked,
+                    scope_summary=scope_summary,
+                    pending_fns=pending_fns,
+                )
                 active_dyn[-1] = cur_dyn
+                _record_dyn_summary(scope_summary, cur_dyn)
             return cur_dyn
 
         def _walk_node(
@@ -1550,6 +1830,8 @@ class TestModularizationStaticContracts(unittest.TestCase):
             blocked: set[str],
             walrus_ctx: tuple[dict[str, set[str]], dict[str, set[str]]] | None = None,
             walrus_definite: bool = True,
+            scope_summary: dict[str, set[str]] | None = None,
+            pending_fns: list[tuple[ast.AST, bool]] | None = None,
         ) -> dict[str, set[str]]:
             cur_dyn = dyn_scopes[-1]
             if not in_tc:
@@ -1606,109 +1888,117 @@ class TestModularizationStaticContracts(unittest.TestCase):
                             violations.append(f"{rel}:{node.lineno} dynamic import with non-literal target")
 
             if isinstance(node, ast.If) and _is_verified_type_checking_guard(node.test, tc_scopes):
-                cur_dyn = _walk_node(node.test, tc_scopes, dyn_scopes, in_tc, blocked)
+                cur_dyn = _walk_node(node.test, tc_scopes, dyn_scopes, in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns)
                 dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
-                _walk_body(node.body, tc_scopes, dyn_scopes, True, blocked)
-                else_out = _walk_body(node.orelse, tc_scopes, dyn_scopes, in_tc, blocked) if node.orelse else _copy_map(cur_dyn)
+                _walk_body(node.body, tc_scopes, dyn_scopes, True, blocked, scope_summary=None, pending_fns=pending_fns)
+                else_out = _walk_body(node.orelse, tc_scopes, dyn_scopes, in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns) if node.orelse else _copy_map(cur_dyn)
                 return _merge_maps(cur_dyn, else_out)
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 cur_dyn[node.name] = {"other"}
                 for dec in node.decorator_list:
-                    _walk_node(dec, tc_scopes, dyn_scopes, in_tc, blocked)
+                    cur_dyn = _walk_node(dec, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked, walrus_ctx, walrus_definite, scope_summary, pending_fns)
                 for default in node.args.defaults:
-                    _walk_node(default, tc_scopes, dyn_scopes, in_tc, blocked)
+                    cur_dyn = _walk_node(default, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked, walrus_ctx, walrus_definite, scope_summary, pending_fns)
                 for default in node.args.kw_defaults:
                     if default is not None:
-                        _walk_node(default, tc_scopes, dyn_scopes, in_tc, blocked)
-                fn_tc: dict[str, str] = {}
-                fn_dyn: dict[str, set[str]] = {}
-                all_args = [
-                    *node.args.posonlyargs,
-                    *node.args.args,
-                    *node.args.kwonlyargs,
-                    *([node.args.vararg] if node.args.vararg else []),
-                    *([node.args.kwarg] if node.args.kwarg else []),
-                ]
-                for arg in all_args:
-                    fn_tc[arg.arg] = "other"
-                    fn_dyn[arg.arg] = {"other"}
-                fn_blocked = _collect_direct_scope_non_typing_rebinds(node.body) | set(fn_tc.keys())
-                for name in fn_blocked:
-                    fn_tc[name] = "other"
-                _walk_body(node.body, [*tc_scopes, fn_tc], [*dyn_scopes, fn_dyn], in_tc, fn_blocked)
+                        cur_dyn = _walk_node(default, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked, walrus_ctx, walrus_definite, scope_summary, pending_fns)
+                if pending_fns is not None:
+                    pending_fns.append((node, in_tc))
+                else:
+                    fn_tc: dict[str, str] = {}
+                    fn_dyn: dict[str, set[str]] = {}
+                    all_args = [
+                        *node.args.posonlyargs,
+                        *node.args.args,
+                        *node.args.kwonlyargs,
+                        *([node.args.vararg] if node.args.vararg else []),
+                        *([node.args.kwarg] if node.args.kwarg else []),
+                    ]
+                    for arg in all_args:
+                        fn_tc[arg.arg] = "other"
+                        fn_dyn[arg.arg] = {"other"}
+                    for local_name in _collect_direct_scope_locals(node.body):
+                        fn_dyn[local_name] = {"other"}
+                    fn_blocked = _collect_direct_scope_non_typing_rebinds(node.body) | set(fn_tc.keys())
+                    for name in fn_blocked:
+                        fn_tc[name] = "other"
+                    _walk_scope(node.body, [*tc_scopes, fn_tc], [*dyn_scopes, fn_dyn], in_tc, fn_blocked)
                 return cur_dyn
             if isinstance(node, ast.ClassDef):
                 cur_dyn[node.name] = {"other"}
                 for dec in node.decorator_list:
-                    _walk_node(dec, tc_scopes, dyn_scopes, in_tc, blocked)
+                    cur_dyn = _walk_node(dec, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked, walrus_ctx, walrus_definite, scope_summary, pending_fns)
                 for base in node.bases:
-                    _walk_node(base, tc_scopes, dyn_scopes, in_tc, blocked)
+                    cur_dyn = _walk_node(base, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked, walrus_ctx, walrus_definite, scope_summary, pending_fns)
                 for kw in node.keywords:
-                    _walk_node(kw, tc_scopes, dyn_scopes, in_tc, blocked)
+                    cur_dyn = _walk_node(kw, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked, walrus_ctx, walrus_definite, scope_summary, pending_fns)
                 cls_blocked = _collect_direct_scope_non_typing_rebinds(node.body)
                 cls_tc = {name: "other" for name in cls_blocked}
-                _walk_body(node.body, [*tc_scopes, cls_tc], [*dyn_scopes, {}], in_tc, cls_blocked)
+                _walk_body(node.body, [*tc_scopes, cls_tc], [*dyn_scopes, {}], in_tc, cls_blocked, scope_summary=None, pending_fns=pending_fns)
                 return cur_dyn
             if isinstance(node, ast.If):
-                cur_dyn = _walk_node(node.test, tc_scopes, dyn_scopes, in_tc, blocked)
+                cur_dyn = _walk_node(node.test, tc_scopes, dyn_scopes, in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns)
                 dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
-                b_out = _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked)
-                e_out = _walk_body(node.orelse, tc_scopes, dyn_scopes, in_tc, blocked) if node.orelse else _copy_map(cur_dyn)
+                b_out = _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns)
+                e_out = _walk_body(node.orelse, tc_scopes, dyn_scopes, in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns) if node.orelse else _copy_map(cur_dyn)
                 return _merge_maps(b_out, e_out)
             if isinstance(node, (ast.For, ast.AsyncFor)):
-                cur_dyn = _walk_node(node.iter, tc_scopes, dyn_scopes, in_tc, blocked)
+                cur_dyn = _walk_node(node.iter, tc_scopes, dyn_scopes, in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns)
                 dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
                 iter_has_dyn = (not in_tc) and _expr_has_dyn_import(node.iter, dyn_scopes)
                 b_in = _copy_map(cur_dyn)
                 _bind_dyn_flag(node.target, iter_has_dyn, b_in)
-                b_out = _walk_body(node.body, tc_scopes, [*dyn_scopes[:-1], b_in], in_tc, blocked)
-                e_out = _walk_body(node.orelse, tc_scopes, dyn_scopes, in_tc, blocked) if node.orelse else _copy_map(cur_dyn)
+                b_out = _walk_body(node.body, tc_scopes, [*dyn_scopes[:-1], b_in], in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns)
+                e_out = _walk_body(node.orelse, tc_scopes, dyn_scopes, in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns) if node.orelse else _copy_map(cur_dyn)
                 return _merge_maps(cur_dyn, b_out, e_out)
             if isinstance(node, ast.While):
-                cur_dyn = _walk_node(node.test, tc_scopes, dyn_scopes, in_tc, blocked)
+                cur_dyn = _walk_node(node.test, tc_scopes, dyn_scopes, in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns)
                 dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
-                b_out = _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked)
-                e_out = _walk_body(node.orelse, tc_scopes, dyn_scopes, in_tc, blocked) if node.orelse else _copy_map(cur_dyn)
+                b_out = _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns)
+                e_out = _walk_body(node.orelse, tc_scopes, dyn_scopes, in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns) if node.orelse else _copy_map(cur_dyn)
                 return _merge_maps(cur_dyn, b_out, e_out)
             if isinstance(node, (ast.With, ast.AsyncWith)):
                 for item in node.items:
-                    cur_dyn = _walk_node(item, tc_scopes, dyn_scopes, in_tc, blocked)
+                    cur_dyn = _walk_node(item, tc_scopes, dyn_scopes, in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns)
                     dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
-                return _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked)
+                return _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns)
             if isinstance(node, (ast.Try, ast.TryStar)):
-                b_out = _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked)
+                b_out = _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns)
                 branches = [b_out]
                 h_in = _merge_maps(cur_dyn, b_out)
                 for h in node.handlers:
                     if h.type is not None:
-                        _walk_node(h.type, tc_scopes, [*dyn_scopes[:-1], h_in], in_tc, blocked)
+                        _walk_node(h.type, tc_scopes, [*dyn_scopes[:-1], h_in], in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns)
                     h_scope = _copy_map(h_in)
                     if h.name:
                         tc_scopes[-1][h.name] = "other"
                         h_scope[h.name] = {"other"}
-                    branches.append(_walk_body(h.body, tc_scopes, [*dyn_scopes[:-1], h_scope], in_tc, blocked))
+                    branches.append(_walk_body(h.body, tc_scopes, [*dyn_scopes[:-1], h_scope], in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns))
                 if node.orelse:
-                    branches.append(_walk_body(node.orelse, tc_scopes, [*dyn_scopes[:-1], b_out], in_tc, blocked))
+                    branches.append(_walk_body(node.orelse, tc_scopes, [*dyn_scopes[:-1], b_out], in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns))
                 merged = _merge_maps(*branches)
                 if node.finalbody:
-                    merged = _walk_body(node.finalbody, tc_scopes, [*dyn_scopes[:-1], merged], in_tc, blocked)
+                    merged = _walk_body(node.finalbody, tc_scopes, [*dyn_scopes[:-1], merged], in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns)
                 return merged
             if isinstance(node, ast.Lambda):
                 for default in node.args.defaults:
-                    cur_dyn = _walk_node(default, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked, walrus_ctx, walrus_definite)
+                    cur_dyn = _walk_node(default, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked, walrus_ctx, walrus_definite, scope_summary, pending_fns)
                 for default in node.args.kw_defaults:
                     if default is not None:
-                        cur_dyn = _walk_node(default, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked, walrus_ctx, walrus_definite)
-                lam_dyn: dict[str, set[str]] = {}
-                for arg in (
-                    *node.args.posonlyargs,
-                    *node.args.args,
-                    *node.args.kwonlyargs,
-                    *([node.args.vararg] if node.args.vararg else []),
-                    *([node.args.kwarg] if node.args.kwarg else []),
-                ):
-                    lam_dyn[arg.arg] = {"other"}
-                _walk_node(node.body, tc_scopes, [*dyn_scopes, lam_dyn], in_tc, blocked, None)
+                        cur_dyn = _walk_node(default, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked, walrus_ctx, walrus_definite, scope_summary, pending_fns)
+                if pending_fns is not None:
+                    pending_fns.append((node, in_tc))
+                else:
+                    lam_dyn: dict[str, set[str]] = {}
+                    for arg in (
+                        *node.args.posonlyargs,
+                        *node.args.args,
+                        *node.args.kwonlyargs,
+                        *([node.args.vararg] if node.args.vararg else []),
+                        *([node.args.kwarg] if node.args.kwarg else []),
+                    ):
+                        lam_dyn[arg.arg] = {"other"}
+                    _walk_node(node.body, tc_scopes, [*dyn_scopes, lam_dyn], in_tc, blocked, None)
                 return cur_dyn
             if isinstance(node, ast.IfExp):
                 cur_dyn = _walk_node(node.test, tc_scopes, dyn_scopes, in_tc, blocked, walrus_ctx, walrus_definite)
@@ -1755,7 +2045,7 @@ class TestModularizationStaticContracts(unittest.TestCase):
                         out_dyn.setdefault(k, set()).update(tag)
                 return out_dyn
             if isinstance(node, ast.Match):
-                cur_dyn = _walk_node(node.subject, tc_scopes, dyn_scopes, in_tc, blocked)
+                cur_dyn = _walk_node(node.subject, tc_scopes, dyn_scopes, in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns)
                 dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
                 subj_has_dyn = (not in_tc) and _expr_has_dyn_import(node.subject, dyn_scopes)
                 cap_tag = {"dyn_import"} if subj_has_dyn else {"other"}
@@ -1770,17 +2060,17 @@ class TestModularizationStaticContracts(unittest.TestCase):
                             tc_scopes[-1][pat.rest] = "other"
                             c_scope[pat.rest] = set(cap_tag)
                     if case.guard is not None:
-                        _walk_node(case.guard, tc_scopes, [*dyn_scopes[:-1], c_scope], in_tc, blocked)
-                    branches.append(_walk_body(case.body, tc_scopes, [*dyn_scopes[:-1], c_scope], in_tc, blocked))
+                        _walk_node(case.guard, tc_scopes, [*dyn_scopes[:-1], c_scope], in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns)
+                    branches.append(_walk_body(case.body, tc_scopes, [*dyn_scopes[:-1], c_scope], in_tc, blocked, scope_summary=scope_summary, pending_fns=pending_fns))
                 return _merge_maps(*branches)
             for child in ast.iter_child_nodes(node):
-                cur_dyn = _walk_node(child, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked, walrus_ctx, walrus_definite)
+                cur_dyn = _walk_node(child, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked, walrus_ctx, walrus_definite, scope_summary, pending_fns)
             return cur_dyn
 
         mod_blocked = _collect_direct_scope_non_typing_rebinds(tree.body)
         mod_tc = {name: "other" for name in mod_blocked}
         mod_dyn: dict[str, set[str]] = {"__import__": {"dyn_import"}}
-        _walk_body(tree.body, [mod_tc], [mod_dyn], False, mod_blocked)
+        _walk_scope(tree.body, [mod_tc], [mod_dyn], False, mod_blocked)
         return violations
 
     def test_acgnbot_has_zero_runtime_import_bot(self) -> None:
@@ -1912,8 +2202,20 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "    loader = __import__\n"
             "    [(loader := safe_function) for _ in range(1)]\n"
             "    loader('bot')\n"
+            "def via_late_global_import():\n"
+            "    late_loader('bot')\n"
+            "def via_late_global_import_shadowed(late_loader):\n"
+            "    late_loader('bot')\n"
+            "def via_late_global_import_local():\n"
+            "    late_loader = safe_function\n"
+            "    late_loader('bot')\n"
+            "late_loader = __import__\n"
+            "def via_late_closure_import():\n"
+            "    def inner():\n"
+            "        late_im('bot')\n"
+            "    late_im = importlib.import_module\n"
         )
-        self.assertEqual(len(self._find_runtime_bot_imports(sample_dynamic, "<dynamic>")), 24)
+        self.assertEqual(len(self._find_runtime_bot_imports(sample_dynamic, "<dynamic>")), 26)
 
         violations: list[str] = []
         for path in sorted(ACGNBOT_DIR.rglob("*.py")):
