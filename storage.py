@@ -3121,25 +3121,37 @@ class SubscriptionStore:
                 )
         return ("ok", None)
 
-    def unbind_account(self, discord_user_id: int) -> bool:
+    def unbind_account_returning(self, discord_user_id: int) -> BoundAccount | None:
+        """於單一 BEGIN IMMEDIATE 寫入交易內解除指定 Discord 帳號綁定，並回傳實際刪除的舊紀錄。"""
         uid = int(discord_user_id)
-        with self._connect() as conn:
+        with self._connect_immediate() as conn:
             old_row = conn.execute(
-                "SELECT acgn_user_id FROM user_bindings WHERE discord_user_id = ?",
+                """
+                SELECT discord_user_id, acgn_user_id, acgn_user_name,
+                       COALESCE(display_name, '') AS display_name, updated_at
+                FROM user_bindings
+                WHERE discord_user_id = ?
+                """,
                 (uid,),
             ).fetchone()
+            if not old_row:
+                return None
+            removed = BoundAccount(**dict(old_row))
             cur = conn.execute(
                 "DELETE FROM user_bindings WHERE discord_user_id = ?",
                 (uid,),
             )
             if cur.rowcount > 0:
                 self._prune_vip_deliveries_on_unbind_conn(conn, uid)
-                if old_row and old_row["acgn_user_id"]:
+                if removed.acgn_user_id:
                     self._cleanup_vip_user_snapshot_if_unmonitored_conn(
-                        conn, str(old_row["acgn_user_id"])
+                        conn, str(removed.acgn_user_id)
                     )
-                return True
-            return False
+                return removed
+            return None
+
+    def unbind_account(self, discord_user_id: int) -> bool:
+        return self.unbind_account_returning(discord_user_id) is not None
 
     def unbind_account_if_matches(
         self,
@@ -3334,14 +3346,15 @@ class SubscriptionStore:
         return ("ok", replaced)
 
     def unbind_by_acgn_user_id(self, acgn_user_id: str) -> list[BoundAccount]:
-        """依 ACGN User ID 強制解除對應的所有 Discord 綁定紀錄，回傳已移除清單。"""
+        """依 ACGN User ID 強制解除對應的所有 Discord 綁定紀錄（BEGIN IMMEDIATE），回傳實際移除清單。"""
         aid = (acgn_user_id or "").strip()
         if not aid:
             return []
-        with self._connect() as conn:
+        with self._connect_immediate() as conn:
             rows = conn.execute(
                 """
-                SELECT discord_user_id, acgn_user_id, acgn_user_name, updated_at
+                SELECT discord_user_id, acgn_user_id, acgn_user_name,
+                       COALESCE(display_name, '') AS display_name, updated_at
                 FROM user_bindings
                 WHERE acgn_user_id = ?
                 """,

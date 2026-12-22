@@ -563,7 +563,8 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
 
 async def cmd_unbind(interaction: discord.Interaction) -> None:
     bot = _get_bot()
-    removed = await bot._run_db(bot.store.unbind_account, interaction.user.id)
+    async with bot.get_bind_user_lock(interaction.user.id):
+        removed = await bot._run_db(bot.store.unbind_account, interaction.user.id)
     if removed:
         await bot._run_db(bot.refresh_bound_display_names_sync)
         await interaction.response.send_message("已解除你的 ACGN 帳號綁定。", ephemeral=True)

@@ -576,9 +576,10 @@ async def cmd_force_unbind(
     removed_records = []
     discord_id = _parse_discord_user_id(raw)
     if discord_id is not None:
-        existing = await bot._run_db(bot.store.get_bound_account, discord_id)
-        if existing is not None and (await bot._run_db(bot.store.unbind_account, discord_id)):
-            removed_records.append(existing)
+        async with bot.get_bind_user_lock(discord_id):
+            removed_one = await bot._run_db(bot.store.unbind_account_returning, discord_id)
+        if removed_one is not None:
+            removed_records.append(removed_one)
 
     if not removed_records:
         acgn_id = _normalize_user_id_input(raw)
@@ -866,12 +867,13 @@ class ForceUnbindConfirmView(discord.ui.View):
             )
             return
         target_id = int(self.target.id)
-        status, current_binding = await bot._run_db(
-            bot.store.unbind_account_if_matches,
-            target_id,
-            self.acgn_user_id,
-            self.expected_updated_at,
-        )
+        async with bot.get_bind_user_lock(target_id):
+            status, current_binding = await bot._run_db(
+                bot.store.unbind_account_if_matches,
+                target_id,
+                self.acgn_user_id,
+                self.expected_updated_at,
+            )
         if status == "deleted":
             await bot._run_db(bot.refresh_bound_display_names_sync)
         self._disable_all()

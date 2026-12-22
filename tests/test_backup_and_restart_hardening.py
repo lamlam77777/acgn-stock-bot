@@ -2160,6 +2160,150 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
                 admin_mod.install(get_bot=orig_get_bot, get_sync_rank_global_cooldown_sec=orig_get_cd)
                 bind_view_mod.install(bot=orig_bv_bot)
 
+    def test_unbind_methods_use_immediate_lock_and_return_exact_deleted_binding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+
+            # 1. unbind_account_returning / unbind_account 皆須透過 _connect_immediate 取得寫入鎖並清理 VIP 紀錄
+            self.assertEqual(store.bind_account(884001, "acgn_ub_1", "解綁玩家一", sync_roster=True)[0], "ok")
+            store.upsert_vip_alert(channel_id=9201, user_id=884001, scope="all_vip")
+            store.mark_notification_delivery(
+                event_key="vip:lv5:comp_ub_1:h1:100",
+                channel_id=9201,
+                status="pending",
+                payload_json='{"content": "ub1", "recipient_user_ids": [884001]}',
+                retry_delay_sec=0.0,
+            )
+            with patch.object(store, "_connect_immediate", wraps=store._connect_immediate) as spy_imm:
+                removed = store.unbind_account_returning(884001)
+            spy_imm.assert_called_once()
+            self.assertIsNotNone(removed)
+            self.assertEqual(removed.discord_user_id, 884001)
+            self.assertEqual(removed.acgn_user_id, "acgn_ub_1")
+            self.assertEqual(removed.acgn_user_name, "解綁玩家一")
+            self.assertIsNone(store.get_bound_account(884001))
+            self.assertFalse(store.has_pending_delivery("vip:lv5:comp_ub_1:h1:100"))
+            self.assertIsNone(store.unbind_account_returning(884001))
+
+            # 2. unbind_account (bool) 維持向後相容且走 _connect_immediate
+            self.assertEqual(store.bind_account(884002, "acgn_ub_2", "解綁玩家二", sync_roster=True)[0], "ok")
+            with patch.object(store, "_connect_immediate", wraps=store._connect_immediate) as spy_imm2:
+                self.assertTrue(store.unbind_account(884002))
+            spy_imm2.assert_called_once()
+            self.assertFalse(store.unbind_account(884002))
+
+            # 3. unbind_by_acgn_user_id 走 _connect_immediate 並原子清理 VIP 待發通知
+            self.assertEqual(store.bind_account(884003, "acgn_ub_3", "解綁玩家三", sync_roster=True)[0], "ok")
+            store.upsert_vip_alert(channel_id=9203, user_id=884003, scope="all_vip")
+            store.mark_notification_delivery(
+                event_key="vip:lv5:comp_ub_3:h1:100",
+                channel_id=9203,
+                status="pending",
+                payload_json='{"content": "ub3", "recipient_user_ids": [884003]}',
+                retry_delay_sec=0.0,
+            )
+            with patch.object(store, "_connect_immediate", wraps=store._connect_immediate) as spy_imm3:
+                removed_list = store.unbind_by_acgn_user_id("acgn_ub_3")
+            spy_imm3.assert_called_once()
+            self.assertEqual(len(removed_list), 1)
+            self.assertEqual(removed_list[0].discord_user_id, 884003)
+            self.assertIsNone(store.get_bound_account(884003))
+            self.assertFalse(store.has_pending_delivery("vip:lv5:comp_ub_3:h1:100"))
+
+    async def test_cmd_unbind_and_cmd_force_unbind_serialize_under_user_lock(self):
+        from acgnbot import admin_commands as admin_mod
+        from acgnbot import user_commands as user_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+            locks: dict[int, asyncio.Lock] = {}
+            target_uid = 445566778899001122
+            self.assertEqual(store.bind_account(target_uid, "acgn_init", "初始綁定", sync_roster=True)[0], "ok")
+
+            force_in_db = asyncio.Event()
+            release_force_db = asyncio.Event()
+            unbind_entered_db = False
+
+            async def _run_db(fn, *args, **kwargs):
+                nonlocal unbind_entered_db
+                name = getattr(fn, "__name__", "")
+                if name == "force_bind_account":
+                    force_in_db.set()
+                    await release_force_db.wait()
+                elif name in ("unbind_account", "unbind_account_returning", "unbind_account_if_matches"):
+                    unbind_entered_db = True
+                return await asyncio.to_thread(fn, *args, **kwargs)
+
+            fake_bot = SimpleNamespace(
+                is_bot_owner=AsyncMock(return_value=True),
+                store=store,
+                _run_db=_run_db,
+                refresh_bound_display_names_sync=lambda: None,
+                get_bind_user_lock=lambda uid: locks.setdefault(int(uid), asyncio.Lock()),
+                _pending_binds={},
+            )
+
+            orig_admin_bot = admin_mod._get_bot
+            orig_admin_cd = admin_mod._get_sync_rank_global_cooldown_sec
+            orig_user_bot = user_mod._get_bot
+            orig_user_resolve = user_mod._resolve_foundation_user_names
+            try:
+                admin_mod.install(get_bot=lambda: fake_bot, get_sync_rank_global_cooldown_sec=orig_admin_cd)
+                user_mod.install(get_bot=lambda: fake_bot, resolve_foundation_user_names=orig_user_resolve)
+
+                # 1. cmd_force_bind 持鎖寫入期間，cmd_force_unbind(discord_id) 必須等待鎖釋放後才執行，並回報實際刪除的新綁定
+                inter_fb = SimpleNamespace(
+                    user=SimpleNamespace(id=999999999999999999),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
+                )
+                inter_fu = SimpleNamespace(
+                    user=SimpleNamespace(id=999999999999999999),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
+                )
+                with patch.object(
+                    admin_mod,
+                    "_resolve_acgn_account_name",
+                    new=AsyncMock(return_value="改綁新帳號"),
+                ):
+                    t_fb = asyncio.create_task(
+                        admin_mod.cmd_force_bind(inter_fb, str(target_uid), "acgn_new", overwrite=True)
+                    )
+                    await asyncio.wait_for(force_in_db.wait(), timeout=5.0)
+                    t_fu = asyncio.create_task(admin_mod.cmd_force_unbind(inter_fu, str(target_uid)))
+                    await asyncio.sleep(0.05)
+                    self.assertFalse(unbind_entered_db)
+
+                    release_force_db.set()
+                    await asyncio.gather(t_fb, t_fu)
+
+                self.assertTrue(unbind_entered_db)
+                self.assertIsNone(store.get_bound_account(target_uid))
+                fu_embed = inter_fu.response.send_message.await_args.kwargs["embed"]
+                self.assertIn("acgn_new", fu_embed.description)
+                self.assertIn("改綁新帳號", fu_embed.description)
+
+                # 2. cmd_unbind 亦透過同一個 get_bind_user_lock 序列化
+                self.assertEqual(store.bind_account(target_uid, "acgn_u2", "一般解綁測試", sync_roster=True)[0], "ok")
+                inter_ub = SimpleNamespace(
+                    user=SimpleNamespace(id=target_uid),
+                    response=SimpleNamespace(send_message=AsyncMock()),
+                )
+                lock = fake_bot.get_bind_user_lock(target_uid)
+                unbind_entered_db = False
+                async with lock:
+                    t_ub = asyncio.create_task(user_mod.cmd_unbind(inter_ub))
+                    await asyncio.sleep(0.05)
+                    self.assertFalse(unbind_entered_db)
+                await t_ub
+                self.assertTrue(unbind_entered_db)
+                self.assertIsNone(store.get_bound_account(target_uid))
+                self.assertIn("已解除你的 ACGN 帳號綁定", inter_ub.response.send_message.await_args.args[0])
+            finally:
+                admin_mod.install(get_bot=orig_admin_bot, get_sync_rank_global_cooldown_sec=orig_admin_cd)
+                user_mod.install(get_bot=orig_user_bot, resolve_foundation_user_names=orig_user_resolve)
+
     async def test_prune_gcs_backups_rechecks_prune_hold_before_rm_after_ls(self):
         """GCS 清理在取得 ls 清單後、執行 rm 前若異常保護鎖已生效，必須立即中止刪除。"""
         with tempfile.TemporaryDirectory() as tmp:
