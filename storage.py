@@ -3276,20 +3276,27 @@ class SubscriptionStore:
         acgn_user_id: str,
         acgn_user_name: str,
         overwrite: bool = False,
+        *,
+        sync_roster: bool = True,
     ) -> tuple[str, list[BoundAccount]]:
         """
         限 Bot 擁有者／管理員使用的強制綁定（免簡介驗證）。
-        - overwrite=False：維持 1 對 1 唯一檢查，衝突時不覆蓋並回傳衝突紀錄。
-        - overwrite=True ：自動解除雙方衝突的既有綁定後建立新的 1 對 1 綁定，並回傳被覆蓋的舊紀錄清單。
+        - overwrite=False：維持 1 對 1 唯一檢查，衝突時不覆蓋並回傳衝突紀錄；相同綁定回傳 already_bound_same 並於同交易補寫名冊。
+        - overwrite=True ：於單一交易內自動解除雙方衝突的既有綁定、建立新的 1 對 1 綁定並同步玩家名冊，回傳被覆蓋的舊紀錄清單。
         """
-        if not overwrite:
-            status, conflict = self.bind_account(discord_user_id, acgn_user_id, acgn_user_name)
-            return (status, [conflict] if conflict is not None else [])
-
         uid = int(discord_user_id)
         aid = acgn_user_id.strip()
+        if not overwrite:
+            status, conflict = self.bind_account(
+                uid,
+                aid,
+                acgn_user_name,
+                sync_roster=sync_roster,
+            )
+            return (status, [conflict] if conflict is not None else [])
+
         now = time.time()
-        with self._connect() as conn:
+        with self._connect_immediate() as conn:
             rows = conn.execute(
                 """
                 SELECT discord_user_id, acgn_user_id, acgn_user_name, updated_at
@@ -3317,6 +3324,13 @@ class SubscriptionStore:
                     self._cleanup_vip_user_snapshot_if_unmonitored_conn(
                         conn, old_acc.acgn_user_id
                     )
+            if sync_roster:
+                self._upsert_user_conn(
+                    conn,
+                    user_id=aid,
+                    name=acgn_user_name,
+                    now=now,
+                )
         return ("ok", replaced)
 
     def unbind_by_acgn_user_id(self, acgn_user_id: str) -> list[BoundAccount]:
