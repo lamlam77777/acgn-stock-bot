@@ -489,14 +489,29 @@ async def cmd_force_bind(
         )
         return
 
-    status, conflicts = await bot._run_db(
-        bot.store.force_bind_account,
-        discord_user_id=target_discord_id,
-        acgn_user_id=uid,
-        acgn_user_name=acgn_name,
-        overwrite=overwrite,
-    )
-    if status != "ok":
+    try:
+        status, conflicts = await bot._run_db(
+            bot.store.force_bind_account,
+            discord_user_id=target_discord_id,
+            acgn_user_id=uid,
+            acgn_user_name=acgn_name,
+            overwrite=overwrite,
+            sync_roster=True,
+        )
+    except Exception as exc:
+        log.warning(
+            "強制綁定寫入資料庫失敗 (discord_uid=%s, acgn_uid=%s): %s",
+            target_discord_id,
+            uid,
+            exc,
+        )
+        await interaction.followup.send(
+            "⚠️ 寫入強制綁定紀錄時發生暫時性資料庫錯誤（已自動回滾），請稍後再試一次。",
+            ephemeral=True,
+        )
+        return
+
+    if status not in ("ok", "already_bound_same"):
         conflict_lines = [
             f"• Discord：<@{b.discord_user_id}> (`{b.discord_user_id}`) ↔ ACGN：**{b.acgn_user_name}** (`{b.acgn_user_id}`)"
             for b in conflicts
@@ -513,19 +528,24 @@ async def cmd_force_bind(
 
     async with bot.get_bind_user_lock(target_discord_id):
         bot._pending_binds.pop(target_discord_id, None)
-    await bot._run_db(bot.store.upsert_user, user_id=uid, name=acgn_name)
+
     desc_lines = [
         f"• Discord：<@{target_discord_id}> (`{target_discord_id}`)",
         f"• ACGN：**{acgn_name}** (`{uid}`)",
     ]
-    if conflicts:
-        replaced_txt = "\n".join(
-            f"  - <@{b.discord_user_id}> (`{b.discord_user_id}`) ↔ **{b.acgn_user_name}** (`{b.acgn_user_id}`)"
-            for b in conflicts
-        )
-        desc_lines.append(f"• 已覆蓋舊綁定（`{len(conflicts)}` 筆）：\n{replaced_txt}")
+    if status == "already_bound_same":
+        desc_lines.append("• 狀態：既有綁定未變更，並已同步玩家名冊。")
+        title = "🔗 已確認帳號綁定（既有相同綁定）"
+    else:
+        if conflicts:
+            replaced_txt = "\n".join(
+                f"  - <@{b.discord_user_id}> (`{b.discord_user_id}`) ↔ **{b.acgn_user_name}** (`{b.acgn_user_id}`)"
+                for b in conflicts
+            )
+            desc_lines.append(f"• 已覆蓋舊綁定（`{len(conflicts)}` 筆）：\n{replaced_txt}")
+        title = "🔗 已完成強制帳號綁定"
     embed = discord.Embed(
-        title="🔗 已完成強制帳號綁定",
+        title=title,
         description="\n".join(desc_lines),
         color=discord.Color.green(),
     )
