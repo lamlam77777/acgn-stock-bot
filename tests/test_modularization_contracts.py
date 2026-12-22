@@ -627,7 +627,12 @@ class TestModularizationStaticContracts(unittest.TestCase):
                 cur = _scan_node(s, owner, cur)
             return cur
 
-        def _scan_node(node: ast.AST, owner: str, aliases: dict[str, set[str]]) -> dict[str, set[str]]:
+        def _scan_node(
+            node: ast.AST,
+            owner: str,
+            aliases: dict[str, set[str]],
+            walrus_out: dict[str, set[str]] | None = None,
+        ) -> dict[str, set[str]]:
             if isinstance(node, ast.ClassDef):
                 next_owner = f"{owner}.{node.name}" if owner else node.name
                 _scan_stmts(node.body, next_owner, {})
@@ -691,30 +696,43 @@ class TestModularizationStaticContracts(unittest.TestCase):
                         case_in = _scan_node(case.guard, owner, case_in)
                     branches.append(_scan_stmts(case.body, owner, case_in))
                 return _merge_aliases(*branches)
+            if isinstance(node, ast.Lambda):
+                lam_aliases = _copy_aliases(aliases)
+                for arg in (
+                    *node.args.posonlyargs,
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                    *([node.args.vararg] if node.args.vararg else []),
+                    *([node.args.kwarg] if node.args.kwarg else []),
+                ):
+                    lam_aliases.pop(arg.arg, None)
+                _scan_node(node.body, owner, lam_aliases, None)
+                return aliases
             if isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
+                target_walrus = walrus_out if walrus_out is not None else {}
                 comp_aliases = _copy_aliases(aliases)
                 for gen in node.generators:
-                    comp_aliases = _scan_node(gen.iter, owner, comp_aliases)
+                    comp_aliases = _scan_node(gen.iter, owner, comp_aliases, target_walrus)
                     _bind_target_expr(gen.target, _resolve_iter_elements(gen.iter, comp_aliases), comp_aliases)
                     for cond in gen.ifs:
-                        comp_aliases = _scan_node(cond, owner, comp_aliases)
+                        comp_aliases = _scan_node(cond, owner, comp_aliases, target_walrus)
                 if isinstance(node, ast.DictComp):
-                    _scan_node(node.key, owner, comp_aliases)
-                    _scan_node(node.value, owner, comp_aliases)
+                    comp_aliases = _scan_node(node.key, owner, comp_aliases, target_walrus)
+                    comp_aliases = _scan_node(node.value, owner, comp_aliases, target_walrus)
                 else:
-                    _scan_node(node.elt, owner, comp_aliases)
-                return aliases
+                    comp_aliases = _scan_node(node.elt, owner, comp_aliases, target_walrus)
+                return _merge_aliases(aliases, target_walrus)
             if isinstance(node, ast.Assign):
-                aliases = _scan_node(node.value, owner, aliases)
+                aliases = _scan_node(node.value, owner, aliases, walrus_out)
                 for target in node.targets:
                     if isinstance(target, (ast.Name, ast.Tuple, ast.List, ast.Starred)):
                         _bind_assign_target(target, node.value, aliases)
                     else:
-                        aliases = _scan_node(target, owner, aliases)
+                        aliases = _scan_node(target, owner, aliases, walrus_out)
                 return aliases
             if isinstance(node, ast.AnnAssign):
                 if node.value is not None:
-                    aliases = _scan_node(node.value, owner, aliases)
+                    aliases = _scan_node(node.value, owner, aliases, walrus_out)
                 resolved = _resolve_loop_expr(node.value, aliases) | _resolve_iter_elements(node.value, aliases)
                 if isinstance(node.target, ast.Name):
                     if resolved:
@@ -723,11 +741,13 @@ class TestModularizationStaticContracts(unittest.TestCase):
                         aliases.pop(node.target.id, None)
                 return aliases
             if isinstance(node, ast.NamedExpr):
-                aliases = _scan_node(node.value, owner, aliases)
+                aliases = _scan_node(node.value, owner, aliases, walrus_out)
                 resolved = _resolve_loop_expr(node.value, aliases) | _resolve_iter_elements(node.value, aliases)
                 if isinstance(node.target, ast.Name):
                     if resolved:
                         aliases[node.target.id] = set(resolved)
+                        if walrus_out is not None:
+                            walrus_out.setdefault(node.target.id, set()).update(resolved)
                     else:
                         aliases.pop(node.target.id, None)
                 return aliases
@@ -744,7 +764,7 @@ class TestModularizationStaticContracts(unittest.TestCase):
                         else:
                             change_sites.append(rec)
             for child in ast.iter_child_nodes(node):
-                aliases = _scan_node(child, owner, aliases)
+                aliases = _scan_node(child, owner, aliases, walrus_out)
             return aliases
 
         _scan_stmts(mod_tree.body, "", {})
@@ -845,6 +865,14 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "        for loop in {'k': self.refresh_company_catalog_loop for _ in range(1)}.values():\n"
             "            loop.change_interval(minutes=15)\n"
             "        _ = [lp.start() for lp in (self.daily_db_backup_loop for _ in range(1))]\n"
+            "    async def f9(self):\n"
+            "        [(loop := self.scheduled_push_loop) for _ in (0,)]\n"
+            "        loop.start()\n"
+            "        [[(lp2 := self.vip_watch_loop) for _ in (0,)] for _ in (0,)]\n"
+            "        lp2.change_interval(minutes=5)\n"
+            "        safe_lp = self.other\n"
+            "        _ = [safe_lp for safe_lp in (self.ddp_sync_watchdog_loop,)]\n"
+            "        safe_lp.start()\n"
         )
         s_starts, s_changes, s_dyn = self._scan_loop_lifecycle_calls(sample_loop_abuse, "<sample>")
         self.assertEqual(
@@ -871,6 +899,10 @@ class TestModularizationStaticContracts(unittest.TestCase):
             s_changes,
         )
         self.assertEqual(len(s_dyn), 2, s_dyn)
+        f9_starts = [x for x in s_starts if x[1] == "BadMixin.f9"]
+        f9_changes = [x for x in s_changes if x[1] == "BadMixin.f9"]
+        self.assertEqual([x[2] for x in f9_starts], ["scheduled_push_loop"], f9_starts)
+        self.assertEqual([x[2] for x in f9_changes], ["vip_watch_loop"], f9_changes)
 
         # 全專案掃描：強制 6 個 Loop 的 .start() 僅出現在 ACGNStockBot.setup_hook，
         # 5 個可變 Loop 的 .change_interval() 僅出現在 ACGNStockBot.apply_loop_intervals，
@@ -1332,6 +1364,7 @@ class TestModularizationStaticContracts(unittest.TestCase):
             dyn_scopes: list[dict[str, set[str]]],
             in_tc: bool,
             blocked: set[str],
+            walrus_out: dict[str, set[str]] | None = None,
         ) -> dict[str, set[str]]:
             cur_dyn = dyn_scopes[-1]
             if not in_tc:
@@ -1363,9 +1396,15 @@ class TestModularizationStaticContracts(unittest.TestCase):
                         is_dyn = _expr_has_dyn_import(node.value, dyn_scopes)
                         cur_dyn[node.target.id] = {"dyn_import"} if is_dyn else {"other"}
                 elif isinstance(node, ast.NamedExpr):
+                    cur_dyn = _walk_node(node.value, tc_scopes, dyn_scopes, in_tc, blocked, walrus_out)
+                    dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
                     if isinstance(node.target, ast.Name):
                         is_dyn = _expr_has_dyn_import(node.value, dyn_scopes)
-                        cur_dyn[node.target.id] = {"dyn_import"} if is_dyn else {"other"}
+                        tag = {"dyn_import"} if is_dyn else {"other"}
+                        cur_dyn[node.target.id] = set(tag)
+                        if walrus_out is not None:
+                            walrus_out.setdefault(node.target.id, set()).update(tag)
+                    return cur_dyn
                 elif isinstance(node, ast.Call):
                     if _is_dyn_import_expr(node.func, dyn_scopes):
                         target_arg = _extract_call_target_arg(node)
@@ -1464,21 +1503,37 @@ class TestModularizationStaticContracts(unittest.TestCase):
                 if node.finalbody:
                     merged = _walk_body(node.finalbody, tc_scopes, [*dyn_scopes[:-1], merged], in_tc, blocked)
                 return merged
+            if isinstance(node, ast.Lambda):
+                lam_dyn: dict[str, set[str]] = {}
+                for arg in (
+                    *node.args.posonlyargs,
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                    *([node.args.vararg] if node.args.vararg else []),
+                    *([node.args.kwarg] if node.args.kwarg else []),
+                ):
+                    lam_dyn[arg.arg] = {"other"}
+                _walk_node(node.body, tc_scopes, [*dyn_scopes, lam_dyn], in_tc, blocked, None)
+                return cur_dyn
             if isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
+                target_walrus = walrus_out if walrus_out is not None else {}
                 comp_dyn: dict[str, set[str]] = {}
                 comp_scopes = [*dyn_scopes, comp_dyn]
                 for gen in node.generators:
-                    _walk_node(gen.iter, tc_scopes, comp_scopes, in_tc, blocked)
+                    comp_dyn = _walk_node(gen.iter, tc_scopes, comp_scopes, in_tc, blocked, target_walrus)
+                    comp_scopes[-1] = comp_dyn
                     gen_has_dyn = (not in_tc) and _expr_has_dyn_import(gen.iter, comp_scopes)
                     _bind_dyn_flag(gen.target, gen_has_dyn, comp_dyn)
                     for cond in gen.ifs:
-                        _walk_node(cond, tc_scopes, comp_scopes, in_tc, blocked)
+                        comp_dyn = _walk_node(cond, tc_scopes, comp_scopes, in_tc, blocked, target_walrus)
+                        comp_scopes[-1] = comp_dyn
                 if isinstance(node, ast.DictComp):
-                    _walk_node(node.key, tc_scopes, comp_scopes, in_tc, blocked)
-                    _walk_node(node.value, tc_scopes, comp_scopes, in_tc, blocked)
+                    comp_dyn = _walk_node(node.key, tc_scopes, comp_scopes, in_tc, blocked, target_walrus)
+                    comp_scopes[-1] = comp_dyn
+                    comp_dyn = _walk_node(node.value, tc_scopes, comp_scopes, in_tc, blocked, target_walrus)
                 else:
-                    _walk_node(node.elt, tc_scopes, comp_scopes, in_tc, blocked)
-                return cur_dyn
+                    comp_dyn = _walk_node(node.elt, tc_scopes, comp_scopes, in_tc, blocked, target_walrus)
+                return _merge_maps(cur_dyn, target_walrus)
             if isinstance(node, ast.Match):
                 cur_dyn = _walk_node(node.subject, tc_scopes, dyn_scopes, in_tc, blocked)
                 dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
@@ -1499,7 +1554,7 @@ class TestModularizationStaticContracts(unittest.TestCase):
                     branches.append(_walk_body(case.body, tc_scopes, [*dyn_scopes[:-1], c_scope], in_tc, blocked))
                 return _merge_maps(*branches)
             for child in ast.iter_child_nodes(node):
-                cur_dyn = _walk_node(child, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked)
+                cur_dyn = _walk_node(child, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked, walrus_out)
             return cur_dyn
 
         mod_blocked = _collect_direct_scope_non_typing_rebinds(tree.body)
@@ -1606,8 +1661,22 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "    for loader in (fn for fn in (__import__,)):\n"
             "        loader('bot')\n"
             "    _ = [fn('bot') for fn in (__import__ for _ in range(1))]\n"
+            "def via_comp_walrus():\n"
+            "    [(loader := __import__) for _ in (0,)]\n"
+            "    loader('bot')\n"
+            "    [[(loader2 := importlib.import_module) for _ in (0,)] for _ in (0,)]\n"
+            "    loader2('bot')\n"
+            "def via_comp_walrus_controls():\n"
+            "    fn = safe_function\n"
+            "    [(fn := safe_function) for _ in (0,)]\n"
+            "    fn('bot')\n"
+            "    _ = [fn for fn in (__import__,)]\n"
+            "    fn('bot')\n"
+            "    [(tmp := __import__) for _ in (0,)]\n"
+            "    tmp = safe_function\n"
+            "    tmp('bot')\n"
         )
-        self.assertEqual(len(self._find_runtime_bot_imports(sample_dynamic, "<dynamic>")), 18)
+        self.assertEqual(len(self._find_runtime_bot_imports(sample_dynamic, "<dynamic>")), 20)
 
         violations: list[str] = []
         for path in sorted(ACGNBOT_DIR.rglob("*.py")):
