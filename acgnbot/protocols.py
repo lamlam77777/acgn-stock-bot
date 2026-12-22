@@ -38,6 +38,11 @@ class BotHost(Protocol):
     _prev_shutdown_reason: str | None
     _shutdown_signal_name: str
     _sigterm_triggered: bool
+    museum_rounds: list[dict]
+    _museum_rounds_from_preload: bool
+    _museum_migration_lock: asyncio.Lock | None
+    _museum_cache_lock: asyncio.Lock | None
+    _museum_prefetch_task: asyncio.Task | None
     _museum_prefetch_state: str
     _round_next_wake_ts: float | None
     _watchers_sync_dirty: bool
