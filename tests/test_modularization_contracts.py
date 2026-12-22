@@ -2443,5 +2443,60 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
                 inst.daily_db_backup_loop.change_interval(hours=orig_backup_hours)
 
 
+    def test_phase6b_operational_lifecycle_mixin_ownership(self) -> None:
+        """Phase 6B: 27 個維運生命週期方法必須歸屬於 OperationalLifecycleMixin，且動態設定可隨 bot_mod 覆寫。"""
+        from acgnbot import operational_lifecycle as op_mod
+        from acgnbot.operational_lifecycle import OperationalLifecycleMixin
+
+        bot_mod = _load_bot_module()
+        bot_cls = bot_mod.ACGNStockBot
+        self.assertIn(OperationalLifecycleMixin, bot_cls.__mro__)
+        self.assertIs(bot_cls.__mro__[1], bot_mod.discord.Client)
+
+        expected_methods = (
+            "get_system_notify_config",
+            "set_system_notify_config",
+            "_send_system_status_notice",
+            "_read_linux_boot_id",
+            "_read_git_short_sha",
+            "_format_restart_marker",
+            "_read_restart_reason_marker",
+            "_detect_shutdown_reason",
+            "_resolve_startup_restart_reason",
+            "_notify_startup_ready",
+            "_notify_owners_dm",
+            "_get_db_backup_lock",
+            "_run_gcloud_subprocess",
+            "_sync_backup_to_gcs",
+            "_prune_gcs_backups",
+            "_record_backup_health",
+            "_handle_corrupt_gcs_queue",
+            "_load_pending_gcs_uploads",
+            "_get_pending_gcs_upload_filenames",
+            "_save_pending_gcs_uploads",
+            "_enqueue_pending_gcs_upload",
+            "_remove_pending_gcs_upload",
+            "_retry_pending_gcs_uploads",
+            "run_db_backup",
+            "daily_db_backup_loop",
+            "_before_daily_db_backup_loop",
+            "_write_health_status",
+        )
+        self.assertEqual(len(expected_methods), 27)
+        for name in expected_methods:
+            self.assertIn(name, OperationalLifecycleMixin.__dict__, f"缺少於 Mixin: {name}")
+            self.assertNotIn(name, bot_cls.__dict__, f"應已自 ACGNStockBot 移出: {name}")
+
+        with (
+            patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://phase6b-test-bucket"),
+            patch.object(bot_mod, "GCS_BACKUP_PRUNE_ENABLED", False),
+            patch.object(bot_mod, "DB_BACKUP_RETENTION_DAYS", 42),
+            patch.object(bot_mod, "DB_BACKUP_INTERVAL_HOURS", 12),
+        ):
+            self.assertEqual(op_mod._get_gcs_backup_bucket(), "gs://phase6b-test-bucket")
+            self.assertFalse(op_mod._get_gcs_backup_prune_enabled())
+            self.assertEqual(op_mod._get_db_backup_retention_days(), 42)
+            self.assertEqual(op_mod._get_db_backup_interval_hours(), 12)
+
 if __name__ == "__main__":
     unittest.main()

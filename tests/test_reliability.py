@@ -1426,6 +1426,14 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
             queue.extend(class_internal_bases.get(cur, ()))
         return False
 
+    def _self_or_mixin_hosts_have_external_base(cls_key: ClassKey) -> bool:
+        if _class_hierarchy_has_external_base(cls_key):
+            return True
+        hosts = class_mixin_hosts.get(cls_key, set())
+        return bool(hosts) and all(
+            _class_hierarchy_has_external_base(h) for h in hosts
+        )
+
     def _is_store_var_or_attr(expr: ast.expr, scope: _ScopeInfo) -> bool:
         if isinstance(expr, ast.Attribute) and expr.attr == "store":
             return True
@@ -1758,7 +1766,7 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
                 if m_syms:
                     return set(m_syms), None
                 if (
-                    not _class_hierarchy_has_external_base(scope.enclosing_class)
+                    not _self_or_mixin_hosts_have_external_base(scope.enclosing_class)
                     or attr not in _KNOWN_EXTERNAL_BASE_METHODS
                 ):
                     _record_unresolved(scope, call_node, "unresolved_self_method")
@@ -7577,6 +7585,51 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(res_mixin_override.unresolved_calls, [])
+
+        # 10. Mixin 透過 self 呼叫宿主外部基底（如 discord.Client）已知方法：
+        #     僅當所有宿主皆具外部基底且方法在白名單內才放行；未知方法或無外部基底宿主仍 fail-closed
+        mixin_ext_ok_sources = [
+            (
+                "acgnbot/op_mixin.py",
+                "class OpMixin:\n"
+                "    async def notify(self, cid):\n"
+                "        await self.wait_until_ready()\n"
+                "        return self.get_channel(cid)\n",
+            ),
+            (
+                "bot.py",
+                "import discord\n"
+                "from acgnbot.op_mixin import OpMixin\n"
+                "class ACGNStockBot(discord.Client, OpMixin):\n"
+                "    pass\n",
+            ),
+        ]
+        res_mixin_ext_ok = _analyze_sqlite_offload(mixin_ext_ok_sources)
+        self.assertEqual(res_mixin_ext_ok.direct_hits, [])
+        self.assertEqual(res_mixin_ext_ok.unresolved_calls, [])
+
+        mixin_ext_bad_sources = [
+            (
+                "acgnbot/op_mixin.py",
+                "class OpMixin:\n"
+                "    async def notify(self, cid):\n"
+                "        return self.get_channel(cid), self.unknown_helper()\n",
+            ),
+            (
+                "bot.py",
+                "import discord\n"
+                "from acgnbot.op_mixin import OpMixin\n"
+                "class ACGNStockBot(discord.Client, OpMixin):\n"
+                "    pass\n"
+                "class PlainHost(OpMixin):\n"
+                "    pass\n",
+            ),
+        ]
+        res_mixin_ext_bad = _analyze_sqlite_offload(mixin_ext_bad_sources)
+        self.assertEqual(
+            [d.expr for d in res_mixin_ext_bad.unresolved_calls],
+            ["self.get_channel(cid)", "self.unknown_helper()"],
+        )
 
     async def test_vip_alerts_three_scopes_subscribe_list_and_unsubscribe(self) -> None:
         """驗證三種 VIP 訂閱範圍（all_vip / all_holdings / company）的綁定檢查、清單顯示、自行退訂與管理員移除。"""
