@@ -721,7 +721,13 @@ class TestModularizationStaticContracts(unittest.TestCase):
                     comp_aliases = _scan_node(node.value, owner, comp_aliases, target_walrus)
                 else:
                     comp_aliases = _scan_node(node.elt, owner, comp_aliases, target_walrus)
-                return _merge_aliases(aliases, target_walrus)
+                out_aliases = _copy_aliases(aliases)
+                for k, vals in target_walrus.items():
+                    if vals:
+                        out_aliases[k] = set(vals)
+                    else:
+                        out_aliases.pop(k, None)
+                return out_aliases
             if isinstance(node, ast.Assign):
                 aliases = _scan_node(node.value, owner, aliases, walrus_out)
                 for target in node.targets:
@@ -746,10 +752,10 @@ class TestModularizationStaticContracts(unittest.TestCase):
                 if isinstance(node.target, ast.Name):
                     if resolved:
                         aliases[node.target.id] = set(resolved)
-                        if walrus_out is not None:
-                            walrus_out.setdefault(node.target.id, set()).update(resolved)
                     else:
                         aliases.pop(node.target.id, None)
+                    if walrus_out is not None:
+                        walrus_out[node.target.id] = set(resolved)
                 return aliases
             if isinstance(node, ast.Call):
                 dyn_loop = _extract_getattr_loop(node)
@@ -873,6 +879,9 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "        safe_lp = self.other\n"
             "        _ = [safe_lp for safe_lp in (self.ddp_sync_watchdog_loop,)]\n"
             "        safe_lp.start()\n"
+            "        rebound = self.scheduled_push_loop\n"
+            "        [(rebound := self.other_task) for _ in (0,)]\n"
+            "        rebound.start()\n"
         )
         s_starts, s_changes, s_dyn = self._scan_loop_lifecycle_calls(sample_loop_abuse, "<sample>")
         self.assertEqual(
@@ -1403,7 +1412,7 @@ class TestModularizationStaticContracts(unittest.TestCase):
                         tag = {"dyn_import"} if is_dyn else {"other"}
                         cur_dyn[node.target.id] = set(tag)
                         if walrus_out is not None:
-                            walrus_out.setdefault(node.target.id, set()).update(tag)
+                            walrus_out[node.target.id] = set(tag)
                     return cur_dyn
                 elif isinstance(node, ast.Call):
                     if _is_dyn_import_expr(node.func, dyn_scopes):
@@ -1533,7 +1542,10 @@ class TestModularizationStaticContracts(unittest.TestCase):
                     comp_dyn = _walk_node(node.value, tc_scopes, comp_scopes, in_tc, blocked, target_walrus)
                 else:
                     comp_dyn = _walk_node(node.elt, tc_scopes, comp_scopes, in_tc, blocked, target_walrus)
-                return _merge_maps(cur_dyn, target_walrus)
+                out_dyn = _copy_map(cur_dyn)
+                for k, tag in target_walrus.items():
+                    out_dyn[k] = set(tag)
+                return out_dyn
             if isinstance(node, ast.Match):
                 cur_dyn = _walk_node(node.subject, tc_scopes, dyn_scopes, in_tc, blocked)
                 dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
@@ -1675,6 +1687,9 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "    [(tmp := __import__) for _ in (0,)]\n"
             "    tmp = safe_function\n"
             "    tmp('bot')\n"
+            "    rebound_loader = __import__\n"
+            "    [(rebound_loader := safe_function) for _ in (0,)]\n"
+            "    rebound_loader('bot')\n"
         )
         self.assertEqual(len(self._find_runtime_bot_imports(sample_dynamic, "<dynamic>")), 20)
 
