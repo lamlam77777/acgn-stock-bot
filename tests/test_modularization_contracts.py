@@ -509,8 +509,28 @@ class TestModularizationStaticContracts(unittest.TestCase):
                 return _resolve_loop_expr(expr.value, aliases)
             if isinstance(expr, ast.IfExp):
                 return _resolve_loop_expr(expr.body, aliases) | _resolve_loop_expr(expr.orelse, aliases)
-            dyn = _extract_getattr_loop(expr)
-            return {dyn} if dyn is not None else set()
+            if isinstance(expr, ast.Subscript):
+                return _resolve_iter_elements(expr.value, aliases)
+            if isinstance(expr, ast.Call):
+                dyn = _extract_getattr_loop(expr)
+                if dyn is not None:
+                    return {dyn}
+                if isinstance(expr.func, ast.Name) and expr.func.id == "next" and expr.args:
+                    out = _resolve_iter_elements(expr.args[0], aliases)
+                    if len(expr.args) >= 2:
+                        out |= _resolve_loop_expr(expr.args[1], aliases)
+                    return out
+            return set()
+
+        def _eval_comp_aliases(
+            generators: list[ast.comprehension],
+            aliases: dict[str, set[str]],
+        ) -> dict[str, set[str]]:
+            comp_aliases = _copy_aliases(aliases)
+            for gen in generators:
+                gen_loops = _resolve_iter_elements(gen.iter, comp_aliases)
+                _bind_target_expr(gen.target, gen_loops, comp_aliases)
+            return comp_aliases
 
         def _resolve_iter_elements(expr: ast.AST | None, aliases: dict[str, set[str]]) -> set[str]:
             if expr is None:
@@ -526,14 +546,44 @@ class TestModularizationStaticContracts(unittest.TestCase):
                 return out
             if isinstance(expr, ast.Dict):
                 out = set()
+                for k in expr.keys:
+                    if k is not None:
+                        out.update(_resolve_loop_expr(k, aliases))
+                        out.update(_resolve_iter_elements(k, aliases))
                 for v in expr.values:
                     out.update(_resolve_loop_expr(v, aliases))
+                    out.update(_resolve_iter_elements(v, aliases))
                 return out
+            if isinstance(expr, (ast.GeneratorExp, ast.ListComp, ast.SetComp)):
+                comp_aliases = _eval_comp_aliases(expr.generators, aliases)
+                return _resolve_loop_expr(expr.elt, comp_aliases) | _resolve_iter_elements(expr.elt, comp_aliases)
+            if isinstance(expr, ast.DictComp):
+                comp_aliases = _eval_comp_aliases(expr.generators, aliases)
+                return (
+                    _resolve_loop_expr(expr.key, comp_aliases)
+                    | _resolve_iter_elements(expr.key, comp_aliases)
+                    | _resolve_loop_expr(expr.value, comp_aliases)
+                    | _resolve_iter_elements(expr.value, comp_aliases)
+                )
+            if isinstance(expr, ast.IfExp):
+                return _resolve_iter_elements(expr.body, aliases) | _resolve_iter_elements(expr.orelse, aliases)
+            if isinstance(expr, ast.NamedExpr):
+                return _resolve_iter_elements(expr.value, aliases)
+            if isinstance(expr, ast.Starred):
+                return _resolve_iter_elements(expr.value, aliases)
+            if isinstance(expr, ast.Subscript):
+                return _resolve_iter_elements(expr.value, aliases)
+            if isinstance(expr, ast.BinOp):
+                return _resolve_iter_elements(expr.left, aliases) | _resolve_iter_elements(expr.right, aliases)
             if isinstance(expr, ast.Call):
-                if isinstance(expr.func, ast.Name) and expr.func.id in {"tuple", "list", "set", "iter", "reversed", "enumerate"} and expr.args:
-                    return _resolve_iter_elements(expr.args[0], aliases)
-                if isinstance(expr.func, ast.Attribute) and expr.func.attr in {"values", "items"}:
-                    return _resolve_iter_elements(expr.func.value, aliases)
+                out = _resolve_loop_expr(expr, aliases)
+                if isinstance(expr.func, ast.Attribute) and expr.func.attr in {"values", "items", "keys"}:
+                    out.update(_resolve_iter_elements(expr.func.value, aliases))
+                for arg in expr.args:
+                    out.update(_resolve_iter_elements(arg, aliases))
+                for kw in expr.keywords:
+                    out.update(_resolve_iter_elements(kw.value, aliases))
+                return out
             return _resolve_loop_expr(expr, aliases)
 
         def _bind_target_expr(target: ast.AST, resolved: set[str], aliases: dict[str, set[str]]) -> None:
@@ -550,7 +600,7 @@ class TestModularizationStaticContracts(unittest.TestCase):
 
         def _bind_assign_target(target: ast.AST, value: ast.AST | None, aliases: dict[str, set[str]]) -> None:
             if isinstance(target, ast.Name):
-                res = _resolve_loop_expr(value, aliases)
+                res = _resolve_loop_expr(value, aliases) | _resolve_iter_elements(value, aliases)
                 if res:
                     aliases[target.id] = set(res)
                 else:
@@ -641,6 +691,19 @@ class TestModularizationStaticContracts(unittest.TestCase):
                         case_in = _scan_node(case.guard, owner, case_in)
                     branches.append(_scan_stmts(case.body, owner, case_in))
                 return _merge_aliases(*branches)
+            if isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
+                comp_aliases = _copy_aliases(aliases)
+                for gen in node.generators:
+                    comp_aliases = _scan_node(gen.iter, owner, comp_aliases)
+                    _bind_target_expr(gen.target, _resolve_iter_elements(gen.iter, comp_aliases), comp_aliases)
+                    for cond in gen.ifs:
+                        comp_aliases = _scan_node(cond, owner, comp_aliases)
+                if isinstance(node, ast.DictComp):
+                    _scan_node(node.key, owner, comp_aliases)
+                    _scan_node(node.value, owner, comp_aliases)
+                else:
+                    _scan_node(node.elt, owner, comp_aliases)
+                return aliases
             if isinstance(node, ast.Assign):
                 aliases = _scan_node(node.value, owner, aliases)
                 for target in node.targets:
@@ -652,7 +715,7 @@ class TestModularizationStaticContracts(unittest.TestCase):
             if isinstance(node, ast.AnnAssign):
                 if node.value is not None:
                     aliases = _scan_node(node.value, owner, aliases)
-                resolved = _resolve_loop_expr(node.value, aliases)
+                resolved = _resolve_loop_expr(node.value, aliases) | _resolve_iter_elements(node.value, aliases)
                 if isinstance(node.target, ast.Name):
                     if resolved:
                         aliases[node.target.id] = set(resolved)
@@ -661,7 +724,7 @@ class TestModularizationStaticContracts(unittest.TestCase):
                 return aliases
             if isinstance(node, ast.NamedExpr):
                 aliases = _scan_node(node.value, owner, aliases)
-                resolved = _resolve_loop_expr(node.value, aliases)
+                resolved = _resolve_loop_expr(node.value, aliases) | _resolve_iter_elements(node.value, aliases)
                 if isinstance(node.target, ast.Name):
                     if resolved:
                         aliases[node.target.id] = set(resolved)
@@ -772,6 +835,16 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "        b.change_interval(minutes=5)\n"
             "        first, *rest = [self.daily_db_backup_loop, self.other]\n"
             "        first.start()\n"
+            "    async def f8(self):\n"
+            "        for loop in (self.scheduled_push_loop for _ in range(1)):\n"
+            "            loop.start()\n"
+            "        for loop in [self.vip_watch_loop for _ in range(1)]:\n"
+            "            loop.start()\n"
+            "        for loop in {self.refresh_rank_users_loop for _ in range(1)}:\n"
+            "            loop.change_interval(hours=6)\n"
+            "        for loop in {'k': self.refresh_company_catalog_loop for _ in range(1)}.values():\n"
+            "            loop.change_interval(minutes=15)\n"
+            "        _ = [lp.start() for lp in (self.daily_db_backup_loop for _ in range(1))]\n"
         )
         s_starts, s_changes, s_dyn = self._scan_loop_lifecycle_calls(sample_loop_abuse, "<sample>")
         self.assertEqual(
@@ -782,12 +855,19 @@ class TestModularizationStaticContracts(unittest.TestCase):
                 "refresh_rank_users_loop",
                 "refresh_company_catalog_loop",
                 "daily_db_backup_loop",
+                "vip_watch_loop",
             },
             s_starts,
         )
         self.assertEqual(
             {x[2] for x in s_changes},
-            {"scheduled_push_loop", "vip_watch_loop", "daily_db_backup_loop"},
+            {
+                "scheduled_push_loop",
+                "vip_watch_loop",
+                "daily_db_backup_loop",
+                "refresh_rank_users_loop",
+                "refresh_company_catalog_loop",
+            },
             s_changes,
         )
         self.assertEqual(len(s_dyn), 2, s_dyn)
@@ -1132,9 +1212,42 @@ class TestModularizationStaticContracts(unittest.TestCase):
                 return _resolve_is_dyn(expr.id, dyn_scopes)
             if isinstance(expr, ast.Attribute) and expr.attr in {"__import__", "import_module"}:
                 return True
+            if isinstance(expr, ast.NamedExpr):
+                return _is_dyn_import_expr(expr.value, dyn_scopes)
             if isinstance(expr, ast.IfExp):
                 return _is_dyn_import_expr(expr.body, dyn_scopes) or _is_dyn_import_expr(expr.orelse, dyn_scopes)
+            if isinstance(expr, ast.Subscript):
+                if (
+                    isinstance(expr.slice, ast.Constant)
+                    and isinstance(expr.slice.value, str)
+                    and expr.slice.value in {"__import__", "import_module"}
+                ):
+                    return True
+                return _expr_has_dyn_import(expr.value, dyn_scopes)
+            if isinstance(expr, ast.Call):
+                if isinstance(expr.func, ast.Name) and expr.func.id == "getattr" and len(expr.args) >= 2:
+                    attr_arg = expr.args[1]
+                    if isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str):
+                        if attr_arg.value in {"__import__", "import_module"}:
+                            return True
+                    elif isinstance(expr.args[0], ast.Name) and expr.args[0].id in {"builtins", "__builtins__", "importlib"}:
+                        return True
+                if isinstance(expr.func, ast.Name) and expr.func.id == "next" and expr.args:
+                    return _expr_has_dyn_import(expr.args[0], dyn_scopes) or (
+                        len(expr.args) >= 2 and _is_dyn_import_expr(expr.args[1], dyn_scopes)
+                    )
             return False
+
+        def _eval_comp_dyn_scopes(
+            generators: list[ast.comprehension],
+            dyn_scopes: list[dict[str, set[str]]],
+        ) -> list[dict[str, set[str]]]:
+            comp_dyn: dict[str, set[str]] = {}
+            comp_scopes = [*dyn_scopes, comp_dyn]
+            for gen in generators:
+                gen_has_dyn = _expr_has_dyn_import(gen.iter, comp_scopes)
+                _bind_dyn_flag(gen.target, gen_has_dyn, comp_dyn)
+            return comp_scopes
 
         def _expr_has_dyn_import(expr: ast.AST | None, dyn_scopes: list[dict[str, set[str]]]) -> bool:
             if expr is None:
@@ -1147,13 +1260,18 @@ class TestModularizationStaticContracts(unittest.TestCase):
                     for e in expr.elts
                 )
             if isinstance(expr, ast.Dict):
-                return any(_expr_has_dyn_import(v, dyn_scopes) for v in expr.values)
-            if isinstance(expr, ast.Call):
-                if isinstance(expr.func, ast.Name) and expr.func.id in {"tuple", "list", "set", "iter", "reversed", "enumerate"} and expr.args:
-                    return _expr_has_dyn_import(expr.args[0], dyn_scopes)
-                if isinstance(expr.func, ast.Attribute) and expr.func.attr in {"values", "items"}:
-                    return _expr_has_dyn_import(expr.func.value, dyn_scopes)
-            return False
+                return any(_expr_has_dyn_import(k, dyn_scopes) for k in expr.keys if k is not None) or any(
+                    _expr_has_dyn_import(v, dyn_scopes) for v in expr.values
+                )
+            if isinstance(expr, (ast.GeneratorExp, ast.ListComp, ast.SetComp)):
+                comp_scopes = _eval_comp_dyn_scopes(expr.generators, dyn_scopes)
+                return _expr_has_dyn_import(expr.elt, comp_scopes)
+            if isinstance(expr, ast.DictComp):
+                comp_scopes = _eval_comp_dyn_scopes(expr.generators, dyn_scopes)
+                return _expr_has_dyn_import(expr.key, comp_scopes) or _expr_has_dyn_import(expr.value, comp_scopes)
+            if isinstance(expr, (ast.Name, ast.Constant)):
+                return False
+            return any(_expr_has_dyn_import(child, dyn_scopes) for child in ast.iter_child_nodes(expr))
 
         def _bind_dyn_flag(target: ast.AST, is_dyn: bool, cur_dyn: dict[str, set[str]]) -> None:
             tag = {"dyn_import"} if is_dyn else {"other"}
@@ -1167,7 +1285,7 @@ class TestModularizationStaticContracts(unittest.TestCase):
 
         def _bind_dyn_assign(target: ast.AST, value: ast.AST | None, cur_dyn: dict[str, set[str]], dyn_scopes: list[dict[str, set[str]]]) -> None:
             if isinstance(target, ast.Name):
-                cur_dyn[target.id] = {"dyn_import"} if _is_dyn_import_expr(value, dyn_scopes) else {"other"}
+                cur_dyn[target.id] = {"dyn_import"} if _expr_has_dyn_import(value, dyn_scopes) else {"other"}
                 return
             if isinstance(target, (ast.Tuple, ast.List)):
                 if (
@@ -1242,11 +1360,11 @@ class TestModularizationStaticContracts(unittest.TestCase):
                         _bind_dyn_assign(t, node.value, cur_dyn, dyn_scopes)
                 elif isinstance(node, ast.AnnAssign):
                     if isinstance(node.target, ast.Name):
-                        is_dyn = _is_dyn_import_expr(node.value, dyn_scopes)
+                        is_dyn = _expr_has_dyn_import(node.value, dyn_scopes)
                         cur_dyn[node.target.id] = {"dyn_import"} if is_dyn else {"other"}
                 elif isinstance(node, ast.NamedExpr):
                     if isinstance(node.target, ast.Name):
-                        is_dyn = _is_dyn_import_expr(node.value, dyn_scopes)
+                        is_dyn = _expr_has_dyn_import(node.value, dyn_scopes)
                         cur_dyn[node.target.id] = {"dyn_import"} if is_dyn else {"other"}
                 elif isinstance(node, ast.Call):
                     if _is_dyn_import_expr(node.func, dyn_scopes):
@@ -1346,6 +1464,21 @@ class TestModularizationStaticContracts(unittest.TestCase):
                 if node.finalbody:
                     merged = _walk_body(node.finalbody, tc_scopes, [*dyn_scopes[:-1], merged], in_tc, blocked)
                 return merged
+            if isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
+                comp_dyn: dict[str, set[str]] = {}
+                comp_scopes = [*dyn_scopes, comp_dyn]
+                for gen in node.generators:
+                    _walk_node(gen.iter, tc_scopes, comp_scopes, in_tc, blocked)
+                    gen_has_dyn = (not in_tc) and _expr_has_dyn_import(gen.iter, comp_scopes)
+                    _bind_dyn_flag(gen.target, gen_has_dyn, comp_dyn)
+                    for cond in gen.ifs:
+                        _walk_node(cond, tc_scopes, comp_scopes, in_tc, blocked)
+                if isinstance(node, ast.DictComp):
+                    _walk_node(node.key, tc_scopes, comp_scopes, in_tc, blocked)
+                    _walk_node(node.value, tc_scopes, comp_scopes, in_tc, blocked)
+                else:
+                    _walk_node(node.elt, tc_scopes, comp_scopes, in_tc, blocked)
+                return cur_dyn
             if isinstance(node, ast.Match):
                 cur_dyn = _walk_node(node.subject, tc_scopes, dyn_scopes, in_tc, blocked)
                 dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
@@ -1461,8 +1594,20 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "def via_unpack():\n"
             "    (loader,) = (__import__,)\n"
             "    loader('bot')\n"
+            "def via_comprehensions():\n"
+            "    for loader in (__import__ for _ in range(1)):\n"
+            "        loader('bot')\n"
+            "    for loader in [__import__ for _ in range(1)]:\n"
+            "        loader('bot')\n"
+            "    for loader in {__import__ for _ in range(1)}:\n"
+            "        loader('bot')\n"
+            "    for loader in {'k': importlib.import_module for _ in range(1)}.values():\n"
+            "        loader('bot')\n"
+            "    for loader in (fn for fn in (__import__,)):\n"
+            "        loader('bot')\n"
+            "    _ = [fn('bot') for fn in (__import__ for _ in range(1))]\n"
         )
-        self.assertEqual(len(self._find_runtime_bot_imports(sample_dynamic, "<dynamic>")), 12)
+        self.assertEqual(len(self._find_runtime_bot_imports(sample_dynamic, "<dynamic>")), 18)
 
         violations: list[str] = []
         for path in sorted(ACGNBOT_DIR.rglob("*.py")):
