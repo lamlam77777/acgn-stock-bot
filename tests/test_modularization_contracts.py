@@ -2724,5 +2724,82 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
             f"OperationalLifecycleMixin 存在未宣告於 BotHost/_OperationalLifecycleHost 的 self 成員: {sorted(uncovered_self_attrs)}",
         )
 
+    def test_protocols_bothost_attribute_annotations_match_runtime(self) -> None:
+        """BotHost 所有屬性宣告必須存在於 ACGNStockBot，且型別／可空性須與 __init__ 標註一致。"""
+        import discord
+
+        bot_mod = _load_bot_module()
+        bot_cls = bot_mod.ACGNStockBot
+        client_mro = set(discord.Client.__mro__)
+
+        def _norm_type_expr(expr: str) -> str:
+            parts = [p.strip() for p in expr.replace(" ", "").split("|")]
+            if len(parts) > 1:
+                return "|".join(sorted(parts))
+            return parts[0]
+
+        def _compare_attr_type(name: str, proto_ann: str, init_ann: str | None) -> str | None:
+            if init_ann is None:
+                return None
+            if _norm_type_expr(proto_ann) != _norm_type_expr(init_ann):
+                return f"{name}: 屬性型別不一致 (BotHost={proto_ann!r}, ACGNStockBot.__init__={init_ann!r})"
+            return None
+
+        # 自我檢測：可空性差異（如 set[int] vs set[int] | None）必須被攔截
+        self.assertIsNotNone(_compare_attr_type("_owner_ids", "set[int]", "set[int] | None"))
+        self.assertIsNone(_compare_attr_type("_owner_ids", "set[int] | None", "None | set[int]"))
+
+        proto_tree = _parse_ast(ACGNBOT_DIR / "protocols.py")
+        proto_attrs: dict[str, str] = {}
+        for node in proto_tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "BotHost":
+                for item in node.body:
+                    if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                        proto_attrs[item.target.id] = ast.unparse(item.annotation)
+
+        self.assertGreater(len(proto_attrs), 0, "BotHost 應宣告宿主屬性契約")
+
+        bot_tree = _parse_ast(REPO_ROOT / "bot.py")
+        init_ann: dict[str, str] = {}
+        init_assigned: set[str] = set()
+        for node in bot_tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "ACGNStockBot":
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                        for sub in ast.walk(item):
+                            if (
+                                isinstance(sub, ast.AnnAssign)
+                                and isinstance(sub.target, ast.Attribute)
+                                and isinstance(sub.target.value, ast.Name)
+                                and sub.target.value.id == "self"
+                            ):
+                                init_ann[sub.target.attr] = ast.unparse(sub.annotation)
+                                init_assigned.add(sub.target.attr)
+                            elif isinstance(sub, ast.Assign):
+                                for target in sub.targets:
+                                    if (
+                                        isinstance(target, ast.Attribute)
+                                        and isinstance(target.value, ast.Name)
+                                        and target.value.id == "self"
+                                    ):
+                                        init_assigned.add(target.attr)
+
+        class_defined_attrs: set[str] = set()
+        for base in bot_cls.__mro__:
+            if base in client_mro:
+                continue
+            class_defined_attrs.update(base.__dict__.keys())
+
+        issues: list[str] = []
+        for name, proto_ann in proto_attrs.items():
+            if name not in init_assigned and name not in class_defined_attrs:
+                issues.append(f"{name}: ACGNStockBot.__init__ 或 Mixin 找不到對應屬性／Loop 描述器")
+                continue
+            diff = _compare_attr_type(name, proto_ann, init_ann.get(name))
+            if diff is not None:
+                issues.append(diff)
+
+        self.assertEqual(issues, [], f"BotHost 屬性契約與 ACGNStockBot 不一致: {issues}")
+
 if __name__ == "__main__":
     unittest.main()

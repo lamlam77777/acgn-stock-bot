@@ -24,12 +24,11 @@ class BotHost(Protocol):
     api: Any
     realtime: Any
     tree: Any
-    _start_ts: float
-    _started_at: float
+    started_at: float
     _discord_ready: bool
     _health_file: str
     _restart_marker_path: str
-    _owner_ids: set[int]
+    _owner_ids: set[int] | None
     _db_backup_lock: asyncio.Lock | None
     _bg_tasks: set[asyncio.Task[Any]]
     _prev_alive_ts_raw: str | None
@@ -37,10 +36,10 @@ class BotHost(Protocol):
     _prev_git_sha: str | None
     _prev_shutdown_clean: str | None
     _prev_shutdown_reason: str | None
-    _shutdown_signal_name: str | None
+    _shutdown_signal_name: str
     _sigterm_triggered: bool
     _museum_prefetch_state: str
-    _round_next_wake_ts: float
+    _round_next_wake_ts: float | None
     _watchers_sync_dirty: bool
     _foundation_snapshots_restore_pending: bool
 
