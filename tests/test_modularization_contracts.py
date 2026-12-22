@@ -632,10 +632,15 @@ class TestModularizationStaticContracts(unittest.TestCase):
             if isinstance(target, ast.Starred):
                 _bind_target_expr(target.value, _resolve_iter_elements(value, aliases), aliases)
 
-        def _scan_stmts(stmts: list[ast.stmt], owner: str, aliases: dict[str, set[str]]) -> dict[str, set[str]]:
+        def _scan_stmts(
+            stmts: list[ast.stmt],
+            owner: str,
+            aliases: dict[str, set[str]],
+            closure_aliases: dict[str, set[str]] | None = None,
+        ) -> dict[str, set[str]]:
             cur = _copy_aliases(aliases)
             for s in stmts:
-                cur = _scan_node(s, owner, cur)
+                cur = _scan_node(s, owner, cur, closure_aliases=closure_aliases)
             return cur
 
         def _scan_node(
@@ -644,27 +649,31 @@ class TestModularizationStaticContracts(unittest.TestCase):
             aliases: dict[str, set[str]],
             walrus_ctx: tuple[dict[str, set[str]], dict[str, set[str]]] | None = None,
             walrus_definite: bool = True,
+            closure_aliases: dict[str, set[str]] | None = None,
         ) -> dict[str, set[str]]:
             if isinstance(node, ast.ClassDef):
                 def_owner = f"{owner}.<def:{node.name}>" if owner else f"<def:{node.name}>"
                 for dec in node.decorator_list:
-                    aliases = _scan_node(dec, def_owner, aliases, walrus_ctx, walrus_definite)
+                    aliases = _scan_node(dec, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases)
                 for base in node.bases:
-                    aliases = _scan_node(base, def_owner, aliases, walrus_ctx, walrus_definite)
+                    aliases = _scan_node(base, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases)
                 for kw in node.keywords:
-                    aliases = _scan_node(kw.value, def_owner, aliases, walrus_ctx, walrus_definite)
+                    aliases = _scan_node(kw.value, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases)
+                outer_for_methods = _copy_aliases(closure_aliases if closure_aliases is not None else aliases)
                 next_owner = f"{owner}.{node.name}" if owner else node.name
-                _scan_stmts(node.body, next_owner, {})
+                _scan_stmts(node.body, next_owner, _copy_aliases(aliases), closure_aliases=outer_for_methods)
+                aliases = _copy_aliases(aliases)
+                aliases.pop(node.name, None)
                 return aliases
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 def_owner = f"{owner}.<def:{node.name}>" if owner else f"<def:{node.name}>"
                 for dec in node.decorator_list:
-                    aliases = _scan_node(dec, def_owner, aliases, walrus_ctx, walrus_definite)
+                    aliases = _scan_node(dec, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases)
                 for default in node.args.defaults:
-                    aliases = _scan_node(default, def_owner, aliases, walrus_ctx, walrus_definite)
+                    aliases = _scan_node(default, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases)
                 for default in node.args.kw_defaults:
                     if default is not None:
-                        aliases = _scan_node(default, def_owner, aliases, walrus_ctx, walrus_definite)
+                        aliases = _scan_node(default, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases)
                 all_args = (
                     *node.args.posonlyargs,
                     *node.args.args,
@@ -674,48 +683,53 @@ class TestModularizationStaticContracts(unittest.TestCase):
                 )
                 for arg in all_args:
                     if arg.annotation is not None:
-                        aliases = _scan_node(arg.annotation, def_owner, aliases, walrus_ctx, walrus_definite)
+                        aliases = _scan_node(arg.annotation, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases)
                 if node.returns is not None:
-                    aliases = _scan_node(node.returns, def_owner, aliases, walrus_ctx, walrus_definite)
+                    aliases = _scan_node(node.returns, def_owner, aliases, walrus_ctx, walrus_definite, closure_aliases)
+                fn_aliases = _copy_aliases(closure_aliases if closure_aliases is not None else aliases)
+                for arg in all_args:
+                    fn_aliases.pop(arg.arg, None)
                 next_owner = f"{owner}.{node.name}" if owner else node.name
-                _scan_stmts(node.body, next_owner, {})
+                _scan_stmts(node.body, next_owner, fn_aliases, closure_aliases=None)
+                aliases = _copy_aliases(aliases)
+                aliases.pop(node.name, None)
                 return aliases
             if isinstance(node, ast.If):
-                aliases = _scan_node(node.test, owner, aliases)
-                body_out = _scan_stmts(node.body, owner, aliases)
-                else_out = _scan_stmts(node.orelse, owner, aliases) if node.orelse else _copy_aliases(aliases)
+                aliases = _scan_node(node.test, owner, aliases, closure_aliases=closure_aliases)
+                body_out = _scan_stmts(node.body, owner, aliases, closure_aliases=closure_aliases)
+                else_out = _scan_stmts(node.orelse, owner, aliases, closure_aliases=closure_aliases) if node.orelse else _copy_aliases(aliases)
                 return _merge_aliases(body_out, else_out)
             if isinstance(node, (ast.For, ast.AsyncFor)):
-                aliases = _scan_node(node.iter, owner, aliases)
+                aliases = _scan_node(node.iter, owner, aliases, closure_aliases=closure_aliases)
                 iter_loops = _resolve_iter_elements(node.iter, aliases)
                 body_in = _copy_aliases(aliases)
                 _bind_target_expr(node.target, iter_loops, body_in)
-                body_out = _scan_stmts(node.body, owner, body_in)
-                else_out = _scan_stmts(node.orelse, owner, aliases) if node.orelse else _copy_aliases(aliases)
+                body_out = _scan_stmts(node.body, owner, body_in, closure_aliases=closure_aliases)
+                else_out = _scan_stmts(node.orelse, owner, aliases, closure_aliases=closure_aliases) if node.orelse else _copy_aliases(aliases)
                 return _merge_aliases(aliases, body_out, else_out)
             if isinstance(node, ast.While):
-                aliases = _scan_node(node.test, owner, aliases)
-                body_out = _scan_stmts(node.body, owner, aliases)
-                else_out = _scan_stmts(node.orelse, owner, aliases) if node.orelse else _copy_aliases(aliases)
+                aliases = _scan_node(node.test, owner, aliases, closure_aliases=closure_aliases)
+                body_out = _scan_stmts(node.body, owner, aliases, closure_aliases=closure_aliases)
+                else_out = _scan_stmts(node.orelse, owner, aliases, closure_aliases=closure_aliases) if node.orelse else _copy_aliases(aliases)
                 return _merge_aliases(aliases, body_out, else_out)
             if isinstance(node, (ast.With, ast.AsyncWith)):
                 for item in node.items:
-                    aliases = _scan_node(item, owner, aliases)
-                return _scan_stmts(node.body, owner, aliases)
+                    aliases = _scan_node(item, owner, aliases, closure_aliases=closure_aliases)
+                return _scan_stmts(node.body, owner, aliases, closure_aliases=closure_aliases)
             if isinstance(node, (ast.Try, ast.TryStar)):
-                body_out = _scan_stmts(node.body, owner, aliases)
+                body_out = _scan_stmts(node.body, owner, aliases, closure_aliases=closure_aliases)
                 branches = [body_out]
                 handler_in = _merge_aliases(aliases, body_out)
                 for h in node.handlers:
-                    branches.append(_scan_stmts(h.body, owner, handler_in))
+                    branches.append(_scan_stmts(h.body, owner, handler_in, closure_aliases=closure_aliases))
                 if node.orelse:
-                    branches.append(_scan_stmts(node.orelse, owner, body_out))
+                    branches.append(_scan_stmts(node.orelse, owner, body_out, closure_aliases=closure_aliases))
                 merged = _merge_aliases(*branches)
                 if node.finalbody:
-                    merged = _scan_stmts(node.finalbody, owner, merged)
+                    merged = _scan_stmts(node.finalbody, owner, merged, closure_aliases=closure_aliases)
                 return merged
             if isinstance(node, ast.Match):
-                aliases = _scan_node(node.subject, owner, aliases)
+                aliases = _scan_node(node.subject, owner, aliases, closure_aliases=closure_aliases)
                 subj_loops = _resolve_loop_expr(node.subject, aliases) | _resolve_iter_elements(node.subject, aliases)
                 branches = [_copy_aliases(aliases)]
                 for case in node.cases:
@@ -732,8 +746,8 @@ class TestModularizationStaticContracts(unittest.TestCase):
                             else:
                                 case_in.pop(pat.rest, None)
                     if case.guard is not None:
-                        case_in = _scan_node(case.guard, owner, case_in)
-                    branches.append(_scan_stmts(case.body, owner, case_in))
+                        case_in = _scan_node(case.guard, owner, case_in, closure_aliases=closure_aliases)
+                    branches.append(_scan_stmts(case.body, owner, case_in, closure_aliases=closure_aliases))
                 return _merge_aliases(*branches)
             if isinstance(node, ast.Lambda):
                 for default in node.args.defaults:
@@ -976,6 +990,25 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "@cls_dec(bot.refresh_rank_users_loop.change_interval(hours=6))\n"
             "class BadCls(make_base(bot.refresh_company_catalog_loop.start()), meta=bot.ddp_sync_watchdog_loop.change_interval(seconds=10)):\n"
             "    pass\n"
+            "mod_loop = bot.scheduled_push_loop\n"
+            "def via_global_alias():\n"
+            "    mod_loop.start()\n"
+            "def via_global_shadowed_param(mod_loop):\n"
+            "    mod_loop.start()\n"
+            "def via_global_shadowed_local():\n"
+            "    mod_loop = other_task\n"
+            "    mod_loop.start()\n"
+            "def outer_closure(self):\n"
+            "    lp = self.vip_watch_loop\n"
+            "    def inner_closure():\n"
+            "        lp.change_interval(minutes=5)\n"
+            "    def inner_shadowed(lp):\n"
+            "        lp.change_interval(minutes=5)\n"
+            "class ClassBodyUsesOuter:\n"
+            "    mod_loop.start()\n"
+            "    cls_only_lp = bot.daily_db_backup_loop\n"
+            "    def method_cannot_see_cls_var(self):\n"
+            "        cls_only_lp.start()\n"
         )
         s_starts, s_changes, s_dyn = self._scan_loop_lifecycle_calls(sample_loop_abuse, "<sample>")
         self.assertEqual(
@@ -1032,6 +1065,27 @@ class TestModularizationStaticContracts(unittest.TestCase):
                 ("<def:BadCls>", "ddp_sync_watchdog_loop"),
             },
             def_changes,
+        )
+        scope_starts = {(x[1], x[2]) for x in s_starts if x[1] in {
+            "via_global_alias",
+            "via_global_shadowed_param",
+            "via_global_shadowed_local",
+            "ClassBodyUsesOuter",
+            "ClassBodyUsesOuter.method_cannot_see_cls_var",
+        }}
+        scope_changes = {(x[1], x[2]) for x in s_changes if x[1].startswith("outer_closure.")}
+        self.assertEqual(
+            scope_starts,
+            {
+                ("via_global_alias", "scheduled_push_loop"),
+                ("ClassBodyUsesOuter", "scheduled_push_loop"),
+            },
+            scope_starts,
+        )
+        self.assertEqual(
+            scope_changes,
+            {("outer_closure.inner_closure", "vip_watch_loop")},
+            scope_changes,
         )
 
         # 全專案掃描：強制 6 個 Loop 的 .start() 僅出現在 ACGNStockBot.setup_hook，
