@@ -289,7 +289,7 @@ RUN_LIVE_ACGN_API=1 python3 -m unittest tests/test_live_ddp_rpc.py -v
 
 - **強制工程契約**：維持 `bot.py -> acgnbot/ -> ddp_client.py / storage.py` 單向依賴（執行期零反向 `import bot`）、`acgnbot/protocols.py` 僅供 `TYPE_CHECKING` 使用且不進入執行期 MRO、固定 `ACGNStockBot.__mro__[1] is discord.Client`、全繼承鏈無意外遮蔽；`bot.py` 保留 49 個 Slash commands 與 7 個 Context menus 的 AST 可見薄 wrapper（完整保留 decorator、參數簽名、checks、autocomplete 與 `__globals__`）以及 `StatusRefreshView`、`cmd_status`、`cmd_set_intervals`、`_global_view_interaction_check`、`on_app_command_error`；所有背景 Loop 統一經事件迴圈唯一入口 `apply_loop_intervals(cfg)` 套用週期後啟動（`ddp_sync_watchdog_loop` 固定 30 秒），Mixin 不定義 `__init__` 也不獨立啟動 Loop；每期搬移前先核對完整符號清單並通過 `tests/test_modularization_contracts.py` 契約測試。
 - [x] **Phase 6A（基線與契約鎖定）**：升級 `ci.yml`／`deploy.yml` 將 `ResourceWarning` 與 `SyntaxWarning` 視為錯誤並覆蓋全專案 `compileall`、新增 `acgnbot/protocols.py`（`BotHost`）、於 `bot.py` 建立純事件迴圈 `apply_loop_intervals(cfg)`，並新增 `tests/test_modularization_contracts.py`。
-- [ ] **Phase 6B（`acgnbot/operational_lifecycle.py`）**：抽出 `OperationalLifecycleMixin`（27 個方法：系統通知／重啟／啟動檢查與 SQLite 熱備份／GCS／`daily_db_backup_loop` 配對）。
+- [x] **Phase 6B（`acgnbot/operational_lifecycle.py`）**：抽出 `OperationalLifecycleMixin`（27 個方法：系統通知／重啟／啟動檢查與 SQLite 熱備份／GCS／`daily_db_backup_loop` 配對）。
 - [ ] **Phase 7（`acgnbot/admin_commands.py`）**：抽出 6 個管理指令實作（`/db_optimize`、`/db_backup`、`/blacklist`、`/force_bind`、`/force_unbind`、`/sync_rank_users`）、2 個右鍵選單（黑名單管理、強制解綁）、3 個 View／Modal 及 3 個 Helper。
 - [ ] **Phase 8（`acgnbot/foundation_runtime.py`）**：抽出 `FoundationRuntimeMixin`（32 個方法，動態注入 `_resolve_foundation_user_names`）。
 - [ ] **Phase 9（`acgnbot/museum_sync.py`、`acgnbot/museum_commands.py`）**：抽出 `MuseumSyncMixin`（17 個方法）與 7 個指令實作（`/season_report` 與 6 個 `/museum_*`）。

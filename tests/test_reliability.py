@@ -1426,6 +1426,14 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
             queue.extend(class_internal_bases.get(cur, ()))
         return False
 
+    def _self_or_mixin_hosts_have_external_base(cls_key: ClassKey) -> bool:
+        if _class_hierarchy_has_external_base(cls_key):
+            return True
+        hosts = class_mixin_hosts.get(cls_key, set())
+        return bool(hosts) and all(
+            _class_hierarchy_has_external_base(h) for h in hosts
+        )
+
     def _is_store_var_or_attr(expr: ast.expr, scope: _ScopeInfo) -> bool:
         if isinstance(expr, ast.Attribute) and expr.attr == "store":
             return True
@@ -1758,7 +1766,7 @@ def _analyze_sqlite_offload(file_sources: list[tuple[str, str]]) -> SqliteOffloa
                 if m_syms:
                     return set(m_syms), None
                 if (
-                    not _class_hierarchy_has_external_base(scope.enclosing_class)
+                    not _self_or_mixin_hosts_have_external_base(scope.enclosing_class)
                     or attr not in _KNOWN_EXTERNAL_BASE_METHODS
                 ):
                     _record_unresolved(scope, call_node, "unresolved_self_method")
@@ -4105,23 +4113,36 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         import os as _os
         import tempfile as _tempfile
 
+        from unittest.mock import patch
+        from acgnbot import operational_lifecycle as op_mod
+
         with _tempfile.TemporaryDirectory() as tmpd:
             health_path = _os.path.join(tmpd, "bot_health.json")
             bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
             bot_inst._health_file = health_path
-            bot_inst._started_at = 1700000000.0
+            bot_inst.started_at = 1700000000.0
             bot_inst._discord_ready = False
             bot_inst.realtime = types.SimpleNamespace(is_connected=True, active_sub_count=4)
 
-            bot_inst._write_health_status(discord_ready=True)
-            self.assertTrue(_os.path.exists(health_path))
-            self.assertFalse(_os.path.exists(f"{health_path}.tmp"))
-            with open(health_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            self.assertEqual(data["pid"], _os.getpid())
-            self.assertTrue(data["discord_ready"])
-            self.assertTrue(data["ddp_connected"])
-            self.assertEqual(data["active_subs"], 4)
+            with patch.object(op_mod.time, "time", side_effect=[1700000100.0, 1700000100.0, 1700000250.0, 1700000250.0]):
+                bot_inst._write_health_status(discord_ready=True)
+                self.assertTrue(_os.path.exists(health_path))
+                self.assertFalse(_os.path.exists(f"{health_path}.tmp"))
+                with open(health_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                self.assertEqual(data["pid"], _os.getpid())
+                self.assertEqual(data["started_at"], 1700000000.0)
+                self.assertEqual(data["updated_at"], 1700000100.0)
+                self.assertTrue(data["discord_ready"])
+                self.assertTrue(data["ddp_connected"])
+                self.assertEqual(data["active_subs"], 4)
+
+                # 多次更新健康狀態檔時，started_at 必須維持原始啟動時間不變
+                bot_inst._write_health_status(discord_ready=True)
+                with open(health_path, "r", encoding="utf-8") as fh:
+                    data2 = json.load(fh)
+                self.assertEqual(data2["started_at"], 1700000000.0)
+                self.assertEqual(data2["updated_at"], 1700000250.0)
 
 
     async def test_one_shot_target_alert_retries_after_auto_delete_and_respects_manual_cancel(self) -> None:
@@ -4206,17 +4227,21 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             health_path = _os.path.join(tmpd, "bot_health.json")
             bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
             bot_inst._health_file = health_path
-            bot_inst._started_at = 1700000000.0
+            bot_inst.started_at = 1700000000.0
             bot_inst._discord_ready = True
             bot_inst.realtime = types.SimpleNamespace(is_connected=True, active_sub_count=2)
 
             await bot_inst.on_disconnect()
             with open(health_path, "r", encoding="utf-8") as fh:
-                self.assertFalse(json.load(fh)["discord_ready"])
+                d1 = json.load(fh)
+                self.assertFalse(d1["discord_ready"])
+                self.assertEqual(d1["started_at"], 1700000000.0)
 
             await bot_inst.on_resumed()
             with open(health_path, "r", encoding="utf-8") as fh:
-                self.assertTrue(json.load(fh)["discord_ready"])
+                d2 = json.load(fh)
+                self.assertTrue(d2["discord_ready"])
+                self.assertEqual(d2["started_at"], 1700000000.0)
 
 
     async def test_one_shot_sending_race_blocks_newly_blacklisted_user(self) -> None:
@@ -7577,6 +7602,51 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(res_mixin_override.unresolved_calls, [])
+
+        # 10. Mixin 透過 self 呼叫宿主外部基底（如 discord.Client）已知方法：
+        #     僅當所有宿主皆具外部基底且方法在白名單內才放行；未知方法或無外部基底宿主仍 fail-closed
+        mixin_ext_ok_sources = [
+            (
+                "acgnbot/op_mixin.py",
+                "class OpMixin:\n"
+                "    async def notify(self, cid):\n"
+                "        await self.wait_until_ready()\n"
+                "        return self.get_channel(cid)\n",
+            ),
+            (
+                "bot.py",
+                "import discord\n"
+                "from acgnbot.op_mixin import OpMixin\n"
+                "class ACGNStockBot(discord.Client, OpMixin):\n"
+                "    pass\n",
+            ),
+        ]
+        res_mixin_ext_ok = _analyze_sqlite_offload(mixin_ext_ok_sources)
+        self.assertEqual(res_mixin_ext_ok.direct_hits, [])
+        self.assertEqual(res_mixin_ext_ok.unresolved_calls, [])
+
+        mixin_ext_bad_sources = [
+            (
+                "acgnbot/op_mixin.py",
+                "class OpMixin:\n"
+                "    async def notify(self, cid):\n"
+                "        return self.get_channel(cid), self.unknown_helper()\n",
+            ),
+            (
+                "bot.py",
+                "import discord\n"
+                "from acgnbot.op_mixin import OpMixin\n"
+                "class ACGNStockBot(discord.Client, OpMixin):\n"
+                "    pass\n"
+                "class PlainHost(OpMixin):\n"
+                "    pass\n",
+            ),
+        ]
+        res_mixin_ext_bad = _analyze_sqlite_offload(mixin_ext_bad_sources)
+        self.assertEqual(
+            [d.expr for d in res_mixin_ext_bad.unresolved_calls],
+            ["self.get_channel(cid)", "self.unknown_helper()"],
+        )
 
     async def test_vip_alerts_three_scopes_subscribe_list_and_unsubscribe(self) -> None:
         """驗證三種 VIP 訂閱範圍（all_vip / all_holdings / company）的綁定檢查、清單顯示、自行退訂與管理員移除。"""

@@ -2443,5 +2443,375 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
                 inst.daily_db_backup_loop.change_interval(hours=orig_backup_hours)
 
 
+    def test_phase6b_operational_lifecycle_mixin_ownership(self) -> None:
+        """Phase 6B: 27 個維運生命週期方法必須歸屬於 OperationalLifecycleMixin，且動態設定可隨 bot_mod 覆寫。"""
+        from acgnbot import operational_lifecycle as op_mod
+        from acgnbot.operational_lifecycle import OperationalLifecycleMixin
+
+        bot_mod = _load_bot_module()
+        bot_cls = bot_mod.ACGNStockBot
+        self.assertIn(OperationalLifecycleMixin, bot_cls.__mro__)
+        self.assertIs(bot_cls.__mro__[1], bot_mod.discord.Client)
+
+        expected_methods = (
+            "get_system_notify_config",
+            "set_system_notify_config",
+            "_send_system_status_notice",
+            "_read_linux_boot_id",
+            "_read_git_short_sha",
+            "_format_restart_marker",
+            "_read_restart_reason_marker",
+            "_detect_shutdown_reason",
+            "_resolve_startup_restart_reason",
+            "_notify_startup_ready",
+            "_notify_owners_dm",
+            "_get_db_backup_lock",
+            "_run_gcloud_subprocess",
+            "_sync_backup_to_gcs",
+            "_prune_gcs_backups",
+            "_record_backup_health",
+            "_handle_corrupt_gcs_queue",
+            "_load_pending_gcs_uploads",
+            "_get_pending_gcs_upload_filenames",
+            "_save_pending_gcs_uploads",
+            "_enqueue_pending_gcs_upload",
+            "_remove_pending_gcs_upload",
+            "_retry_pending_gcs_uploads",
+            "run_db_backup",
+            "daily_db_backup_loop",
+            "_before_daily_db_backup_loop",
+            "_write_health_status",
+        )
+        self.assertEqual(len(expected_methods), 27)
+        for name in expected_methods:
+            self.assertIn(name, OperationalLifecycleMixin.__dict__, f"缺少於 Mixin: {name}")
+            self.assertNotIn(name, bot_cls.__dict__, f"應已自 ACGNStockBot 移出: {name}")
+
+        with (
+            patch.object(bot_mod, "GCS_BACKUP_BUCKET", "gs://phase6b-test-bucket"),
+            patch.object(bot_mod, "GCS_BACKUP_PRUNE_ENABLED", False),
+            patch.object(bot_mod, "DB_BACKUP_RETENTION_DAYS", 42),
+            patch.object(bot_mod, "DB_BACKUP_INTERVAL_HOURS", 12),
+        ):
+            self.assertEqual(op_mod._get_gcs_backup_bucket(), "gs://phase6b-test-bucket")
+            self.assertFalse(op_mod._get_gcs_backup_prune_enabled())
+            self.assertEqual(op_mod._get_db_backup_retention_days(), 42)
+            self.assertEqual(op_mod._get_db_backup_interval_hours(), 12)
+
+
+    def test_protocols_bothost_method_signatures_match_runtime(self) -> None:
+        """BotHost 與 Mixin 靜態 Host Protocol 必須符合 typing 規格、與實作簽名完全一致且涵蓋所有 self 存取。"""
+        import discord
+        from typing import Any, Protocol
+        from acgnbot.operational_lifecycle import OperationalLifecycleMixin
+        from acgnbot.protocols import BotHost
+        from storage import SubscriptionStore
+
+        bot_mod = _load_bot_module()
+        bot_cls = bot_mod.ACGNStockBot
+        client_mro = set(discord.Client.__mro__)
+        discord_client_methods = {
+            "get_channel",
+            "fetch_channel",
+            "get_user",
+            "fetch_user",
+            "wait_until_ready",
+            "is_ready",
+            "is_closed",
+        }
+
+        def _norm_ann(ann: Any) -> str:
+            if ann is inspect.Parameter.empty or ann is None:
+                return ""
+            if isinstance(ann, type):
+                s = ann.__name__
+            else:
+                s = str(ann)
+            s = s.strip().replace(" ", "")
+            s = s.replace("dict[str,Any]", "dict").replace("_T", "Any")
+            return s
+
+        def _compare_method_pair(
+            name: str,
+            proto_raw: Any,
+            rt_raw: Any,
+        ) -> list[str]:
+            diffs: list[str] = []
+            proto_is_static = isinstance(proto_raw, staticmethod)
+            rt_is_static = isinstance(rt_raw, staticmethod)
+            if proto_is_static != rt_is_static:
+                diffs.append(f"{name}: staticmethod 不一致 (Protocol={proto_is_static}, runtime={rt_is_static})")
+            proto_fn = proto_raw.__func__ if proto_is_static else proto_raw
+            rt_fn = rt_raw.__func__ if rt_is_static else rt_raw
+            proto_async = inspect.iscoroutinefunction(proto_fn)
+            rt_async = inspect.iscoroutinefunction(rt_fn)
+            if proto_async != rt_async:
+                diffs.append(f"{name}: async/sync 不一致 (Protocol={proto_async}, runtime={rt_async})")
+            proto_sig = inspect.signature(proto_fn)
+            rt_sig = inspect.signature(rt_fn)
+            p_params = [
+                (
+                    p.name,
+                    p.kind,
+                    "" if p.name == "self" else _norm_ann(p.annotation),
+                    p.default is not inspect.Parameter.empty,
+                    None if p.default is inspect.Parameter.empty else p.default,
+                )
+                for p in proto_sig.parameters.values()
+            ]
+            r_params = [
+                (
+                    p.name,
+                    p.kind,
+                    "" if p.name == "self" else _norm_ann(p.annotation),
+                    p.default is not inspect.Parameter.empty,
+                    None if p.default is inspect.Parameter.empty else p.default,
+                )
+                for p in rt_sig.parameters.values()
+            ]
+            if p_params != r_params:
+                diffs.append(f"{name}: 參數簽名或型別不一致 (Protocol={proto_sig}, runtime={rt_sig})")
+            p_ret = _norm_ann(proto_sig.return_annotation)
+            r_ret = _norm_ann(rt_sig.return_annotation)
+            if p_ret != r_ret:
+                diffs.append(f"{name}: 回傳型別不一致 (Protocol={proto_sig.return_annotation!r}, runtime={rt_sig.return_annotation!r})")
+            return diffs
+
+        # 自我檢測：參數、async、staticmethod、回傳型別，以及「僅參數型別不同」皆須被攔截
+        def _sample_proto(self, a: int, *, flag: bool = True) -> int: ...
+        async def _sample_rt(self, a: int) -> None: ...
+        self_check_diffs = _compare_method_pair("_sample", _sample_proto, _sample_rt)
+        self.assertGreaterEqual(len(self_check_diffs), 3, f"簽名比對自我檢測漏報: {self_check_diffs}")
+
+        def _ann_only_proto(self, user_id: int) -> None: ...
+        def _ann_only_rt(self, user_id: str) -> None: ...
+        ann_only_diffs = _compare_method_pair("_ann_only", _ann_only_proto, _ann_only_rt)
+        self.assertEqual(len(ann_only_diffs), 1, f"僅參數型別不同時必須攔截: {ann_only_diffs}")
+
+        # 1. 驗證 BotHost 上宣告的每個非 discord.Client 方法皆與 ACGNStockBot / Mixin 一致
+        proto_tree = _parse_ast(ACGNBOT_DIR / "protocols.py")
+        proto_method_names: list[str] = []
+        bothost_members: set[str] = set()
+        for node in proto_tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "BotHost":
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        proto_method_names.append(item.name)
+                        bothost_members.add(item.name)
+                    elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                        bothost_members.add(item.target.id)
+
+        self.assertGreater(len(proto_method_names), 0, "BotHost 應宣告共用方法契約")
+        mismatches: list[str] = []
+        for name in proto_method_names:
+            if name in discord_client_methods:
+                continue
+            proto_raw = BotHost.__dict__.get(name)
+            self.assertIsNotNone(proto_raw, f"BotHost.__dict__ 缺少 {name}")
+            rt_raw = None
+            for base in bot_cls.__mro__:
+                if base in client_mro:
+                    continue
+                if name in base.__dict__:
+                    rt_raw = base.__dict__[name]
+                    break
+            if rt_raw is None:
+                mismatches.append(f"{name}: ACGNStockBot 及其 Mixin 找不到對應實作")
+                continue
+            mismatches.extend(_compare_method_pair(name, proto_raw, rt_raw))
+
+        self.assertEqual(mismatches, [], f"BotHost 與執行期實作介面不一致: {mismatches}")
+
+        # 2. 驗證 OperationalLifecycleMixin 保持純 object 基底，且 _OperationalLifecycleHost 僅繼承 Protocol 並可實際建構
+        self.assertEqual(OperationalLifecycleMixin.__bases__, (object,))
+        op_src = (ACGNBOT_DIR / "operational_lifecycle.py").read_text(encoding="utf-8")
+        op_tree = ast.parse(op_src)
+        host_cls_node: ast.ClassDef | None = None
+        for node in op_tree.body:
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+                for stmt in node.body:
+                    if isinstance(stmt, ast.ClassDef) and stmt.name == "_OperationalLifecycleHost":
+                        host_cls_node = stmt
+        self.assertIsNotNone(
+            host_cls_node,
+            "operational_lifecycle.py 須於 if TYPE_CHECKING 定義 _OperationalLifecycleHost Protocol",
+        )
+        assert host_cls_node is not None
+        base_names = tuple(b.id for b in host_cls_node.bases if isinstance(b, ast.Name))
+        self.assertEqual(
+            base_names,
+            ("BotHost", "Protocol"),
+            f"_OperationalLifecycleHost 僅可繼承 (BotHost, Protocol)，禁止繼承普通 class: {base_names}",
+        )
+
+        # 實際以 typing.Protocol metaclass 執行類別定義，驗證零 NameError 且完全符合 PEP 544 規格
+        host_mod = ast.Module(
+            body=[
+                ast.ImportFrom(
+                    module="__future__",
+                    names=[ast.alias(name="annotations")],
+                    level=0,
+                ),
+                host_cls_node,
+            ],
+            type_ignores=[],
+        )
+        ast.fix_missing_locations(host_mod)
+        host_ns: dict[str, Any] = {
+            "Any": Any,
+            "BotHost": BotHost,
+            "Protocol": Protocol,
+            "SubscriptionStore": SubscriptionStore,
+        }
+        exec(compile(host_mod, "<_OperationalLifecycleHost>", "exec"), host_ns)
+        host_proto_cls = host_ns["_OperationalLifecycleHost"]
+        self.assertTrue(issubclass(host_proto_cls, Protocol))
+
+        # 驗證 _OperationalLifecycleHost 宣告的所有內部方法與 OperationalLifecycleMixin 實作簽名一致
+        host_mismatches: list[str] = []
+        host_members: set[str] = set(bothost_members)
+        for item in host_cls_node.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                host_members.add(item.name)
+                p_raw = host_proto_cls.__dict__.get(item.name)
+                r_raw = OperationalLifecycleMixin.__dict__.get(item.name)
+                if r_raw is None:
+                    host_mismatches.append(f"{item.name}: OperationalLifecycleMixin 找不到對應實作")
+                    continue
+                host_mismatches.extend(_compare_method_pair(item.name, p_raw, r_raw))
+        self.assertEqual(
+            host_mismatches,
+            [],
+            f"_OperationalLifecycleHost 與 OperationalLifecycleMixin 簽名不一致: {host_mismatches}",
+        )
+
+        # 驗證 OperationalLifecycleMixin 所有實例方法皆標註 _OperationalLifecycleHost，且 self.* 存取全數受契約涵蓋
+        untyped_self_methods: list[str] = []
+        uncovered_self_attrs: set[str] = set()
+        for node in op_tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "OperationalLifecycleMixin":
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        is_static = any(
+                            isinstance(d, ast.Name) and d.id == "staticmethod"
+                            for d in item.decorator_list
+                        )
+                        if not is_static:
+                            first_arg = item.args.args[0] if item.args.args else None
+                            ann_name = (
+                                first_arg.annotation.id
+                                if first_arg is not None and isinstance(first_arg.annotation, ast.Name)
+                                else None
+                            )
+                            if ann_name not in {"_OperationalLifecycleHost", "BotHost"}:
+                                untyped_self_methods.append(item.name)
+                        for sub in ast.walk(item):
+                            if (
+                                isinstance(sub, ast.Attribute)
+                                and isinstance(sub.value, ast.Name)
+                                and sub.value.id == "self"
+                                and sub.attr not in host_members
+                            ):
+                                uncovered_self_attrs.add(sub.attr)
+                            elif (
+                                isinstance(sub, ast.Call)
+                                and isinstance(sub.func, ast.Name)
+                                and sub.func.id == "getattr"
+                                and len(sub.args) >= 2
+                                and isinstance(sub.args[0], ast.Name)
+                                and sub.args[0].id == "self"
+                                and isinstance(sub.args[1], ast.Constant)
+                                and isinstance(sub.args[1].value, str)
+                                and sub.args[1].value not in host_members
+                            ):
+                                uncovered_self_attrs.add(sub.args[1].value)
+        self.assertEqual(
+            untyped_self_methods,
+            [],
+            f"OperationalLifecycleMixin 實例方法缺少 BotHost 型別標註: {untyped_self_methods}",
+        )
+        self.assertEqual(
+            sorted(uncovered_self_attrs),
+            [],
+            f"OperationalLifecycleMixin 存在未宣告於 BotHost/_OperationalLifecycleHost 的 self 成員: {sorted(uncovered_self_attrs)}",
+        )
+
+    def test_protocols_bothost_attribute_annotations_match_runtime(self) -> None:
+        """BotHost 所有屬性宣告必須存在於 ACGNStockBot，且型別／可空性須與 __init__ 標註一致。"""
+        import discord
+
+        bot_mod = _load_bot_module()
+        bot_cls = bot_mod.ACGNStockBot
+        client_mro = set(discord.Client.__mro__)
+
+        def _norm_type_expr(expr: str) -> str:
+            parts = [p.strip() for p in expr.replace(" ", "").split("|")]
+            if len(parts) > 1:
+                return "|".join(sorted(parts))
+            return parts[0]
+
+        def _compare_attr_type(name: str, proto_ann: str, init_ann: str | None) -> str | None:
+            if init_ann is None:
+                return None
+            if _norm_type_expr(proto_ann) != _norm_type_expr(init_ann):
+                return f"{name}: 屬性型別不一致 (BotHost={proto_ann!r}, ACGNStockBot.__init__={init_ann!r})"
+            return None
+
+        # 自我檢測：可空性差異（如 set[int] vs set[int] | None）必須被攔截
+        self.assertIsNotNone(_compare_attr_type("_owner_ids", "set[int]", "set[int] | None"))
+        self.assertIsNone(_compare_attr_type("_owner_ids", "set[int] | None", "None | set[int]"))
+
+        proto_tree = _parse_ast(ACGNBOT_DIR / "protocols.py")
+        proto_attrs: dict[str, str] = {}
+        for node in proto_tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "BotHost":
+                for item in node.body:
+                    if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                        proto_attrs[item.target.id] = ast.unparse(item.annotation)
+
+        self.assertGreater(len(proto_attrs), 0, "BotHost 應宣告宿主屬性契約")
+
+        bot_tree = _parse_ast(REPO_ROOT / "bot.py")
+        init_ann: dict[str, str] = {}
+        init_assigned: set[str] = set()
+        for node in bot_tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "ACGNStockBot":
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                        for sub in ast.walk(item):
+                            if (
+                                isinstance(sub, ast.AnnAssign)
+                                and isinstance(sub.target, ast.Attribute)
+                                and isinstance(sub.target.value, ast.Name)
+                                and sub.target.value.id == "self"
+                            ):
+                                init_ann[sub.target.attr] = ast.unparse(sub.annotation)
+                                init_assigned.add(sub.target.attr)
+                            elif isinstance(sub, ast.Assign):
+                                for target in sub.targets:
+                                    if (
+                                        isinstance(target, ast.Attribute)
+                                        and isinstance(target.value, ast.Name)
+                                        and target.value.id == "self"
+                                    ):
+                                        init_assigned.add(target.attr)
+
+        class_defined_attrs: set[str] = set()
+        for base in bot_cls.__mro__:
+            if base in client_mro:
+                continue
+            class_defined_attrs.update(base.__dict__.keys())
+
+        issues: list[str] = []
+        for name, proto_ann in proto_attrs.items():
+            if name not in init_assigned and name not in class_defined_attrs:
+                issues.append(f"{name}: ACGNStockBot.__init__ 或 Mixin 找不到對應屬性／Loop 描述器")
+                continue
+            diff = _compare_attr_type(name, proto_ann, init_ann.get(name))
+            if diff is not None:
+                issues.append(diff)
+
+        self.assertEqual(issues, [], f"BotHost 屬性契約與 ACGNStockBot 不一致: {issues}")
+
 if __name__ == "__main__":
     unittest.main()
