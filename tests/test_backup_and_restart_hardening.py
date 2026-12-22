@@ -1969,6 +1969,197 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             finally:
                 admin_mod.install(get_bot=orig_get_bot, get_sync_rank_global_cooldown_sec=orig_get_cd)
 
+    def test_force_bind_overwrite_true_uses_immediate_lock_and_cleans_concurrent_vip_deliveries(self):
+        import concurrent.futures
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+
+            # 1. 驗證 overwrite=True 透過 _connect_immediate() 取得 BEGIN IMMEDIATE 寫入鎖
+            with patch.object(store, "_connect_immediate", wraps=store._connect_immediate) as spy_imm:
+                status0, _ = store.force_bind_account(
+                    discord_user_id=883001,
+                    acgn_user_id="acgn_race_shared",
+                    acgn_user_name="初始玩家",
+                    overwrite=True,
+                    sync_roster=True,
+                )
+            self.assertEqual(status0, "ok")
+            spy_imm.assert_called_once()
+
+            # 為 883001 與 883002 建立廣域 VIP 監察與待發通知，模擬並行搶綁同一個 acgn_race_shared
+            store.upsert_vip_alert(channel_id=9101, user_id=883001, scope="all_vip")
+            store.upsert_vip_alert(channel_id=9102, user_id=883002, scope="all_vip")
+            store.mark_notification_delivery(
+                event_key="vip:lv5:comp_race_1:h1:100",
+                channel_id=9101,
+                status="pending",
+                payload_json='{"content": "u1", "recipient_user_ids": [883001]}',
+                retry_delay_sec=0.0,
+            )
+            store.mark_notification_delivery(
+                event_key="vip:lv5:comp_race_2:h2:100",
+                channel_id=9102,
+                status="pending",
+                payload_json='{"content": "u2", "recipient_user_ids": [883002]}',
+                retry_delay_sec=0.0,
+            )
+
+            # 2. 兩條執行緒同時以 overwrite=True 搶綁同一個 acgn_race_shared（且先後交替重跑多輪）
+            barrier = threading.Barrier(2)
+
+            def _worker(discord_uid: int, name: str):
+                barrier.wait(timeout=5.0)
+                return store.force_bind_account(
+                    discord_user_id=discord_uid,
+                    acgn_user_id="acgn_race_shared",
+                    acgn_user_name=name,
+                    overwrite=True,
+                    sync_roster=True,
+                )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(_worker, 883002, "搶綁者二")
+                f2 = pool.submit(_worker, 883003, "搶綁者三")
+                r1 = f1.result(timeout=10.0)
+                r2 = f2.result(timeout=10.0)
+
+            self.assertEqual(r1[0], "ok")
+            self.assertEqual(r2[0], "ok")
+
+            # 最終必須維持嚴格 1 對 1 綁定，且所有被覆蓋的舊帳號（至少含 883001；若 883003 勝出亦含 883002）皆無殘留 VIP pending delivery
+            winner = store.get_bound_account_by_acgn_id("acgn_race_shared")
+            self.assertIsNotNone(winner)
+            self.assertIn(winner.discord_user_id, (883002, 883003))
+            self.assertIsNone(store.get_bound_account(883001))
+            self.assertFalse(store.has_pending_delivery("vip:lv5:comp_race_1:h1:100"))
+            if winner.discord_user_id == 883003:
+                self.assertIsNone(store.get_bound_account(883002))
+                self.assertFalse(store.has_pending_delivery("vip:lv5:comp_race_2:h2:100"))
+            else:
+                self.assertIsNone(store.get_bound_account(883003))
+
+            with store._connect() as conn:
+                total_rows = conn.execute(
+                    "SELECT COUNT(*) AS c FROM user_bindings WHERE acgn_user_id = ?",
+                    ("acgn_race_shared",),
+                ).fetchone()["c"]
+                roster_row = conn.execute(
+                    "SELECT name FROM saved_users WHERE user_id = ?",
+                    ("acgn_race_shared",),
+                ).fetchone()
+            self.assertEqual(total_rows, 1)
+            self.assertIsNotNone(roster_row)
+
+    async def test_cmd_force_bind_and_normal_bind_serialize_under_user_lock(self):
+        from acgnbot import admin_commands as admin_mod
+        from acgnbot import bind_view as bind_view_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+            locks: dict[int, asyncio.Lock] = {}
+            target_uid = 334455667788990011
+            force_in_db = asyncio.Event()
+            release_force_db = asyncio.Event()
+            normal_entered_db = False
+
+            orig_force_bind = store.force_bind_account
+            orig_bind = store.bind_account
+
+            def _slow_force_bind(*args, **kwargs):
+                return orig_force_bind(*args, **kwargs)
+
+            async def _run_db(fn, *args, **kwargs):
+                nonlocal normal_entered_db
+                if getattr(fn, '__name__', '') == 'force_bind_account':
+                    force_in_db.set()
+                    await release_force_db.wait()
+                    return await asyncio.to_thread(_slow_force_bind, *args, **kwargs)
+                if getattr(fn, '__name__', '') == 'bind_account':
+                    normal_entered_db = True
+                    return await asyncio.to_thread(orig_bind, *args, **kwargs)
+                return await asyncio.to_thread(fn, *args, **kwargs)
+
+            fake_bot = SimpleNamespace(
+                is_bot_owner=AsyncMock(return_value=True),
+                store=store,
+                _run_db=_run_db,
+                refresh_bound_display_names_sync=lambda: None,
+                get_bind_user_lock=lambda uid: locks.setdefault(int(uid), asyncio.Lock()),
+                api=SimpleNamespace(
+                    get_account_info=AsyncMock(
+                        return_value={"name": "一般綁定玩家", "about": {"description": "ACGN-RACE88"}}
+                    )
+                ),
+                _pending_binds={
+                    target_uid: {
+                        "acgn_user_id": "acgn_normal_u",
+                        "acgn_name": "一般綁定玩家",
+                        "code": "ACGN-RACE88",
+                        "expires_at": time.time() + 600.0,
+                    }
+                },
+            )
+
+            inter_force = SimpleNamespace(
+                user=SimpleNamespace(id=999999999999999999),
+                response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+            )
+            inter_normal = SimpleNamespace(
+                user=SimpleNamespace(id=target_uid),
+                response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+                edit_original_response=AsyncMock(),
+            )
+
+            orig_get_bot = admin_mod._get_bot
+            orig_get_cd = admin_mod._get_sync_rank_global_cooldown_sec
+            orig_bv_bot = bind_view_mod.bot
+            try:
+                admin_mod.install(get_bot=lambda: fake_bot, get_sync_rank_global_cooldown_sec=orig_get_cd)
+                bind_view_mod.install(bot=fake_bot)
+                view = bind_view_mod.BindVerifyView(
+                    discord_user_id=target_uid,
+                    acgn_user_id="acgn_normal_u",
+                    acgn_name="一般綁定玩家",
+                    code="ACGN-RACE88",
+                    expires_at=time.time() + 600.0,
+                )
+                cb = getattr(view.verify_btn, "callback", None)
+
+                with patch.object(
+                    admin_mod,
+                    "_resolve_acgn_account_name",
+                    new=AsyncMock(return_value="強綁勝出玩家"),
+                ):
+                    t_force = asyncio.create_task(
+                        admin_mod.cmd_force_bind(inter_force, str(target_uid), "acgn_force_u", overwrite=True)
+                    )
+                    await asyncio.wait_for(force_in_db.wait(), timeout=5.0)
+
+                    # cmd_force_bind 正在鎖內寫入 DB 時啟動一般 /bind 驗證，必須被同一個 per-user lock 序列化
+                    t_normal = asyncio.create_task(
+                        cb(inter_normal) if callable(cb) else view.verify_btn(inter_normal, None)
+                    )
+                    await asyncio.sleep(0.05)
+                    self.assertFalse(normal_entered_db)
+
+                    release_force_db.set()
+                    await asyncio.gather(t_force, t_normal)
+
+                # cmd_force_bind 完成並清除 pending 後，一般 /bind 進入鎖時會偵測 pending 已失效，不得寫入 DB
+                self.assertFalse(normal_entered_db)
+                bound = store.get_bound_account(target_uid)
+                self.assertIsNotNone(bound)
+                self.assertEqual(bound.acgn_user_id, "acgn_force_u")
+                self.assertNotIn(target_uid, fake_bot._pending_binds)
+                self.assertIn("已過期或已被新的", inter_normal.edit_original_response.await_args.kwargs["content"])
+            finally:
+                admin_mod.install(get_bot=orig_get_bot, get_sync_rank_global_cooldown_sec=orig_get_cd)
+                bind_view_mod.install(bot=orig_bv_bot)
+
     async def test_prune_gcs_backups_rechecks_prune_hold_before_rm_after_ls(self):
         """GCS 清理在取得 ls 清單後、執行 rm 前若異常保護鎖已生效，必須立即中止刪除。"""
         with tempfile.TemporaryDirectory() as tmp:

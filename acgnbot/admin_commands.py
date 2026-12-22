@@ -489,45 +489,45 @@ async def cmd_force_bind(
         )
         return
 
-    try:
-        status, conflicts = await bot._run_db(
-            bot.store.force_bind_account,
-            discord_user_id=target_discord_id,
-            acgn_user_id=uid,
-            acgn_user_name=acgn_name,
-            overwrite=overwrite,
-            sync_roster=True,
-        )
-    except Exception as exc:
-        log.warning(
-            "強制綁定寫入資料庫失敗 (discord_uid=%s, acgn_uid=%s): %s",
-            target_discord_id,
-            uid,
-            exc,
-        )
-        await interaction.followup.send(
-            "⚠️ 寫入強制綁定紀錄時發生暫時性資料庫錯誤（已自動回滾），請稍後再試一次。",
-            ephemeral=True,
-        )
-        return
+    async with bot.get_bind_user_lock(target_discord_id):
+        try:
+            status, conflicts = await bot._run_db(
+                bot.store.force_bind_account,
+                discord_user_id=target_discord_id,
+                acgn_user_id=uid,
+                acgn_user_name=acgn_name,
+                overwrite=overwrite,
+                sync_roster=True,
+            )
+        except Exception as exc:
+            log.warning(
+                "強制綁定寫入資料庫失敗 (discord_uid=%s, acgn_uid=%s): %s",
+                target_discord_id,
+                uid,
+                exc,
+            )
+            await interaction.followup.send(
+                "⚠️ 寫入強制綁定紀錄時發生暫時性資料庫錯誤（已自動回滾），請稍後再試一次。",
+                ephemeral=True,
+            )
+            return
 
-    if status not in ("ok", "already_bound_same"):
-        conflict_lines = [
-            f"• Discord：<@{b.discord_user_id}> (`{b.discord_user_id}`) ↔ ACGN：**{b.acgn_user_name}** (`{b.acgn_user_id}`)"
-            for b in conflicts
-        ]
-        await interaction.followup.send(
-            "⛔ 偵測到既有綁定衝突（未啟用 `overwrite=True`）：\n"
-            + "\n".join(conflict_lines)
-            + "\n若確認要覆蓋，請將 `overwrite` 設為 `True` 後重新執行。",
-            ephemeral=True,
-        )
-        return
+        if status not in ("ok", "already_bound_same"):
+            conflict_lines = [
+                f"• Discord：<@{b.discord_user_id}> (`{b.discord_user_id}`) ↔ ACGN：**{b.acgn_user_name}** (`{b.acgn_user_id}`)"
+                for b in conflicts
+            ]
+            await interaction.followup.send(
+                "⛔ 偵測到既有綁定衝突（未啟用 `overwrite=True`）：\n"
+                + "\n".join(conflict_lines)
+                + "\n若確認要覆蓋，請將 `overwrite` 設為 `True` 後重新執行。",
+                ephemeral=True,
+            )
+            return
+
+        bot._pending_binds.pop(target_discord_id, None)
 
     await bot._run_db(bot.refresh_bound_display_names_sync)
-
-    async with bot.get_bind_user_lock(target_discord_id):
-        bot._pending_binds.pop(target_discord_id, None)
 
     desc_lines = [
         f"• Discord：<@{target_discord_id}> (`{target_discord_id}`)",

@@ -3296,7 +3296,7 @@ class SubscriptionStore:
             return (status, [conflict] if conflict is not None else [])
 
         now = time.time()
-        with self._connect() as conn:
+        with self._connect_immediate() as conn:
             rows = conn.execute(
                 """
                 SELECT discord_user_id, acgn_user_id, acgn_user_name, updated_at
