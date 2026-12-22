@@ -3334,9 +3334,8 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
         self.assertEqual(untyped_self_methods, [], f"MuseumSyncMixin 實例方法缺少 _MuseumSyncHost 型別標註: {untyped_self_methods}")
         self.assertEqual(sorted(uncovered_self_attrs), [], f"MuseumSyncMixin 存在未宣告於 BotHost/_MuseumSyncHost 的 self 成員: {sorted(uncovered_self_attrs)}")
 
-        # 3. 7 個博物館／季報指令歸屬於 acgnbot.museum_commands，且 bot.py 僅保留單行薄 wrapper
+        # 3. 6 個歷史博物館指令歸屬於 acgnbot.museum_commands，且 bot.py 僅保留單行薄 wrapper（cmd_season_report 歸屬於 user_commands）
         expected_cmd_names = (
-            "cmd_season_report",
             "cmd_museum_top3",
             "cmd_museum_stock",
             "cmd_museum_player",
@@ -3344,7 +3343,8 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
             "cmd_museum_career",
             "cmd_museum_gacha",
         )
-        self.assertEqual(len(expected_cmd_names), 7)
+        self.assertEqual(len(expected_cmd_names), 6)
+        self.assertFalse(hasattr(mc_mod, "cmd_season_report"))
         for name in expected_cmd_names:
             obj = getattr(mc_mod, name, None)
             self.assertIsNotNone(obj, f"acgnbot.museum_commands 缺少指令實作: {name}")
@@ -3599,6 +3599,301 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
             self.assertEqual(rs_mod._get_museum_sites_check_hours(), 18)
         with self.assertRaises(TypeError):
             rs_mod.install()  # type: ignore[call-arg]
+
+
+    def test_phase11_realtime_dispatcher_and_user_commands_ownership_and_contracts(self) -> None:
+        """Phase 11: 33 個即時派發方法歸屬於 RealtimeDispatcherMixin；35 個玩家指令、5 個右鍵選單與 2 個輔助符號歸屬於 acgnbot.user_commands。"""
+        import asyncio
+        import discord
+        from typing import Any, Protocol
+        from acgnbot import user_commands as uc_mod
+        from acgnbot.protocols import BotHost
+        from acgnbot.realtime_dispatcher import RealtimeDispatcherMixin
+
+        bot_mod = _load_bot_module()
+        bot_cls = bot_mod.ACGNStockBot
+
+        # 1. RealtimeDispatcherMixin MRO 與結構契約
+        self.assertIn(RealtimeDispatcherMixin, bot_cls.__mro__)
+        self.assertIs(bot_cls.__mro__[1], discord.Client)
+        self.assertEqual(RealtimeDispatcherMixin.__bases__, (object,))
+        self.assertNotIn("__init__", RealtimeDispatcherMixin.__dict__)
+
+        expected_rt_methods = (
+            "_retry_pending_deliveries",
+            "scheduled_push_loop",
+            "before_scheduled_push",
+            "vip_watch_loop",
+            "before_vip_watch",
+            "_on_realtime_company_changed",
+            "_on_realtime_company_changed_locked",
+            "_load_log_watermarks",
+            "_save_log_watermarks",
+            "_record_log_watermark",
+            "_record_subscriber_start_watermarks",
+            "_order_passes_sub_start_watermark",
+            "_trade_passes_sub_start_watermark",
+            "_load_market_begins",
+            "_save_market_begins",
+            "_merge_market_begins",
+            "_on_realtime_log_ready",
+            "_send_catchup_overflow_summary",
+            "_get_user_delivery_locks",
+            "add_user_to_blacklist_and_sync",
+            "_send_channel_notification",
+            "_get_delivery_lock",
+            "_deliver_to_channel",
+            "_on_realtime_order_added",
+            "_on_realtime_trade_added",
+            "_dispatch_market_event_notice",
+            "_get_market_window_leads",
+            "_install_market_window_reminder_tasks",
+            "_schedule_market_window_reminder",
+            "_schedule_market_window_reminder_async",
+            "reschedule_market_window_reminders",
+            "reschedule_market_window_reminders_async",
+            "_on_realtime_variable_changed",
+        )
+        self.assertEqual(len(expected_rt_methods), 33)
+        for name in expected_rt_methods:
+            self.assertIn(name, RealtimeDispatcherMixin.__dict__, f"RealtimeDispatcherMixin 缺少預期方法: {name}")
+            self.assertNotIn(name, bot_cls.__dict__, f"ACGNStockBot 不應再保留已抽離的方法: {name}")
+            self.assertTrue(hasattr(bot_cls, name), f"ACGNStockBot 應繼承方法: {name}")
+
+        # 2. PEP 544 _RealtimeDispatcherHost 靜態契約與 self.* 存取覆蓋驗證
+        proto_tree = _parse_ast(ACGNBOT_DIR / "protocols.py")
+        bothost_members: set[str] = set()
+        for node in proto_tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "BotHost":
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        bothost_members.add(item.name)
+                    elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                        bothost_members.add(item.target.id)
+
+        rt_tree = _parse_ast(ACGNBOT_DIR / "realtime_dispatcher.py")
+        host_cls_node: ast.ClassDef | None = None
+        for node in rt_tree.body:
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+                for stmt in node.body:
+                    if isinstance(stmt, ast.ClassDef) and stmt.name == "_RealtimeDispatcherHost":
+                        host_cls_node = stmt
+        self.assertIsNotNone(host_cls_node, "realtime_dispatcher.py 須於 if TYPE_CHECKING 定義 _RealtimeDispatcherHost Protocol")
+        assert host_cls_node is not None
+        base_names = tuple(b.id for b in host_cls_node.bases if isinstance(b, ast.Name))
+        self.assertEqual(base_names, ("BotHost", "Protocol"))
+
+        host_mod = ast.Module(
+            body=[
+                ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
+                host_cls_node,
+            ],
+            type_ignores=[],
+        )
+        ast.fix_missing_locations(host_mod)
+        host_ns: dict[str, Any] = {
+            "Any": Any,
+            "asyncio": asyncio,
+            "BotHost": BotHost,
+            "Protocol": Protocol,
+        }
+        exec(compile(host_mod, "<_RealtimeDispatcherHost>", "exec"), host_ns)
+        host_proto_cls = host_ns["_RealtimeDispatcherHost"]
+        self.assertTrue(issubclass(host_proto_cls, Protocol))
+
+        def _norm_ann(ann: Any) -> str:
+            if ann is inspect.Parameter.empty or ann is None:
+                return ""
+            s = ann.__name__ if isinstance(ann, type) else str(ann)
+            return s.strip().replace(" ", "")
+
+        host_mismatches: list[str] = []
+        host_members: set[str] = set(bothost_members)
+        for item in host_cls_node.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                host_members.add(item.name)
+                p_raw = host_proto_cls.__dict__.get(item.name)
+                r_raw = RealtimeDispatcherMixin.__dict__.get(item.name)
+                if r_raw is None:
+                    host_mismatches.append(f"{item.name}: RealtimeDispatcherMixin 找不到對應實作")
+                    continue
+                p_static = isinstance(p_raw, staticmethod)
+                r_static = isinstance(r_raw, staticmethod)
+                if p_static != r_static:
+                    host_mismatches.append(f"{item.name}: staticmethod 不一致")
+                p_fn = p_raw.__func__ if p_static else p_raw
+                r_fn = r_raw.__func__ if r_static else r_raw
+                if inspect.iscoroutinefunction(p_fn) != inspect.iscoroutinefunction(r_fn):
+                    host_mismatches.append(f"{item.name}: async/sync 不一致")
+                p_sig = inspect.signature(p_fn)
+                r_sig = inspect.signature(r_fn)
+                p_params = [
+                    (
+                        p.name,
+                        p.kind,
+                        "" if p.name == "self" else _norm_ann(p.annotation),
+                        p.default is not inspect.Parameter.empty,
+                        None if p.default is inspect.Parameter.empty else p.default,
+                    )
+                    for p in p_sig.parameters.values()
+                ]
+                r_params = [
+                    (
+                        p.name,
+                        p.kind,
+                        "" if p.name == "self" else _norm_ann(p.annotation),
+                        p.default is not inspect.Parameter.empty,
+                        None if p.default is inspect.Parameter.empty else p.default,
+                    )
+                    for p in r_sig.parameters.values()
+                ]
+                if p_params != r_params:
+                    host_mismatches.append(f"{item.name}: 參數簽名或型別不一致 (Protocol={p_sig}, runtime={r_sig})")
+                if _norm_ann(p_sig.return_annotation) != _norm_ann(r_sig.return_annotation):
+                    host_mismatches.append(
+                        f"{item.name}: 回傳型別不一致 (Protocol={p_sig.return_annotation!r}, runtime={r_sig.return_annotation!r})"
+                    )
+        self.assertEqual(host_mismatches, [], f"_RealtimeDispatcherHost 與 RealtimeDispatcherMixin 簽名不一致: {host_mismatches}")
+
+        untyped_self_methods: list[str] = []
+        uncovered_self_attrs: set[str] = set()
+        for node in rt_tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "RealtimeDispatcherMixin":
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        is_static = any(
+                            isinstance(d, ast.Name) and d.id == "staticmethod"
+                            for d in item.decorator_list
+                        )
+                        if not is_static:
+                            first_arg = item.args.args[0] if item.args.args else None
+                            ann_name = (
+                                first_arg.annotation.id
+                                if first_arg is not None and isinstance(first_arg.annotation, ast.Name)
+                                else None
+                            )
+                            if ann_name not in {"_RealtimeDispatcherHost", "BotHost"}:
+                                untyped_self_methods.append(item.name)
+                        for sub in ast.walk(item):
+                            if (
+                                isinstance(sub, ast.Attribute)
+                                and isinstance(sub.value, ast.Name)
+                                and sub.value.id == "self"
+                                and sub.attr not in host_members
+                            ):
+                                uncovered_self_attrs.add(sub.attr)
+                            elif (
+                                isinstance(sub, ast.Call)
+                                and isinstance(sub.func, ast.Name)
+                                and sub.func.id == "getattr"
+                                and len(sub.args) >= 2
+                                and isinstance(sub.args[0], ast.Name)
+                                and sub.args[0].id == "self"
+                                and isinstance(sub.args[1], ast.Constant)
+                                and isinstance(sub.args[1].value, str)
+                                and sub.args[1].value not in host_members
+                            ):
+                                uncovered_self_attrs.add(sub.args[1].value)
+        self.assertEqual(untyped_self_methods, [], f"RealtimeDispatcherMixin 實例方法缺少 _RealtimeDispatcherHost 型別標註: {untyped_self_methods}")
+        self.assertEqual(sorted(uncovered_self_attrs), [], f"RealtimeDispatcherMixin 存在未宣告於 BotHost/_RealtimeDispatcherHost 的 self 成員: {sorted(uncovered_self_attrs)}")
+
+        # 3. 35 個使用者斜線指令、5 個右鍵選單與 2 個輔助符號歸屬於 acgnbot.user_commands
+        expected_user_cmds = (
+            "cmd_season_report",
+            "cmd_chart",
+            "cmd_stock",
+            "cmd_bind",
+            "cmd_unbind",
+            "cmd_set_display_name",
+            "cmd_me",
+            "cmd_dividends",
+            "cmd_vip_plan",
+            "cmd_player",
+            "cmd_user_add",
+            "cmd_user_remove",
+            "cmd_sub_schedule",
+            "cmd_unsub_schedule",
+            "cmd_sub_price",
+            "cmd_unsub_price",
+            "cmd_sub_target",
+            "cmd_unsub_target",
+            "cmd_sub_orders",
+            "cmd_unsub_orders",
+            "cmd_foundations",
+            "cmd_sub_foundation",
+            "cmd_unsub_foundation",
+            "cmd_sub_foundation_invest",
+            "cmd_unsub_foundation_invest",
+            "cmd_sub_trades",
+            "cmd_unsub_trades",
+            "cmd_market_events",
+            "cmd_sub_market_events",
+            "cmd_unsub_market_events",
+            "cmd_sub_vip",
+            "cmd_unsub_vip",
+            "cmd_unsubscribe",
+            "cmd_help",
+            "cmd_subscriptions",
+            "ctx_parse_acgn_links",
+            "ctx_lookup_player_profile",
+            "ctx_manage_member_channel_subs",
+            "ctx_view_message_chart",
+            "ctx_quick_subscribe_message_target",
+        )
+        self.assertEqual(len(expected_user_cmds), 40)
+        for name in expected_user_cmds:
+            obj = getattr(uc_mod, name, None)
+            self.assertIsNotNone(obj, f"acgnbot.user_commands 缺少指令實作: {name}")
+            self.assertEqual(getattr(obj, "__module__", None), "acgnbot.user_commands")
+
+        for helper_name in ("_extract_message_acgn_target", "QuickSubscribeCompanyView"):
+            obj = getattr(uc_mod, helper_name, None)
+            self.assertIsNotNone(obj, f"acgnbot.user_commands 缺少輔助符號: {helper_name}")
+            self.assertEqual(getattr(obj, "__module__", None), "acgnbot.user_commands")
+            self.assertIs(getattr(bot_mod, helper_name), obj, f"bot.py 應直接 re-export {helper_name}")
+
+        bot_tree = _parse_ast(REPO_ROOT / "bot.py")
+        top_funcs = {
+            node.name: node
+            for node in bot_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        top_classes = {node.name for node in bot_tree.body if isinstance(node, ast.ClassDef)}
+        self.assertNotIn("_extract_message_acgn_target", top_funcs)
+        self.assertNotIn("QuickSubscribeCompanyView", top_classes)
+        self.assertIn("_global_view_interaction_check", top_funcs)
+        self.assertIn("on_app_command_error", top_funcs)
+
+        for fn_name in expected_user_cmds:
+            node = top_funcs.get(fn_name)
+            self.assertIsNotNone(node, f"bot.py 應保留薄 wrapper: {fn_name}")
+            self.assertIsInstance(node, ast.AsyncFunctionDef)
+            self.assertEqual(len(node.body), 1, f"bot.py 的 {fn_name} 應為單行委派薄 wrapper")
+            stmt = node.body[0]
+            self.assertIsInstance(stmt, ast.Expr)
+            self.assertIsInstance(stmt.value, ast.Await)
+            call = stmt.value.value
+            self.assertIsInstance(call, ast.Call)
+            self.assertIsInstance(call.func, ast.Attribute)
+            self.assertIsInstance(call.func.value, ast.Name)
+            self.assertEqual(call.func.value.id, "_user_commands_mod")
+            self.assertEqual(call.func.attr, fn_name)
+
+        # 4. 動態注入與 monkeypatch 相容性驗證，以及 install() 必填參數防呆
+        sentinel_bot = object()
+
+        async def _fake_resolve(uids: set[str]) -> dict[str, str]:
+            return {u: f"uc:{u}" for u in uids}
+
+        with (
+            patch.object(bot_mod, "bot", sentinel_bot),
+            patch.object(bot_mod, "_resolve_foundation_user_names", side_effect=_fake_resolve),
+        ):
+            self.assertIs(uc_mod._get_bot(), sentinel_bot)
+            self.assertEqual(asyncio.run(uc_mod._resolve_foundation_user_names({"u1"})), {"u1": "uc:u1"})
+
+        with self.assertRaises(TypeError):
+            uc_mod.install(get_bot=lambda: sentinel_bot)  # type: ignore[call-arg]
 
 
 if __name__ == "__main__":

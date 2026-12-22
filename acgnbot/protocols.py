@@ -69,6 +69,18 @@ class BotHost(Protocol):
     _last_ddp_sync_stalled_notice_ts: float
     _last_ddp_sync_stalled_log_ts: float
     _last_rate_limit_notice_ts: dict[str, float]
+    storyteller: Any
+    blacklisted_user_ids: set[int]
+    fsc_member_ids: set[str]
+    user_roles_map: dict[str, list[str]]
+    bound_display_names: dict[str, str]
+    _recent_order_fingerprints: list[dict[str, Any]]
+    _company_price_locks: dict[str, asyncio.Lock]
+    _delivery_lock_stripes: tuple[asyncio.Lock, ...]
+    _user_delivery_lock_stripes: tuple[asyncio.Lock, ...]
+    _market_window_tasks: dict[tuple[str, int], asyncio.Task]
+    _last_notified_market_begin: dict[str, int]
+    _last_delivery_prune_ts: float
     _watchers_sync_dirty: bool
     _foundation_snapshots_restore_pending: bool
     _foundation_end_tasks: dict[str, asyncio.Task]
@@ -112,6 +124,12 @@ class BotHost(Protocol):
     def _load_json_meta(self, key: str) -> list[dict[str, Any]]: ...
     def _save_json_meta(self, key: str, items: list[dict[str, Any]]) -> bool: ...
     def _get_meta_json_lock(self) -> threading.Lock: ...
+    async def _cleanup_dead_channels(
+        self,
+        channel_ids: list[int] | set[int] | tuple[int, ...],
+        *,
+        reason: str,
+    ) -> int: ...
     def _get_db_backup_lock(self) -> asyncio.Lock: ...
 
     @staticmethod

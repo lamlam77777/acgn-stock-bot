@@ -1,6 +1,6 @@
-"""商業季報與歷史博物館斜線指令實作模組（Phase 9）。
+"""歷史博物館斜線指令實作模組（Phase 9）。
 
-包含 7 個斜線指令實作：``cmd_season_report``、``cmd_museum_top3``、
+包含 6 個歷史博物館斜線指令實作：``cmd_museum_top3``、
 ``cmd_museum_stock``、``cmd_museum_player``、``cmd_museum_history``、
 ``cmd_museum_career`` 與 ``cmd_museum_gacha``。遵循嚴格單向相依原則
 （執行期禁止 ``import bot``），由 ``bot.py`` 啟動階段透過 ``install(...)``
@@ -49,7 +49,6 @@ from acgnbot.museum_fun import (
     draw_museum_gacha,
     resolve_museum_career_candidates,
 )
-from acgnbot.season_report import SeasonReportView, build_season_report_embed
 from ddp_client import extract_acgn_links, extract_museum_company_link
 
 if TYPE_CHECKING:
@@ -76,67 +75,6 @@ def install(
     _get_bot = get_bot
     _build_museum_top3_embeds = build_museum_top3_embeds
     _museum_top3_view_cls = museum_top3_view_cls
-
-
-async def cmd_season_report(
-    interaction: discord.Interaction,
-    board: app_commands.Choice[str] | None = None,
-) -> None:
-    bot = _get_bot()
-    await interaction.response.defer()
-    try:
-        season_doc, report = await bot.api.get_latest_season_report(use_cache=True)
-        if not season_doc or not any(report.values()):
-            await interaction.followup.send("目前查無可顯示的商業季度報告資料。")
-            return
-
-        # 批次解析前 10 名涉及的公司名稱與玩家名稱
-        cids = {
-            r["companyId"]
-            for key in ("price", "profit", "value", "capital")
-            for r in report.get(key, [])[:10]
-            if r.get("companyId")
-        }
-        uids = {
-            r["userId"]
-            for r in report.get("wealth", [])[:10]
-            if r.get("userId")
-        }
-
-        c_infos, u_infos = await asyncio.gather(
-            asyncio.gather(*(bot.api.get_company_info_http(cid) for cid in cids)),
-            asyncio.gather(*(bot.api.get_user_info_http(uid) for uid in uids)),
-        )
-        company_names = {
-            cid: (info or {}).get("companyName") or cid[:8]
-            for cid, info in zip(cids, c_infos)
-        }
-        user_names = {}
-        for uid, info in zip(uids, u_infos):
-            uname = (info or {}).get("name")
-            user_names[uid] = uname or uid[:8]
-            if uname:
-                await bot._run_db(bot.store.upsert_user, user_id=uid, name=uname)
-    except Exception as exc:
-        await interaction.followup.send(_format_safe_error("查詢商業季度報告", exc), ephemeral=True)
-        return
-
-    initial_tab = board.value if board else "profit"
-    embed = build_season_report_embed(
-        season_doc,
-        report,
-        company_names,
-        user_names,
-        tab=initial_tab,
-    )
-    view = SeasonReportView(
-        season_doc,
-        report,
-        company_names,
-        user_names,
-        active_tab=initial_tab,
-    )
-    await interaction.followup.send(embed=embed, view=view)
 
 
 async def cmd_museum_top3(
