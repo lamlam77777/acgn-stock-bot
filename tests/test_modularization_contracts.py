@@ -386,6 +386,44 @@ def _iter_lexical_nodes(
     _walk_body(tree.body, [mod_scope], False, mod_blocked)
 
 
+def _is_statically_nonempty_iter(expr: ast.AST) -> bool:
+    """判斷可迭代運算式是否可靜態證明至少產生一個元素（不含條件／惰性風險）。"""
+    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+        return any(not isinstance(e, ast.Starred) for e in expr.elts)
+    if isinstance(expr, ast.Dict):
+        return any(k is not None for k in expr.keys)
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, (str, bytes)):
+        return len(expr.value) > 0
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "range"
+        and 1 <= len(expr.args) <= 3
+        and not expr.keywords
+    ):
+        ints: list[int] = []
+        for arg in expr.args:
+            val: int | None = None
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, int) and not isinstance(arg.value, bool):
+                val = arg.value
+            elif (
+                isinstance(arg, ast.UnaryOp)
+                and isinstance(arg.op, (ast.USub, ast.UAdd))
+                and isinstance(arg.operand, ast.Constant)
+                and isinstance(arg.operand.value, int)
+                and not isinstance(arg.operand.value, bool)
+            ):
+                val = -arg.operand.value if isinstance(arg.op, ast.USub) else arg.operand.value
+            if val is None:
+                return False
+            ints.append(val)
+        try:
+            return len(range(*ints)) > 0
+        except ValueError:
+            return False
+    return False
+
+
 class TestModularizationStaticContracts(unittest.TestCase):
     """AST 與靜態結構契約：確保指令、右鍵選單、Loop 與依賴方向在 Phase 6–11 期間零漂移。"""
 
@@ -631,7 +669,8 @@ class TestModularizationStaticContracts(unittest.TestCase):
             node: ast.AST,
             owner: str,
             aliases: dict[str, set[str]],
-            walrus_out: dict[str, set[str]] | None = None,
+            walrus_ctx: tuple[dict[str, set[str]], dict[str, set[str]]] | None = None,
+            walrus_definite: bool = True,
         ) -> dict[str, set[str]]:
             if isinstance(node, ast.ClassDef):
                 next_owner = f"{owner}.{node.name}" if owner else node.name
@@ -708,37 +747,60 @@ class TestModularizationStaticContracts(unittest.TestCase):
                     lam_aliases.pop(arg.arg, None)
                 _scan_node(node.body, owner, lam_aliases, None)
                 return aliases
+            if isinstance(node, ast.IfExp):
+                aliases = _scan_node(node.test, owner, aliases, walrus_ctx, walrus_definite)
+                b_out = _scan_node(node.body, owner, _copy_aliases(aliases), walrus_ctx, False)
+                e_out = _scan_node(node.orelse, owner, _copy_aliases(aliases), walrus_ctx, False)
+                return _merge_aliases(b_out, e_out)
+            if isinstance(node, ast.BoolOp):
+                if node.values:
+                    aliases = _scan_node(node.values[0], owner, aliases, walrus_ctx, walrus_definite)
+                    for val in node.values[1:]:
+                        v_out = _scan_node(val, owner, _copy_aliases(aliases), walrus_ctx, False)
+                        aliases = _merge_aliases(aliases, v_out)
+                return aliases
             if isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
-                target_walrus = walrus_out if walrus_out is not None else {}
+                is_outer = walrus_ctx is None
+                must_map, may_map = walrus_ctx if walrus_ctx is not None else ({}, {})
+                active_ctx = (must_map, may_map)
+                is_gen = isinstance(node, ast.GeneratorExp)
                 comp_aliases = _copy_aliases(aliases)
-                for gen in node.generators:
-                    comp_aliases = _scan_node(gen.iter, owner, comp_aliases, target_walrus)
+                body_definite = walrus_definite and (not is_gen)
+                for idx, gen in enumerate(node.generators):
+                    iter_def = walrus_definite if idx == 0 else body_definite
+                    comp_aliases = _scan_node(gen.iter, owner, comp_aliases, active_ctx, iter_def)
                     _bind_target_expr(gen.target, _resolve_iter_elements(gen.iter, comp_aliases), comp_aliases)
+                    if gen.ifs or not _is_statically_nonempty_iter(gen.iter):
+                        body_definite = False
                     for cond in gen.ifs:
-                        comp_aliases = _scan_node(cond, owner, comp_aliases, target_walrus)
+                        comp_aliases = _scan_node(cond, owner, comp_aliases, active_ctx, False)
                 if isinstance(node, ast.DictComp):
-                    comp_aliases = _scan_node(node.key, owner, comp_aliases, target_walrus)
-                    comp_aliases = _scan_node(node.value, owner, comp_aliases, target_walrus)
+                    comp_aliases = _scan_node(node.key, owner, comp_aliases, active_ctx, body_definite)
+                    comp_aliases = _scan_node(node.value, owner, comp_aliases, active_ctx, body_definite)
                 else:
-                    comp_aliases = _scan_node(node.elt, owner, comp_aliases, target_walrus)
+                    comp_aliases = _scan_node(node.elt, owner, comp_aliases, active_ctx, body_definite)
                 out_aliases = _copy_aliases(aliases)
-                for k, vals in target_walrus.items():
-                    if vals:
-                        out_aliases[k] = set(vals)
-                    else:
-                        out_aliases.pop(k, None)
+                if is_outer:
+                    for k, vals in must_map.items():
+                        if vals:
+                            out_aliases[k] = set(vals)
+                        else:
+                            out_aliases.pop(k, None)
+                    for k, vals in may_map.items():
+                        if vals:
+                            out_aliases.setdefault(k, set()).update(vals)
                 return out_aliases
             if isinstance(node, ast.Assign):
-                aliases = _scan_node(node.value, owner, aliases, walrus_out)
+                aliases = _scan_node(node.value, owner, aliases, walrus_ctx, walrus_definite)
                 for target in node.targets:
                     if isinstance(target, (ast.Name, ast.Tuple, ast.List, ast.Starred)):
                         _bind_assign_target(target, node.value, aliases)
                     else:
-                        aliases = _scan_node(target, owner, aliases, walrus_out)
+                        aliases = _scan_node(target, owner, aliases, walrus_ctx, walrus_definite)
                 return aliases
             if isinstance(node, ast.AnnAssign):
                 if node.value is not None:
-                    aliases = _scan_node(node.value, owner, aliases, walrus_out)
+                    aliases = _scan_node(node.value, owner, aliases, walrus_ctx, walrus_definite)
                 resolved = _resolve_loop_expr(node.value, aliases) | _resolve_iter_elements(node.value, aliases)
                 if isinstance(node.target, ast.Name):
                     if resolved:
@@ -747,15 +809,20 @@ class TestModularizationStaticContracts(unittest.TestCase):
                         aliases.pop(node.target.id, None)
                 return aliases
             if isinstance(node, ast.NamedExpr):
-                aliases = _scan_node(node.value, owner, aliases, walrus_out)
+                aliases = _scan_node(node.value, owner, aliases, walrus_ctx, walrus_definite)
                 resolved = _resolve_loop_expr(node.value, aliases) | _resolve_iter_elements(node.value, aliases)
                 if isinstance(node.target, ast.Name):
                     if resolved:
                         aliases[node.target.id] = set(resolved)
                     else:
                         aliases.pop(node.target.id, None)
-                    if walrus_out is not None:
-                        walrus_out[node.target.id] = set(resolved)
+                    if walrus_ctx is not None:
+                        must_map, may_map = walrus_ctx
+                        if walrus_definite:
+                            must_map[node.target.id] = set(resolved)
+                            may_map.pop(node.target.id, None)
+                        elif resolved:
+                            may_map.setdefault(node.target.id, set()).update(resolved)
                 return aliases
             if isinstance(node, ast.Call):
                 dyn_loop = _extract_getattr_loop(node)
@@ -770,7 +837,7 @@ class TestModularizationStaticContracts(unittest.TestCase):
                         else:
                             change_sites.append(rec)
             for child in ast.iter_child_nodes(node):
-                aliases = _scan_node(child, owner, aliases, walrus_out)
+                aliases = _scan_node(child, owner, aliases, walrus_ctx, walrus_definite)
             return aliases
 
         _scan_stmts(mod_tree.body, "", {})
@@ -882,6 +949,16 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "        rebound = self.scheduled_push_loop\n"
             "        [(rebound := self.other_task) for _ in (0,)]\n"
             "        rebound.start()\n"
+            "    async def f10(self, cond):\n"
+            "        lp_gen = self.scheduled_push_loop\n"
+            "        gen = ((lp_gen := self.other_task) for _ in (0,))\n"
+            "        lp_gen.start()\n"
+            "        lp_empty = self.vip_watch_loop\n"
+            "        [(lp_empty := self.other_task) for _ in ()]\n"
+            "        lp_empty.start()\n"
+            "        lp_filt = self.daily_db_backup_loop\n"
+            "        [(lp_filt := self.other_task) for _ in (0,) if cond]\n"
+            "        lp_filt.change_interval(hours=12)\n"
         )
         s_starts, s_changes, s_dyn = self._scan_loop_lifecycle_calls(sample_loop_abuse, "<sample>")
         self.assertEqual(
@@ -912,6 +989,10 @@ class TestModularizationStaticContracts(unittest.TestCase):
         f9_changes = [x for x in s_changes if x[1] == "BadMixin.f9"]
         self.assertEqual([x[2] for x in f9_starts], ["scheduled_push_loop"], f9_starts)
         self.assertEqual([x[2] for x in f9_changes], ["vip_watch_loop"], f9_changes)
+        f10_starts = [x for x in s_starts if x[1] == "BadMixin.f10"]
+        f10_changes = [x for x in s_changes if x[1] == "BadMixin.f10"]
+        self.assertEqual([x[2] for x in f10_starts], ["scheduled_push_loop", "vip_watch_loop"], f10_starts)
+        self.assertEqual([x[2] for x in f10_changes], ["daily_db_backup_loop"], f10_changes)
 
         # 全專案掃描：強制 6 個 Loop 的 .start() 僅出現在 ACGNStockBot.setup_hook，
         # 5 個可變 Loop 的 .change_interval() 僅出現在 ACGNStockBot.apply_loop_intervals，
@@ -1373,7 +1454,8 @@ class TestModularizationStaticContracts(unittest.TestCase):
             dyn_scopes: list[dict[str, set[str]]],
             in_tc: bool,
             blocked: set[str],
-            walrus_out: dict[str, set[str]] | None = None,
+            walrus_ctx: tuple[dict[str, set[str]], dict[str, set[str]]] | None = None,
+            walrus_definite: bool = True,
         ) -> dict[str, set[str]]:
             cur_dyn = dyn_scopes[-1]
             if not in_tc:
@@ -1405,14 +1487,19 @@ class TestModularizationStaticContracts(unittest.TestCase):
                         is_dyn = _expr_has_dyn_import(node.value, dyn_scopes)
                         cur_dyn[node.target.id] = {"dyn_import"} if is_dyn else {"other"}
                 elif isinstance(node, ast.NamedExpr):
-                    cur_dyn = _walk_node(node.value, tc_scopes, dyn_scopes, in_tc, blocked, walrus_out)
+                    cur_dyn = _walk_node(node.value, tc_scopes, dyn_scopes, in_tc, blocked, walrus_ctx, walrus_definite)
                     dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
                     if isinstance(node.target, ast.Name):
                         is_dyn = _expr_has_dyn_import(node.value, dyn_scopes)
                         tag = {"dyn_import"} if is_dyn else {"other"}
                         cur_dyn[node.target.id] = set(tag)
-                        if walrus_out is not None:
-                            walrus_out[node.target.id] = set(tag)
+                        if walrus_ctx is not None:
+                            must_map, may_map = walrus_ctx
+                            if walrus_definite:
+                                must_map[node.target.id] = set(tag)
+                                may_map.pop(node.target.id, None)
+                            else:
+                                may_map.setdefault(node.target.id, set()).update(tag)
                     return cur_dyn
                 elif isinstance(node, ast.Call):
                     if _is_dyn_import_expr(node.func, dyn_scopes):
@@ -1524,27 +1611,49 @@ class TestModularizationStaticContracts(unittest.TestCase):
                     lam_dyn[arg.arg] = {"other"}
                 _walk_node(node.body, tc_scopes, [*dyn_scopes, lam_dyn], in_tc, blocked, None)
                 return cur_dyn
+            if isinstance(node, ast.IfExp):
+                cur_dyn = _walk_node(node.test, tc_scopes, dyn_scopes, in_tc, blocked, walrus_ctx, walrus_definite)
+                b_out = _walk_node(node.body, tc_scopes, [*dyn_scopes[:-1], _copy_map(cur_dyn)], in_tc, blocked, walrus_ctx, False)
+                e_out = _walk_node(node.orelse, tc_scopes, [*dyn_scopes[:-1], _copy_map(cur_dyn)], in_tc, blocked, walrus_ctx, False)
+                return _merge_maps(b_out, e_out)
+            if isinstance(node, ast.BoolOp):
+                if node.values:
+                    cur_dyn = _walk_node(node.values[0], tc_scopes, dyn_scopes, in_tc, blocked, walrus_ctx, walrus_definite)
+                    for val in node.values[1:]:
+                        v_out = _walk_node(val, tc_scopes, [*dyn_scopes[:-1], _copy_map(cur_dyn)], in_tc, blocked, walrus_ctx, False)
+                        cur_dyn = _merge_maps(cur_dyn, v_out)
+                return cur_dyn
             if isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
-                target_walrus = walrus_out if walrus_out is not None else {}
+                is_outer = walrus_ctx is None
+                must_map, may_map = walrus_ctx if walrus_ctx is not None else ({}, {})
+                active_ctx = (must_map, may_map)
+                is_gen = isinstance(node, ast.GeneratorExp)
                 comp_dyn: dict[str, set[str]] = {}
                 comp_scopes = [*dyn_scopes, comp_dyn]
-                for gen in node.generators:
-                    comp_dyn = _walk_node(gen.iter, tc_scopes, comp_scopes, in_tc, blocked, target_walrus)
+                body_definite = walrus_definite and (not is_gen)
+                for idx, gen in enumerate(node.generators):
+                    iter_def = walrus_definite if idx == 0 else body_definite
+                    comp_dyn = _walk_node(gen.iter, tc_scopes, comp_scopes, in_tc, blocked, active_ctx, iter_def)
                     comp_scopes[-1] = comp_dyn
                     gen_has_dyn = (not in_tc) and _expr_has_dyn_import(gen.iter, comp_scopes)
                     _bind_dyn_flag(gen.target, gen_has_dyn, comp_dyn)
+                    if gen.ifs or not _is_statically_nonempty_iter(gen.iter):
+                        body_definite = False
                     for cond in gen.ifs:
-                        comp_dyn = _walk_node(cond, tc_scopes, comp_scopes, in_tc, blocked, target_walrus)
+                        comp_dyn = _walk_node(cond, tc_scopes, comp_scopes, in_tc, blocked, active_ctx, False)
                         comp_scopes[-1] = comp_dyn
                 if isinstance(node, ast.DictComp):
-                    comp_dyn = _walk_node(node.key, tc_scopes, comp_scopes, in_tc, blocked, target_walrus)
+                    comp_dyn = _walk_node(node.key, tc_scopes, comp_scopes, in_tc, blocked, active_ctx, body_definite)
                     comp_scopes[-1] = comp_dyn
-                    comp_dyn = _walk_node(node.value, tc_scopes, comp_scopes, in_tc, blocked, target_walrus)
+                    comp_dyn = _walk_node(node.value, tc_scopes, comp_scopes, in_tc, blocked, active_ctx, body_definite)
                 else:
-                    comp_dyn = _walk_node(node.elt, tc_scopes, comp_scopes, in_tc, blocked, target_walrus)
+                    comp_dyn = _walk_node(node.elt, tc_scopes, comp_scopes, in_tc, blocked, active_ctx, body_definite)
                 out_dyn = _copy_map(cur_dyn)
-                for k, tag in target_walrus.items():
-                    out_dyn[k] = set(tag)
+                if is_outer:
+                    for k, tag in must_map.items():
+                        out_dyn[k] = set(tag)
+                    for k, tag in may_map.items():
+                        out_dyn.setdefault(k, set()).update(tag)
                 return out_dyn
             if isinstance(node, ast.Match):
                 cur_dyn = _walk_node(node.subject, tc_scopes, dyn_scopes, in_tc, blocked)
@@ -1566,7 +1675,7 @@ class TestModularizationStaticContracts(unittest.TestCase):
                     branches.append(_walk_body(case.body, tc_scopes, [*dyn_scopes[:-1], c_scope], in_tc, blocked))
                 return _merge_maps(*branches)
             for child in ast.iter_child_nodes(node):
-                cur_dyn = _walk_node(child, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked, walrus_out)
+                cur_dyn = _walk_node(child, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked, walrus_ctx, walrus_definite)
             return cur_dyn
 
         mod_blocked = _collect_direct_scope_non_typing_rebinds(tree.body)
@@ -1690,8 +1799,18 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "    rebound_loader = __import__\n"
             "    [(rebound_loader := safe_function) for _ in (0,)]\n"
             "    rebound_loader('bot')\n"
+            "def via_lazy_and_conditional_walrus(cond):\n"
+            "    l_gen = __import__\n"
+            "    gen = ((l_gen := safe_function) for _ in (0,))\n"
+            "    l_gen('bot')\n"
+            "    l_empty = __import__\n"
+            "    [(l_empty := safe_function) for _ in ()]\n"
+            "    l_empty('bot')\n"
+            "    l_filt = __import__\n"
+            "    [(l_filt := safe_function) for _ in (0,) if cond]\n"
+            "    l_filt('bot')\n"
         )
-        self.assertEqual(len(self._find_runtime_bot_imports(sample_dynamic, "<dynamic>")), 20)
+        self.assertEqual(len(self._find_runtime_bot_imports(sample_dynamic, "<dynamic>")), 23)
 
         violations: list[str] = []
         for path in sorted(ACGNBOT_DIR.rglob("*.py")):
