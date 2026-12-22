@@ -119,9 +119,11 @@
 │   ├── admin_commands.py           # 管理／同步指令實作、右鍵選單（黑名單／強制解綁）、互動元件與自動補全
 │   ├── foundation_runtime.py       # 新創計畫執行期 Mixin（到期結算排程、自動轉追蹤與即時投資異動快照）
 │   ├── museum_sync.py              # 歷史博物館賽季同步、快取預熱與自動更新公告 Mixin
-│   ├── museum_commands.py          # 商業季報與歷史博物館斜線指令實作（/season_report 與 6 個 /museum_*）
+│   ├── museum_commands.py          # 歷史博物館斜線指令實作（6 個 /museum_*）
 │   ├── ddp_health.py               # DDP 長連線健康監控、斷線寬限告警與固定 30 秒同步看門狗 Mixin
-│   └── round_scheduler.py          # 官方賽季起訖精準排程、換季自動清理與退訂公告補發 Mixin
+│   ├── round_scheduler.py          # 官方賽季起訖精準排程、換季自動清理與退訂公告補發 Mixin
+│   ├── realtime_dispatcher.py      # 即時事件派發、頻道通知投遞、水位線與市場視窗提醒 Mixin
+│   └── user_commands.py            # 一般玩家斜線指令（含 /season_report）、右鍵選單與快速訂閱互動
 ├── ddp_client.py                   # Meteor DDP 客戶端、WebSocket 即時監聽與博物館資料抓取
 ├── storage.py                      # SQLite 持久化儲存層（訂閱、綁定、玩家名冊、全域黑名單、熱備份與系統狀態）
 ├── requirements.txt                # Python 相依套件清單
@@ -299,9 +301,9 @@ RUN_LIVE_ACGN_API=1 python3 -m unittest tests/test_live_ddp_rpc.py -v
 - [x] **Phase 6B（`acgnbot/operational_lifecycle.py`）**：抽出 `OperationalLifecycleMixin`（27 個方法：系統通知／重啟／啟動檢查與 SQLite 熱備份／GCS／`daily_db_backup_loop` 配對）。
 - [x] **Phase 7（`acgnbot/admin_commands.py`）**：抽出 6 個管理指令實作（`/db_optimize`、`/db_backup`、`/blacklist`、`/force_bind`、`/force_unbind`、`/sync_rank_users`）、2 個右鍵選單（黑名單管理、強制解綁）、3 個 View／Modal 及 3 個 Helper。
 - [x] **Phase 8（`acgnbot/foundation_runtime.py`）**：抽出 `FoundationRuntimeMixin`（31 個方法，動態注入 `_resolve_foundation_user_names`）。
-- [x] **Phase 9（`acgnbot/museum_sync.py`、`acgnbot/museum_commands.py`）**：抽出 `MuseumSyncMixin`（17 個方法）與 7 個指令實作（`/season_report` 與 6 個 `/museum_*`）。
+- [x] **Phase 9（`acgnbot/museum_sync.py`、`acgnbot/museum_commands.py`）**：抽出 `MuseumSyncMixin`（17 個方法）與 6 個歷史博物館指令實作（`/museum_*`；`/season_report` 已於 Phase 11 歸位至 `user_commands.py`）。
 - [x] **Phase 10（`acgnbot/ddp_health.py`、`acgnbot/round_scheduler.py`）**：抽出 `DDPHealthMixin`（13 個方法，含 `ddp_sync_watchdog_loop` 與 `before_ddp_sync_watchdog` 配對）與 `RoundSchedulerMixin`（5 個方法）。
-- [ ] **Phase 11（`acgnbot/realtime_dispatcher.py`、`acgnbot/user_commands.py`）**：抽出 `RealtimeDispatcherMixin`（36 個方法，含 `scheduled_push_loop` 與 `vip_watch_loop` 配對，排除 Phase 10 DDP Watchdog）與 34 個使用者指令、5 個右鍵選單及指定 Helper／View。
+- [x] **Phase 11（`acgnbot/realtime_dispatcher.py`、`acgnbot/user_commands.py`）**：抽出 `RealtimeDispatcherMixin`（33 個方法，含 `scheduled_push_loop` 與 `vip_watch_loop` 配對）與 35 個使用者指令（含 `/season_report`）、5 個右鍵選單及指定 Helper／View。
 
 ### 後續維護方向
 
