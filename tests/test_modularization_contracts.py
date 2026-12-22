@@ -2713,6 +2713,18 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
                                 and sub.attr not in host_members
                             ):
                                 uncovered_self_attrs.add(sub.attr)
+                            elif (
+                                isinstance(sub, ast.Call)
+                                and isinstance(sub.func, ast.Name)
+                                and sub.func.id == "getattr"
+                                and len(sub.args) >= 2
+                                and isinstance(sub.args[0], ast.Name)
+                                and sub.args[0].id == "self"
+                                and isinstance(sub.args[1], ast.Constant)
+                                and isinstance(sub.args[1].value, str)
+                                and sub.args[1].value not in host_members
+                            ):
+                                uncovered_self_attrs.add(sub.args[1].value)
         self.assertEqual(
             untyped_self_methods,
             [],

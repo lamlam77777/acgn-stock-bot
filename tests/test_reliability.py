@@ -4113,23 +4113,36 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         import os as _os
         import tempfile as _tempfile
 
+        from unittest.mock import patch
+        from acgnbot import operational_lifecycle as op_mod
+
         with _tempfile.TemporaryDirectory() as tmpd:
             health_path = _os.path.join(tmpd, "bot_health.json")
             bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
             bot_inst._health_file = health_path
-            bot_inst._started_at = 1700000000.0
+            bot_inst.started_at = 1700000000.0
             bot_inst._discord_ready = False
             bot_inst.realtime = types.SimpleNamespace(is_connected=True, active_sub_count=4)
 
-            bot_inst._write_health_status(discord_ready=True)
-            self.assertTrue(_os.path.exists(health_path))
-            self.assertFalse(_os.path.exists(f"{health_path}.tmp"))
-            with open(health_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            self.assertEqual(data["pid"], _os.getpid())
-            self.assertTrue(data["discord_ready"])
-            self.assertTrue(data["ddp_connected"])
-            self.assertEqual(data["active_subs"], 4)
+            with patch.object(op_mod.time, "time", side_effect=[1700000100.0, 1700000100.0, 1700000250.0, 1700000250.0]):
+                bot_inst._write_health_status(discord_ready=True)
+                self.assertTrue(_os.path.exists(health_path))
+                self.assertFalse(_os.path.exists(f"{health_path}.tmp"))
+                with open(health_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                self.assertEqual(data["pid"], _os.getpid())
+                self.assertEqual(data["started_at"], 1700000000.0)
+                self.assertEqual(data["updated_at"], 1700000100.0)
+                self.assertTrue(data["discord_ready"])
+                self.assertTrue(data["ddp_connected"])
+                self.assertEqual(data["active_subs"], 4)
+
+                # 多次更新健康狀態檔時，started_at 必須維持原始啟動時間不變
+                bot_inst._write_health_status(discord_ready=True)
+                with open(health_path, "r", encoding="utf-8") as fh:
+                    data2 = json.load(fh)
+                self.assertEqual(data2["started_at"], 1700000000.0)
+                self.assertEqual(data2["updated_at"], 1700000250.0)
 
 
     async def test_one_shot_target_alert_retries_after_auto_delete_and_respects_manual_cancel(self) -> None:
@@ -4214,17 +4227,21 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
             health_path = _os.path.join(tmpd, "bot_health.json")
             bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
             bot_inst._health_file = health_path
-            bot_inst._started_at = 1700000000.0
+            bot_inst.started_at = 1700000000.0
             bot_inst._discord_ready = True
             bot_inst.realtime = types.SimpleNamespace(is_connected=True, active_sub_count=2)
 
             await bot_inst.on_disconnect()
             with open(health_path, "r", encoding="utf-8") as fh:
-                self.assertFalse(json.load(fh)["discord_ready"])
+                d1 = json.load(fh)
+                self.assertFalse(d1["discord_ready"])
+                self.assertEqual(d1["started_at"], 1700000000.0)
 
             await bot_inst.on_resumed()
             with open(health_path, "r", encoding="utf-8") as fh:
-                self.assertTrue(json.load(fh)["discord_ready"])
+                d2 = json.load(fh)
+                self.assertTrue(d2["discord_ready"])
+                self.assertEqual(d2["started_at"], 1700000000.0)
 
 
     async def test_one_shot_sending_race_blocks_newly_blacklisted_user(self) -> None:

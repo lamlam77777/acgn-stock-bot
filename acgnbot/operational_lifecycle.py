@@ -1080,7 +1080,7 @@ class OperationalLifecycleMixin:
         realtime = getattr(self, "realtime", None)
         payload = {
             "pid": os.getpid(),
-            "started_at": round(float(getattr(self, "_started_at", time.time())), 3),
+            "started_at": round(float(getattr(self, "started_at", time.time())), 3),
             "updated_at": round(time.time(), 3),
             "discord_ready": bool(getattr(self, "_discord_ready", False)),
             "ddp_connected": bool(getattr(realtime, "is_connected", False)) if realtime else False,
