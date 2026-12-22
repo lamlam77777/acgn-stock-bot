@@ -29,7 +29,12 @@ from acgnbot.logsetup import log
 from storage import SubscriptionStore
 
 if TYPE_CHECKING:
+    from typing import Protocol
+
     from acgnbot.protocols import BotHost
+
+    class _OperationalLifecycleHost(BotHost, OperationalLifecycleMixin, Protocol):
+        pass
 
 _get_gcs_backup_bucket: Callable[[], str] = lambda: _config.GCS_BACKUP_BUCKET
 _get_gcs_backup_prune_enabled: Callable[[], bool] = lambda: _config.GCS_BACKUP_PRUNE_ENABLED
@@ -60,36 +65,8 @@ def install(
 class OperationalLifecycleMixin:
     """ACGNStockBot 系統通知、啟動／重啟診斷、SQLite 熱備份與健康狀態 Mixin。"""
 
-    if TYPE_CHECKING:
-        store: Any
-        realtime: Any
-        _started_at: float
-        _discord_ready: bool
-        _health_file: str
-        _restart_marker_path: str
-        _owner_ids: set[int]
-        _db_backup_lock: asyncio.Lock | None
-        _bg_tasks: set[asyncio.Task[Any]]
-        _prev_alive_ts_raw: str | None
-        _prev_boot_id: str | None
-        _prev_git_sha: str | None
-        _prev_shutdown_clean: str | None
-        _prev_shutdown_reason: str | None
-        _shutdown_signal_name: str | None
-        _sigterm_triggered: bool
-
-        def _get_env_owner_ids(self) -> set[int]: ...
-        async def _run_db(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any: ...
-        def get_channel(self, id: int, /) -> Any: ...
-        async def fetch_channel(self, channel_id: int, /) -> Any: ...
-        def get_user(self, id: int, /) -> Any: ...
-        async def fetch_user(self, user_id: int, /) -> Any: ...
-        async def wait_until_ready(self) -> None: ...
-        def is_ready(self) -> bool: ...
-        def is_closed(self) -> bool: ...
-
     # ---------- 系統斷線／重啟通知（可於 /status 一鍵開關） ----------
-    def get_system_notify_config(self) -> dict | None:
+    def get_system_notify_config(self: _OperationalLifecycleHost) -> dict | None:
         raw = self.store.get_meta("system_status_notify")
         if raw:
             try:
@@ -109,7 +86,7 @@ class OperationalLifecycleMixin:
             return {"channel_id": int(env_ch), "user_id": 0}
         return None
 
-    def set_system_notify_config(self, channel_id: int | None, user_id: int | None = None) -> None:
+    def set_system_notify_config(self: _OperationalLifecycleHost, channel_id: int | None, user_id: int | None = None) -> None:
         if not channel_id:
             # 明確寫入 disabled 標記，避免關閉後又退回 .env 的 SYSTEM_NOTIFY_CHANNEL_ID
             self.store.set_meta(
@@ -127,7 +104,7 @@ class OperationalLifecycleMixin:
             )
 
     async def _send_system_status_notice(
-        self,
+        self: _OperationalLifecycleHost,
         embed: discord.Embed,
         timeout: float = 8.0,
         *,
@@ -230,7 +207,7 @@ class OperationalLifecycleMixin:
             return detail
         return f"外部維護作業（{reason}）" if reason else ""
 
-    def _read_restart_reason_marker(self, *, consume: bool = False, max_age_sec: float = 180.0) -> dict[str, Any] | None:
+    def _read_restart_reason_marker(self: _OperationalLifecycleHost, *, consume: bool = False, max_age_sec: float = 180.0) -> dict[str, Any] | None:
         """讀取部署或還原工作流程寫入的短時效重啟原因標記檔。"""
         mpath = str(getattr(self, "_restart_marker_path", ".restart_reason.json") or ".restart_reason.json")
         if not os.path.isfile(mpath):
@@ -268,7 +245,7 @@ class OperationalLifecycleMixin:
             return None
         return raw
 
-    async def _detect_shutdown_reason(self) -> str:
+    async def _detect_shutdown_reason(self: _OperationalLifecycleHost) -> str:
         """於優雅關機當下快速判定觸發原因（標記檔 → systemd 整機重開機／安全更新 → 訊號類型）。"""
         marker = self._read_restart_reason_marker(consume=False)
         if marker:
@@ -330,7 +307,7 @@ class OperationalLifecycleMixin:
         return "手動中斷或程式關閉（SIGINT / Close）"
 
     def _resolve_startup_restart_reason(
-        self,
+        self: _OperationalLifecycleHost,
         *,
         curr_boot_id: str,
         curr_sha: str,
@@ -369,7 +346,7 @@ class OperationalLifecycleMixin:
             return "首次啟動"
         return "服務正常重啟（systemctl restart）"
 
-    async def _notify_startup_ready(self) -> None:
+    async def _notify_startup_ready(self: _OperationalLifecycleHost) -> None:
         await self.wait_until_ready()
         await asyncio.sleep(2.0)
         now = time.time()
@@ -441,7 +418,7 @@ class OperationalLifecycleMixin:
         _set_timed_footer(embed, "ACGN Stock Bot 系統監控")
         await self._send_system_status_notice(embed)
 
-    async def _notify_owners_dm(self, embed: discord.Embed) -> None:
+    async def _notify_owners_dm(self: _OperationalLifecycleHost, embed: discord.Embed) -> None:
         """嘗試以私訊通知所有 Bot 擁有者（僅用於高嚴重度系統警報，例如啟動自動還原或備份連續失敗）。"""
         owner_ids: set[int] = set(self._get_env_owner_ids())
         cached_owners = self._owner_ids
@@ -461,7 +438,7 @@ class OperationalLifecycleMixin:
             except Exception as exc:
                 log.warning("私訊通知 Bot 擁有者 %s 失敗: %s", oid, exc)
 
-    def _get_db_backup_lock(self) -> asyncio.Lock:
+    def _get_db_backup_lock(self: _OperationalLifecycleHost) -> asyncio.Lock:
         if self._db_backup_lock is None:
             self._db_backup_lock = asyncio.Lock()
         return self._db_backup_lock
@@ -493,7 +470,7 @@ class OperationalLifecycleMixin:
             (stderr_b or b"").decode("utf-8", errors="replace"),
         )
 
-    async def _sync_backup_to_gcs(self, gz_path: str, sha_path: str) -> tuple[bool, str | None]:
+    async def _sync_backup_to_gcs(self: _OperationalLifecycleHost, gz_path: str, sha_path: str) -> tuple[bool, str | None]:
         """若設定 _get_gcs_backup_bucket()，先傳 .db.gz 再傳 .sha256（以 .sha256 作為完整上傳完成標記）。"""
         bucket = str(_get_gcs_backup_bucket() or "").strip().rstrip("/")
         if not bucket:
@@ -515,7 +492,7 @@ class OperationalLifecycleMixin:
             return (False, str(exc)[:300])
 
     async def _prune_gcs_backups(
-        self,
+        self: _OperationalLifecycleHost,
         *,
         retention_days: int | None = None,
         non_daily_max_days: int = SubscriptionStore.NON_DAILY_BACKUP_MAX_DAYS,
@@ -580,7 +557,7 @@ class OperationalLifecycleMixin:
             return (0, str(exc)[:300])
 
     async def _record_backup_health(
-        self,
+        self: _OperationalLifecycleHost,
         *,
         ok: bool,
         detail: str = "",
@@ -638,7 +615,7 @@ class OperationalLifecycleMixin:
         except Exception as exc:
             log.debug("更新備份健康狀態失敗: %s", exc)
 
-    async def _handle_corrupt_gcs_queue(self, corrupt_entries: list[dict[str, Any]]) -> None:
+    async def _handle_corrupt_gcs_queue(self: _OperationalLifecycleHost, corrupt_entries: list[dict[str, Any]]) -> None:
         """處理已隔離之損壞或缺欄位 GCS 佇列紀錄：記錄告警、更新健康度並私訊擁有者。"""
         if not corrupt_entries:
             return
@@ -658,7 +635,7 @@ class OperationalLifecycleMixin:
         _set_timed_footer(corrupt_embed, "ACGN Stock Bot 資料庫防護")
         await self._notify_owners_dm(corrupt_embed)
 
-    async def _load_pending_gcs_uploads(self) -> list[dict[str, Any]]:
+    async def _load_pending_gcs_uploads(self: _OperationalLifecycleHost) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         corrupt: list[dict[str, Any]] = []
         try:
@@ -679,11 +656,11 @@ class OperationalLifecycleMixin:
                     seen.add(fn)
         return items
 
-    async def _get_pending_gcs_upload_filenames(self) -> set[str]:
+    async def _get_pending_gcs_upload_filenames(self: _OperationalLifecycleHost) -> set[str]:
         items = await self._load_pending_gcs_uploads()
         return {str(it.get("filename") or "") for it in items if it.get("filename")}
 
-    async def _save_pending_gcs_uploads(self, items: list[dict[str, Any]]) -> None:
+    async def _save_pending_gcs_uploads(self: _OperationalLifecycleHost, items: list[dict[str, Any]]) -> None:
         if len(items) > 50:
             log.warning("GCS 待補傳佇列已累積 %d 份備份，請儘速檢查異地備份連線或權限", len(items))
         await self._run_db(
@@ -692,7 +669,7 @@ class OperationalLifecycleMixin:
         )
 
     async def _enqueue_pending_gcs_upload(
-        self,
+        self: _OperationalLifecycleHost,
         *,
         filename: str,
         gz_path: str,
@@ -730,7 +707,7 @@ class OperationalLifecycleMixin:
             await self._notify_owners_dm(err_embed)
             return False
 
-    async def _remove_pending_gcs_upload(self, filename: str) -> bool:
+    async def _remove_pending_gcs_upload(self: _OperationalLifecycleHost, filename: str) -> bool:
         db_removed = False
         try:
             db_removed, corrupt = await self._run_db(self.store.remove_pending_gcs_upload, filename)
@@ -748,7 +725,7 @@ class OperationalLifecycleMixin:
             await self._handle_corrupt_gcs_queue(fb_corrupt)
         return bool(db_removed or fb_removed)
 
-    async def _retry_pending_gcs_uploads(self) -> tuple[int, int]:
+    async def _retry_pending_gcs_uploads(self: _OperationalLifecycleHost) -> tuple[int, int]:
         """重試先前因關機中斷或暫時錯誤而未完成的 GCS 異地備份上傳（單項原子移除，不覆蓋並發新增）。"""
         if not str(_get_gcs_backup_bucket() or "").strip():
             return (0, 0)
@@ -797,7 +774,7 @@ class OperationalLifecycleMixin:
         return (succeeded, failed)
 
     async def run_db_backup(
-        self,
+        self: _OperationalLifecycleHost,
         *,
         prefix: str = "daily",
         sync_gcs: bool = True,
@@ -973,7 +950,7 @@ class OperationalLifecycleMixin:
             return info
 
     @tasks.loop(hours=min(24, DB_BACKUP_INTERVAL_HOURS))
-    async def daily_db_backup_loop(self) -> None:
+    async def daily_db_backup_loop(self: _OperationalLifecycleHost) -> None:
         try:
             if str(_get_gcs_backup_bucket() or "").strip():
                 async with self._get_db_backup_lock():
@@ -1039,10 +1016,10 @@ class OperationalLifecycleMixin:
             await self._record_backup_health(ok=False, detail=str(exc))
 
     @daily_db_backup_loop.before_loop
-    async def _before_daily_db_backup_loop(self) -> None:
+    async def _before_daily_db_backup_loop(self: _OperationalLifecycleHost) -> None:
         await self.wait_until_ready()
 
-    def _write_health_status(self, *, discord_ready: bool | None = None) -> None:
+    def _write_health_status(self: _OperationalLifecycleHost, *, discord_ready: bool | None = None) -> None:
         """原子寫入應用層健康狀態檔（供部署腳本確認 Discord Ready 與 DDP Connected）。"""
         if discord_ready is not None:
             self._discord_ready = bool(discord_ready)
