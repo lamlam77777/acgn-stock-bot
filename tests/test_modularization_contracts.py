@@ -2813,5 +2813,103 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
 
         self.assertEqual(issues, [], f"BotHost 屬性契約與 ACGNStockBot 不一致: {issues}")
 
+    def test_phase7_admin_commands_ownership_and_dynamic_wiring(self) -> None:
+        """Phase 7: 14 個管理符號必須歸屬於 acgnbot.admin_commands，bot.py 僅保留薄 wrapper 與 re-export，且支援動態 monkeypatch。"""
+        from acgnbot import admin_commands as admin_mod
+
+        bot_mod = _load_bot_module()
+
+        expected_impl_symbols = (
+            "cmd_sync_rank_users",
+            "cmd_db_optimize",
+            "_read_file_bytes",
+            "cmd_db_backup",
+            "blacklist_user_autocomplete",
+            "cmd_blacklist",
+            "bound_account_autocomplete",
+            "cmd_force_bind",
+            "cmd_force_unbind",
+            "BlacklistReasonModal",
+            "BlacklistManageView",
+            "ctx_manage_blacklist",
+            "ForceUnbindConfirmView",
+            "ctx_force_unbind",
+        )
+        self.assertEqual(len(expected_impl_symbols), 14)
+        for name in expected_impl_symbols:
+            obj = getattr(admin_mod, name, None)
+            self.assertIsNotNone(obj, f"acgnbot.admin_commands 缺少符號: {name}")
+            self.assertEqual(
+                getattr(obj, "__module__", None),
+                "acgnbot.admin_commands",
+                f"符號 {name} 應定義於 acgnbot.admin_commands",
+            )
+
+        reexported_symbols = (
+            "_read_file_bytes",
+            "blacklist_user_autocomplete",
+            "bound_account_autocomplete",
+            "BlacklistReasonModal",
+            "BlacklistManageView",
+            "ForceUnbindConfirmView",
+        )
+        for name in reexported_symbols:
+            self.assertIs(
+                getattr(bot_mod, name),
+                getattr(admin_mod, name),
+                f"bot.py 應直接 re-export acgnbot.admin_commands.{name}",
+            )
+
+        thin_wrapper_names = (
+            "cmd_sync_rank_users",
+            "cmd_db_optimize",
+            "cmd_db_backup",
+            "cmd_blacklist",
+            "cmd_force_bind",
+            "cmd_force_unbind",
+            "ctx_manage_blacklist",
+            "ctx_force_unbind",
+        )
+        bot_tree = _parse_ast(REPO_ROOT / "bot.py")
+        top_funcs = {
+            node.name: node
+            for node in bot_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        top_classes = {
+            node.name for node in bot_tree.body if isinstance(node, ast.ClassDef)
+        }
+        for cls_name in ("BlacklistReasonModal", "BlacklistManageView", "ForceUnbindConfirmView"):
+            self.assertNotIn(cls_name, top_classes, f"{cls_name} 應已自 bot.py 移出")
+        for helper_name in ("_read_file_bytes", "blacklist_user_autocomplete", "bound_account_autocomplete"):
+            self.assertNotIn(helper_name, top_funcs, f"{helper_name} 應已自 bot.py 移出")
+
+        for fn_name in thin_wrapper_names:
+            node = top_funcs.get(fn_name)
+            self.assertIsNotNone(node, f"bot.py 應保留薄 wrapper: {fn_name}")
+            self.assertIsInstance(node, ast.AsyncFunctionDef)
+            self.assertEqual(
+                len(node.body),
+                1,
+                f"bot.py 的 {fn_name} 應為單行委派薄 wrapper",
+            )
+            stmt = node.body[0]
+            self.assertIsInstance(stmt, ast.Expr)
+            self.assertIsInstance(stmt.value, ast.Await)
+            call = stmt.value.value
+            self.assertIsInstance(call, ast.Call)
+            self.assertIsInstance(call.func, ast.Attribute)
+            self.assertIsInstance(call.func.value, ast.Name)
+            self.assertEqual(call.func.value.id, "_admin_commands_mod")
+            self.assertEqual(call.func.attr, fn_name)
+
+        sentinel_bot = object()
+        with (
+            patch.object(bot_mod, "bot", sentinel_bot),
+            patch.object(bot_mod, "SYNC_RANK_GLOBAL_COOLDOWN_SEC", 123.5),
+        ):
+            self.assertIs(admin_mod._get_bot(), sentinel_bot)
+            self.assertEqual(admin_mod._get_sync_rank_global_cooldown_sec(), 123.5)
+
 if __name__ == "__main__":
     unittest.main()

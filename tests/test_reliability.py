@@ -5174,6 +5174,109 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         finally:
             bot_mod.bot = orig_bot
 
+    async def test_acgn_command_tree_interaction_check_blacklist_and_owner_exemption(self) -> None:
+        """ACGNCommandTree.interaction_check 應阻擋黑名單普通使用者、放行非黑名單與有效 Owner／Admin。"""
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.blacklisted_user_ids = {1001, 9001}
+        bot_inst._owner_ids = None
+
+        async def _fake_is_owner(uid: int) -> bool:
+            return int(uid) == 9001
+
+        bot_inst.is_bot_owner = _fake_is_owner  # type: ignore[method-assign]
+
+        tree = bot_mod.ACGNCommandTree.__new__(bot_mod.ACGNCommandTree)
+        if isinstance(getattr(type(tree), "client", None), property):
+            tree._client = bot_inst  # type: ignore[attr-defined]
+        else:
+            tree.client = bot_inst
+
+        def _make_interaction(uid: int, *, done: bool = False):
+            sent: list[tuple[str, bool]] = []
+
+            class _Resp:
+                def is_done(self) -> bool:
+                    return done
+
+                async def send_message(self, content: str, *, ephemeral: bool = False) -> None:
+                    sent.append((content, ephemeral))
+
+            return types.SimpleNamespace(user=types.SimpleNamespace(id=uid), response=_Resp()), sent
+
+        # 1) 黑名單普通使用者 -> 拒絕並發送私密拒絕訊息
+        inter_blocked, sent_blocked = _make_interaction(1001, done=False)
+        self.assertFalse(await tree.interaction_check(inter_blocked))
+        self.assertEqual(sent_blocked, [(bot_mod.BLACKLIST_DENY_MESSAGE, True)])
+
+        # 2) 已回應狀態下黑名單普通使用者 -> 拒絕且不重複送出訊息
+        inter_done, sent_done = _make_interaction(1001, done=True)
+        self.assertFalse(await tree.interaction_check(inter_done))
+        self.assertEqual(sent_done, [])
+
+        # 3) 非黑名單普通使用者 -> 放行
+        inter_normal, sent_normal = _make_interaction(2002, done=False)
+        self.assertTrue(await tree.interaction_check(inter_normal))
+        self.assertEqual(sent_normal, [])
+
+        # 4) 有效 Bot Owner／Admin -> 依既定規則豁免
+        inter_owner, sent_owner = _make_interaction(9001, done=False)
+        self.assertTrue(await tree.interaction_check(inter_owner))
+        self.assertEqual(sent_owner, [])
+
+    async def test_global_view_interaction_check_blocks_blacklisted_including_legacy_views(self) -> None:
+        """_global_view_interaction_check 應攔截包含舊 View 按鈕在內的黑名單普通使用者，並放行正常使用者與有效 Owner。"""
+        from unittest.mock import patch
+
+        self.assertIs(bot_mod.discord.ui.View.interaction_check, bot_mod._global_view_interaction_check)
+
+        class _LegacyPanelView(bot_mod.discord.ui.View):
+            pass
+
+        # 模擬在對象被加入黑名單前即已建立的舊 View 面板
+        legacy_view = _LegacyPanelView()
+
+        bot_inst = bot_mod.ACGNStockBot.__new__(bot_mod.ACGNStockBot)
+        bot_inst.blacklisted_user_ids = {1001, 9001}
+        bot_inst._owner_ids = None
+
+        async def _fake_is_owner(uid: int) -> bool:
+            return int(uid) == 9001
+
+        bot_inst.is_bot_owner = _fake_is_owner  # type: ignore[method-assign]
+
+        def _make_interaction(uid: int, *, done: bool = False):
+            sent: list[tuple[str, bool]] = []
+
+            class _Resp:
+                def is_done(self) -> bool:
+                    return done
+
+                async def send_message(self, content: str, *, ephemeral: bool = False) -> None:
+                    sent.append((content, ephemeral))
+
+            return types.SimpleNamespace(user=types.SimpleNamespace(id=uid), response=_Resp()), sent
+
+        with patch.object(bot_mod, "bot", bot_inst):
+            # 1) 黑名單普通使用者點擊舊 View -> 拒絕並發送私密拒絕訊息
+            inter_blocked, sent_blocked = _make_interaction(1001, done=False)
+            self.assertFalse(await legacy_view.interaction_check(inter_blocked))
+            self.assertEqual(sent_blocked, [(bot_mod.BLACKLIST_DENY_MESSAGE, True)])
+
+            # 2) 已回應狀態下黑名單普通使用者 -> 拒絕且不重複送出訊息
+            inter_done, sent_done = _make_interaction(1001, done=True)
+            self.assertFalse(await legacy_view.interaction_check(inter_done))
+            self.assertEqual(sent_done, [])
+
+            # 3) 非黑名單普通使用者 -> 放行
+            inter_normal, sent_normal = _make_interaction(2002, done=False)
+            self.assertTrue(await legacy_view.interaction_check(inter_normal))
+            self.assertEqual(sent_normal, [])
+
+            # 4) 有效 Bot Owner／Admin -> 依既定規則豁免
+            inter_owner, sent_owner = _make_interaction(9001, done=False)
+            self.assertTrue(await legacy_view.interaction_check(inter_owner))
+            self.assertEqual(sent_owner, [])
+
     async def test_ddp_unsubscribe_during_pending_retry_clears_state_and_cancels_stale_retry(self) -> None:
         """訂閱收到暫時性 nosub 正等待延遲重試期間若取消訂閱，應清除殘留狀態並令舊重試工作失效。"""
         watcher = DDPRealtimeWatcher()

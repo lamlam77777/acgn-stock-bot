@@ -1304,10 +1304,10 @@ class ButtonLayoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(st_rows[1], ["🔔 開啟此頻道系統監控通知", "📥 立即背景預熱"])
         self.assertEqual(st_rows[2], ["🧹 清除記憶體快取", "🗑️ 清空本地博物館快取"])
 
-        bl_rows = self._collect_decorated_button_rows("bot.py", "BlacklistManageView")
+        bl_rows = self._collect_decorated_button_rows("acgnbot/admin_commands.py", "BlacklistManageView")
         self.assertEqual(bl_rows[0], ["✏️ 修改原因", "✅ 移出黑名單"])
 
-        fu_rows = self._collect_decorated_button_rows("bot.py", "ForceUnbindConfirmView")
+        fu_rows = self._collect_decorated_button_rows("acgnbot/admin_commands.py", "ForceUnbindConfirmView")
         self.assertEqual(fu_rows[0], ["❌ 取消", "🔓 確認強制解綁"])
 
         # UnsubscribeView：管理員選單在分頁按鈕之上，分頁列置最底
