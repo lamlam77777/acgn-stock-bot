@@ -116,7 +116,8 @@
 │   ├── link_preview.py             # 主站與歷史博物館網址批次解析與互動預覽卡片組裝
 │   ├── bind_view.py                # 個人簡介驗證碼產生、雙軌帳號查驗與 BindVerifyView 綁定互動面板
 │   ├── operational_lifecycle.py    # 維運生命週期 Mixin（系統通知／重啟／啟動檢查與 SQLite 熱備份／GCS／排程）
-│   └── admin_commands.py           # 管理／同步指令實作、右鍵選單（黑名單／強制解綁）、互動元件與自動補全
+│   ├── admin_commands.py           # 管理／同步指令實作、右鍵選單（黑名單／強制解綁）、互動元件與自動補全
+│   └── foundation_runtime.py       # 新創計畫執行期 Mixin（到期結算排程、自動轉追蹤與即時投資異動快照）
 ├── ddp_client.py                   # Meteor DDP 客戶端、WebSocket 即時監聽與博物館資料抓取
 ├── storage.py                      # SQLite 持久化儲存層（訂閱、綁定、玩家名冊、全域黑名單、熱備份與系統狀態）
 ├── requirements.txt                # Python 相依套件清單
@@ -293,7 +294,7 @@ RUN_LIVE_ACGN_API=1 python3 -m unittest tests/test_live_ddp_rpc.py -v
 - [x] **Phase 6A（基線與契約鎖定）**：升級 `ci.yml`／`deploy.yml` 將 `ResourceWarning` 與 `SyntaxWarning` 視為錯誤並覆蓋全專案 `compileall`、新增 `acgnbot/protocols.py`（`BotHost`）、於 `bot.py` 建立純事件迴圈 `apply_loop_intervals(cfg)`，並新增 `tests/test_modularization_contracts.py`。
 - [x] **Phase 6B（`acgnbot/operational_lifecycle.py`）**：抽出 `OperationalLifecycleMixin`（27 個方法：系統通知／重啟／啟動檢查與 SQLite 熱備份／GCS／`daily_db_backup_loop` 配對）。
 - [x] **Phase 7（`acgnbot/admin_commands.py`）**：抽出 6 個管理指令實作（`/db_optimize`、`/db_backup`、`/blacklist`、`/force_bind`、`/force_unbind`、`/sync_rank_users`）、2 個右鍵選單（黑名單管理、強制解綁）、3 個 View／Modal 及 3 個 Helper。
-- [ ] **Phase 8（`acgnbot/foundation_runtime.py`）**：抽出 `FoundationRuntimeMixin`（32 個方法，動態注入 `_resolve_foundation_user_names`）。
+- [x] **Phase 8（`acgnbot/foundation_runtime.py`）**：抽出 `FoundationRuntimeMixin`（31 個方法，動態注入 `_resolve_foundation_user_names`）。
 - [ ] **Phase 9（`acgnbot/museum_sync.py`、`acgnbot/museum_commands.py`）**：抽出 `MuseumSyncMixin`（17 個方法）與 7 個指令實作（`/season_report` 與 6 個 `/museum_*`）。
 - [ ] **Phase 10（`acgnbot/ddp_health.py`、`acgnbot/round_scheduler.py`）**：抽出 `DDPHealthMixin`（13 個方法，含 `ddp_sync_watchdog_loop` 與 `before_ddp_sync_watchdog` 配對）與 `RoundSchedulerMixin`（5 個方法）。
 - [ ] **Phase 11（`acgnbot/realtime_dispatcher.py`、`acgnbot/user_commands.py`）**：抽出 `RealtimeDispatcherMixin`（36 個方法，含 `scheduled_push_loop` 與 `vip_watch_loop` 配對，排除 Phase 10 DDP Watchdog）與 34 個使用者指令、5 個右鍵選單及指定 Helper／View。

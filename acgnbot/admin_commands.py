@@ -36,21 +36,23 @@ def _uninstalled_get_bot() -> ACGNStockBot:
     raise RuntimeError("acgnbot.admin_commands.install() 尚未於 bot.py 完成呼叫")
 
 
+def _uninstalled_get_sync_rank_global_cooldown_sec() -> float:
+    raise RuntimeError("acgnbot.admin_commands.install() 尚未於 bot.py 完成呼叫")
+
+
 _get_bot: Callable[[], ACGNStockBot] = _uninstalled_get_bot
-_get_sync_rank_global_cooldown_sec: Callable[[], float] = lambda: 600.0
+_get_sync_rank_global_cooldown_sec: Callable[[], float] = _uninstalled_get_sync_rank_global_cooldown_sec
 
 
 def install(
     *,
-    get_bot: Callable[[], ACGNStockBot] | None = None,
-    get_sync_rank_global_cooldown_sec: Callable[[], float] | None = None,
+    get_bot: Callable[[], ACGNStockBot],
+    get_sync_rank_global_cooldown_sec: Callable[[], float],
 ) -> None:
     """由 bot.py 啟動階段注入執行期 bot 與冷卻常數動態讀取器（避免反向 import bot）。"""
     global _get_bot, _get_sync_rank_global_cooldown_sec
-    if get_bot is not None:
-        _get_bot = get_bot
-    if get_sync_rank_global_cooldown_sec is not None:
-        _get_sync_rank_global_cooldown_sec = get_sync_rank_global_cooldown_sec
+    _get_bot = get_bot
+    _get_sync_rank_global_cooldown_sec = get_sync_rank_global_cooldown_sec
 
 
 async def cmd_sync_rank_users(
