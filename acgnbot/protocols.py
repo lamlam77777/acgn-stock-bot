@@ -42,6 +42,14 @@ class BotHost(Protocol):
     _round_next_wake_ts: float | None
     _watchers_sync_dirty: bool
     _foundation_snapshots_restore_pending: bool
+    _foundation_end_tasks: dict[str, asyncio.Task]
+    _in_flight_events: set[str]
+    _foundation_invest_lock_stripes: tuple[asyncio.Lock, ...]
+    _settled_foundation_ids: set[str]
+    _foundation_snapshots_dirty: bool
+    _foundation_snapshots_pending_upserts: dict[str, list[dict]]
+    _foundation_snapshots_pending_removals: set[str]
+    _foundation_sub_baselines: dict[str, dict[str, list[dict]]]
 
     # 背景排程 Loop 描述器
     daily_db_backup_loop: Any
@@ -58,6 +66,20 @@ class BotHost(Protocol):
     async def is_bot_owner(self, user_id: int, *, force_refresh: bool = False) -> bool: ...
     def is_blacklisted(self, user_id: int) -> bool: ...
     async def sync_realtime_watchers(self) -> None: ...
+    async def get_effective_sub_quota(
+        self, user_id: int, *, quota_override: int | None = None
+    ) -> int: ...
+    async def _refresh_company_catalog_once(self) -> int: ...
+    def _upsert_company_in_catalog(self, company: dict) -> None: ...
+    def _record_subscriber_start_watermarks(
+        self,
+        cid: str,
+        kind: str,
+        rules: dict[tuple[int, int], Any],
+        start_ms: int,
+        *,
+        advance_company_if_empty: bool = False,
+    ) -> None: ...
     def _load_json_meta(self, key: str) -> list[dict[str, Any]]: ...
     def _save_json_meta(self, key: str, items: list[dict[str, Any]]) -> bool: ...
     def _get_meta_json_lock(self) -> threading.Lock: ...

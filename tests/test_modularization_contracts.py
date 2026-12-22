@@ -2911,5 +2911,247 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
             self.assertIs(admin_mod._get_bot(), sentinel_bot)
             self.assertEqual(admin_mod._get_sync_rank_global_cooldown_sec(), 123.5)
 
+        with self.assertRaises(TypeError):
+            admin_mod.install(get_bot=lambda: sentinel_bot)  # type: ignore[call-arg]
+        with self.assertRaises(TypeError):
+            admin_mod.install(get_sync_rank_global_cooldown_sec=lambda: 600.0)  # type: ignore[call-arg]
+
+    def test_phase8_foundation_runtime_mixin_ownership_and_contracts(self) -> None:
+        """Phase 8: 31 個新創投資執行期方法必須歸屬於 FoundationRuntimeMixin，符合 PEP 544 Protocol 契約且支援動態 monkeypatch。"""
+        import asyncio
+        import discord
+        from typing import Any, Protocol
+        from acgnbot import foundation_runtime as fr_mod
+        from acgnbot.foundation_runtime import FoundationRuntimeMixin
+        from acgnbot.protocols import BotHost
+
+        bot_mod = _load_bot_module()
+        bot_cls = bot_mod.ACGNStockBot
+
+        # 1. MRO 與 Mixin 結構契約
+        self.assertIn(FoundationRuntimeMixin, bot_cls.__mro__)
+        self.assertIs(bot_cls.__mro__[1], discord.Client)
+        self.assertEqual(FoundationRuntimeMixin.__bases__, (object,))
+        self.assertNotIn("__init__", FoundationRuntimeMixin.__dict__)
+
+        expected_methods = (
+            "_load_tracked_foundations",
+            "_save_tracked_foundations",
+            "_persist_tracked_foundation",
+            "_prune_expired_tracked_foundations",
+            "_remove_tracked_foundation",
+            "_ensure_foundation_end_task",
+            "_reschedule_foundation_end_check",
+            "schedule_foundation_end_check",
+            "schedule_foundation_end_check_async",
+            "_bootstrap_foundation_schedules",
+            "_wait_and_check_foundation_result",
+            "_on_realtime_foundation_added",
+            "_handle_foundation_invest_settlement",
+            "_get_foundation_invest_lock",
+            "remove_foundation_invest_alert_locked",
+            "_clean_foundation_invest_list",
+            "_ensure_foundation_snapshot_state",
+            "_load_foundation_invest_snapshots",
+            "_save_foundation_invest_snapshots",
+            "_load_foundation_invest_sub_baselines_from_db",
+            "_save_foundation_invest_sub_baselines_to_db",
+            "_upsert_foundation_invest_alert_with_baseline",
+            "_record_foundation_invest_sub_baseline",
+            "_prune_foundation_invest_sub_baselines",
+            "_get_foundation_invest_sub_baselines",
+            "_update_foundation_invest_snapshot",
+            "_remove_foundation_invest_snapshot",
+            "_flush_dirty_foundation_invest_snapshots",
+            "_restore_foundation_invest_snapshots_for_realtime",
+            "_retry_foundation_invest_snapshots_if_needed",
+            "_on_realtime_foundation_changed",
+        )
+        self.assertEqual(len(expected_methods), 31)
+        for name in expected_methods:
+            self.assertIn(
+                name,
+                FoundationRuntimeMixin.__dict__,
+                f"FoundationRuntimeMixin 缺少預期方法: {name}",
+            )
+            self.assertNotIn(
+                name,
+                bot_cls.__dict__,
+                f"ACGNStockBot 不應再保留已抽離的方法: {name}",
+            )
+            self.assertTrue(hasattr(bot_cls, name), f"ACGNStockBot 應繼承方法: {name}")
+
+        # 2. PEP 544 _FoundationRuntimeHost 靜態契約與 self.* 存取覆蓋驗證
+        proto_tree = _parse_ast(ACGNBOT_DIR / "protocols.py")
+        bothost_members: set[str] = set()
+        for node in proto_tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "BotHost":
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        bothost_members.add(item.name)
+                    elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                        bothost_members.add(item.target.id)
+
+        fr_tree = _parse_ast(ACGNBOT_DIR / "foundation_runtime.py")
+        host_cls_node: ast.ClassDef | None = None
+        for node in fr_tree.body:
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+                for stmt in node.body:
+                    if isinstance(stmt, ast.ClassDef) and stmt.name == "_FoundationRuntimeHost":
+                        host_cls_node = stmt
+        self.assertIsNotNone(
+            host_cls_node,
+            "foundation_runtime.py 須於 if TYPE_CHECKING 定義 _FoundationRuntimeHost Protocol",
+        )
+        assert host_cls_node is not None
+        base_names = tuple(b.id for b in host_cls_node.bases if isinstance(b, ast.Name))
+        self.assertEqual(
+            base_names,
+            ("BotHost", "Protocol"),
+            f"_FoundationRuntimeHost 僅可繼承 (BotHost, Protocol): {base_names}",
+        )
+
+        host_mod = ast.Module(
+            body=[
+                ast.ImportFrom(
+                    module="__future__",
+                    names=[ast.alias(name="annotations")],
+                    level=0,
+                ),
+                host_cls_node,
+            ],
+            type_ignores=[],
+        )
+        ast.fix_missing_locations(host_mod)
+        host_ns: dict[str, Any] = {
+            "Any": Any,
+            "asyncio": asyncio,
+            "BotHost": BotHost,
+            "Protocol": Protocol,
+        }
+        exec(compile(host_mod, "<_FoundationRuntimeHost>", "exec"), host_ns)
+        host_proto_cls = host_ns["_FoundationRuntimeHost"]
+        self.assertTrue(issubclass(host_proto_cls, Protocol))
+
+        def _norm_ann(ann: Any) -> str:
+            if ann is inspect.Parameter.empty or ann is None:
+                return ""
+            if isinstance(ann, type):
+                s = ann.__name__
+            else:
+                s = str(ann)
+            return s.strip().replace(" ", "")
+
+        host_mismatches: list[str] = []
+        host_members: set[str] = set(bothost_members)
+        for item in host_cls_node.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                host_members.add(item.name)
+                p_raw = host_proto_cls.__dict__.get(item.name)
+                r_raw = FoundationRuntimeMixin.__dict__.get(item.name)
+                if r_raw is None:
+                    host_mismatches.append(f"{item.name}: FoundationRuntimeMixin 找不到對應實作")
+                    continue
+                p_static = isinstance(p_raw, staticmethod)
+                r_static = isinstance(r_raw, staticmethod)
+                if p_static != r_static:
+                    host_mismatches.append(f"{item.name}: staticmethod 不一致")
+                p_fn = p_raw.__func__ if p_static else p_raw
+                r_fn = r_raw.__func__ if r_static else r_raw
+                if inspect.iscoroutinefunction(p_fn) != inspect.iscoroutinefunction(r_fn):
+                    host_mismatches.append(f"{item.name}: async/sync 不一致")
+                p_sig = inspect.signature(p_fn)
+                r_sig = inspect.signature(r_fn)
+                p_params = [
+                    (
+                        p.name,
+                        p.kind,
+                        "" if p.name == "self" else _norm_ann(p.annotation),
+                        p.default is not inspect.Parameter.empty,
+                        None if p.default is inspect.Parameter.empty else p.default,
+                    )
+                    for p in p_sig.parameters.values()
+                ]
+                r_params = [
+                    (
+                        p.name,
+                        p.kind,
+                        "" if p.name == "self" else _norm_ann(p.annotation),
+                        p.default is not inspect.Parameter.empty,
+                        None if p.default is inspect.Parameter.empty else p.default,
+                    )
+                    for p in r_sig.parameters.values()
+                ]
+                if p_params != r_params:
+                    host_mismatches.append(f"{item.name}: 參數簽名或型別不一致 (Protocol={p_sig}, runtime={r_sig})")
+                if _norm_ann(p_sig.return_annotation) != _norm_ann(r_sig.return_annotation):
+                    host_mismatches.append(
+                        f"{item.name}: 回傳型別不一致 (Protocol={p_sig.return_annotation!r}, runtime={r_sig.return_annotation!r})"
+                    )
+        self.assertEqual(
+            host_mismatches,
+            [],
+            f"_FoundationRuntimeHost 與 FoundationRuntimeMixin 簽名不一致: {host_mismatches}",
+        )
+
+        untyped_self_methods: list[str] = []
+        uncovered_self_attrs: set[str] = set()
+        for node in fr_tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "FoundationRuntimeMixin":
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        is_static = any(
+                            isinstance(d, ast.Name) and d.id == "staticmethod"
+                            for d in item.decorator_list
+                        )
+                        if not is_static:
+                            first_arg = item.args.args[0] if item.args.args else None
+                            ann_name = (
+                                first_arg.annotation.id
+                                if first_arg is not None and isinstance(first_arg.annotation, ast.Name)
+                                else None
+                            )
+                            if ann_name not in {"_FoundationRuntimeHost", "BotHost"}:
+                                untyped_self_methods.append(item.name)
+                        for sub in ast.walk(item):
+                            if (
+                                isinstance(sub, ast.Attribute)
+                                and isinstance(sub.value, ast.Name)
+                                and sub.value.id == "self"
+                                and sub.attr not in host_members
+                            ):
+                                uncovered_self_attrs.add(sub.attr)
+                            elif (
+                                isinstance(sub, ast.Call)
+                                and isinstance(sub.func, ast.Name)
+                                and sub.func.id == "getattr"
+                                and len(sub.args) >= 2
+                                and isinstance(sub.args[0], ast.Name)
+                                and sub.args[0].id == "self"
+                                and isinstance(sub.args[1], ast.Constant)
+                                and isinstance(sub.args[1].value, str)
+                                and sub.args[1].value not in host_members
+                            ):
+                                uncovered_self_attrs.add(sub.args[1].value)
+        self.assertEqual(
+            untyped_self_methods,
+            [],
+            f"FoundationRuntimeMixin 實例方法缺少 _FoundationRuntimeHost 型別標註: {untyped_self_methods}",
+        )
+        self.assertEqual(
+            sorted(uncovered_self_attrs),
+            [],
+            f"FoundationRuntimeMixin 存在未宣告於 BotHost/_FoundationRuntimeHost 的 self 成員: {sorted(uncovered_self_attrs)}",
+        )
+
+        # 3. 動態委派相容性：monkeypatch bot._resolve_foundation_user_names 必須即時生效
+        async def _fake_resolve(uids: set[str]) -> dict[str, str]:
+            return {u: f"patched:{u}" for u in uids}
+
+        with patch.object(bot_mod, "_resolve_foundation_user_names", side_effect=_fake_resolve):
+            resolved = asyncio.run(fr_mod._resolve_foundation_user_names({"u1"}))
+        self.assertEqual(resolved, {"u1": "patched:u1"})
+
+
 if __name__ == "__main__":
     unittest.main()
