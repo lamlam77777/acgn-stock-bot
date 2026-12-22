@@ -3398,5 +3398,208 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
             mc_mod.install(get_bot=lambda: sentinel_bot)  # type: ignore[call-arg]
 
 
+    def test_phase10_ddp_health_and_round_scheduler_ownership_and_contracts(self) -> None:
+        """Phase 10: 13 個 DDP 健康監控方法與 5 個賽季排程方法必須歸屬於對應 Mixin，符合 PEP 544 Protocol 與動態注入契約。"""
+        import asyncio
+        import discord
+        from typing import Any, Protocol
+        from acgnbot import round_scheduler as rs_mod
+        from acgnbot.ddp_health import DDPHealthMixin
+        from acgnbot.protocols import BotHost
+        from acgnbot.round_scheduler import RoundSchedulerMixin
+
+        bot_mod = _load_bot_module()
+        bot_cls = bot_mod.ACGNStockBot
+
+        proto_tree = _parse_ast(ACGNBOT_DIR / "protocols.py")
+        bothost_members: set[str] = set()
+        for node in proto_tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "BotHost":
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        bothost_members.add(item.name)
+                    elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                        bothost_members.add(item.target.id)
+
+        def _norm_ann(ann: Any) -> str:
+            if ann is inspect.Parameter.empty or ann is None:
+                return ""
+            s = ann.__name__ if isinstance(ann, type) else str(ann)
+            return s.strip().replace(" ", "")
+
+        def _verify_mixin(
+            mixin_cls: type,
+            rel_file: str,
+            host_proto_name: str,
+            expected_methods: tuple[str, ...],
+        ) -> None:
+            self.assertIn(mixin_cls, bot_cls.__mro__)
+            self.assertIs(bot_cls.__mro__[1], discord.Client)
+            self.assertEqual(mixin_cls.__bases__, (object,))
+            self.assertNotIn("__init__", mixin_cls.__dict__)
+
+            for name in expected_methods:
+                self.assertIn(name, mixin_cls.__dict__, f"{mixin_cls.__name__} 缺少預期方法: {name}")
+                self.assertNotIn(name, bot_cls.__dict__, f"ACGNStockBot 不應再保留已抽離的方法: {name}")
+                self.assertTrue(hasattr(bot_cls, name), f"ACGNStockBot 應繼承方法: {name}")
+
+            mod_tree = _parse_ast(ACGNBOT_DIR / rel_file)
+            host_cls_node: ast.ClassDef | None = None
+            for node in mod_tree.body:
+                if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+                    for stmt in node.body:
+                        if isinstance(stmt, ast.ClassDef) and stmt.name == host_proto_name:
+                            host_cls_node = stmt
+            self.assertIsNotNone(host_cls_node, f"{rel_file} 須於 if TYPE_CHECKING 定義 {host_proto_name} Protocol")
+            assert host_cls_node is not None
+            base_names = tuple(b.id for b in host_cls_node.bases if isinstance(b, ast.Name))
+            self.assertEqual(base_names, ("BotHost", "Protocol"))
+
+            host_mod = ast.Module(
+                body=[
+                    ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
+                    host_cls_node,
+                ],
+                type_ignores=[],
+            )
+            ast.fix_missing_locations(host_mod)
+            host_ns: dict[str, Any] = {
+                "Any": Any,
+                "asyncio": asyncio,
+                "BotHost": BotHost,
+                "Protocol": Protocol,
+            }
+            exec(compile(host_mod, f"<{host_proto_name}>", "exec"), host_ns)
+            host_proto_cls = host_ns[host_proto_name]
+            self.assertTrue(issubclass(host_proto_cls, Protocol))
+
+            host_mismatches: list[str] = []
+            host_members: set[str] = set(bothost_members)
+            for item in host_cls_node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    host_members.add(item.name)
+                    p_raw = host_proto_cls.__dict__.get(item.name)
+                    r_raw = mixin_cls.__dict__.get(item.name)
+                    if r_raw is None:
+                        host_mismatches.append(f"{item.name}: {mixin_cls.__name__} 找不到對應實作")
+                        continue
+                    p_static = isinstance(p_raw, staticmethod)
+                    r_static = isinstance(r_raw, staticmethod)
+                    if p_static != r_static:
+                        host_mismatches.append(f"{item.name}: staticmethod 不一致")
+                    p_fn = p_raw.__func__ if p_static else p_raw
+                    r_fn = r_raw.__func__ if r_static else r_raw
+                    if inspect.iscoroutinefunction(p_fn) != inspect.iscoroutinefunction(r_fn):
+                        host_mismatches.append(f"{item.name}: async/sync 不一致")
+                    p_sig = inspect.signature(p_fn)
+                    r_sig = inspect.signature(r_fn)
+                    p_params = [
+                        (
+                            p.name,
+                            p.kind,
+                            "" if p.name == "self" else _norm_ann(p.annotation),
+                            p.default is not inspect.Parameter.empty,
+                            None if p.default is inspect.Parameter.empty else p.default,
+                        )
+                        for p in p_sig.parameters.values()
+                    ]
+                    r_params = [
+                        (
+                            p.name,
+                            p.kind,
+                            "" if p.name == "self" else _norm_ann(p.annotation),
+                            p.default is not inspect.Parameter.empty,
+                            None if p.default is inspect.Parameter.empty else p.default,
+                        )
+                        for p in r_sig.parameters.values()
+                    ]
+                    if p_params != r_params:
+                        host_mismatches.append(f"{item.name}: 參數簽名或型別不一致 (Protocol={p_sig}, runtime={r_sig})")
+                    if _norm_ann(p_sig.return_annotation) != _norm_ann(r_sig.return_annotation):
+                        host_mismatches.append(
+                            f"{item.name}: 回傳型別不一致 (Protocol={p_sig.return_annotation!r}, runtime={r_sig.return_annotation!r})"
+                        )
+            self.assertEqual(host_mismatches, [], f"{host_proto_name} 與 {mixin_cls.__name__} 簽名不一致: {host_mismatches}")
+
+            untyped_self_methods: list[str] = []
+            uncovered_self_attrs: set[str] = set()
+            for node in mod_tree.body:
+                if isinstance(node, ast.ClassDef) and node.name == mixin_cls.__name__:
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            is_static = any(
+                                isinstance(d, ast.Name) and d.id == "staticmethod"
+                                for d in item.decorator_list
+                            )
+                            if not is_static:
+                                first_arg = item.args.args[0] if item.args.args else None
+                                ann_name = (
+                                    first_arg.annotation.id
+                                    if first_arg is not None and isinstance(first_arg.annotation, ast.Name)
+                                    else None
+                                )
+                                if ann_name not in {host_proto_name, "BotHost"}:
+                                    untyped_self_methods.append(item.name)
+                            for sub in ast.walk(item):
+                                if (
+                                    isinstance(sub, ast.Attribute)
+                                    and isinstance(sub.value, ast.Name)
+                                    and sub.value.id == "self"
+                                    and sub.attr not in host_members
+                                ):
+                                    uncovered_self_attrs.add(sub.attr)
+                                elif (
+                                    isinstance(sub, ast.Call)
+                                    and isinstance(sub.func, ast.Name)
+                                    and sub.func.id == "getattr"
+                                    and len(sub.args) >= 2
+                                    and isinstance(sub.args[0], ast.Name)
+                                    and sub.args[0].id == "self"
+                                    and isinstance(sub.args[1], ast.Constant)
+                                    and isinstance(sub.args[1].value, str)
+                                    and sub.args[1].value not in host_members
+                                ):
+                                    uncovered_self_attrs.add(sub.args[1].value)
+            self.assertEqual(untyped_self_methods, [], f"{mixin_cls.__name__} 實例方法缺少 {host_proto_name} 型別標註: {untyped_self_methods}")
+            self.assertEqual(sorted(uncovered_self_attrs), [], f"{mixin_cls.__name__} 存在未宣告於 BotHost/{host_proto_name} 的 self 成員: {sorted(uncovered_self_attrs)}")
+
+        ddp_methods = (
+            "_on_realtime_connection_state",
+            "_calc_ddp_sync_timeout_sec",
+            "_cancel_ddp_disconnect_grace_task",
+            "reschedule_ddp_disconnect_grace_timer",
+            "_is_ddp_recovery_valid",
+            "_send_ddp_recovery_notice",
+            "_send_deferred_ddp_recovery_notice",
+            "_ddp_disconnect_grace_worker",
+            "_dispatch_ddp_disconnect_alert",
+            "_check_ddp_sync_watchdog",
+            "_on_rate_limited",
+            "ddp_sync_watchdog_loop",
+            "before_ddp_sync_watchdog",
+        )
+        self.assertEqual(len(ddp_methods), 13)
+        _verify_mixin(DDPHealthMixin, "ddp_health.py", "_DDPHealthHost", ddp_methods)
+
+        round_methods = (
+            "_compute_next_round_wake",
+            "_establish_post_round_baseline_backup",
+            "_sync_round_state_once",
+            "_flush_pending_new_round_unsub_notices",
+            "_run_round_scheduler",
+        )
+        self.assertEqual(len(round_methods), 5)
+        _verify_mixin(RoundSchedulerMixin, "round_scheduler.py", "_RoundSchedulerHost", round_methods)
+
+        # 驗證 ddp_sync_watchdog_loop 仍固定為 30 秒且不受 /set_intervals 覆寫
+        self.assertEqual(getattr(DDPHealthMixin.ddp_sync_watchdog_loop, "seconds", None), 30)
+
+        # 驗證 RoundSchedulerMixin 動態讀取 MUSEUM_SITES_CHECK_HOURS 與 install() 必填參數防呆
+        with patch.object(bot_mod, "MUSEUM_SITES_CHECK_HOURS", 18):
+            self.assertEqual(rs_mod._get_museum_sites_check_hours(), 18)
+        with self.assertRaises(TypeError):
+            rs_mod.install()  # type: ignore[call-arg]
+
+
 if __name__ == "__main__":
     unittest.main()

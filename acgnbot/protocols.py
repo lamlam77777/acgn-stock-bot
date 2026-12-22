@@ -44,7 +44,31 @@ class BotHost(Protocol):
     _museum_cache_lock: asyncio.Lock | None
     _museum_prefetch_task: asyncio.Task | None
     _museum_prefetch_state: str
+    company_catalog: list[dict]
+    _persisted_company_catalog: list[dict] | None
     _round_next_wake_ts: float | None
+    _round_next_event_label: str
+    _new_round_unsub_flush_lock: asyncio.Lock | None
+    _last_ddp_disconnect_notice_ts: float
+    _last_ddp_disconnect_retry_ts: float
+    _ddp_disconnect_generation: int
+    _ddp_disconnect_in_flight_gen: int | None
+    _ddp_disconnect_grace_task: asyncio.Task | None
+    _ddp_disconnect_grace_gen: int | None
+    _ddp_disconnect_started_mono: float
+    _ddp_disconnect_latest_reason: str
+    _ddp_disconnect_latest_retry_sec: float
+    _ddp_disconnect_in_flight_future: asyncio.Future[bool] | None
+    _ddp_recovery_tasks: set[asyncio.Task]
+    _ddp_disconnect_grace_config_version: int
+    _ddp_disconnect_grace_latest_sec: int | None
+    _last_ddp_partial_failure_notice_ts: float
+    _ddp_partial_failure_generation: int
+    _ddp_sync_pending_since_mono: float
+    _ddp_sync_stalled_alerted: bool
+    _last_ddp_sync_stalled_notice_ts: float
+    _last_ddp_sync_stalled_log_ts: float
+    _last_rate_limit_notice_ts: dict[str, float]
     _watchers_sync_dirty: bool
     _foundation_snapshots_restore_pending: bool
     _foundation_end_tasks: dict[str, asyncio.Task]
@@ -93,7 +117,19 @@ class BotHost(Protocol):
     @staticmethod
     def _get_env_owner_ids() -> set[int]: ...
 
+    def _get_ddp_disconnect_grace_sec(self) -> int: ...
     def _is_ddp_recovery_valid(self, expected_gen: int) -> bool: ...
+    async def _retry_dirty_realtime_watchers_if_needed(self) -> bool: ...
+    async def _retry_foundation_invest_snapshots_if_needed(self) -> bool: ...
+    def _write_health_status(self, *, discord_ready: bool | None = None) -> None: ...
+    async def _record_backup_health(
+        self,
+        *,
+        ok: bool,
+        detail: str = "",
+        scope: str = "all",
+        gcs_synced: bool = False,
+    ) -> None: ...
     def get_system_notify_config(self) -> dict[str, Any] | None: ...
     def set_system_notify_config(
         self, channel_id: int | None, user_id: int | None = None
