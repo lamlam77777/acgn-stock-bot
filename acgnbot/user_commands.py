@@ -118,7 +118,6 @@ def _extract_message_acgn_target(
     *,
     company_catalog: list[dict] | None = None,
 ) -> tuple[str, str] | None:
-    bot = _get_bot()
     """從 Discord 訊息（文字、連結、Embeds）偵測第一個 ACGN 公司或新創標的，回傳 ('company'|'foundation', id_or_name)。"""
     # 1) 先用現有訊息連結抽取器（含 content 與 embeds 內網址）
     for kind, ident in _extract_links_from_message(message):
@@ -150,7 +149,7 @@ def _extract_message_acgn_target(
                         return (str(kind), str(ident).strip())
 
     # 3) Fallback：以公司選單快取名稱比對（最長名稱優先，至少 2 字）
-    catalog = company_catalog if company_catalog is not None else getattr(bot, "company_catalog", [])
+    catalog = company_catalog if company_catalog is not None else getattr(_get_bot(), "company_catalog", [])
     combined = "\n".join(text_chunks)
     if combined and catalog:
         candidates = sorted(

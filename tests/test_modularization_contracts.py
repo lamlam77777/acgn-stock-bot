@@ -3895,6 +3895,27 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
         with self.assertRaises(TypeError):
             uc_mod.install(get_bot=lambda: sentinel_bot)  # type: ignore[call-arg]
 
+        # 5. _extract_message_acgn_target 保留 docstring 且具顯式網址或 catalog 時不提前呼叫 _get_bot()
+        self.assertTrue(bool(uc_mod._extract_message_acgn_target.__doc__))
+        import types
+        fake_msg = types.SimpleNamespace(
+            content="https://acgn-stock.com/company/detail/comp_doc_test",
+            embeds=[],
+        )
+        with patch.object(uc_mod, "_get_bot", side_effect=AssertionError("should not call _get_bot")):
+            self.assertEqual(
+                uc_mod._extract_message_acgn_target(fake_msg),  # type: ignore[arg-type]
+                ("company", "comp_doc_test"),
+            )
+            fake_text_msg = types.SimpleNamespace(content="看看 測試公司A 走勢", embeds=[])
+            self.assertEqual(
+                uc_mod._extract_message_acgn_target(
+                    fake_text_msg,  # type: ignore[arg-type]
+                    company_catalog=[{"_id": "cid_a", "companyName": "測試公司A"}],
+                ),
+                ("company", "cid_a"),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
