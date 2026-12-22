@@ -646,10 +646,37 @@ class TestModularizationStaticContracts(unittest.TestCase):
             walrus_definite: bool = True,
         ) -> dict[str, set[str]]:
             if isinstance(node, ast.ClassDef):
+                def_owner = f"{owner}.<def:{node.name}>" if owner else f"<def:{node.name}>"
+                for dec in node.decorator_list:
+                    aliases = _scan_node(dec, def_owner, aliases, walrus_ctx, walrus_definite)
+                for base in node.bases:
+                    aliases = _scan_node(base, def_owner, aliases, walrus_ctx, walrus_definite)
+                for kw in node.keywords:
+                    aliases = _scan_node(kw.value, def_owner, aliases, walrus_ctx, walrus_definite)
                 next_owner = f"{owner}.{node.name}" if owner else node.name
                 _scan_stmts(node.body, next_owner, {})
                 return aliases
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                def_owner = f"{owner}.<def:{node.name}>" if owner else f"<def:{node.name}>"
+                for dec in node.decorator_list:
+                    aliases = _scan_node(dec, def_owner, aliases, walrus_ctx, walrus_definite)
+                for default in node.args.defaults:
+                    aliases = _scan_node(default, def_owner, aliases, walrus_ctx, walrus_definite)
+                for default in node.args.kw_defaults:
+                    if default is not None:
+                        aliases = _scan_node(default, def_owner, aliases, walrus_ctx, walrus_definite)
+                all_args = (
+                    *node.args.posonlyargs,
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                    *([node.args.vararg] if node.args.vararg else []),
+                    *([node.args.kwarg] if node.args.kwarg else []),
+                )
+                for arg in all_args:
+                    if arg.annotation is not None:
+                        aliases = _scan_node(arg.annotation, def_owner, aliases, walrus_ctx, walrus_definite)
+                if node.returns is not None:
+                    aliases = _scan_node(node.returns, def_owner, aliases, walrus_ctx, walrus_definite)
                 next_owner = f"{owner}.{node.name}" if owner else node.name
                 _scan_stmts(node.body, next_owner, {})
                 return aliases
@@ -709,6 +736,11 @@ class TestModularizationStaticContracts(unittest.TestCase):
                     branches.append(_scan_stmts(case.body, owner, case_in))
                 return _merge_aliases(*branches)
             if isinstance(node, ast.Lambda):
+                for default in node.args.defaults:
+                    aliases = _scan_node(default, owner, aliases, walrus_ctx, walrus_definite)
+                for default in node.args.kw_defaults:
+                    if default is not None:
+                        aliases = _scan_node(default, owner, aliases, walrus_ctx, walrus_definite)
                 lam_aliases = _copy_aliases(aliases)
                 for arg in (
                     *node.args.posonlyargs,
@@ -936,6 +968,14 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "        loop = self.scheduled_push_loop\n"
             "        [(loop := self.other_task) for _ in range(1)]\n"
             "        loop.start()\n"
+            "def def_default(_=bot.scheduled_push_loop.change_interval(seconds=30), *, kw=bot.vip_watch_loop.start()):\n"
+            "    pass\n"
+            "@dec(bot.daily_db_backup_loop.start())\n"
+            "def def_decorated():\n"
+            "    pass\n"
+            "@cls_dec(bot.refresh_rank_users_loop.change_interval(hours=6))\n"
+            "class BadCls(make_base(bot.refresh_company_catalog_loop.start()), meta=bot.ddp_sync_watchdog_loop.change_interval(seconds=10)):\n"
+            "    pass\n"
         )
         s_starts, s_changes, s_dyn = self._scan_loop_lifecycle_calls(sample_loop_abuse, "<sample>")
         self.assertEqual(
@@ -958,6 +998,7 @@ class TestModularizationStaticContracts(unittest.TestCase):
                 "daily_db_backup_loop",
                 "refresh_rank_users_loop",
                 "refresh_company_catalog_loop",
+                "ddp_sync_watchdog_loop",
             },
             s_changes,
         )
@@ -972,6 +1013,26 @@ class TestModularizationStaticContracts(unittest.TestCase):
         self.assertEqual([x[2] for x in f10_changes], ["daily_db_backup_loop"], f10_changes)
         f11_starts = [x for x in s_starts if x[1] == "BadMixin.f11"]
         self.assertEqual([x[2] for x in f11_starts], ["scheduled_push_loop"], f11_starts)
+        def_starts = {(x[1], x[2]) for x in s_starts if x[1].startswith("<def:")}
+        def_changes = {(x[1], x[2]) for x in s_changes if x[1].startswith("<def:")}
+        self.assertEqual(
+            def_starts,
+            {
+                ("<def:def_default>", "vip_watch_loop"),
+                ("<def:def_decorated>", "daily_db_backup_loop"),
+                ("<def:BadCls>", "refresh_company_catalog_loop"),
+            },
+            def_starts,
+        )
+        self.assertEqual(
+            def_changes,
+            {
+                ("<def:def_default>", "scheduled_push_loop"),
+                ("<def:BadCls>", "refresh_rank_users_loop"),
+                ("<def:BadCls>", "ddp_sync_watchdog_loop"),
+            },
+            def_changes,
+        )
 
         # 全專案掃描：強制 6 個 Loop 的 .start() 僅出現在 ACGNStockBot.setup_hook，
         # 5 個可變 Loop 的 .change_interval() 僅出現在 ACGNStockBot.apply_loop_intervals，
@@ -1579,6 +1640,11 @@ class TestModularizationStaticContracts(unittest.TestCase):
                     merged = _walk_body(node.finalbody, tc_scopes, [*dyn_scopes[:-1], merged], in_tc, blocked)
                 return merged
             if isinstance(node, ast.Lambda):
+                for default in node.args.defaults:
+                    cur_dyn = _walk_node(default, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked, walrus_ctx, walrus_definite)
+                for default in node.args.kw_defaults:
+                    if default is not None:
+                        cur_dyn = _walk_node(default, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked, walrus_ctx, walrus_definite)
                 lam_dyn: dict[str, set[str]] = {}
                 for arg in (
                     *node.args.posonlyargs,
