@@ -55,8 +55,8 @@ jobs:
 
       - name: Compile check & unit tests
         run: |
-          python -m py_compile bot.py ddp_client.py storage.py
-          python -m unittest discover -s tests -v
+          python -W error::SyntaxWarning -m compileall -q bot.py ddp_client.py storage.py acgnbot tests
+          python -W error::ResourceWarning -W error::SyntaxWarning -m unittest discover -s tests -v
 
   deploy:
     name: Deploy to GCP VM
