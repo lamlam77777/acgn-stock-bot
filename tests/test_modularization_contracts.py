@@ -387,40 +387,13 @@ def _iter_lexical_nodes(
 
 
 def _is_statically_nonempty_iter(expr: ast.AST) -> bool:
-    """判斷可迭代運算式是否可靜態證明至少產生一個元素（不含條件／惰性風險）。"""
+    """僅對不可遮蔽的語法常值判定必定非空；函式呼叫（含 range()）一律保守視為可能為空。"""
     if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
         return any(not isinstance(e, ast.Starred) for e in expr.elts)
     if isinstance(expr, ast.Dict):
         return any(k is not None for k in expr.keys)
     if isinstance(expr, ast.Constant) and isinstance(expr.value, (str, bytes)):
         return len(expr.value) > 0
-    if (
-        isinstance(expr, ast.Call)
-        and isinstance(expr.func, ast.Name)
-        and expr.func.id == "range"
-        and 1 <= len(expr.args) <= 3
-        and not expr.keywords
-    ):
-        ints: list[int] = []
-        for arg in expr.args:
-            val: int | None = None
-            if isinstance(arg, ast.Constant) and isinstance(arg.value, int) and not isinstance(arg.value, bool):
-                val = arg.value
-            elif (
-                isinstance(arg, ast.UnaryOp)
-                and isinstance(arg.op, (ast.USub, ast.UAdd))
-                and isinstance(arg.operand, ast.Constant)
-                and isinstance(arg.operand.value, int)
-                and not isinstance(arg.operand.value, bool)
-            ):
-                val = -arg.operand.value if isinstance(arg.op, ast.USub) else arg.operand.value
-            if val is None:
-                return False
-            ints.append(val)
-        try:
-            return len(range(*ints)) > 0
-        except ValueError:
-            return False
     return False
 
 
@@ -959,6 +932,10 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "        lp_filt = self.daily_db_backup_loop\n"
             "        [(lp_filt := self.other_task) for _ in (0,) if cond]\n"
             "        lp_filt.change_interval(hours=12)\n"
+            "    async def f11(self, range):\n"
+            "        loop = self.scheduled_push_loop\n"
+            "        [(loop := self.other_task) for _ in range(1)]\n"
+            "        loop.start()\n"
         )
         s_starts, s_changes, s_dyn = self._scan_loop_lifecycle_calls(sample_loop_abuse, "<sample>")
         self.assertEqual(
@@ -993,6 +970,8 @@ class TestModularizationStaticContracts(unittest.TestCase):
         f10_changes = [x for x in s_changes if x[1] == "BadMixin.f10"]
         self.assertEqual([x[2] for x in f10_starts], ["scheduled_push_loop", "vip_watch_loop"], f10_starts)
         self.assertEqual([x[2] for x in f10_changes], ["daily_db_backup_loop"], f10_changes)
+        f11_starts = [x for x in s_starts if x[1] == "BadMixin.f11"]
+        self.assertEqual([x[2] for x in f11_starts], ["scheduled_push_loop"], f11_starts)
 
         # 全專案掃描：強制 6 個 Loop 的 .start() 僅出現在 ACGNStockBot.setup_hook，
         # 5 個可變 Loop 的 .change_interval() 僅出現在 ACGNStockBot.apply_loop_intervals，
@@ -1809,8 +1788,12 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "    l_filt = __import__\n"
             "    [(l_filt := safe_function) for _ in (0,) if cond]\n"
             "    l_filt('bot')\n"
+            "def via_shadowed_range(range):\n"
+            "    loader = __import__\n"
+            "    [(loader := safe_function) for _ in range(1)]\n"
+            "    loader('bot')\n"
         )
-        self.assertEqual(len(self._find_runtime_bot_imports(sample_dynamic, "<dynamic>")), 23)
+        self.assertEqual(len(self._find_runtime_bot_imports(sample_dynamic, "<dynamic>")), 24)
 
         violations: list[str] = []
         for path in sorted(ACGNBOT_DIR.rglob("*.py")):
