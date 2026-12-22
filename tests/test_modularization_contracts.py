@@ -797,54 +797,210 @@ class TestModularizationStaticContracts(unittest.TestCase):
     def _find_disallowed_protocol_runtime_imports(tree: ast.Module) -> list[str]:
         violations: list[str] = []
         forbidden_callables = {"__import__", "import_module", "exec", "eval"}
-        tainted_aliases: set[str] = set()
 
-        def _expr_is_tainted(expr: ast.AST | None) -> bool:
+        def _copy_map(m: dict[str, set[str]]) -> dict[str, set[str]]:
+            return {k: set(v) for k, v in m.items()}
+
+        def _merge_maps(*maps: dict[str, set[str]]) -> dict[str, set[str]]:
+            out: dict[str, set[str]] = {}
+            for m in maps:
+                for k, v in m.items():
+                    if v:
+                        out.setdefault(k, set()).update(v)
+            return out
+
+        def _is_tainted_name(name: str, taint_scopes: list[dict[str, set[str]]]) -> bool:
+            for sc in reversed(taint_scopes):
+                if name in sc:
+                    return "tainted" in sc[name]
+            return name in forbidden_callables or name == "__builtins__"
+
+        def _expr_is_tainted(expr: ast.AST | None, taint_scopes: list[dict[str, set[str]]]) -> bool:
             if expr is None:
                 return False
             for sub in ast.walk(expr):
-                if isinstance(sub, ast.Name) and (sub.id in forbidden_callables or sub.id in tainted_aliases or sub.id == "__builtins__"):
+                if isinstance(sub, ast.Name) and _is_tainted_name(sub.id, taint_scopes):
                     return True
                 if isinstance(sub, ast.Attribute) and sub.attr in {"__import__", "import_module"}:
                     return True
             return False
 
-        def _on_node(node: ast.AST, in_tc: bool, _scopes: list[dict[str, str]]) -> None:
-            if in_tc:
-                return
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name != "typing":
-                        violations.append(f"L{node.lineno}: import {alias.name}")
-            elif isinstance(node, ast.ImportFrom):
-                if node.level != 0:
-                    violations.append(f"L{node.lineno}: relative import")
-                elif node.module == "__future__":
-                    if not any(a.name == "annotations" for a in node.names):
-                        violations.append(f"L{node.lineno}: from __future__ import ...")
-                elif node.module != "typing":
-                    violations.append(f"L{node.lineno}: from {node.module} import ...")
-            elif isinstance(node, ast.Assign):
-                if _expr_is_tainted(node.value):
+        def _walk_body(
+            stmts: list[ast.stmt],
+            tc_scopes: list[dict[str, str]],
+            taint_scopes: list[dict[str, set[str]]],
+            in_tc: bool,
+            blocked: set[str],
+        ) -> dict[str, set[str]]:
+            cur_tc = tc_scopes[-1]
+            cur_taint = _copy_map(taint_scopes[-1])
+            active_taint = [*taint_scopes[:-1], cur_taint]
+            for stmt in stmts:
+                _bind_stmt_in_scope(stmt, cur_tc, blocked)
+                cur_taint = _walk_node(stmt, tc_scopes, active_taint, in_tc, blocked)
+                active_taint[-1] = cur_taint
+            return cur_taint
+
+        def _walk_node(
+            node: ast.AST,
+            tc_scopes: list[dict[str, str]],
+            taint_scopes: list[dict[str, set[str]]],
+            in_tc: bool,
+            blocked: set[str],
+        ) -> dict[str, set[str]]:
+            cur_taint = taint_scopes[-1]
+            if not in_tc:
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        bound = alias.asname or alias.name.split(".", 1)[0]
+                        cur_taint[bound] = {"other"}
+                        if alias.name != "typing":
+                            violations.append(f"L{node.lineno}: import {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        if alias.name != "*":
+                            bound = alias.asname or alias.name
+                            cur_taint[bound] = {"other"}
+                    if node.level != 0:
+                        violations.append(f"L{node.lineno}: relative import")
+                    elif node.module == "__future__":
+                        if not any(a.name == "annotations" for a in node.names):
+                            violations.append(f"L{node.lineno}: from __future__ import ...")
+                    elif node.module != "typing":
+                        violations.append(f"L{node.lineno}: from {node.module} import ...")
+                elif isinstance(node, ast.Assign):
+                    tainted = _expr_is_tainted(node.value, taint_scopes)
                     for t in node.targets:
                         for sub in ast.walk(t):
                             if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
-                                tainted_aliases.add(sub.id)
-            elif isinstance(node, ast.AnnAssign):
-                if _expr_is_tainted(node.value):
+                                cur_taint[sub.id] = {"tainted"} if tainted else {"other"}
+                elif isinstance(node, ast.AnnAssign):
+                    tainted = _expr_is_tainted(node.value, taint_scopes)
                     for sub in ast.walk(node.target):
                         if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
-                            tainted_aliases.add(sub.id)
-            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-                if node.id in forbidden_callables or node.id == "__builtins__":
-                    violations.append(f"L{node.lineno}: forbidden runtime reference {node.id}")
-            elif isinstance(node, ast.Attribute) and node.attr in {"__import__", "import_module"}:
-                violations.append(f"L{node.lineno}: forbidden runtime attribute .{node.attr}")
-            elif isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Name) and node.func.id in tainted_aliases:
-                    violations.append(f"L{node.lineno}: aliased dynamic import call {node.func.id}()")
+                            cur_taint[sub.id] = {"tainted"} if tainted else {"other"}
+                elif isinstance(node, ast.NamedExpr):
+                    tainted = _expr_is_tainted(node.value, taint_scopes)
+                    if isinstance(node.target, ast.Name):
+                        cur_taint[node.target.id] = {"tainted"} if tainted else {"other"}
+                elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                    if node.id in forbidden_callables or node.id == "__builtins__":
+                        violations.append(f"L{node.lineno}: forbidden runtime reference {node.id}")
+                elif isinstance(node, ast.Attribute) and node.attr in {"__import__", "import_module"}:
+                    violations.append(f"L{node.lineno}: forbidden runtime attribute .{node.attr}")
+                elif isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Name) and _is_tainted_name(node.func.id, taint_scopes):
+                        violations.append(f"L{node.lineno}: aliased dynamic import call {node.func.id}()")
 
-        _iter_lexical_nodes(tree, _on_node)
+            if isinstance(node, ast.If) and _is_verified_type_checking_guard(node.test, tc_scopes):
+                cur_taint = _walk_node(node.test, tc_scopes, taint_scopes, in_tc, blocked)
+                taint_scopes = [*taint_scopes[:-1], cur_taint]
+                _walk_body(node.body, tc_scopes, taint_scopes, True, blocked)
+                else_taint = _walk_body(node.orelse, tc_scopes, taint_scopes, in_tc, blocked) if node.orelse else _copy_map(cur_taint)
+                return _merge_maps(cur_taint, else_taint)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                cur_taint[node.name] = {"other"}
+                for dec in node.decorator_list:
+                    _walk_node(dec, tc_scopes, taint_scopes, in_tc, blocked)
+                for default in node.args.defaults:
+                    _walk_node(default, tc_scopes, taint_scopes, in_tc, blocked)
+                for default in node.args.kw_defaults:
+                    if default is not None:
+                        _walk_node(default, tc_scopes, taint_scopes, in_tc, blocked)
+                fn_tc: dict[str, str] = {}
+                fn_taint: dict[str, set[str]] = {}
+                all_args = [
+                    *node.args.posonlyargs,
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                    *([node.args.vararg] if node.args.vararg else []),
+                    *([node.args.kwarg] if node.args.kwarg else []),
+                ]
+                for arg in all_args:
+                    fn_tc[arg.arg] = "other"
+                    fn_taint[arg.arg] = {"other"}
+                fn_blocked = _collect_direct_scope_non_typing_rebinds(node.body) | set(fn_tc.keys())
+                for name in fn_blocked:
+                    fn_tc[name] = "other"
+                _walk_body(node.body, [*tc_scopes, fn_tc], [*taint_scopes, fn_taint], in_tc, fn_blocked)
+                return cur_taint
+            if isinstance(node, ast.ClassDef):
+                cur_taint[node.name] = {"other"}
+                for dec in node.decorator_list:
+                    _walk_node(dec, tc_scopes, taint_scopes, in_tc, blocked)
+                for base in node.bases:
+                    _walk_node(base, tc_scopes, taint_scopes, in_tc, blocked)
+                for kw in node.keywords:
+                    _walk_node(kw, tc_scopes, taint_scopes, in_tc, blocked)
+                cls_blocked = _collect_direct_scope_non_typing_rebinds(node.body)
+                cls_tc = {name: "other" for name in cls_blocked}
+                _walk_body(node.body, [*tc_scopes, cls_tc], [*taint_scopes, {}], in_tc, cls_blocked)
+                return cur_taint
+            if isinstance(node, ast.If):
+                cur_taint = _walk_node(node.test, tc_scopes, taint_scopes, in_tc, blocked)
+                taint_scopes = [*taint_scopes[:-1], cur_taint]
+                b_out = _walk_body(node.body, tc_scopes, taint_scopes, in_tc, blocked)
+                e_out = _walk_body(node.orelse, tc_scopes, taint_scopes, in_tc, blocked) if node.orelse else _copy_map(cur_taint)
+                return _merge_maps(b_out, e_out)
+            if isinstance(node, (ast.For, ast.AsyncFor)):
+                cur_taint = _walk_node(node.iter, tc_scopes, taint_scopes, in_tc, blocked)
+                taint_scopes = [*taint_scopes[:-1], cur_taint]
+                b_out = _walk_body(node.body, tc_scopes, taint_scopes, in_tc, blocked)
+                e_out = _walk_body(node.orelse, tc_scopes, taint_scopes, in_tc, blocked) if node.orelse else _copy_map(cur_taint)
+                return _merge_maps(cur_taint, b_out, e_out)
+            if isinstance(node, ast.While):
+                cur_taint = _walk_node(node.test, tc_scopes, taint_scopes, in_tc, blocked)
+                taint_scopes = [*taint_scopes[:-1], cur_taint]
+                b_out = _walk_body(node.body, tc_scopes, taint_scopes, in_tc, blocked)
+                e_out = _walk_body(node.orelse, tc_scopes, taint_scopes, in_tc, blocked) if node.orelse else _copy_map(cur_taint)
+                return _merge_maps(cur_taint, b_out, e_out)
+            if isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    cur_taint = _walk_node(item, tc_scopes, taint_scopes, in_tc, blocked)
+                    taint_scopes = [*taint_scopes[:-1], cur_taint]
+                return _walk_body(node.body, tc_scopes, taint_scopes, in_tc, blocked)
+            if isinstance(node, (ast.Try, ast.TryStar)):
+                b_out = _walk_body(node.body, tc_scopes, taint_scopes, in_tc, blocked)
+                branches = [b_out]
+                h_in = _merge_maps(cur_taint, b_out)
+                for h in node.handlers:
+                    if h.type is not None:
+                        _walk_node(h.type, tc_scopes, [*taint_scopes[:-1], h_in], in_tc, blocked)
+                    h_scope = _copy_map(h_in)
+                    if h.name:
+                        tc_scopes[-1][h.name] = "other"
+                        h_scope[h.name] = {"other"}
+                    branches.append(_walk_body(h.body, tc_scopes, [*taint_scopes[:-1], h_scope], in_tc, blocked))
+                if node.orelse:
+                    branches.append(_walk_body(node.orelse, tc_scopes, [*taint_scopes[:-1], b_out], in_tc, blocked))
+                merged = _merge_maps(*branches)
+                if node.finalbody:
+                    merged = _walk_body(node.finalbody, tc_scopes, [*taint_scopes[:-1], merged], in_tc, blocked)
+                return merged
+            if isinstance(node, ast.Match):
+                cur_taint = _walk_node(node.subject, tc_scopes, taint_scopes, in_tc, blocked)
+                taint_scopes = [*taint_scopes[:-1], cur_taint]
+                branches = [_copy_map(cur_taint)]
+                for case in node.cases:
+                    c_scope = _copy_map(cur_taint)
+                    for pat in ast.walk(case.pattern):
+                        if isinstance(pat, (ast.MatchAs, ast.MatchStar)) and pat.name:
+                            tc_scopes[-1][pat.name] = "other"
+                            c_scope[pat.name] = {"other"}
+                        elif isinstance(pat, ast.MatchMapping) and pat.rest:
+                            tc_scopes[-1][pat.rest] = "other"
+                            c_scope[pat.rest] = {"other"}
+                    if case.guard is not None:
+                        _walk_node(case.guard, tc_scopes, [*taint_scopes[:-1], c_scope], in_tc, blocked)
+                    branches.append(_walk_body(case.body, tc_scopes, [*taint_scopes[:-1], c_scope], in_tc, blocked))
+                return _merge_maps(*branches)
+            for child in ast.iter_child_nodes(node):
+                cur_taint = _walk_node(child, tc_scopes, [*taint_scopes[:-1], cur_taint], in_tc, blocked)
+            return cur_taint
+
+        mod_blocked = _collect_direct_scope_non_typing_rebinds(tree.body)
+        mod_tc = {name: "other" for name in mod_blocked}
+        _walk_body(tree.body, [mod_tc], [{}], False, mod_blocked)
         return violations
 
     def test_protocols_module_pure_type_checking_zero_runtime_deps(self) -> None:
@@ -920,19 +1076,32 @@ class TestModularizationStaticContracts(unittest.TestCase):
     def _find_runtime_bot_imports(tree: ast.Module, rel: str) -> list[str]:
         violations: list[str] = []
 
-        def _resolve_dyn(name: str, dyn_scopes: list[dict[str, str]]) -> str | None:
+        def _copy_map(m: dict[str, set[str]]) -> dict[str, set[str]]:
+            return {k: set(v) for k, v in m.items()}
+
+        def _merge_maps(*maps: dict[str, set[str]]) -> dict[str, set[str]]:
+            out: dict[str, set[str]] = {}
+            for m in maps:
+                for k, v in m.items():
+                    if v:
+                        out.setdefault(k, set()).update(v)
+            return out
+
+        def _resolve_is_dyn(name: str, dyn_scopes: list[dict[str, set[str]]]) -> bool:
             for sc in reversed(dyn_scopes):
                 if name in sc:
-                    return sc[name]
-            return None
+                    return "dyn_import" in sc[name]
+            return False
 
-        def _is_dyn_import_expr(expr: ast.AST | None, dyn_scopes: list[dict[str, str]]) -> bool:
+        def _is_dyn_import_expr(expr: ast.AST | None, dyn_scopes: list[dict[str, set[str]]]) -> bool:
             if expr is None:
                 return False
             if isinstance(expr, ast.Name):
-                return _resolve_dyn(expr.id, dyn_scopes) == "dyn_import"
+                return _resolve_is_dyn(expr.id, dyn_scopes)
             if isinstance(expr, ast.Attribute) and expr.attr in {"__import__", "import_module"}:
                 return True
+            if isinstance(expr, ast.IfExp):
+                return _is_dyn_import_expr(expr.body, dyn_scopes) or _is_dyn_import_expr(expr.orelse, dyn_scopes)
             return False
 
         def _extract_call_target_arg(call: ast.Call) -> ast.expr | None:
@@ -946,29 +1115,32 @@ class TestModularizationStaticContracts(unittest.TestCase):
         def _walk_body(
             stmts: list[ast.stmt],
             tc_scopes: list[dict[str, str]],
-            dyn_scopes: list[dict[str, str]],
+            dyn_scopes: list[dict[str, set[str]]],
             in_tc: bool,
             blocked: set[str],
-        ) -> None:
+        ) -> dict[str, set[str]]:
             cur_tc = tc_scopes[-1]
-            cur_dyn = dyn_scopes[-1]
+            cur_dyn = _copy_map(dyn_scopes[-1])
+            active_dyn = [*dyn_scopes[:-1], cur_dyn]
             for stmt in stmts:
                 _bind_stmt_in_scope(stmt, cur_tc, blocked)
-                _walk_node(stmt, tc_scopes, dyn_scopes, in_tc, blocked, cur_dyn)
+                cur_dyn = _walk_node(stmt, tc_scopes, active_dyn, in_tc, blocked)
+                active_dyn[-1] = cur_dyn
+            return cur_dyn
 
         def _walk_node(
             node: ast.AST,
             tc_scopes: list[dict[str, str]],
-            dyn_scopes: list[dict[str, str]],
+            dyn_scopes: list[dict[str, set[str]]],
             in_tc: bool,
             blocked: set[str],
-            cur_dyn: dict[str, str],
-        ) -> None:
+        ) -> dict[str, set[str]]:
+            cur_dyn = dyn_scopes[-1]
             if not in_tc:
                 if isinstance(node, ast.Import):
                     for a in node.names:
                         bound = a.asname or a.name.split(".", 1)[0]
-                        cur_dyn[bound] = "other"
+                        cur_dyn[bound] = {"other"}
                         if a.name == "bot" or a.name.startswith("bot."):
                             violations.append(f"{rel}:{node.lineno} import {a.name}")
                 elif isinstance(node, ast.ImportFrom):
@@ -982,22 +1154,22 @@ class TestModularizationStaticContracts(unittest.TestCase):
                             (node.module == "importlib" and a.name == "import_module")
                             or (node.module == "builtins" and a.name == "__import__")
                         ):
-                            cur_dyn[bound] = "dyn_import"
+                            cur_dyn[bound] = {"dyn_import"}
                         else:
-                            cur_dyn[bound] = "other"
+                            cur_dyn[bound] = {"other"}
                 elif isinstance(node, ast.Assign):
                     is_dyn = _is_dyn_import_expr(node.value, dyn_scopes)
                     for t in node.targets:
                         if isinstance(t, ast.Name):
-                            cur_dyn[t.id] = "dyn_import" if is_dyn else "other"
+                            cur_dyn[t.id] = {"dyn_import"} if is_dyn else {"other"}
                 elif isinstance(node, ast.AnnAssign):
                     if isinstance(node.target, ast.Name):
                         is_dyn = _is_dyn_import_expr(node.value, dyn_scopes)
-                        cur_dyn[node.target.id] = "dyn_import" if is_dyn else "other"
+                        cur_dyn[node.target.id] = {"dyn_import"} if is_dyn else {"other"}
                 elif isinstance(node, ast.NamedExpr):
                     if isinstance(node.target, ast.Name):
                         is_dyn = _is_dyn_import_expr(node.value, dyn_scopes)
-                        cur_dyn[node.target.id] = "dyn_import" if is_dyn else "other"
+                        cur_dyn[node.target.id] = {"dyn_import"} if is_dyn else {"other"}
                 elif isinstance(node, ast.Call):
                     if _is_dyn_import_expr(node.func, dyn_scopes):
                         target_arg = _extract_call_target_arg(node)
@@ -1009,21 +1181,22 @@ class TestModularizationStaticContracts(unittest.TestCase):
                             violations.append(f"{rel}:{node.lineno} dynamic import with non-literal target")
 
             if isinstance(node, ast.If) and _is_verified_type_checking_guard(node.test, tc_scopes):
-                _walk_node(node.test, tc_scopes, dyn_scopes, in_tc, blocked, cur_dyn)
+                cur_dyn = _walk_node(node.test, tc_scopes, dyn_scopes, in_tc, blocked)
+                dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
                 _walk_body(node.body, tc_scopes, dyn_scopes, True, blocked)
-                _walk_body(node.orelse, tc_scopes, dyn_scopes, in_tc, blocked)
-                return
+                else_out = _walk_body(node.orelse, tc_scopes, dyn_scopes, in_tc, blocked) if node.orelse else _copy_map(cur_dyn)
+                return _merge_maps(cur_dyn, else_out)
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                cur_dyn[node.name] = "other"
+                cur_dyn[node.name] = {"other"}
                 for dec in node.decorator_list:
-                    _walk_node(dec, tc_scopes, dyn_scopes, in_tc, blocked, cur_dyn)
+                    _walk_node(dec, tc_scopes, dyn_scopes, in_tc, blocked)
                 for default in node.args.defaults:
-                    _walk_node(default, tc_scopes, dyn_scopes, in_tc, blocked, cur_dyn)
+                    _walk_node(default, tc_scopes, dyn_scopes, in_tc, blocked)
                 for default in node.args.kw_defaults:
                     if default is not None:
-                        _walk_node(default, tc_scopes, dyn_scopes, in_tc, blocked, cur_dyn)
+                        _walk_node(default, tc_scopes, dyn_scopes, in_tc, blocked)
                 fn_tc: dict[str, str] = {}
-                fn_dyn: dict[str, str] = {}
+                fn_dyn: dict[str, set[str]] = {}
                 all_args = [
                     *node.args.posonlyargs,
                     *node.args.args,
@@ -1033,78 +1206,89 @@ class TestModularizationStaticContracts(unittest.TestCase):
                 ]
                 for arg in all_args:
                     fn_tc[arg.arg] = "other"
-                    fn_dyn[arg.arg] = "other"
+                    fn_dyn[arg.arg] = {"other"}
                 fn_blocked = _collect_direct_scope_non_typing_rebinds(node.body) | set(fn_tc.keys())
                 for name in fn_blocked:
                     fn_tc[name] = "other"
                 _walk_body(node.body, [*tc_scopes, fn_tc], [*dyn_scopes, fn_dyn], in_tc, fn_blocked)
-                return
+                return cur_dyn
             if isinstance(node, ast.ClassDef):
-                cur_dyn[node.name] = "other"
+                cur_dyn[node.name] = {"other"}
                 for dec in node.decorator_list:
-                    _walk_node(dec, tc_scopes, dyn_scopes, in_tc, blocked, cur_dyn)
+                    _walk_node(dec, tc_scopes, dyn_scopes, in_tc, blocked)
                 for base in node.bases:
-                    _walk_node(base, tc_scopes, dyn_scopes, in_tc, blocked, cur_dyn)
+                    _walk_node(base, tc_scopes, dyn_scopes, in_tc, blocked)
                 for kw in node.keywords:
-                    _walk_node(kw, tc_scopes, dyn_scopes, in_tc, blocked, cur_dyn)
+                    _walk_node(kw, tc_scopes, dyn_scopes, in_tc, blocked)
                 cls_blocked = _collect_direct_scope_non_typing_rebinds(node.body)
                 cls_tc = {name: "other" for name in cls_blocked}
                 _walk_body(node.body, [*tc_scopes, cls_tc], [*dyn_scopes, {}], in_tc, cls_blocked)
-                return
+                return cur_dyn
             if isinstance(node, ast.If):
-                _walk_node(node.test, tc_scopes, dyn_scopes, in_tc, blocked, cur_dyn)
-                _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked)
-                _walk_body(node.orelse, tc_scopes, dyn_scopes, in_tc, blocked)
-                return
+                cur_dyn = _walk_node(node.test, tc_scopes, dyn_scopes, in_tc, blocked)
+                dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
+                b_out = _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked)
+                e_out = _walk_body(node.orelse, tc_scopes, dyn_scopes, in_tc, blocked) if node.orelse else _copy_map(cur_dyn)
+                return _merge_maps(b_out, e_out)
             if isinstance(node, (ast.For, ast.AsyncFor)):
-                _walk_node(node.iter, tc_scopes, dyn_scopes, in_tc, blocked, cur_dyn)
-                _walk_node(node.target, tc_scopes, dyn_scopes, in_tc, blocked, cur_dyn)
-                _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked)
-                _walk_body(node.orelse, tc_scopes, dyn_scopes, in_tc, blocked)
-                return
+                cur_dyn = _walk_node(node.iter, tc_scopes, dyn_scopes, in_tc, blocked)
+                dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
+                b_out = _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked)
+                e_out = _walk_body(node.orelse, tc_scopes, dyn_scopes, in_tc, blocked) if node.orelse else _copy_map(cur_dyn)
+                return _merge_maps(cur_dyn, b_out, e_out)
             if isinstance(node, ast.While):
-                _walk_node(node.test, tc_scopes, dyn_scopes, in_tc, blocked, cur_dyn)
-                _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked)
-                _walk_body(node.orelse, tc_scopes, dyn_scopes, in_tc, blocked)
-                return
+                cur_dyn = _walk_node(node.test, tc_scopes, dyn_scopes, in_tc, blocked)
+                dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
+                b_out = _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked)
+                e_out = _walk_body(node.orelse, tc_scopes, dyn_scopes, in_tc, blocked) if node.orelse else _copy_map(cur_dyn)
+                return _merge_maps(cur_dyn, b_out, e_out)
             if isinstance(node, (ast.With, ast.AsyncWith)):
                 for item in node.items:
-                    _walk_node(item, tc_scopes, dyn_scopes, in_tc, blocked, cur_dyn)
-                _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked)
-                return
+                    cur_dyn = _walk_node(item, tc_scopes, dyn_scopes, in_tc, blocked)
+                    dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
+                return _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked)
             if isinstance(node, (ast.Try, ast.TryStar)):
-                _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked)
+                b_out = _walk_body(node.body, tc_scopes, dyn_scopes, in_tc, blocked)
+                branches = [b_out]
+                h_in = _merge_maps(cur_dyn, b_out)
                 for h in node.handlers:
                     if h.type is not None:
-                        _walk_node(h.type, tc_scopes, dyn_scopes, in_tc, blocked, cur_dyn)
+                        _walk_node(h.type, tc_scopes, [*dyn_scopes[:-1], h_in], in_tc, blocked)
+                    h_scope = _copy_map(h_in)
                     if h.name:
                         tc_scopes[-1][h.name] = "other"
-                        cur_dyn[h.name] = "other"
-                    _walk_body(h.body, tc_scopes, dyn_scopes, in_tc, blocked)
-                _walk_body(node.orelse, tc_scopes, dyn_scopes, in_tc, blocked)
-                _walk_body(node.finalbody, tc_scopes, dyn_scopes, in_tc, blocked)
-                return
+                        h_scope[h.name] = {"other"}
+                    branches.append(_walk_body(h.body, tc_scopes, [*dyn_scopes[:-1], h_scope], in_tc, blocked))
+                if node.orelse:
+                    branches.append(_walk_body(node.orelse, tc_scopes, [*dyn_scopes[:-1], b_out], in_tc, blocked))
+                merged = _merge_maps(*branches)
+                if node.finalbody:
+                    merged = _walk_body(node.finalbody, tc_scopes, [*dyn_scopes[:-1], merged], in_tc, blocked)
+                return merged
             if isinstance(node, ast.Match):
-                _walk_node(node.subject, tc_scopes, dyn_scopes, in_tc, blocked, cur_dyn)
+                cur_dyn = _walk_node(node.subject, tc_scopes, dyn_scopes, in_tc, blocked)
+                dyn_scopes = [*dyn_scopes[:-1], cur_dyn]
+                branches = [_copy_map(cur_dyn)]
                 for case in node.cases:
-                    _walk_node(case.pattern, tc_scopes, dyn_scopes, in_tc, blocked, cur_dyn)
+                    c_scope = _copy_map(cur_dyn)
                     for pat in ast.walk(case.pattern):
                         if isinstance(pat, (ast.MatchAs, ast.MatchStar)) and pat.name:
                             tc_scopes[-1][pat.name] = "other"
-                            cur_dyn[pat.name] = "other"
+                            c_scope[pat.name] = {"other"}
                         elif isinstance(pat, ast.MatchMapping) and pat.rest:
                             tc_scopes[-1][pat.rest] = "other"
-                            cur_dyn[pat.rest] = "other"
+                            c_scope[pat.rest] = {"other"}
                     if case.guard is not None:
-                        _walk_node(case.guard, tc_scopes, dyn_scopes, in_tc, blocked, cur_dyn)
-                    _walk_body(case.body, tc_scopes, dyn_scopes, in_tc, blocked)
-                return
+                        _walk_node(case.guard, tc_scopes, [*dyn_scopes[:-1], c_scope], in_tc, blocked)
+                    branches.append(_walk_body(case.body, tc_scopes, [*dyn_scopes[:-1], c_scope], in_tc, blocked))
+                return _merge_maps(*branches)
             for child in ast.iter_child_nodes(node):
-                _walk_node(child, tc_scopes, dyn_scopes, in_tc, blocked, cur_dyn)
+                cur_dyn = _walk_node(child, tc_scopes, [*dyn_scopes[:-1], cur_dyn], in_tc, blocked)
+            return cur_dyn
 
         mod_blocked = _collect_direct_scope_non_typing_rebinds(tree.body)
         mod_tc = {name: "other" for name in mod_blocked}
-        mod_dyn = {"__import__": "dyn_import"}
+        mod_dyn: dict[str, set[str]] = {"__import__": {"dyn_import"}}
         _walk_body(tree.body, [mod_tc], [mod_dyn], False, mod_blocked)
         return violations
 
@@ -1165,8 +1349,27 @@ class TestModularizationStaticContracts(unittest.TestCase):
             "def second():\n"
             "    scoped_loader = safe_function\n"
             "    scoped_loader('bot')\n"
+            "def branch_if(flag):\n"
+            "    if flag:\n"
+            "        fn = __import__\n"
+            "    else:\n"
+            "        fn = safe_function\n"
+            "    fn('bot')\n"
+            "def branch_match(x):\n"
+            "    match x:\n"
+            "        case 1:\n"
+            "            fn = __import__\n"
+            "        case _:\n"
+            "            fn = safe_function\n"
+            "    fn('bot')\n"
+            "def branch_try():\n"
+            "    try:\n"
+            "        fn = __import__\n"
+            "    except Exception:\n"
+            "        fn = safe_function\n"
+            "    fn('bot')\n"
         )
-        self.assertEqual(len(self._find_runtime_bot_imports(sample_dynamic, "<dynamic>")), 6)
+        self.assertEqual(len(self._find_runtime_bot_imports(sample_dynamic, "<dynamic>")), 9)
 
         violations: list[str] = []
         for path in sorted(ACGNBOT_DIR.rglob("*.py")):
