@@ -33,8 +33,61 @@ if TYPE_CHECKING:
 
     from acgnbot.protocols import BotHost
 
-    class _OperationalLifecycleHost(BotHost, OperationalLifecycleMixin, Protocol):
-        pass
+    class _OperationalLifecycleHost(BotHost, Protocol):
+        """OperationalLifecycleMixin 靜態型別主機契約（BotHost + Mixin 內部方法）。"""
+
+        @staticmethod
+        def _read_linux_boot_id() -> str: ...
+        @staticmethod
+        def _read_git_short_sha() -> str: ...
+        @staticmethod
+        def _format_restart_marker(marker: dict[str, Any]) -> str: ...
+        def _read_restart_reason_marker(
+            self, *, consume: bool = False, max_age_sec: float = 180.0
+        ) -> dict[str, Any] | None: ...
+        def _resolve_startup_restart_reason(
+            self,
+            *,
+            curr_boot_id: str,
+            curr_sha: str,
+            marker: dict[str, Any] | None,
+        ) -> str: ...
+        @staticmethod
+        async def _run_gcloud_subprocess(
+            *args: str, timeout: float = 60.0
+        ) -> tuple[int, str, str]: ...
+        async def _sync_backup_to_gcs(
+            self, gz_path: str, sha_path: str
+        ) -> tuple[bool, str | None]: ...
+        async def _prune_gcs_backups(
+            self,
+            *,
+            retention_days: int | None = None,
+            non_daily_max_days: int = SubscriptionStore.NON_DAILY_BACKUP_MAX_DAYS,
+        ) -> tuple[int, str | None]: ...
+        async def _record_backup_health(
+            self,
+            *,
+            ok: bool,
+            detail: str = "",
+            scope: str = "all",
+            gcs_synced: bool = False,
+        ) -> None: ...
+        async def _handle_corrupt_gcs_queue(
+            self, corrupt_entries: list[dict[str, Any]]
+        ) -> None: ...
+        async def _load_pending_gcs_uploads(self) -> list[dict[str, Any]]: ...
+        async def _get_pending_gcs_upload_filenames(self) -> set[str]: ...
+        async def _enqueue_pending_gcs_upload(
+            self,
+            *,
+            filename: str,
+            gz_path: str,
+            sha256_path: str,
+            prefix: str = "daily",
+        ) -> bool: ...
+        async def _remove_pending_gcs_upload(self, filename: str) -> bool: ...
+        async def _retry_pending_gcs_uploads(self) -> tuple[int, int]: ...
 
 _get_gcs_backup_bucket: Callable[[], str] = lambda: _config.GCS_BACKUP_BUCKET
 _get_gcs_backup_prune_enabled: Callable[[], bool] = lambda: _config.GCS_BACKUP_PRUNE_ENABLED

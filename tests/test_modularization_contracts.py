@@ -2500,10 +2500,12 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
 
 
     def test_protocols_bothost_method_signatures_match_runtime(self) -> None:
-        """BotHost Protocol 所有非 discord.Client 方法簽名必須與 ACGNStockBot 實作一致，且 Mixin 須實際引用 BotHost。"""
+        """BotHost 與 Mixin 靜態 Host Protocol 必須符合 typing 規格、與實作簽名完全一致且涵蓋所有 self 存取。"""
         import discord
+        from typing import Any, Protocol
         from acgnbot.operational_lifecycle import OperationalLifecycleMixin
         from acgnbot.protocols import BotHost
+        from storage import SubscriptionStore
 
         bot_mod = _load_bot_module()
         bot_cls = bot_mod.ACGNStockBot
@@ -2518,10 +2520,14 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
             "is_closed",
         }
 
-        def _norm_ret(ret_ann: Any) -> str:
-            if ret_ann is inspect.Signature.empty or ret_ann is None:
+        def _norm_ann(ann: Any) -> str:
+            if ann is inspect.Parameter.empty or ann is None:
                 return ""
-            s = str(ret_ann).strip().replace(" ", "")
+            if isinstance(ann, type):
+                s = ann.__name__
+            else:
+                s = str(ann)
+            s = s.strip().replace(" ", "")
             s = s.replace("dict[str,Any]", "dict").replace("_T", "Any")
             return s
 
@@ -2534,45 +2540,66 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
             proto_is_static = isinstance(proto_raw, staticmethod)
             rt_is_static = isinstance(rt_raw, staticmethod)
             if proto_is_static != rt_is_static:
-                diffs.append(f"{name}: staticmethod 不一致 (BotHost={proto_is_static}, runtime={rt_is_static})")
+                diffs.append(f"{name}: staticmethod 不一致 (Protocol={proto_is_static}, runtime={rt_is_static})")
             proto_fn = proto_raw.__func__ if proto_is_static else proto_raw
             rt_fn = rt_raw.__func__ if rt_is_static else rt_raw
             proto_async = inspect.iscoroutinefunction(proto_fn)
             rt_async = inspect.iscoroutinefunction(rt_fn)
             if proto_async != rt_async:
-                diffs.append(f"{name}: async/sync 不一致 (BotHost={proto_async}, runtime={rt_async})")
+                diffs.append(f"{name}: async/sync 不一致 (Protocol={proto_async}, runtime={rt_async})")
             proto_sig = inspect.signature(proto_fn)
             rt_sig = inspect.signature(rt_fn)
             p_params = [
-                (p.name, p.kind, p.default is not inspect.Parameter.empty, None if p.default is inspect.Parameter.empty else p.default)
+                (
+                    p.name,
+                    p.kind,
+                    "" if p.name == "self" else _norm_ann(p.annotation),
+                    p.default is not inspect.Parameter.empty,
+                    None if p.default is inspect.Parameter.empty else p.default,
+                )
                 for p in proto_sig.parameters.values()
             ]
             r_params = [
-                (p.name, p.kind, p.default is not inspect.Parameter.empty, None if p.default is inspect.Parameter.empty else p.default)
+                (
+                    p.name,
+                    p.kind,
+                    "" if p.name == "self" else _norm_ann(p.annotation),
+                    p.default is not inspect.Parameter.empty,
+                    None if p.default is inspect.Parameter.empty else p.default,
+                )
                 for p in rt_sig.parameters.values()
             ]
             if p_params != r_params:
-                diffs.append(f"{name}: 參數簽名不一致 (BotHost={proto_sig}, runtime={rt_sig})")
-            p_ret = _norm_ret(proto_sig.return_annotation)
-            r_ret = _norm_ret(rt_sig.return_annotation)
+                diffs.append(f"{name}: 參數簽名或型別不一致 (Protocol={proto_sig}, runtime={rt_sig})")
+            p_ret = _norm_ann(proto_sig.return_annotation)
+            r_ret = _norm_ann(rt_sig.return_annotation)
             if p_ret != r_ret:
-                diffs.append(f"{name}: 回傳型別不一致 (BotHost={proto_sig.return_annotation!r}, runtime={rt_sig.return_annotation!r})")
+                diffs.append(f"{name}: 回傳型別不一致 (Protocol={proto_sig.return_annotation!r}, runtime={rt_sig.return_annotation!r})")
             return diffs
 
-        # 自我檢測：參數、async、staticmethod 或回傳型別不一致皆須被攔截
+        # 自我檢測：參數、async、staticmethod、回傳型別，以及「僅參數型別不同」皆須被攔截
         def _sample_proto(self, a: int, *, flag: bool = True) -> int: ...
         async def _sample_rt(self, a: int) -> None: ...
         self_check_diffs = _compare_method_pair("_sample", _sample_proto, _sample_rt)
         self.assertGreaterEqual(len(self_check_diffs), 3, f"簽名比對自我檢測漏報: {self_check_diffs}")
 
+        def _ann_only_proto(self, user_id: int) -> None: ...
+        def _ann_only_rt(self, user_id: str) -> None: ...
+        ann_only_diffs = _compare_method_pair("_ann_only", _ann_only_proto, _ann_only_rt)
+        self.assertEqual(len(ann_only_diffs), 1, f"僅參數型別不同時必須攔截: {ann_only_diffs}")
+
         # 1. 驗證 BotHost 上宣告的每個非 discord.Client 方法皆與 ACGNStockBot / Mixin 一致
         proto_tree = _parse_ast(ACGNBOT_DIR / "protocols.py")
         proto_method_names: list[str] = []
+        bothost_members: set[str] = set()
         for node in proto_tree.body:
             if isinstance(node, ast.ClassDef) and node.name == "BotHost":
                 for item in node.body:
                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         proto_method_names.append(item.name)
+                        bothost_members.add(item.name)
+                    elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                        bothost_members.add(item.target.id)
 
         self.assertGreater(len(proto_method_names), 0, "BotHost 應宣告共用方法契約")
         mismatches: list[str] = []
@@ -2595,23 +2622,72 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
 
         self.assertEqual(mismatches, [], f"BotHost 與執行期實作介面不一致: {mismatches}")
 
-        # 2. 驗證 OperationalLifecycleMixin 保持純 object 基底，且於 TYPE_CHECKING 實際以 BotHost 約束實例方法
+        # 2. 驗證 OperationalLifecycleMixin 保持純 object 基底，且 _OperationalLifecycleHost 僅繼承 Protocol 並可實際建構
         self.assertEqual(OperationalLifecycleMixin.__bases__, (object,))
-        op_tree = _parse_ast(ACGNBOT_DIR / "operational_lifecycle.py")
-        host_proto_uses_bothost = False
+        op_src = (ACGNBOT_DIR / "operational_lifecycle.py").read_text(encoding="utf-8")
+        op_tree = ast.parse(op_src)
+        host_cls_node: ast.ClassDef | None = None
         for node in op_tree.body:
             if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
                 for stmt in node.body:
                     if isinstance(stmt, ast.ClassDef) and stmt.name == "_OperationalLifecycleHost":
-                        base_names = {b.id for b in stmt.bases if isinstance(b, ast.Name)}
-                        if "BotHost" in base_names and "OperationalLifecycleMixin" in base_names:
-                            host_proto_uses_bothost = True
-        self.assertTrue(
-            host_proto_uses_bothost,
-            "operational_lifecycle.py 須於 if TYPE_CHECKING 定義繼承 BotHost 與 OperationalLifecycleMixin 的 _OperationalLifecycleHost",
+                        host_cls_node = stmt
+        self.assertIsNotNone(
+            host_cls_node,
+            "operational_lifecycle.py 須於 if TYPE_CHECKING 定義 _OperationalLifecycleHost Protocol",
+        )
+        assert host_cls_node is not None
+        base_names = tuple(b.id for b in host_cls_node.bases if isinstance(b, ast.Name))
+        self.assertEqual(
+            base_names,
+            ("BotHost", "Protocol"),
+            f"_OperationalLifecycleHost 僅可繼承 (BotHost, Protocol)，禁止繼承普通 class: {base_names}",
         )
 
+        # 實際以 typing.Protocol metaclass 執行類別定義，驗證零 NameError 且完全符合 PEP 544 規格
+        host_mod = ast.Module(
+            body=[
+                ast.ImportFrom(
+                    module="__future__",
+                    names=[ast.alias(name="annotations")],
+                    level=0,
+                ),
+                host_cls_node,
+            ],
+            type_ignores=[],
+        )
+        ast.fix_missing_locations(host_mod)
+        host_ns: dict[str, Any] = {
+            "Any": Any,
+            "BotHost": BotHost,
+            "Protocol": Protocol,
+            "SubscriptionStore": SubscriptionStore,
+        }
+        exec(compile(host_mod, "<_OperationalLifecycleHost>", "exec"), host_ns)
+        host_proto_cls = host_ns["_OperationalLifecycleHost"]
+        self.assertTrue(issubclass(host_proto_cls, Protocol))
+
+        # 驗證 _OperationalLifecycleHost 宣告的所有內部方法與 OperationalLifecycleMixin 實作簽名一致
+        host_mismatches: list[str] = []
+        host_members: set[str] = set(bothost_members)
+        for item in host_cls_node.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                host_members.add(item.name)
+                p_raw = host_proto_cls.__dict__.get(item.name)
+                r_raw = OperationalLifecycleMixin.__dict__.get(item.name)
+                if r_raw is None:
+                    host_mismatches.append(f"{item.name}: OperationalLifecycleMixin 找不到對應實作")
+                    continue
+                host_mismatches.extend(_compare_method_pair(item.name, p_raw, r_raw))
+        self.assertEqual(
+            host_mismatches,
+            [],
+            f"_OperationalLifecycleHost 與 OperationalLifecycleMixin 簽名不一致: {host_mismatches}",
+        )
+
+        # 驗證 OperationalLifecycleMixin 所有實例方法皆標註 _OperationalLifecycleHost，且 self.* 存取全數受契約涵蓋
         untyped_self_methods: list[str] = []
+        uncovered_self_attrs: set[str] = set()
         for node in op_tree.body:
             if isinstance(node, ast.ClassDef) and node.name == "OperationalLifecycleMixin":
                 for item in node.body:
@@ -2620,22 +2696,33 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
                             isinstance(d, ast.Name) and d.id == "staticmethod"
                             for d in item.decorator_list
                         )
-                        if is_static:
-                            continue
-                        first_arg = item.args.args[0] if item.args.args else None
-                        ann_name = (
-                            first_arg.annotation.id
-                            if first_arg is not None and isinstance(first_arg.annotation, ast.Name)
-                            else None
-                        )
-                        if ann_name not in {"_OperationalLifecycleHost", "BotHost"}:
-                            untyped_self_methods.append(item.name)
+                        if not is_static:
+                            first_arg = item.args.args[0] if item.args.args else None
+                            ann_name = (
+                                first_arg.annotation.id
+                                if first_arg is not None and isinstance(first_arg.annotation, ast.Name)
+                                else None
+                            )
+                            if ann_name not in {"_OperationalLifecycleHost", "BotHost"}:
+                                untyped_self_methods.append(item.name)
+                        for sub in ast.walk(item):
+                            if (
+                                isinstance(sub, ast.Attribute)
+                                and isinstance(sub.value, ast.Name)
+                                and sub.value.id == "self"
+                                and sub.attr not in host_members
+                            ):
+                                uncovered_self_attrs.add(sub.attr)
         self.assertEqual(
             untyped_self_methods,
             [],
             f"OperationalLifecycleMixin 實例方法缺少 BotHost 型別標註: {untyped_self_methods}",
         )
-
+        self.assertEqual(
+            sorted(uncovered_self_attrs),
+            [],
+            f"OperationalLifecycleMixin 存在未宣告於 BotHost/_OperationalLifecycleHost 的 self 成員: {sorted(uncovered_self_attrs)}",
+        )
 
 if __name__ == "__main__":
     unittest.main()
