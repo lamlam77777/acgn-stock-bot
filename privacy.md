@@ -1,6 +1,6 @@
 # ACGN Stock Discord Bot 隱私權政策（Privacy Policy）
 
-**最後更新日期**：2026-12-18
+**最後更新日期**：2026-12-23
 
 本隱私權政策說明 **ACGN Stock Discord Bot**（以下簡稱「本機器人」）在您使用本服務時，如何蒐集、使用、儲存與刪除相關資料。使用本機器人即表示您同意本政策所述之資料處理方式。
 
@@ -40,7 +40,7 @@
 - **每日自動備份（`daily_`）**：預設保留 **7 天**（至少保留最新 1 份）。
 - **手動備份（`manual_`）與換季前快照（`pre_round_`）**：各保留最新 **10 份**且最長保存 **30 天**（不受較長的每日備份天數設定放寬），每次備份或每日排程均會跨前綴自動清理到期檔案。
 - **還原與異常隔離快照（`pre_restore_*` 與 `corrupted/*`）**：執行手動還原工作流程（`db-restore.yml`）或啟動自動還原時，為保留短期回滾與除錯能力而隔離之舊庫目錄，各最多保留最新 **5 份**且最長保存 **7 天**，由每日備份清理排程自動移除。
-- **異地備份（GCS）**：若設定 `GCS_BACKUP_BUCKET`，系統會透過 `gcloud storage cp` 同步至受權限控管之私有 Google Cloud Storage 儲存貯體（僅限伺服器服務帳號與受授權之開發者存取），並於每次備份與每日至少一次排程中透過 `gcloud storage ls --all-versions`／`gcloud storage rm --all-versions` 依上述相同期限自動刪除過期遠端副本（包含 Object Versioning 之非目前版本；若儲存貯體另行啟用 GCS Soft Delete 保護期，實際不可還原清除時間將受該儲存貯體之 Soft Delete 政策約束；若因權限或網路暫時失敗，將於後續排程重試）。
+- **異地備份（GCS）**：若設定 `GCS_BACKUP_BUCKET`，系統會透過 `gcloud storage cp` 同步至受權限控管之私有 Google Cloud Storage 儲存貯體（僅限伺服器服務帳號與受授權之開發者存取），並依組態採取下列任一過期淘汰機制：預設由系統於每次備份與每日至少一次排程中透過 `gcloud storage ls --all-versions`／`gcloud storage rm --all-versions` 依上述相同期限自動刪除過期遠端副本（包含 Object Versioning 之非目前版本；若因權限或網路暫時失敗，將於後續排程重試），或於設定 `GCS_BACKUP_PRUNE_ENABLED=false`（搭配最小權限 Creator／Viewer 服務帳號）時交由 GCS 儲存貯體本身之生命週期刪除規則（Lifecycle Delete Rule，最長 30 天）自動淘汰（若儲存貯體另行啟用 GCS Soft Delete 保護期，實際不可還原清除時間將受該儲存貯體之 Soft Delete 政策約束）。
 - **管理員手動下載附件**：Bot 擁有者執行 `/db_backup` 時預設**不**透過 Discord 傳送檔案（`attach_file=False`）；僅於擁有者明確指定 `attach_file=True` 且檔案不超過 8 MiB 時，該次備份壓縮檔才會經由 Discord CDN 以私密訊息（ephemeral）附件傳送供下載。
 - **備份副本刪除說明**：當您執行 `/unbind`、`/unsubscribe`、`/user_remove` 或申請人工刪除時，系統會立即自**線上 SQLite 資料庫**移除該筆資料；但既有之歷史備份壓縮檔與 GCS 備份副本不會逐檔改寫，該資料將於上述備份輪替期滿（每日備份 7 天、手動／換季備份最長 30 天）後隨舊備份自動淘汰。
 

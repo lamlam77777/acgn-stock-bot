@@ -93,7 +93,7 @@
 
 ```
 .
-├── bot.py                          # Discord Bot 主入口、斜線指令／右鍵選單、ACGNStockBot 核心排程、相依注入與向後相容 re-export
+├── bot.py                          # Discord Bot 組合根（ACGNStockBot、49 指令／7 右鍵薄 wrapper、動態 install() 注入與向後相容 re-export）
 ├── acgnbot/                        # 領域模組套件（嚴格單向相依，執行期禁止反向 import bot）
 │   ├── __init__.py                 # 套件標記（零執行期副作用）
 │   ├── protocols.py                # 內部 Mixin 共享之純型別主機契約（BotHost，零執行期相依）
@@ -133,6 +133,7 @@
 ├── terms.md                        # 服務條款
 ├── privacy.md                      # 隱私權政策
 ├── tests/
+│   ├── command_signature_manifest.json # 49 個斜線指令與 7 個右鍵選單簽名契約清單
 │   ├── test_storage.py             # 核心資料庫單元測試（綁定、個人名冊、黑名單、換季、熱備份與優化）
 │   ├── test_reliability.py         # 通知可靠性、DDP 背壓、價格鎖、跨來源配對、SSRF 防護與跨模組 AST 架構護欄測試
 │   ├── test_charts.py              # 原生股價走勢圖／K 線圖與各項分析圖表渲染、DDP RPC 查詢與互動切換面板單元測試
@@ -150,7 +151,7 @@
         └── live-api-contract.yml   # 每週定期與手動觸發的正式服 API 契約整合測試工作流程
 ```
 
-**模組分層與單向依賴設計**：本專案維持 `bot.py -> acgnbot/ -> ddp_client.py / storage.py` 的嚴格單向依賴。`acgnbot/` 內所有子模組均禁止在執行期反向 `import bot`（僅允許於 `if TYPE_CHECKING:` 進行型別標註），需要存取執行期 `bot` 實例或跨層視圖時，統一由 `bot.py` 啟動階段透過顯式 `install(...)` 注入，避免循環相依與 `python bot.py` 入口雙重載入，同時在 `bot.py` 保留完整符號 re-export 以維持向後相容。
+**模組分層與單向依賴設計**：本專案維持 `bot.py -> acgnbot/ -> ddp_client.py / storage.py` 的嚴格單向依賴。`ACGNStockBot` 直接繼承 `discord.Client` 並組合 6 個領域 Mixin（`OperationalLifecycleMixin`、`FoundationRuntimeMixin`、`MuseumSyncMixin`、`DDPHealthMixin`、`RoundSchedulerMixin`、`RealtimeDispatcherMixin`），搭配 `acgnbot/protocols.py` 的純靜態 `BotHost` 主機協定（僅供 `if TYPE_CHECKING:` 型別標註、零執行期 MRO 負擔）。`acgnbot/` 內所有子模組均禁止在執行期反向 `import bot`，需要存取執行期 `bot` 實例、設定或跨層視圖時，統一由 `bot.py` 啟動階段透過顯式 `install(...)` 注入，避免循環相依與 `python bot.py` 入口雙重載入，同時在 `bot.py` 保留完整符號 re-export 與 49 指令／7 右鍵薄 wrapper 以維持向後相容。
 
 ## 快速安裝與啟動
 
@@ -267,9 +268,28 @@ $env:RUN_LIVE_ACGN_API="1"; .\venv\Scripts\python.exe -m unittest tests/test_liv
 RUN_LIVE_ACGN_API=1 python3 -m unittest tests/test_live_ddp_rpc.py -v
 ```
 
-## 開發待辦清單
+## 維護方向與開發里程碑
 
-### 運維與穩定性
+### 後續維護方向
+
+- [ ] **Gemini 3.1 Flash-Lite 退役清理（2027-05-07 前）**：`acgnbot/ai_storyteller.py` 目前仍保留 `gemini-3.1-flash-lite` 支援與思考等級對照；Google 官方預定最早關閉日期為 2027-05-07（建議替代模型為 `gemini-3.5-flash-lite`），屆時應移入退役自動遷移表或移除舊設定。
+- [ ] **Gemini `HIGH`／`XHIGH` 思考模式輸出 Token 預算實測**：Gemini 官方 `max_output_tokens` 包含思考 Token 與最終輸出（目前 `HIGH`／`XHIGH` 自動預設 `2048`）；若未來於正式環境改用 `HIGH`／`XHIGH`（例如 Gemini 4 或 `gemini-helium`），需以實際 API 觀察截斷率並視情況調整 `AI_STORY_MAX_OUTPUT_TOKENS` 或預設上限。
+- [ ] **GitHub Branch Protection 審查治理檢視**：`protect-main` 規則集目前已啟用 CI、CodeQL 與審查要求，但仍保留單一管理員 `always bypass` 權限；若未來轉為多人協作或需強制落實雙人審查，應重新檢視並收斂繞過權限。
+
+### 已完成里程碑：架構模組化（Phase 6A–11）
+
+為降低 `bot.py` 單檔維護成本並確保重構過程零行為回歸，本專案採「**每期獨立 PR、先鎖定契約再逐期搬移**」的漸進式拆分流程，已全數完成並合併至 `main`：
+
+- **強制工程契約**：維持 `bot.py -> acgnbot/ -> ddp_client.py / storage.py` 單向依賴（執行期零反向 `import bot`）、`acgnbot/protocols.py` 僅供 `TYPE_CHECKING` 使用且不進入執行期 MRO、固定 `ACGNStockBot.__mro__[1] is discord.Client`、全繼承鏈無意外遮蔽；`bot.py` 保留 49 個 Slash commands 與 7 個 Context menus 的 AST 可見薄 wrapper（完整保留 decorator、參數簽名、checks、autocomplete 與 `__globals__`）以及 `StatusRefreshView`、`cmd_status`、`cmd_set_intervals`、`_global_view_interaction_check`、`on_app_command_error`；所有背景 Loop 統一經事件迴圈唯一入口 `apply_loop_intervals(cfg)` 套用週期後啟動（`ddp_sync_watchdog_loop` 固定 30 秒），Mixin 不定義 `__init__` 也不獨立啟動 Loop；由 `tests/test_modularization_contracts.py` 持續守護。
+- [x] **Phase 6A（基線與契約鎖定）**：升級 `ci.yml`／`deploy.yml` 將 `ResourceWarning` 與 `SyntaxWarning` 視為錯誤並覆蓋全專案 `compileall`、新增 `acgnbot/protocols.py`（`BotHost`）、於 `bot.py` 建立純事件迴圈 `apply_loop_intervals(cfg)`，並新增 `tests/test_modularization_contracts.py`。
+- [x] **Phase 6B（`acgnbot/operational_lifecycle.py`）**：抽出 `OperationalLifecycleMixin`（27 個方法：系統通知／重啟／啟動檢查與 SQLite 熱備份／GCS／`daily_db_backup_loop` 配對）。
+- [x] **Phase 7（`acgnbot/admin_commands.py`）**：抽出 6 個管理指令實作（`/db_optimize`、`/db_backup`、`/blacklist`、`/force_bind`、`/force_unbind`、`/sync_rank_users`）、2 個右鍵選單（黑名單管理、強制解綁）、3 個 View／Modal 及 3 個 Helper。
+- [x] **Phase 8（`acgnbot/foundation_runtime.py`）**：抽出 `FoundationRuntimeMixin`（31 個方法，動態注入 `_resolve_foundation_user_names`）。
+- [x] **Phase 9（`acgnbot/museum_sync.py`、`acgnbot/museum_commands.py`）**：抽出 `MuseumSyncMixin`（17 個方法）與 6 個歷史博物館指令實作（`/museum_*`；`/season_report` 已於 Phase 11 歸位至 `user_commands.py`）。
+- [x] **Phase 10（`acgnbot/ddp_health.py`、`acgnbot/round_scheduler.py`）**：抽出 `DDPHealthMixin`（13 個方法，含 `ddp_sync_watchdog_loop` 與 `before_ddp_sync_watchdog` 配對）與 `RoundSchedulerMixin`（5 個方法）。
+- [x] **Phase 11（`acgnbot/realtime_dispatcher.py`、`acgnbot/user_commands.py`）**：抽出 `RealtimeDispatcherMixin`（33 個方法，含 `scheduled_push_loop` 與 `vip_watch_loop` 配對）與 35 個使用者指令（含 `/season_report`）、5 個右鍵選單及指定 Helper／View。
+
+### 已完成里程碑：運維與穩定性
 
 - [x] **離群／刪頻道／404 殭屍訂閱自動清理**：監聽 `on_guild_remove`、`on_guild_channel_delete`、`on_thread_delete` 及明確 `404 Unknown Channel`（與暫時性 `403` 權限不足區分），自動清除失效訂閱並卸載閒置 DDP watcher。
 - [x] **SQLite 線上熱備份與意外自動還原**：
@@ -280,7 +300,7 @@ RUN_LIVE_ACGN_API=1 python3 -m unittest tests/test_live_ddp_rpc.py -v
 - [x] **異常備份保護鎖與 GCS 待補傳佇列**：偵測到關鍵資料表筆數驟降或歸零時自動持久化鎖定本機與遠端過期備份清理，搭配換季基準快照與 GCS 上傳失敗自動補傳佇列。
 - [x] **SIGTERM 優雅關機與精準重啟來源辨識**：以共用單一關機清理任務（含 `asyncio.shield` 防外部取消與例外隔離）處理 `SIGTERM`／`close()`，於 Linux 區分 `systemd` 服務重啟、整機重開機與安全更新並發送關閉前通知。
 
-### 功能與使用體驗
+### 已完成里程碑：功能與使用體驗
 
 - [x] **跨頻道「我的全部訂閱」總覽與清理**：於 `/subscriptions` 提供本頻道／跨頻道（僅自己可見）切換，讓使用者可跨伺服器與私訊一次檢視並退訂。
 - [x] **單一使用者訂閱上限保護**：為各類訂閱設定可調整的每人筆數上限（Bot Owner 豁免），防止公開伺服器濫用拖慢資源。
@@ -291,25 +311,6 @@ RUN_LIVE_ACGN_API=1 python3 -m unittest tests/test_live_ddp_rpc.py -v
 - [x] **股權集中度圖表納入「掛賣中」股數**：於股權集中度甜甜圈圖查詢市場未成交賣單（`orders` 中 `orderType == "賣出"` 之 `amount - done` 合計），將「掛賣中」獨立切為一個區塊，與實際「其他股東」持股區分（買單鎖定現金、不計入股權分母）。
 - [x] **歷史博物館歷屆編年史、生涯戰績牆與傳奇盲盒**：新增 `/museum_history`（角色跨賽季股價／市值雙面板走勢圖與里程碑）、`/museum_career`（玩家跨賽季財富／排名走勢、董監履歷與常駐愛股）與 `/museum_gacha`（全角色池／歷屆三強傳奇盲盒抽卡）。
 - [x] **AI 博物館說書人（支援通用 OpenAI 相容端點／Gemini API）**：支援自訂 HTTPS 公開端點（`AI_PROVIDER=openai`、`AI_API_BASE_URL`、`AI_API_KEY`、`AI_MODEL`，含 URL 與 DNS 層 SSRF 驗證）及向下相容 `GEMINI_API_KEY`（支援選填 `GEMINI_THINKING_LEVEL` 控制思考延遲），搭配 LRU+TTL 快取、Single-Flight 合併、並發 Semaphore、SQLite 持久化限流與 429/5xx 退避保護，預設 `AI_STORY_OWNER_ONLY=true` 並整合至 `/museum_history`、`/museum_career` 與 `/museum_gacha` 提供「🎙️ AI 說書人講評」按鈕（含 Discord 思考中狀態提示）。
-
-### 架構模組化（Phase 6–11）
-
-為降低 `bot.py` 單檔維護成本並確保重構過程零行為回歸，本專案採「**每期獨立 PR、先鎖定契約再逐期搬移**」的漸進式拆分流程：
-
-- **強制工程契約**：維持 `bot.py -> acgnbot/ -> ddp_client.py / storage.py` 單向依賴（執行期零反向 `import bot`）、`acgnbot/protocols.py` 僅供 `TYPE_CHECKING` 使用且不進入執行期 MRO、固定 `ACGNStockBot.__mro__[1] is discord.Client`、全繼承鏈無意外遮蔽；`bot.py` 保留 49 個 Slash commands 與 7 個 Context menus 的 AST 可見薄 wrapper（完整保留 decorator、參數簽名、checks、autocomplete 與 `__globals__`）以及 `StatusRefreshView`、`cmd_status`、`cmd_set_intervals`、`_global_view_interaction_check`、`on_app_command_error`；所有背景 Loop 統一經事件迴圈唯一入口 `apply_loop_intervals(cfg)` 套用週期後啟動（`ddp_sync_watchdog_loop` 固定 30 秒），Mixin 不定義 `__init__` 也不獨立啟動 Loop；每期搬移前先核對完整符號清單並通過 `tests/test_modularization_contracts.py` 契約測試。
-- [x] **Phase 6A（基線與契約鎖定）**：升級 `ci.yml`／`deploy.yml` 將 `ResourceWarning` 與 `SyntaxWarning` 視為錯誤並覆蓋全專案 `compileall`、新增 `acgnbot/protocols.py`（`BotHost`）、於 `bot.py` 建立純事件迴圈 `apply_loop_intervals(cfg)`，並新增 `tests/test_modularization_contracts.py`。
-- [x] **Phase 6B（`acgnbot/operational_lifecycle.py`）**：抽出 `OperationalLifecycleMixin`（27 個方法：系統通知／重啟／啟動檢查與 SQLite 熱備份／GCS／`daily_db_backup_loop` 配對）。
-- [x] **Phase 7（`acgnbot/admin_commands.py`）**：抽出 6 個管理指令實作（`/db_optimize`、`/db_backup`、`/blacklist`、`/force_bind`、`/force_unbind`、`/sync_rank_users`）、2 個右鍵選單（黑名單管理、強制解綁）、3 個 View／Modal 及 3 個 Helper。
-- [x] **Phase 8（`acgnbot/foundation_runtime.py`）**：抽出 `FoundationRuntimeMixin`（31 個方法，動態注入 `_resolve_foundation_user_names`）。
-- [x] **Phase 9（`acgnbot/museum_sync.py`、`acgnbot/museum_commands.py`）**：抽出 `MuseumSyncMixin`（17 個方法）與 6 個歷史博物館指令實作（`/museum_*`；`/season_report` 已於 Phase 11 歸位至 `user_commands.py`）。
-- [x] **Phase 10（`acgnbot/ddp_health.py`、`acgnbot/round_scheduler.py`）**：抽出 `DDPHealthMixin`（13 個方法，含 `ddp_sync_watchdog_loop` 與 `before_ddp_sync_watchdog` 配對）與 `RoundSchedulerMixin`（5 個方法）。
-- [x] **Phase 11（`acgnbot/realtime_dispatcher.py`、`acgnbot/user_commands.py`）**：抽出 `RealtimeDispatcherMixin`（33 個方法，含 `scheduled_push_loop` 與 `vip_watch_loop` 配對）與 35 個使用者指令（含 `/season_report`）、5 個右鍵選單及指定 Helper／View。
-
-### 後續維護方向
-
-- [ ] **Gemini 3.1 Flash-Lite 退役清理（2027-05-07 前）**：`acgnbot/ai_storyteller.py` 目前仍保留 `gemini-3.1-flash-lite` 支援與思考等級對照；Google 官方預定最早關閉日期為 2027-05-07（建議替代模型為 `gemini-3.5-flash-lite`），屆時應移入退役自動遷移表或移除舊設定。
-- [ ] **Gemini `HIGH`／`XHIGH` 思考模式輸出 Token 預算實測**：Gemini 官方 `max_output_tokens` 包含思考 Token 與最終輸出（目前 `HIGH`／`XHIGH` 自動預設 `2048`）；若未來於正式環境改用 `HIGH`／`XHIGH`（例如 Gemini 4 或 `gemini-helium`），需以實際 API 觀察截斷率並視情況調整 `AI_STORY_MAX_OUTPUT_TOKENS` 或預設上限。
-- [ ] **GitHub Branch Protection 審查治理檢視**：`protect-main` 規則集目前已啟用 CI、CodeQL 與審查要求，但仍保留單一管理員 `always bypass` 權限；若未來轉為多人協作或需強制落實雙人審查，應重新檢視並收斂繞過權限。
 
 ## 相關開源專案
 
