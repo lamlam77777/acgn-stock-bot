@@ -125,7 +125,7 @@ def format_user_display(
             badges.append(USER_ROLE_BADGES[rkey])
 
     if badges:
-        return f"{base} [{'・'.join(badges)}]"
+        return f"{base} 〔{'・'.join(badges)}〕"
     return base
 
 

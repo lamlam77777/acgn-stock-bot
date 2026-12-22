@@ -3153,5 +3153,250 @@ class TestModularizationRuntimeContracts(unittest.TestCase):
         self.assertEqual(resolved, {"u1": "patched:u1"})
 
 
+    def test_phase9_museum_sync_and_commands_ownership_and_contracts(self) -> None:
+        """Phase 9: 17 個博物館同步方法與 7 個季報／博物館指令必須歸屬於新模組，符合 PEP 544 Protocol 與動態注入契約。"""
+        import asyncio
+        import discord
+        from typing import Any, Protocol
+        from acgnbot import museum_commands as mc_mod
+        from acgnbot import museum_sync as ms_mod
+        from acgnbot.museum_sync import MuseumSyncMixin
+        from acgnbot.protocols import BotHost
+
+        bot_mod = _load_bot_module()
+        bot_cls = bot_mod.ACGNStockBot
+
+        # 1. MuseumSyncMixin MRO 與結構契約
+        self.assertIn(MuseumSyncMixin, bot_cls.__mro__)
+        self.assertIs(bot_cls.__mro__[1], discord.Client)
+        self.assertEqual(MuseumSyncMixin.__bases__, (object,))
+        self.assertNotIn("__init__", MuseumSyncMixin.__dict__)
+
+        expected_sync_methods = (
+            "_migrate_legacy_museum_baseline",
+            "_get_museum_cache_lock",
+            "_preload_museum_rounds",
+            "get_verified_museum_rounds",
+            "is_museum_prefetch_running",
+            "start_museum_prefetch",
+            "_run_museum_disk_prefetch",
+            "_load_verified_museum_round_keys",
+            "_save_verified_museum_round_keys",
+            "_load_silent_museum_baseline_keys",
+            "_save_silent_museum_baseline_keys",
+            "_load_pending_museum_announcements",
+            "_serialize_pending_museum_announcements",
+            "_save_pending_museum_announcements",
+            "_complete_announced_museum_round",
+            "_flush_pending_museum_announcement",
+            "_check_and_run_museum_refresh",
+        )
+        self.assertEqual(len(expected_sync_methods), 17)
+        for name in expected_sync_methods:
+            self.assertIn(name, MuseumSyncMixin.__dict__, f"MuseumSyncMixin 缺少預期方法: {name}")
+            self.assertNotIn(name, bot_cls.__dict__, f"ACGNStockBot 不應再保留已抽離的方法: {name}")
+            self.assertTrue(hasattr(bot_cls, name), f"ACGNStockBot 應繼承方法: {name}")
+
+        # 2. PEP 544 _MuseumSyncHost 靜態契約與 self.* 存取覆蓋驗證
+        proto_tree = _parse_ast(ACGNBOT_DIR / "protocols.py")
+        bothost_members: set[str] = set()
+        for node in proto_tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "BotHost":
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        bothost_members.add(item.name)
+                    elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                        bothost_members.add(item.target.id)
+
+        ms_tree = _parse_ast(ACGNBOT_DIR / "museum_sync.py")
+        host_cls_node: ast.ClassDef | None = None
+        for node in ms_tree.body:
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+                for stmt in node.body:
+                    if isinstance(stmt, ast.ClassDef) and stmt.name == "_MuseumSyncHost":
+                        host_cls_node = stmt
+        self.assertIsNotNone(host_cls_node, "museum_sync.py 須於 if TYPE_CHECKING 定義 _MuseumSyncHost Protocol")
+        assert host_cls_node is not None
+        base_names = tuple(b.id for b in host_cls_node.bases if isinstance(b, ast.Name))
+        self.assertEqual(base_names, ("BotHost", "Protocol"))
+
+        host_mod = ast.Module(
+            body=[
+                ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
+                host_cls_node,
+            ],
+            type_ignores=[],
+        )
+        ast.fix_missing_locations(host_mod)
+        host_ns: dict[str, Any] = {
+            "Any": Any,
+            "asyncio": asyncio,
+            "BotHost": BotHost,
+            "Protocol": Protocol,
+        }
+        exec(compile(host_mod, "<_MuseumSyncHost>", "exec"), host_ns)
+        host_proto_cls = host_ns["_MuseumSyncHost"]
+        self.assertTrue(issubclass(host_proto_cls, Protocol))
+
+        def _norm_ann(ann: Any) -> str:
+            if ann is inspect.Parameter.empty or ann is None:
+                return ""
+            s = ann.__name__ if isinstance(ann, type) else str(ann)
+            return s.strip().replace(" ", "")
+
+        host_mismatches: list[str] = []
+        host_members: set[str] = set(bothost_members)
+        for item in host_cls_node.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                host_members.add(item.name)
+                p_raw = host_proto_cls.__dict__.get(item.name)
+                r_raw = MuseumSyncMixin.__dict__.get(item.name)
+                if r_raw is None:
+                    host_mismatches.append(f"{item.name}: MuseumSyncMixin 找不到對應實作")
+                    continue
+                p_static = isinstance(p_raw, staticmethod)
+                r_static = isinstance(r_raw, staticmethod)
+                if p_static != r_static:
+                    host_mismatches.append(f"{item.name}: staticmethod 不一致")
+                p_fn = p_raw.__func__ if p_static else p_raw
+                r_fn = r_raw.__func__ if r_static else r_raw
+                if inspect.iscoroutinefunction(p_fn) != inspect.iscoroutinefunction(r_fn):
+                    host_mismatches.append(f"{item.name}: async/sync 不一致")
+                p_sig = inspect.signature(p_fn)
+                r_sig = inspect.signature(r_fn)
+                p_params = [
+                    (
+                        p.name,
+                        p.kind,
+                        "" if p.name == "self" else _norm_ann(p.annotation),
+                        p.default is not inspect.Parameter.empty,
+                        None if p.default is inspect.Parameter.empty else p.default,
+                    )
+                    for p in p_sig.parameters.values()
+                ]
+                r_params = [
+                    (
+                        p.name,
+                        p.kind,
+                        "" if p.name == "self" else _norm_ann(p.annotation),
+                        p.default is not inspect.Parameter.empty,
+                        None if p.default is inspect.Parameter.empty else p.default,
+                    )
+                    for p in r_sig.parameters.values()
+                ]
+                if p_params != r_params:
+                    host_mismatches.append(f"{item.name}: 參數簽名或型別不一致 (Protocol={p_sig}, runtime={r_sig})")
+                if _norm_ann(p_sig.return_annotation) != _norm_ann(r_sig.return_annotation):
+                    host_mismatches.append(
+                        f"{item.name}: 回傳型別不一致 (Protocol={p_sig.return_annotation!r}, runtime={r_sig.return_annotation!r})"
+                    )
+        self.assertEqual(host_mismatches, [], f"_MuseumSyncHost 與 MuseumSyncMixin 簽名不一致: {host_mismatches}")
+
+        untyped_self_methods: list[str] = []
+        uncovered_self_attrs: set[str] = set()
+        for node in ms_tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "MuseumSyncMixin":
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        is_static = any(
+                            isinstance(d, ast.Name) and d.id == "staticmethod"
+                            for d in item.decorator_list
+                        )
+                        if not is_static:
+                            first_arg = item.args.args[0] if item.args.args else None
+                            ann_name = (
+                                first_arg.annotation.id
+                                if first_arg is not None and isinstance(first_arg.annotation, ast.Name)
+                                else None
+                            )
+                            if ann_name not in {"_MuseumSyncHost", "BotHost"}:
+                                untyped_self_methods.append(item.name)
+                        for sub in ast.walk(item):
+                            if (
+                                isinstance(sub, ast.Attribute)
+                                and isinstance(sub.value, ast.Name)
+                                and sub.value.id == "self"
+                                and sub.attr not in host_members
+                            ):
+                                uncovered_self_attrs.add(sub.attr)
+                            elif (
+                                isinstance(sub, ast.Call)
+                                and isinstance(sub.func, ast.Name)
+                                and sub.func.id == "getattr"
+                                and len(sub.args) >= 2
+                                and isinstance(sub.args[0], ast.Name)
+                                and sub.args[0].id == "self"
+                                and isinstance(sub.args[1], ast.Constant)
+                                and isinstance(sub.args[1].value, str)
+                                and sub.args[1].value not in host_members
+                            ):
+                                uncovered_self_attrs.add(sub.args[1].value)
+        self.assertEqual(untyped_self_methods, [], f"MuseumSyncMixin 實例方法缺少 _MuseumSyncHost 型別標註: {untyped_self_methods}")
+        self.assertEqual(sorted(uncovered_self_attrs), [], f"MuseumSyncMixin 存在未宣告於 BotHost/_MuseumSyncHost 的 self 成員: {sorted(uncovered_self_attrs)}")
+
+        # 3. 7 個博物館／季報指令歸屬於 acgnbot.museum_commands，且 bot.py 僅保留單行薄 wrapper
+        expected_cmd_names = (
+            "cmd_season_report",
+            "cmd_museum_top3",
+            "cmd_museum_stock",
+            "cmd_museum_player",
+            "cmd_museum_history",
+            "cmd_museum_career",
+            "cmd_museum_gacha",
+        )
+        self.assertEqual(len(expected_cmd_names), 7)
+        for name in expected_cmd_names:
+            obj = getattr(mc_mod, name, None)
+            self.assertIsNotNone(obj, f"acgnbot.museum_commands 缺少指令實作: {name}")
+            self.assertEqual(getattr(obj, "__module__", None), "acgnbot.museum_commands")
+
+        bot_tree = _parse_ast(REPO_ROOT / "bot.py")
+        top_funcs = {
+            node.name: node
+            for node in bot_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        for fn_name in expected_cmd_names:
+            node = top_funcs.get(fn_name)
+            self.assertIsNotNone(node, f"bot.py 應保留薄 wrapper: {fn_name}")
+            self.assertIsInstance(node, ast.AsyncFunctionDef)
+            self.assertEqual(len(node.body), 1, f"bot.py 的 {fn_name} 應為單行委派薄 wrapper")
+            stmt = node.body[0]
+            self.assertIsInstance(stmt, ast.Expr)
+            self.assertIsInstance(stmt.value, ast.Await)
+            call = stmt.value.value
+            self.assertIsInstance(call, ast.Call)
+            self.assertIsInstance(call.func, ast.Attribute)
+            self.assertIsInstance(call.func.value, ast.Name)
+            self.assertEqual(call.func.value.id, "_museum_commands_mod")
+            self.assertEqual(call.func.attr, fn_name)
+
+        # 4. 動態注入與 monkeypatch 相容性驗證，以及 install() 必填參數防呆
+        sentinel_bot = object()
+        sentinel_embeds = ["patched_embed"]
+        sentinel_view = object()
+        with (
+            patch.object(bot_mod, "bot", sentinel_bot),
+            patch.object(bot_mod, "build_museum_top3_embeds", return_value=sentinel_embeds),
+            patch.object(bot_mod, "MuseumTop3View", return_value=sentinel_view),
+            patch.object(bot_mod, "MUSEUM_PREFETCH_ENABLED", False),
+            patch.object(bot_mod, "MUSEUM_PREFETCH_DELAY_SEC", 9.5),
+            patch.object(bot_mod, "MUSEUM_SITES_CHECK_HOURS", 12),
+        ):
+            self.assertIs(mc_mod._get_bot(), sentinel_bot)
+            self.assertIs(ms_mod._build_museum_top3_embeds(), sentinel_embeds)
+            self.assertIs(ms_mod._museum_top3_view_cls(), sentinel_view)
+            self.assertIs(mc_mod._build_museum_top3_embeds(), sentinel_embeds)
+            self.assertIs(mc_mod._museum_top3_view_cls(), sentinel_view)
+            self.assertFalse(ms_mod._get_museum_prefetch_enabled())
+            self.assertEqual(ms_mod._get_museum_prefetch_delay_sec(), 9.5)
+            self.assertEqual(ms_mod._get_museum_sites_check_hours(), 12)
+
+        with self.assertRaises(TypeError):
+            ms_mod.install(build_museum_top3_embeds=lambda *a, **k: [])  # type: ignore[call-arg]
+        with self.assertRaises(TypeError):
+            mc_mod.install(get_bot=lambda: sentinel_bot)  # type: ignore[call-arg]
+
+
 if __name__ == "__main__":
     unittest.main()

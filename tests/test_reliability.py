@@ -15256,6 +15256,21 @@ class TestBacklogP2ReviewFixes(unittest.IsolatedAsyncioTestCase):
             desc = getattr(sr_embed, "description", "") or ""
             self.assertNotIn("](https://evil.example)", desc)
             self.assertIn(f"]({bot_mod.BASE_URL}/accountInfo/u_evil)", desc)
+
+            # 5. 角色徽章（如企劃部／金管會）於 Markdown 連結內應使用全形括號，不得出現字面 \[ / \]
+            fake_bot.user_roles_map = {"u_planner": ["planner"]}
+            sr_badge_embed = season_report.build_season_report_embed(
+                season_doc={"_id": "s1", "beginDate": {"$date": 1700000000000}, "endDate": {"$date": 1700600000000}},
+                report={"wealth": [{"userId": "u_planner", "money": 5000, "stocksValue": 7000}]},
+                company_names={},
+                user_names={"u_planner": "iamoldtwo"},
+                tab="wealth",
+                page=0,
+            )
+            badge_desc = getattr(sr_badge_embed, "description", "") or ""
+            self.assertIn(f"[iamoldtwo 〔📝企劃部〕]({bot_mod.BASE_URL}/accountInfo/u_planner)", badge_desc)
+            self.assertNotIn(r"\[", badge_desc)
+            self.assertNotIn(r"\]", badge_desc)
         finally:
             company_views.bot = orig_cv_bot
             season_report.bot = orig_sr_bot
