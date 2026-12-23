@@ -571,6 +571,7 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
                     "acgn_name": acgn_name,
                     "code": code,
                     "expires_at": expires_at,
+                    "acgn_generation": current_acgn_gen,
                 }
     if abort_msg is not None:
         await interaction.followup.send(abort_msg, ephemeral=True)

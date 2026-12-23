@@ -158,13 +158,17 @@ class BindVerifyView(discord.ui.View):
                 child.disabled = True
 
     def _is_pending_valid(self, pending: dict[str, object] | None, now: float) -> bool:
-        return (
+        if not (
             isinstance(pending, dict)
             and pending.get("code") == self.code
             and str(pending.get("acgn_user_id") or "") == self.acgn_user_id
             and now <= float(pending.get("expires_at") or 0.0)
             and now <= self.expires_at
-        )
+        ):
+            return False
+        recorded_acgn_gen = int(pending.get("acgn_generation", 0))
+        current_acgn_gen = _get_acgn_bind_state_generation(bot, self.acgn_user_id)
+        return recorded_acgn_gen == current_acgn_gen
 
     @discord.ui.button(label="📋 單獨顯示驗證碼", style=discord.ButtonStyle.primary, row=0)
     async def copy_code_btn(
