@@ -22,6 +22,8 @@ from acgnbot.bind_view import (
     BIND_VERIFY_TTL_SEC,
     BindVerifyView,
     _generate_bind_verify_code,
+    _get_bind_state_generation,
+    _invalidate_pending_bind,
     _resolve_acgn_account_name,
 )
 from acgnbot.charts import build_company_chart_message
@@ -458,9 +460,12 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
     bot = _get_bot()
     await interaction.response.defer(ephemeral=True)
     uid = _normalize_user_id_input(user)
+    discord_uid = int(interaction.user.id)
 
-    # 1) 先檢查自己是否已有綁定（免多打外部 API）
-    existing_self = await bot._run_db(bot.store.get_bound_account, interaction.user.id)
+    # 1) 於每使用者鎖內記錄起始代次並先檢查自己是否已有綁定（免多打外部 API）
+    async with bot.get_bind_user_lock(discord_uid):
+        start_gen = _get_bind_state_generation(bot, discord_uid)
+        existing_self = await bot._run_db(bot.store.get_bound_account, discord_uid)
     if existing_self is not None:
         if existing_self.acgn_user_id == uid:
             await interaction.followup.send(
@@ -519,22 +524,52 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
     except Exception as exc:
         log.debug("檢查 profile.ban 失敗（略過不阻擋驗證流程）: %s", exc)
 
-    # 5) 產生 10 分鐘有效的個人簡介驗證碼（僅存記憶體，透過每使用者鎖與驗證提交協調）
-    async with bot.get_bind_user_lock(interaction.user.id):
-        now = time.time()
-        if len(bot._pending_binds) > 500:
-            bot._pending_binds = {
-                k: v for k, v in bot._pending_binds.items()
-                if float(v.get("expires_at", 0.0)) > now
-            }
-        code = _generate_bind_verify_code()
-        expires_at = now + BIND_VERIFY_TTL_SEC
-        bot._pending_binds[interaction.user.id] = {
-            "acgn_user_id": uid,
-            "acgn_name": acgn_name,
-            "code": code,
-            "expires_at": expires_at,
-        }
+    # 5) 產生 10 分鐘有效的個人簡介驗證碼（僅存記憶體，透過每使用者鎖、代次與二次狀態檢查協調）
+    abort_msg: str | None = None
+    async with bot.get_bind_user_lock(discord_uid):
+        current_gen = _get_bind_state_generation(bot, discord_uid)
+        existing_self_after = await bot._run_db(bot.store.get_bound_account, discord_uid)
+        if existing_self_after is not None:
+            if existing_self_after.acgn_user_id == uid:
+                abort_msg = (
+                    f"ℹ️ 你目前已經綁定 ACGN 帳號 **{existing_self_after.acgn_user_name}**"
+                    f"（`{existing_self_after.acgn_user_id}`），無需重複綁定。"
+                )
+            else:
+                abort_msg = (
+                    f"⛔ 你目前已綁定 ACGN 帳號 **{existing_self_after.acgn_user_name}**"
+                    f"（`{existing_self_after.acgn_user_id}`），禁止重複綁定。\n"
+                    "若要更換綁定帳號，請先執行 `/unbind` 解除現有綁定後再重新 `/bind`。"
+                )
+        elif current_gen != start_gen:
+            abort_msg = (
+                "⚠️ 你的帳號綁定狀態在本次 `/bind` 查詢期間已有變更，"
+                "已自動取消這次驗證碼建立；如需綁定請重新執行 `/bind`。"
+            )
+        else:
+            existing_acgn_after = await bot._run_db(bot.store.get_bound_account_by_acgn_id, uid)
+            if existing_acgn_after is not None and existing_acgn_after.discord_user_id != discord_uid:
+                abort_msg = (
+                    f"⛔ ACGN 帳號 **{acgn_name}**（`{uid}`）已被其他 Discord 帳號綁定，禁止重複綁定。"
+                )
+            else:
+                now = time.time()
+                if len(bot._pending_binds) > 500:
+                    bot._pending_binds = {
+                        k: v for k, v in bot._pending_binds.items()
+                        if float(v.get("expires_at", 0.0)) > now
+                    }
+                code = _generate_bind_verify_code()
+                expires_at = now + BIND_VERIFY_TTL_SEC
+                bot._pending_binds[discord_uid] = {
+                    "acgn_user_id": uid,
+                    "acgn_name": acgn_name,
+                    "code": code,
+                    "expires_at": expires_at,
+                }
+    if abort_msg is not None:
+        await interaction.followup.send(abort_msg, ephemeral=True)
+        return
 
     embed = discord.Embed(
         title="🔐 請先驗證 ACGN 帳號所有權",
@@ -563,8 +598,10 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
 
 async def cmd_unbind(interaction: discord.Interaction) -> None:
     bot = _get_bot()
-    async with bot.get_bind_user_lock(interaction.user.id):
-        removed = await bot._run_db(bot.store.unbind_account, interaction.user.id)
+    discord_uid = int(interaction.user.id)
+    async with bot.get_bind_user_lock(discord_uid):
+        removed = await bot._run_db(bot.store.unbind_account, discord_uid)
+        _invalidate_pending_bind(bot, discord_uid)
     if removed:
         await bot._run_db(bot.refresh_bound_display_names_sync)
         await interaction.response.send_message("已解除你的 ACGN 帳號綁定。", ephemeral=True)

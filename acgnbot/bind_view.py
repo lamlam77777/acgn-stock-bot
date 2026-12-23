@@ -32,6 +32,35 @@ def _generate_bind_verify_code() -> str:
     return f"ACGN-{token}"
 
 
+def _get_bind_state_generation(target_bot: object, discord_user_id: int) -> int:
+    """讀取指定 Discord 使用者的綁定狀態代次（相容測試用輕量 mock）。"""
+    getter = getattr(target_bot, "get_bind_state_generation", None)
+    if callable(getter):
+        return int(getter(int(discord_user_id)))
+    gens = getattr(target_bot, "_bind_state_generations", None)
+    if isinstance(gens, dict):
+        return int(gens.get(int(discord_user_id), 0))
+    return 0
+
+
+def _invalidate_pending_bind(target_bot: object, discord_user_id: int) -> int:
+    """清除待驗證綁定並推進綁定狀態代次（須於每使用者鎖內呼叫，相容測試用輕量 mock）。"""
+    invalidator = getattr(target_bot, "invalidate_pending_bind", None)
+    if callable(invalidator):
+        return int(invalidator(int(discord_user_id)))
+    uid = int(discord_user_id)
+    pending = getattr(target_bot, "_pending_binds", None)
+    if isinstance(pending, dict):
+        pending.pop(uid, None)
+    gens = getattr(target_bot, "_bind_state_generations", None)
+    if not isinstance(gens, dict):
+        gens = {}
+        setattr(target_bot, "_bind_state_generations", gens)
+    new_gen = int(gens.get(uid, 0)) + 1
+    gens[uid] = new_gen
+    return new_gen
+
+
 async def _resolve_acgn_account_name(candidate_id: str) -> str | None:
     """透過 HTTP /userInfo 與 DDP accountInfo 雙軌驗證 ACGN User ID 並取得玩家名稱。"""
     try:
@@ -118,7 +147,7 @@ class BindVerifyView(discord.ui.View):
         pending = bot._pending_binds.get(self.discord_user_id)
         if not self._is_pending_valid(pending, now):
             if isinstance(pending, dict) and pending.get("code") == self.code:
-                bot._pending_binds.pop(self.discord_user_id, None)
+                _invalidate_pending_bind(bot, self.discord_user_id)
             self._disable_all()
             await interaction.response.edit_message(
                 content="⌛ 此驗證碼已過期或已被新的 `/bind` 請求取代，請使用最新一次 `/bind` 取得的驗證碼。",

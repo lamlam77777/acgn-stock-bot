@@ -3229,6 +3229,23 @@ class SubscriptionStore:
             return None
         return BoundAccount(**dict(row))
 
+    def list_bound_discord_ids_by_acgn_id(self, acgn_user_id: str) -> list[int]:
+        """依 ACGN User ID 查詢目前所有已綁定的 Discord User ID（遞增排序，供批次解綁鎖序使用）。"""
+        aid = (acgn_user_id or "").strip()
+        if not aid:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT discord_user_id
+                FROM user_bindings
+                WHERE acgn_user_id = ?
+                ORDER BY discord_user_id ASC
+                """,
+                (aid,),
+            ).fetchall()
+        return [int(r["discord_user_id"]) for r in rows]
+
     def set_bound_display_name(
         self,
         discord_user_id: int,

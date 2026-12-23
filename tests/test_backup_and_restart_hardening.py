@@ -2304,6 +2304,338 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
                 admin_mod.install(get_bot=orig_admin_bot, get_sync_rank_global_cooldown_sec=orig_admin_cd)
                 user_mod.install(get_bot=orig_user_bot, resolve_foundation_user_names=orig_user_resolve)
 
+    async def test_cmd_bind_aborts_when_force_bind_then_unbind_or_direct_unbind_occurs_during_api(self):
+        from acgnbot import admin_commands as admin_mod
+        from acgnbot import user_commands as user_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+            locks: dict[int, asyncio.Lock] = {}
+            gens: dict[int, int] = {}
+            target_uid = 556677889900112233
+
+            fake_bot = SimpleNamespace(
+                is_bot_owner=AsyncMock(return_value=True),
+                store=store,
+                api=SimpleNamespace(get_account_info=AsyncMock(return_value={"profile": {"ban": []}})),
+                _run_db=lambda fn, *a, **kw: asyncio.to_thread(fn, *a, **kw),
+                refresh_bound_display_names_sync=lambda: None,
+                get_bind_user_lock=lambda uid: locks.setdefault(int(uid), asyncio.Lock()),
+                _pending_binds={},
+                _bind_state_generations=gens,
+            )
+
+            orig_admin_bot = admin_mod._get_bot
+            orig_admin_cd = admin_mod._get_sync_rank_global_cooldown_sec
+            orig_user_bot = user_mod._get_bot
+            orig_user_resolve = user_mod._resolve_foundation_user_names
+            try:
+                admin_mod.install(get_bot=lambda: fake_bot, get_sync_rank_global_cooldown_sec=orig_admin_cd)
+                user_mod.install(get_bot=lambda: fake_bot, resolve_foundation_user_names=orig_user_resolve)
+
+                # 情境 1：/bind 等待外部 API 期間先 /force_bind 再 /unbind，DB 雖回到未綁定但代次已遞增，舊 /bind 不得寫入 pending
+                api_entered = asyncio.Event()
+                api_release = asyncio.Event()
+
+                async def _slow_resolve(uid: str) -> str:
+                    api_entered.set()
+                    await api_release.wait()
+                    return "舊驗證目標"
+
+                inter_bind_1 = SimpleNamespace(
+                    user=SimpleNamespace(id=target_uid),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
+                )
+                with patch.object(user_mod, "_resolve_acgn_account_name", side_effect=_slow_resolve):
+                    t_bind = asyncio.create_task(user_mod.cmd_bind(inter_bind_1, "acgn_old"))
+                    await asyncio.wait_for(api_entered.wait(), timeout=5.0)
+
+                    inter_fb = SimpleNamespace(
+                        user=SimpleNamespace(id=999999999999999999),
+                        response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                        followup=SimpleNamespace(send=AsyncMock()),
+                    )
+                    with patch.object(admin_mod, "_resolve_acgn_account_name", new=AsyncMock(return_value="強制綁定帳號")):
+                        await admin_mod.cmd_force_bind(inter_fb, str(target_uid), "acgn_forced", overwrite=True)
+
+                    inter_ub = SimpleNamespace(
+                        user=SimpleNamespace(id=target_uid),
+                        response=SimpleNamespace(send_message=AsyncMock()),
+                    )
+                    await user_mod.cmd_unbind(inter_ub)
+                    self.assertIsNone(store.get_bound_account(target_uid))
+
+                    api_release.set()
+                    await t_bind
+
+                self.assertNotIn(target_uid, fake_bot._pending_binds)
+                self.assertIn("已有變更", inter_bind_1.followup.send.await_args.args[0])
+
+                # 情境 2：/bind 等待外部 API 期間直接 /unbind（即使尚未有 DB 綁定），舊 /bind 仍須偵測代次變更並取消
+                api_entered.clear()
+                api_release.clear()
+                inter_bind_2 = SimpleNamespace(
+                    user=SimpleNamespace(id=target_uid),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
+                )
+                with patch.object(user_mod, "_resolve_acgn_account_name", side_effect=_slow_resolve):
+                    t_bind_2 = asyncio.create_task(user_mod.cmd_bind(inter_bind_2, "acgn_old_2"))
+                    await asyncio.wait_for(api_entered.wait(), timeout=5.0)
+
+                    inter_ub_2 = SimpleNamespace(
+                        user=SimpleNamespace(id=target_uid),
+                        response=SimpleNamespace(send_message=AsyncMock()),
+                    )
+                    await user_mod.cmd_unbind(inter_ub_2)
+
+                    api_release.set()
+                    await t_bind_2
+
+                self.assertNotIn(target_uid, fake_bot._pending_binds)
+                self.assertIn("已有變更", inter_bind_2.followup.send.await_args.args[0])
+
+                # 情境 3：/bind 等待外部 API 期間被 /force_bind 且未解綁，鎖內二次檢查必須拒絕建立 pending
+                api_entered.clear()
+                api_release.clear()
+                inter_bind_3 = SimpleNamespace(
+                    user=SimpleNamespace(id=target_uid),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
+                )
+                with patch.object(user_mod, "_resolve_acgn_account_name", side_effect=_slow_resolve):
+                    t_bind_3 = asyncio.create_task(user_mod.cmd_bind(inter_bind_3, "acgn_old_3"))
+                    await asyncio.wait_for(api_entered.wait(), timeout=5.0)
+
+                    inter_fb_3 = SimpleNamespace(
+                        user=SimpleNamespace(id=999999999999999999),
+                        response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                        followup=SimpleNamespace(send=AsyncMock()),
+                    )
+                    with patch.object(admin_mod, "_resolve_acgn_account_name", new=AsyncMock(return_value="新強制帳號")):
+                        await admin_mod.cmd_force_bind(inter_fb_3, str(target_uid), "acgn_forced_3", overwrite=True)
+
+                    api_release.set()
+                    await t_bind_3
+
+                self.assertNotIn(target_uid, fake_bot._pending_binds)
+                self.assertIn("禁止重複綁定", inter_bind_3.followup.send.await_args.args[0])
+            finally:
+                admin_mod.install(get_bot=orig_admin_bot, get_sync_rank_global_cooldown_sec=orig_admin_cd)
+                user_mod.install(get_bot=orig_user_bot, resolve_foundation_user_names=orig_user_resolve)
+
+    async def test_cmd_force_unbind_by_acgn_id_serializes_with_verify_and_invalidates_pending(self):
+        from acgnbot import admin_commands as admin_mod
+        from acgnbot import bind_view as bind_view_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+            locks: dict[int, asyncio.Lock] = {}
+            gens: dict[int, int] = {}
+            uid_bound = 660001
+            uid_pending = 660002
+            self.assertEqual(store.bind_account(uid_bound, "acgn_batch", "已綁定玩家", sync_roster=True)[0], "ok")
+
+            verify_api_entered = asyncio.Event()
+            verify_api_release = asyncio.Event()
+            verify_in_db = asyncio.Event()
+            release_verify_db = asyncio.Event()
+            unbind_entered_db = False
+
+            async def _get_acct_info(acgn_id: str, use_cache: bool = False):
+                verify_api_entered.set()
+                await verify_api_release.wait()
+                return {"about": {"description": "ACGN-BATCH1 ACGN-BATCH2"}}
+
+            async def _run_db(fn, *args, **kwargs):
+                nonlocal unbind_entered_db
+                name = getattr(fn, "__name__", "")
+                if name == "bind_account":
+                    verify_in_db.set()
+                    await release_verify_db.wait()
+                elif name == "unbind_by_acgn_user_id":
+                    unbind_entered_db = True
+                return await asyncio.to_thread(fn, *args, **kwargs)
+
+            fake_bot = SimpleNamespace(
+                is_bot_owner=AsyncMock(return_value=True),
+                store=store,
+                api=SimpleNamespace(get_account_info=_get_acct_info),
+                _run_db=_run_db,
+                refresh_bound_display_names_sync=lambda: None,
+                get_bind_user_lock=lambda uid: locks.setdefault(int(uid), asyncio.Lock()),
+                _pending_binds={
+                    uid_pending: {
+                        "acgn_user_id": "acgn_batch",
+                        "acgn_name": "批次目標",
+                        "code": "ACGN-BATCH1",
+                        "expires_at": time.time() + 300.0,
+                    },
+                },
+                _bind_state_generations=gens,
+            )
+
+            orig_admin_bot = admin_mod._get_bot
+            orig_admin_cd = admin_mod._get_sync_rank_global_cooldown_sec
+            orig_bv_bot = bind_view_mod.bot
+            try:
+                admin_mod.install(get_bot=lambda: fake_bot, get_sync_rank_global_cooldown_sec=orig_admin_cd)
+                bind_view_mod.install(bot=fake_bot)
+
+                # 1) 舊驗證按鈕等待 API 期間，ACGN ID 批次解綁執行並清除受影響使用者的 pending 與推進代次
+                view_1 = bind_view_mod.BindVerifyView(
+                    discord_user_id=uid_pending,
+                    acgn_user_id="acgn_batch",
+                    acgn_name="批次目標",
+                    code="ACGN-BATCH1",
+                    expires_at=time.time() + 300.0,
+                )
+                inter_v1 = SimpleNamespace(
+                    user=SimpleNamespace(id=uid_pending),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), edit_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
+                    edit_original_response=AsyncMock(),
+                )
+                t_v1 = asyncio.create_task((getattr(view_1.verify_btn, 'callback', None) or (lambda _i: view_1.verify_btn(_i, None)))(inter_v1))
+                await asyncio.wait_for(verify_api_entered.wait(), timeout=5.0)
+
+                inter_fu = SimpleNamespace(
+                    user=SimpleNamespace(id=999999999999999999),
+                    response=SimpleNamespace(send_message=AsyncMock()),
+                )
+                await admin_mod.cmd_force_unbind(inter_fu, "acgn_batch")
+                self.assertIsNone(store.get_bound_account(uid_bound))
+                self.assertNotIn(uid_pending, fake_bot._pending_binds)
+                self.assertGreaterEqual(gens.get(uid_bound, 0), 1)
+                self.assertGreaterEqual(gens.get(uid_pending, 0), 1)
+
+                verify_api_release.set()
+                await t_v1
+                # 舊驗證進入鎖時發現 pending 已被批次解綁清除，不得重新寫入綁定
+                self.assertIsNone(store.get_bound_account(uid_pending))
+                self.assertIn("已過期", inter_v1.edit_original_response.await_args.kwargs["content"])
+
+                # 2) 若驗證按鈕已進入使用者鎖寫入 DB，ACGN ID 批次解綁必須等待其鎖釋放後才執行刪除
+                verify_api_entered.clear()
+                verify_api_release.set()
+                verify_in_db.clear()
+                release_verify_db.clear()
+                unbind_entered_db = False
+                fake_bot._pending_binds[uid_pending] = {
+                    "acgn_user_id": "acgn_batch",
+                    "acgn_name": "批次目標",
+                    "code": "ACGN-BATCH2",
+                    "expires_at": time.time() + 300.0,
+                }
+                view_2 = bind_view_mod.BindVerifyView(
+                    discord_user_id=uid_pending,
+                    acgn_user_id="acgn_batch",
+                    acgn_name="批次目標",
+                    code="ACGN-BATCH2",
+                    expires_at=time.time() + 300.0,
+                )
+                inter_v2 = SimpleNamespace(
+                    user=SimpleNamespace(id=uid_pending),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), edit_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
+                    edit_original_response=AsyncMock(),
+                )
+                t_v2 = asyncio.create_task((getattr(view_2.verify_btn, 'callback', None) or (lambda _i: view_2.verify_btn(_i, None)))(inter_v2))
+                await asyncio.wait_for(verify_in_db.wait(), timeout=5.0)
+
+                inter_fu_2 = SimpleNamespace(
+                    user=SimpleNamespace(id=999999999999999999),
+                    response=SimpleNamespace(send_message=AsyncMock()),
+                )
+                t_fu_2 = asyncio.create_task(admin_mod.cmd_force_unbind(inter_fu_2, "acgn_batch"))
+                await asyncio.sleep(0.05)
+                self.assertFalse(unbind_entered_db)
+
+                release_verify_db.set()
+                await asyncio.gather(t_v2, t_fu_2)
+                self.assertTrue(unbind_entered_db)
+                self.assertIsNone(store.get_bound_account(uid_pending))
+                self.assertNotIn(uid_pending, fake_bot._pending_binds)
+            finally:
+                admin_mod.install(get_bot=orig_admin_bot, get_sync_rank_global_cooldown_sec=orig_admin_cd)
+                bind_view_mod.install(bot=orig_bv_bot)
+
+    async def test_force_unbind_confirm_view_invalidates_pending_and_blocks_stale_bind(self):
+        from acgnbot import admin_commands as admin_mod
+        from acgnbot import bind_view as bind_view_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+            locks: dict[int, asyncio.Lock] = {}
+            gens: dict[int, int] = {}
+            target_uid = 770001
+            self.assertEqual(store.bind_account(target_uid, "acgn_panel", "面板解綁測試", sync_roster=True)[0], "ok")
+            bound = store.get_bound_account(target_uid)
+            assert bound is not None
+
+            fake_bot = SimpleNamespace(
+                is_bot_owner=AsyncMock(return_value=True),
+                store=store,
+                api=SimpleNamespace(get_account_info=AsyncMock(return_value={"about": {"description": "ACGN-STALE9"}})),
+                _run_db=lambda fn, *a, **kw: asyncio.to_thread(fn, *a, **kw),
+                refresh_bound_display_names_sync=lambda: None,
+                get_bind_user_lock=lambda uid: locks.setdefault(int(uid), asyncio.Lock()),
+                _pending_binds={
+                    target_uid: {
+                        "acgn_user_id": "acgn_panel",
+                        "acgn_name": "面板解綁測試",
+                        "code": "ACGN-STALE9",
+                        "expires_at": time.time() + 300.0,
+                    },
+                },
+                _bind_state_generations=gens,
+            )
+
+            orig_admin_bot = admin_mod._get_bot
+            orig_admin_cd = admin_mod._get_sync_rank_global_cooldown_sec
+            orig_bv_bot = bind_view_mod.bot
+            try:
+                admin_mod.install(get_bot=lambda: fake_bot, get_sync_rank_global_cooldown_sec=orig_admin_cd)
+                bind_view_mod.install(bot=fake_bot)
+
+                confirm_view = admin_mod.ForceUnbindConfirmView(
+                    target=SimpleNamespace(id=target_uid, display_name="測試玩家"),
+                    acgn_user_id=bound.acgn_user_id,
+                    acgn_user_name=bound.acgn_user_name,
+                    expected_updated_at=bound.updated_at,
+                )
+                inter_confirm = SimpleNamespace(
+                    user=SimpleNamespace(id=999999999999999999),
+                    response=SimpleNamespace(edit_message=AsyncMock(), send_message=AsyncMock()),
+                )
+                await (getattr(confirm_view.confirm_btn, 'callback', None) or (lambda _i: confirm_view.confirm_btn(_i, None)))(inter_confirm)
+
+                self.assertIsNone(store.get_bound_account(target_uid))
+                self.assertNotIn(target_uid, fake_bot._pending_binds)
+                self.assertGreaterEqual(gens.get(target_uid, 0), 1)
+
+                # 確認面板解綁後，舊驗證按鈕不得重新生效
+                stale_view = bind_view_mod.BindVerifyView(
+                    discord_user_id=target_uid,
+                    acgn_user_id="acgn_panel",
+                    acgn_name="面板解綁測試",
+                    code="ACGN-STALE9",
+                    expires_at=time.time() + 300.0,
+                )
+                inter_stale = SimpleNamespace(
+                    user=SimpleNamespace(id=target_uid),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), edit_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
+                    edit_original_response=AsyncMock(),
+                )
+                await (getattr(stale_view.verify_btn, 'callback', None) or (lambda _i: stale_view.verify_btn(_i, None)))(inter_stale)
+                self.assertIsNone(store.get_bound_account(target_uid))
+                self.assertIn("已過期", inter_stale.response.edit_message.await_args.kwargs["content"])
+            finally:
+                admin_mod.install(get_bot=orig_admin_bot, get_sync_rank_global_cooldown_sec=orig_admin_cd)
+                bind_view_mod.install(bot=orig_bv_bot)
+
     async def test_prune_gcs_backups_rechecks_prune_hold_before_rm_after_ls(self):
         """GCS 清理在取得 ls 清單後、執行 rm 前若異常保護鎖已生效，必須立即中止刪除。"""
         with tempfile.TemporaryDirectory() as tmp:
