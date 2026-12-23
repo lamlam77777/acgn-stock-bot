@@ -256,7 +256,9 @@ class BindVerifyView(discord.ui.View):
                 )
                 return
 
-            # 驗證通過 → 單一交易內原子寫入帳號綁定與公開玩家名冊（維持嚴格 1 對 1 唯一檢查防搶綁）
+            # 驗證通過 → 單一 BEGIN IMMEDIATE 交易內核對 DB 層級 ACGN 代次並原子寫入帳號綁定與名冊
+            raw_db_acgn_gen = pending_after.get("db_acgn_generation") if isinstance(pending_after, dict) else None
+            expected_db_acgn_gen = int(raw_db_acgn_gen) if raw_db_acgn_gen is not None else None
             try:
                 status, conflict = await bot._run_db(
                     bot.store.bind_account,
@@ -264,6 +266,7 @@ class BindVerifyView(discord.ui.View):
                     acgn_user_id=self.acgn_user_id,
                     acgn_user_name=self.acgn_name,
                     sync_roster=True,
+                    expected_acgn_generation=expected_db_acgn_gen,
                 )
             except Exception as exc:
                 log.warning("寫入 ACGN 帳號綁定失敗 (discord_uid=%s): %s", self.discord_user_id, exc)
@@ -276,6 +279,13 @@ class BindVerifyView(discord.ui.View):
             if status in ("ok", "already_bound_same"):
                 _bump_acgn_bind_state_generation(bot, self.acgn_user_id)
             self._disable_all()
+        if status == "stale_generation":
+            await interaction.edit_original_response(
+                content="⌛ 此驗證碼已過期或目標 ACGN 帳號綁定狀態已變更，請重新執行 `/bind` 取得最新驗證碼。",
+                embed=None,
+                view=self,
+            )
+            return
         if status == "already_bound_same" and conflict is not None:
             await interaction.edit_original_response(
                 content=f"ℹ️ 你目前已經綁定 ACGN 帳號 **{conflict.acgn_user_name}**（`{conflict.acgn_user_id}`）。",

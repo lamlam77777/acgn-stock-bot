@@ -468,6 +468,7 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
     async with bot.get_bind_user_lock(discord_uid):
         start_gen = _get_bind_state_generation(bot, discord_uid)
         start_acgn_gen = _get_acgn_bind_state_generation(bot, uid)
+        start_db_acgn_gen = await bot._run_db(bot.store.get_acgn_bind_generation, uid)
         existing_self = await bot._run_db(bot.store.get_bound_account, discord_uid)
     if existing_self is not None:
         if existing_self.acgn_user_id == uid:
@@ -496,6 +497,7 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
         if len(exact_saved) == 1:
             uid = exact_saved[0].user_id
             start_acgn_gen = _get_acgn_bind_state_generation(bot, uid)
+            start_db_acgn_gen = await bot._run_db(bot.store.get_acgn_bind_generation, uid)
             acgn_name = await _resolve_acgn_account_name(uid) or exact_saved[0].name
 
     if not acgn_name:
@@ -533,6 +535,7 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
     async with bot.get_bind_user_lock(discord_uid):
         current_gen = _get_bind_state_generation(bot, discord_uid)
         current_acgn_gen = _get_acgn_bind_state_generation(bot, uid)
+        current_db_acgn_gen = await bot._run_db(bot.store.get_acgn_bind_generation, uid)
         existing_self_after = await bot._run_db(bot.store.get_bound_account, discord_uid)
         if existing_self_after is not None:
             if existing_self_after.acgn_user_id == uid:
@@ -546,7 +549,11 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
                     f"（`{existing_self_after.acgn_user_id}`），禁止重複綁定。\n"
                     "若要更換綁定帳號，請先執行 `/unbind` 解除現有綁定後再重新 `/bind`。"
                 )
-        elif current_gen != start_gen or current_acgn_gen != start_acgn_gen:
+        elif (
+            current_gen != start_gen
+            or current_acgn_gen != start_acgn_gen
+            or current_db_acgn_gen != start_db_acgn_gen
+        ):
             abort_msg = (
                 "⚠️ 帳號綁定狀態在本次 `/bind` 查詢期間已有變更，"
                 "已自動取消這次驗證碼建立；如需綁定請重新執行 `/bind`。"
@@ -572,6 +579,7 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
                     "code": code,
                     "expires_at": expires_at,
                     "acgn_generation": current_acgn_gen,
+                    "db_acgn_generation": current_db_acgn_gen,
                 }
     if abort_msg is not None:
         await interaction.followup.send(abort_msg, ephemeral=True)

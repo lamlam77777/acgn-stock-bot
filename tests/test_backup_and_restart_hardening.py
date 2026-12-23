@@ -1663,7 +1663,7 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(row1["name"], "舊版玩家新名")
 
             # 2. 模擬競態衝突（IntegrityError -> already_bound_same）且 saved_users 缺失：仍須補寫名冊
-            orig_connect = store._connect
+            orig_connect = store._connect_immediate
 
             class _RaceConnProxy:
                 def __init__(self, real_conn):
@@ -1689,7 +1689,7 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
                 with orig_connect() as real_conn:
                     yield _RaceConnProxy(real_conn)
 
-            with patch.object(store, "_connect", side_effect=_racy_connect):
+            with patch.object(store, "_connect_immediate", side_effect=_racy_connect):
                 status2, existing2 = store.bind_account(
                     discord_user_id=778900,
                     acgn_user_id="acgn_race_u2",
@@ -2890,6 +2890,154 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(store.get_bound_account(user_a))
                 self.assertNotIn(user_a, fake_bot._pending_binds)
                 self.assertIn("已過期", inter_v3.edit_original_response.await_args.kwargs["content"])
+            finally:
+                admin_mod.install(get_bot=orig_admin_bot, get_sync_rank_global_cooldown_sec=orig_admin_cd)
+                user_mod.install(get_bot=orig_user_bot, resolve_foundation_user_names=orig_user_resolve)
+                bind_view_mod.install(bot=orig_bv_bot)
+
+    async def test_verify_btn_rejects_bind_when_other_user_unbinds_between_gen_check_and_db_write(self):
+        from acgnbot import admin_commands as admin_mod
+        from acgnbot import bind_view as bind_view_mod
+        from acgnbot import user_commands as user_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+            locks: dict[int, asyncio.Lock] = {}
+            user_gens: dict[int, int] = {}
+            acgn_gens: dict[str, int] = {}
+            user_a = 920001000000000001
+            user_b = 920002000000000002
+
+            before_db_write = asyncio.Event()
+            release_db_write = asyncio.Event()
+            intercept_bind_account = False
+
+            async def _run_db(fn, *args, **kwargs):
+                if intercept_bind_account and getattr(fn, "__name__", "") == "bind_account":
+                    before_db_write.set()
+                    await release_db_write.wait()
+                return await asyncio.to_thread(fn, *args, **kwargs)
+
+            async def _get_acct_info(acgn_id: str, use_cache: bool = False):
+                pending_a = fake_bot._pending_binds.get(user_a) or {}
+                code_txt = str(pending_a.get("code") or "ACGN-RACE")
+                return {
+                    "profile": {"ban": []},
+                    "about": {"description": f"bio {code_txt}"},
+                }
+
+            fake_bot = SimpleNamespace(
+                is_bot_owner=AsyncMock(return_value=True),
+                store=store,
+                api=SimpleNamespace(get_account_info=_get_acct_info),
+                _run_db=_run_db,
+                refresh_bound_display_names_sync=lambda: None,
+                get_bind_user_lock=lambda uid: locks.setdefault(int(uid), asyncio.Lock()),
+                _pending_binds={},
+                _bind_state_generations=user_gens,
+                _acgn_bind_state_generations=acgn_gens,
+            )
+
+            orig_admin_bot = admin_mod._get_bot
+            orig_admin_cd = admin_mod._get_sync_rank_global_cooldown_sec
+            orig_user_bot = user_mod._get_bot
+            orig_user_resolve = user_mod._resolve_foundation_user_names
+            orig_bv_bot = bind_view_mod.bot
+            try:
+                admin_mod.install(get_bot=lambda: fake_bot, get_sync_rank_global_cooldown_sec=orig_admin_cd)
+                user_mod.install(get_bot=lambda: fake_bot, resolve_foundation_user_names=orig_user_resolve)
+                bind_view_mod.install(bot=fake_bot)
+
+                async def _setup_race_case(acgn_id: str):
+                    # B 先綁定 acgn_id；A 透過 cmd_bind 取得對應當時 DB 代次的 pending（模擬同代次跨使用者競態）
+                    self.assertEqual(store.bind_account(user_b, acgn_id, "玩家B目標", sync_roster=True)[0], "ok")
+                    db_gen_now = store.get_acgn_bind_generation(acgn_id)
+                    mem_gen_now = acgn_gens.get(acgn_id, 0)
+                    code = "ACGN-RACE99"
+                    exp = time.time() + 300.0
+                    fake_bot._pending_binds[user_a] = {
+                        "acgn_user_id": acgn_id,
+                        "acgn_name": "玩家B目標",
+                        "code": code,
+                        "expires_at": exp,
+                        "acgn_generation": mem_gen_now,
+                        "db_acgn_generation": db_gen_now,
+                    }
+                    return bind_view_mod.BindVerifyView(
+                        discord_user_id=user_a,
+                        acgn_user_id=acgn_id,
+                        acgn_name="玩家B目標",
+                        code=code,
+                        expires_at=exp,
+                    )
+
+                # 情境 1：A 通過鎖內記憶體 generation 檢查後停在 bind_account SQLite 寫入前 → 管理員執行 /force_unbind B
+                view_1 = await _setup_race_case("acgn_cross_fu")
+                intercept_bind_account = True
+                before_db_write.clear()
+                release_db_write.clear()
+                inter_v1 = SimpleNamespace(
+                    user=SimpleNamespace(id=user_a),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), edit_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
+                    edit_original_response=AsyncMock(),
+                )
+                t_v1 = asyncio.create_task(
+                    (getattr(view_1.verify_btn, "callback", None) or (lambda _i: view_1.verify_btn(_i, None)))(inter_v1)
+                )
+                await asyncio.wait_for(before_db_write.wait(), timeout=5.0)
+
+                inter_fu_b = SimpleNamespace(
+                    user=SimpleNamespace(id=999999999999999999),
+                    response=SimpleNamespace(send_message=AsyncMock()),
+                )
+                await admin_mod.cmd_force_unbind(inter_fu_b, str(user_b))
+                self.assertIsNone(store.get_bound_account(user_b))
+                self.assertIsNone(store.get_bound_account_by_acgn_id("acgn_cross_fu"))
+
+                release_db_write.set()
+                await t_v1
+                # SQLite BEGIN IMMEDIATE 內比對 acgn_bind_generations 發現代次已變，必須回傳 stale_generation 且不得寫入 A
+                self.assertIsNone(store.get_bound_account(user_a))
+                self.assertNotIn(user_a, fake_bot._pending_binds)
+                self.assertIn("已過期", inter_v1.edit_original_response.await_args.kwargs["content"])
+
+                # 情境 2：A 通過鎖內記憶體 generation 檢查後停在 bind_account SQLite 寫入前 → 管理員點擊 ForceUnbindConfirmView 解綁 B
+                view_2 = await _setup_race_case("acgn_cross_panel")
+                bound_b2 = store.get_bound_account(user_b)
+                assert bound_b2 is not None
+                before_db_write.clear()
+                release_db_write.clear()
+                inter_v2 = SimpleNamespace(
+                    user=SimpleNamespace(id=user_a),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), edit_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
+                    edit_original_response=AsyncMock(),
+                )
+                t_v2 = asyncio.create_task(
+                    (getattr(view_2.verify_btn, "callback", None) or (lambda _i: view_2.verify_btn(_i, None)))(inter_v2)
+                )
+                await asyncio.wait_for(before_db_write.wait(), timeout=5.0)
+
+                confirm_view = admin_mod.ForceUnbindConfirmView(
+                    target=SimpleNamespace(id=user_b, display_name="玩家B"),
+                    acgn_user_id=bound_b2.acgn_user_id,
+                    acgn_user_name=bound_b2.acgn_user_name,
+                    expected_updated_at=bound_b2.updated_at,
+                )
+                inter_confirm = SimpleNamespace(
+                    user=SimpleNamespace(id=999999999999999999),
+                    response=SimpleNamespace(edit_message=AsyncMock(), send_message=AsyncMock()),
+                )
+                await (getattr(confirm_view.confirm_btn, "callback", None) or (lambda _i: confirm_view.confirm_btn(_i, None)))(inter_confirm)
+                self.assertIsNone(store.get_bound_account(user_b))
+                self.assertIsNone(store.get_bound_account_by_acgn_id("acgn_cross_panel"))
+
+                release_db_write.set()
+                await t_v2
+                self.assertIsNone(store.get_bound_account(user_a))
+                self.assertNotIn(user_a, fake_bot._pending_binds)
+                self.assertIn("已過期", inter_v2.edit_original_response.await_args.kwargs["content"])
             finally:
                 admin_mod.install(get_bot=orig_admin_bot, get_sync_rank_global_cooldown_sec=orig_admin_cd)
                 user_mod.install(get_bot=orig_user_bot, resolve_foundation_user_names=orig_user_resolve)

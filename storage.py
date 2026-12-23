@@ -1725,6 +1725,14 @@ class SubscriptionStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS acgn_bind_generations (
+                    acgn_user_id TEXT PRIMARY KEY,
+                    generation INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
 
             conn.execute(
                 """
@@ -3030,6 +3038,44 @@ class SubscriptionStore:
         ]
 
     # ---------- Discord ↔ ACGN 帳號綁定 ----------
+    @staticmethod
+    def _get_acgn_bind_generation_conn(conn: sqlite3.Connection, acgn_user_id: str) -> int:
+        aid = (acgn_user_id or "").strip()
+        if not aid:
+            return 0
+        row = conn.execute(
+            "SELECT generation FROM acgn_bind_generations WHERE acgn_user_id = ?",
+            (aid,),
+        ).fetchone()
+        return int(row["generation"]) if row else 0
+
+    @staticmethod
+    def _bump_acgn_bind_generation_conn(conn: sqlite3.Connection, acgn_user_id: str) -> int:
+        aid = (acgn_user_id or "").strip()
+        if not aid:
+            return 0
+        conn.execute(
+            """
+            INSERT INTO acgn_bind_generations (acgn_user_id, generation)
+            VALUES (?, 1)
+            ON CONFLICT(acgn_user_id) DO UPDATE SET generation = generation + 1
+            """,
+            (aid,),
+        )
+        row = conn.execute(
+            "SELECT generation FROM acgn_bind_generations WHERE acgn_user_id = ?",
+            (aid,),
+        ).fetchone()
+        return int(row["generation"]) if row else 1
+
+    def get_acgn_bind_generation(self, acgn_user_id: str) -> int:
+        """讀取指定 ACGN 帳號在 SQLite 內的原子綁定狀態代次。"""
+        aid = (acgn_user_id or "").strip()
+        if not aid:
+            return 0
+        with self._connect() as conn:
+            return self._get_acgn_bind_generation_conn(conn, aid)
+
     def bind_account(
         self,
         discord_user_id: int,
@@ -3037,18 +3083,24 @@ class SubscriptionStore:
         acgn_user_name: str,
         *,
         sync_roster: bool = False,
+        expected_acgn_generation: int | None = None,
     ) -> tuple[str, BoundAccount | None]:
         """
-        1 對 1 綁定 Discord 帳號與 ACGN 帳號（禁止重複綁定）。
+        1 對 1 綁定 Discord 帳號與 ACGN 帳號（禁止重複綁定，BEGIN IMMEDIATE 序列化）。
         回傳 (status, existing_binding)：
         - ("ok", None)                 : 綁定成功
         - ("already_bound_same", row)  : 此 Discord 帳號已綁定同一個 ACGN 帳號
         - ("already_bound_other", row) : 此 Discord 帳號已綁定其他 ACGN 帳號（須先 /unbind）
         - ("acgn_taken", row)          : 此 ACGN 帳號已被其他 Discord 帳號綁定
+        - ("stale_generation", None)   : 目標 ACGN 帳號代次已於交易前變更（作廢）
         """
         uid = int(discord_user_id)
         now = time.time()
-        with self._connect() as conn:
+        with self._connect_immediate() as conn:
+            if expected_acgn_generation is not None:
+                current_gen = self._get_acgn_bind_generation_conn(conn, acgn_user_id)
+                if current_gen != int(expected_acgn_generation):
+                    return ("stale_generation", None)
             self_row = conn.execute(
                 """
                 SELECT discord_user_id, acgn_user_id, acgn_user_name, updated_at
@@ -3112,6 +3164,7 @@ class SubscriptionStore:
                     (acgn_user_id,),
                 ).fetchone()
                 return ("acgn_taken", BoundAccount(**dict(conflict_other)) if conflict_other else None)
+            self._bump_acgn_bind_generation_conn(conn, acgn_user_id)
             if sync_roster:
                 self._upsert_user_conn(
                     conn,
@@ -3144,6 +3197,7 @@ class SubscriptionStore:
             if cur.rowcount > 0:
                 self._prune_vip_deliveries_on_unbind_conn(conn, uid)
                 if removed.acgn_user_id:
+                    self._bump_acgn_bind_generation_conn(conn, str(removed.acgn_user_id))
                     self._cleanup_vip_user_snapshot_if_unmonitored_conn(
                         conn, str(removed.acgn_user_id)
                     )
@@ -3188,6 +3242,7 @@ class SubscriptionStore:
             if cur.rowcount > 0:
                 self._prune_vip_deliveries_on_unbind_conn(conn, uid)
                 if current.acgn_user_id:
+                    self._bump_acgn_bind_generation_conn(conn, str(current.acgn_user_id))
                     self._cleanup_vip_user_snapshot_if_unmonitored_conn(
                         conn, str(current.acgn_user_id)
                     )
@@ -3347,7 +3402,10 @@ class SubscriptionStore:
                 """,
                 (uid, aid, acgn_user_name, now),
             )
+            self._bump_acgn_bind_generation_conn(conn, aid)
             for old_acc in replaced:
+                if old_acc.acgn_user_id and old_acc.acgn_user_id != aid:
+                    self._bump_acgn_bind_generation_conn(conn, old_acc.acgn_user_id)
                 if old_acc.discord_user_id != uid or old_acc.acgn_user_id != aid:
                     self._prune_vip_deliveries_on_unbind_conn(conn, old_acc.discord_user_id)
                     self._cleanup_vip_user_snapshot_if_unmonitored_conn(
@@ -3377,6 +3435,7 @@ class SubscriptionStore:
                 """,
                 (aid,),
             ).fetchall()
+            self._bump_acgn_bind_generation_conn(conn, aid)
             if not rows:
                 return []
             conn.execute(
