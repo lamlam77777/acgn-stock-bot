@@ -19,7 +19,11 @@ from typing import TYPE_CHECKING
 import discord
 from discord import app_commands
 
-from acgnbot.bind_view import _invalidate_pending_bind, _resolve_acgn_account_name
+from acgnbot.bind_view import (
+    _bump_acgn_bind_state_generation,
+    _invalidate_pending_bind,
+    _resolve_acgn_account_name,
+)
 from acgnbot.formatting import (
     _format_safe_error,
     _normalize_user_id_input,
@@ -527,6 +531,10 @@ async def cmd_force_bind(
             return
 
         _invalidate_pending_bind(bot, target_discord_id)
+        _bump_acgn_bind_state_generation(bot, uid)
+        for old_acc in conflicts:
+            if old_acc.acgn_user_id and old_acc.acgn_user_id != uid:
+                _bump_acgn_bind_state_generation(bot, old_acc.acgn_user_id)
 
     displaced_uids = sorted(
         {int(b.discord_user_id) for b in conflicts if int(b.discord_user_id) != target_discord_id}
@@ -587,6 +595,8 @@ async def cmd_force_unbind(
         async with bot.get_bind_user_lock(discord_id):
             removed_one = await bot._run_db(bot.store.unbind_account_returning, discord_id)
             _invalidate_pending_bind(bot, discord_id)
+            if removed_one is not None and removed_one.acgn_user_id:
+                _bump_acgn_bind_state_generation(bot, removed_one.acgn_user_id)
         if removed_one is not None:
             removed_records.append(removed_one)
 
@@ -594,9 +604,10 @@ async def cmd_force_unbind(
         acgn_id = _normalize_user_id_input(raw)
         if acgn_id:
             db_uids = await bot._run_db(bot.store.list_bound_discord_ids_by_acgn_id, acgn_id)
+            pending_binds = bot._pending_binds
             pending_uids = [
                 int(k)
-                for k, v in list(getattr(bot, "_pending_binds", {}).items())
+                for k, v in list(pending_binds.items())
                 if isinstance(v, dict) and str(v.get("acgn_user_id") or "").strip() == acgn_id
             ]
             target_uids = sorted(set(db_uids) | set(pending_uids))
@@ -604,12 +615,13 @@ async def cmd_force_unbind(
                 for uid in target_uids:
                     await stack.enter_async_context(bot.get_bind_user_lock(uid))
                 removed_records = await bot._run_db(bot.store.unbind_by_acgn_user_id, acgn_id)
+                _bump_acgn_bind_state_generation(bot, acgn_id)
                 removed_uid_set = {int(rec.discord_user_id) for rec in removed_records}
                 for uid in target_uids:
                     if uid in removed_uid_set:
                         _invalidate_pending_bind(bot, uid)
                     else:
-                        pending_entry = getattr(bot, "_pending_binds", {}).get(uid)
+                        pending_entry = pending_binds.get(uid)
                         if (
                             isinstance(pending_entry, dict)
                             and str(pending_entry.get("acgn_user_id") or "").strip() == acgn_id
@@ -910,6 +922,7 @@ class ForceUnbindConfirmView(discord.ui.View):
             )
             if status == "deleted":
                 _invalidate_pending_bind(bot, target_id)
+                _bump_acgn_bind_state_generation(bot, self.acgn_user_id)
         if status == "deleted":
             await bot._run_db(bot.refresh_bound_display_names_sync)
         self._disable_all()

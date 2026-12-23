@@ -472,6 +472,7 @@ class ACGNStockBot(
         self._pending_binds: dict[int, dict[str, object]] = {}
         self._bind_user_locks: dict[int, asyncio.Lock] = {}
         self._bind_state_generations: dict[int, int] = {}
+        self._acgn_bind_state_generations: dict[str, int] = {}
         self._last_ddp_disconnect_notice_ts: float = 0.0
         self._last_ddp_disconnect_retry_ts: float = 0.0
         self._ddp_disconnect_generation: int = 0
@@ -1597,6 +1598,22 @@ class ACGNStockBot(
         self._pending_binds.pop(uid, None)
         new_gen = int(self._bind_state_generations.get(uid, 0)) + 1
         self._bind_state_generations[uid] = new_gen
+        return new_gen
+
+    def get_acgn_bind_state_generation(self, acgn_user_id: str) -> int:
+        """取得指定 ACGN 帳號目前的綁定狀態代次（供 /bind 跨 API 等待後偵測目標帳號並行變更）。"""
+        aid = (acgn_user_id or "").strip()
+        if not aid:
+            return 0
+        return int(self._acgn_bind_state_generations.get(aid, 0))
+
+    def bump_acgn_bind_state_generation(self, acgn_user_id: str) -> int:
+        """推進指定 ACGN 帳號的綁定狀態代次，使查詢等待中的舊 /bind 請求失效。"""
+        aid = (acgn_user_id or "").strip()
+        if not aid:
+            return 0
+        new_gen = int(self._acgn_bind_state_generations.get(aid, 0)) + 1
+        self._acgn_bind_state_generations[aid] = new_gen
         return new_gen
 
     async def _run_db(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:

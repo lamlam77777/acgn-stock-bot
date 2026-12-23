@@ -2636,6 +2636,109 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
                 admin_mod.install(get_bot=orig_admin_bot, get_sync_rank_global_cooldown_sec=orig_admin_cd)
                 bind_view_mod.install(bot=orig_bv_bot)
 
+    async def test_cmd_bind_aborts_when_acgn_id_batch_unbind_occurs_during_api_wait(self):
+        from acgnbot import admin_commands as admin_mod
+        from acgnbot import user_commands as user_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SubscriptionStore(Path(tmp) / "test.db", backup_dir=Path(tmp) / "backups")
+            locks: dict[int, asyncio.Lock] = {}
+            user_gens: dict[int, int] = {}
+            acgn_gens: dict[str, int] = {}
+            user_a = 880001000000000001
+            user_b = 880002000000000002
+
+            fake_bot = SimpleNamespace(
+                is_bot_owner=AsyncMock(return_value=True),
+                store=store,
+                api=SimpleNamespace(get_account_info=AsyncMock(return_value={"profile": {"ban": []}})),
+                _run_db=lambda fn, *a, **kw: asyncio.to_thread(fn, *a, **kw),
+                refresh_bound_display_names_sync=lambda: None,
+                get_bind_user_lock=lambda uid: locks.setdefault(int(uid), asyncio.Lock()),
+                _pending_binds={},
+                _bind_state_generations=user_gens,
+                _acgn_bind_state_generations=acgn_gens,
+            )
+
+            orig_admin_bot = admin_mod._get_bot
+            orig_admin_cd = admin_mod._get_sync_rank_global_cooldown_sec
+            orig_user_bot = user_mod._get_bot
+            orig_user_resolve = user_mod._resolve_foundation_user_names
+            try:
+                admin_mod.install(get_bot=lambda: fake_bot, get_sync_rank_global_cooldown_sec=orig_admin_cd)
+                user_mod.install(get_bot=lambda: fake_bot, resolve_foundation_user_names=orig_user_resolve)
+
+                api_entered = asyncio.Event()
+                api_release = asyncio.Event()
+
+                async def _slow_resolve(uid: str) -> str:
+                    api_entered.set()
+                    await api_release.wait()
+                    return "目標ACGN帳號"
+
+                # 情境 1：A 執行 /bind X 等待 API（尚未建立 pending）→ 管理員 force_bind X 給 B → 管理員以 ACGN ID X 批次解綁
+                # A 的 Discord generation 未變且 DB 已無 X 綁定，但 ACGN ID 代次已推進，A 的舊 /bind 必須中止且不得建立 pending
+                inter_bind_a = SimpleNamespace(
+                    user=SimpleNamespace(id=user_a),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
+                )
+                with patch.object(user_mod, "_resolve_acgn_account_name", side_effect=_slow_resolve):
+                    t_bind_a = asyncio.create_task(user_mod.cmd_bind(inter_bind_a, "acgn_target_x"))
+                    await asyncio.wait_for(api_entered.wait(), timeout=5.0)
+
+                    inter_fb_b = SimpleNamespace(
+                        user=SimpleNamespace(id=999999999999999999),
+                        response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                        followup=SimpleNamespace(send=AsyncMock()),
+                    )
+                    with patch.object(admin_mod, "_resolve_acgn_account_name", new=AsyncMock(return_value="目標ACGN帳號")):
+                        await admin_mod.cmd_force_bind(inter_fb_b, str(user_b), "acgn_target_x", overwrite=True)
+                    self.assertIsNotNone(store.get_bound_account(user_b))
+
+                    inter_fu_x = SimpleNamespace(
+                        user=SimpleNamespace(id=999999999999999999),
+                        response=SimpleNamespace(send_message=AsyncMock()),
+                    )
+                    await admin_mod.cmd_force_unbind(inter_fu_x, "acgn_target_x")
+                    self.assertIsNone(store.get_bound_account(user_b))
+                    self.assertEqual(user_gens.get(user_a, 0), 0)
+                    self.assertGreaterEqual(acgn_gens.get("acgn_target_x", 0), 2)
+
+                    api_release.set()
+                    await t_bind_a
+
+                self.assertNotIn(user_a, fake_bot._pending_binds)
+                self.assertIn("已有變更", inter_bind_a.followup.send.await_args.args[0])
+
+                # 情境 2：A 執行 /bind Y 等待 API（尚無人綁定 Y）→ 管理員直接以 ACGN ID Y 執行 /force_unbind
+                api_entered.clear()
+                api_release.clear()
+                inter_bind_y = SimpleNamespace(
+                    user=SimpleNamespace(id=user_a),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
+                )
+                with patch.object(user_mod, "_resolve_acgn_account_name", side_effect=_slow_resolve):
+                    t_bind_y = asyncio.create_task(user_mod.cmd_bind(inter_bind_y, "acgn_target_y"))
+                    await asyncio.wait_for(api_entered.wait(), timeout=5.0)
+
+                    inter_fu_y = SimpleNamespace(
+                        user=SimpleNamespace(id=999999999999999999),
+                        response=SimpleNamespace(send_message=AsyncMock()),
+                    )
+                    await admin_mod.cmd_force_unbind(inter_fu_y, "acgn_target_y")
+                    self.assertGreaterEqual(acgn_gens.get("acgn_target_y", 0), 1)
+
+                    api_release.set()
+                    await t_bind_y
+
+                self.assertNotIn(user_a, fake_bot._pending_binds)
+                self.assertIn("已有變更", inter_bind_y.followup.send.await_args.args[0])
+            finally:
+                admin_mod.install(get_bot=orig_admin_bot, get_sync_rank_global_cooldown_sec=orig_admin_cd)
+                user_mod.install(get_bot=orig_user_bot, resolve_foundation_user_names=orig_user_resolve)
+
     async def test_prune_gcs_backups_rechecks_prune_hold_before_rm_after_ls(self):
         """GCS 清理在取得 ls 清單後、執行 rm 前若異常保護鎖已生效，必須立即中止刪除。"""
         with tempfile.TemporaryDirectory() as tmp:

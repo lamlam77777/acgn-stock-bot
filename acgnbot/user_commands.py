@@ -21,7 +21,9 @@ from discord import app_commands
 from acgnbot.bind_view import (
     BIND_VERIFY_TTL_SEC,
     BindVerifyView,
+    _bump_acgn_bind_state_generation,
     _generate_bind_verify_code,
+    _get_acgn_bind_state_generation,
     _get_bind_state_generation,
     _invalidate_pending_bind,
     _resolve_acgn_account_name,
@@ -462,9 +464,10 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
     uid = _normalize_user_id_input(user)
     discord_uid = int(interaction.user.id)
 
-    # 1) 於每使用者鎖內記錄起始代次並先檢查自己是否已有綁定（免多打外部 API）
+    # 1) 於每使用者鎖內記錄起始代次（含目標 ACGN ID 代次）並先檢查自己是否已有綁定（免多打外部 API）
     async with bot.get_bind_user_lock(discord_uid):
         start_gen = _get_bind_state_generation(bot, discord_uid)
+        start_acgn_gen = _get_acgn_bind_state_generation(bot, uid)
         existing_self = await bot._run_db(bot.store.get_bound_account, discord_uid)
     if existing_self is not None:
         if existing_self.acgn_user_id == uid:
@@ -492,6 +495,7 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
         ]
         if len(exact_saved) == 1:
             uid = exact_saved[0].user_id
+            start_acgn_gen = _get_acgn_bind_state_generation(bot, uid)
             acgn_name = await _resolve_acgn_account_name(uid) or exact_saved[0].name
 
     if not acgn_name:
@@ -528,6 +532,7 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
     abort_msg: str | None = None
     async with bot.get_bind_user_lock(discord_uid):
         current_gen = _get_bind_state_generation(bot, discord_uid)
+        current_acgn_gen = _get_acgn_bind_state_generation(bot, uid)
         existing_self_after = await bot._run_db(bot.store.get_bound_account, discord_uid)
         if existing_self_after is not None:
             if existing_self_after.acgn_user_id == uid:
@@ -541,9 +546,9 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
                     f"（`{existing_self_after.acgn_user_id}`），禁止重複綁定。\n"
                     "若要更換綁定帳號，請先執行 `/unbind` 解除現有綁定後再重新 `/bind`。"
                 )
-        elif current_gen != start_gen:
+        elif current_gen != start_gen or current_acgn_gen != start_acgn_gen:
             abort_msg = (
-                "⚠️ 你的帳號綁定狀態在本次 `/bind` 查詢期間已有變更，"
+                "⚠️ 帳號綁定狀態在本次 `/bind` 查詢期間已有變更，"
                 "已自動取消這次驗證碼建立；如需綁定請重新執行 `/bind`。"
             )
         else:
@@ -600,9 +605,11 @@ async def cmd_unbind(interaction: discord.Interaction) -> None:
     bot = _get_bot()
     discord_uid = int(interaction.user.id)
     async with bot.get_bind_user_lock(discord_uid):
-        removed = await bot._run_db(bot.store.unbind_account, discord_uid)
+        removed = await bot._run_db(bot.store.unbind_account_returning, discord_uid)
         _invalidate_pending_bind(bot, discord_uid)
-    if removed:
+        if removed is not None and removed.acgn_user_id:
+            _bump_acgn_bind_state_generation(bot, removed.acgn_user_id)
+    if removed is not None:
         await bot._run_db(bot.refresh_bound_display_names_sync)
         await interaction.response.send_message("已解除你的 ACGN 帳號綁定。", ephemeral=True)
     else:

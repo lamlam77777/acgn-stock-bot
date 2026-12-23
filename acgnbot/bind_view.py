@@ -32,32 +32,83 @@ def _generate_bind_verify_code() -> str:
     return f"ACGN-{token}"
 
 
-def _get_bind_state_generation(target_bot: object, discord_user_id: int) -> int:
+def _get_bind_state_generation(target_bot: ACGNStockBot, discord_user_id: int) -> int:
     """讀取指定 Discord 使用者的綁定狀態代次（相容測試用輕量 mock）。"""
-    getter = getattr(target_bot, "get_bind_state_generation", None)
-    if callable(getter):
-        return int(getter(int(discord_user_id)))
-    gens = getattr(target_bot, "_bind_state_generations", None)
+    uid = int(discord_user_id)
+    try:
+        return int(target_bot.get_bind_state_generation(uid))
+    except AttributeError:
+        pass
+    try:
+        gens = target_bot._bind_state_generations
+    except AttributeError:
+        return 0
     if isinstance(gens, dict):
-        return int(gens.get(int(discord_user_id), 0))
+        return int(gens.get(uid, 0))
     return 0
 
 
-def _invalidate_pending_bind(target_bot: object, discord_user_id: int) -> int:
+def _invalidate_pending_bind(target_bot: ACGNStockBot, discord_user_id: int) -> int:
     """清除待驗證綁定並推進綁定狀態代次（須於每使用者鎖內呼叫，相容測試用輕量 mock）。"""
-    invalidator = getattr(target_bot, "invalidate_pending_bind", None)
-    if callable(invalidator):
-        return int(invalidator(int(discord_user_id)))
     uid = int(discord_user_id)
-    pending = getattr(target_bot, "_pending_binds", None)
+    try:
+        return int(target_bot.invalidate_pending_bind(uid))
+    except AttributeError:
+        pass
+    try:
+        pending = target_bot._pending_binds
+    except AttributeError:
+        pending = None
     if isinstance(pending, dict):
         pending.pop(uid, None)
-    gens = getattr(target_bot, "_bind_state_generations", None)
+    try:
+        gens = target_bot._bind_state_generations
+    except AttributeError:
+        gens = None
     if not isinstance(gens, dict):
         gens = {}
-        setattr(target_bot, "_bind_state_generations", gens)
+        target_bot._bind_state_generations = gens
     new_gen = int(gens.get(uid, 0)) + 1
     gens[uid] = new_gen
+    return new_gen
+
+
+def _get_acgn_bind_state_generation(target_bot: ACGNStockBot, acgn_user_id: str) -> int:
+    """讀取指定 ACGN 帳號的綁定狀態代次（相容測試用輕量 mock）。"""
+    aid = (acgn_user_id or "").strip()
+    if not aid:
+        return 0
+    try:
+        return int(target_bot.get_acgn_bind_state_generation(aid))
+    except AttributeError:
+        pass
+    try:
+        gens = target_bot._acgn_bind_state_generations
+    except AttributeError:
+        return 0
+    if isinstance(gens, dict):
+        return int(gens.get(aid, 0))
+    return 0
+
+
+def _bump_acgn_bind_state_generation(target_bot: ACGNStockBot, acgn_user_id: str) -> int:
+    """推進指定 ACGN 帳號的綁定狀態代次（相容測試用輕量 mock）。"""
+    aid = (acgn_user_id or "").strip()
+    if not aid:
+        return 0
+    try:
+        return int(target_bot.bump_acgn_bind_state_generation(aid))
+    except AttributeError:
+        pass
+    try:
+        gens = target_bot._acgn_bind_state_generations
+    except AttributeError:
+        gens = None
+    if not isinstance(gens, dict):
+        gens = {}
+        target_bot._acgn_bind_state_generations = gens
+    new_gen = int(gens.get(aid, 0)) + 1
+    gens[aid] = new_gen
     return new_gen
 
 
@@ -147,7 +198,7 @@ class BindVerifyView(discord.ui.View):
         pending = bot._pending_binds.get(self.discord_user_id)
         if not self._is_pending_valid(pending, now):
             if isinstance(pending, dict) and pending.get("code") == self.code:
-                _invalidate_pending_bind(bot, self.discord_user_id)
+                bot._pending_binds.pop(self.discord_user_id, None)
             self._disable_all()
             await interaction.response.edit_message(
                 content="⌛ 此驗證碼已過期或已被新的 `/bind` 請求取代，請使用最新一次 `/bind` 取得的驗證碼。",
@@ -217,7 +268,9 @@ class BindVerifyView(discord.ui.View):
                     view=self,
                 )
                 return
-            bot._pending_binds.pop(self.discord_user_id, None)
+            _invalidate_pending_bind(bot, self.discord_user_id)
+            if status in ("ok", "already_bound_same"):
+                _bump_acgn_bind_state_generation(bot, self.acgn_user_id)
             self._disable_all()
         if status == "already_bound_same" and conflict is not None:
             await interaction.edit_original_response(
