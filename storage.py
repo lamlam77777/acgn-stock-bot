@@ -6564,7 +6564,7 @@ class SubscriptionStore:
                 """
                 SELECT id, channel_id, user_id, company_id, company_name, price_field, direction, target_price, one_shot, triggered
                 FROM target_price_alerts
-                WHERE user_id = ? AND triggered = 0
+                WHERE user_id = ? AND (one_shot = 0 OR triggered = 0)
                 ORDER BY channel_id ASC, company_name ASC, id ASC
                 """,
                 (uid,),
@@ -6747,7 +6747,7 @@ class SubscriptionStore:
             for stype, tbl in self.SUB_TYPE_TABLE_MAP.items():
                 if stype == "target":
                     row = conn.execute(
-                        f"SELECT COUNT(*) AS cnt FROM {tbl} WHERE user_id = ? AND triggered = 0",
+                        f"SELECT COUNT(*) AS cnt FROM {tbl} WHERE user_id = ? AND (one_shot = 0 OR triggered = 0)",
                         (uid,),
                     ).fetchone()
                 else:
@@ -6770,7 +6770,7 @@ class SubscriptionStore:
         uid = int(user_id)
         if sub_type == "target":
             row = conn.execute(
-                f"SELECT COUNT(*) AS cnt FROM {tbl} WHERE user_id = ? AND triggered = 0",
+                f"SELECT COUNT(*) AS cnt FROM {tbl} WHERE user_id = ? AND (one_shot = 0 OR triggered = 0)",
                 (uid,),
             ).fetchone()
         else:

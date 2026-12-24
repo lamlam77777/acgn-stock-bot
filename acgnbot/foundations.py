@@ -485,7 +485,10 @@ async def _resolve_active_foundation(fid: str) -> dict | None:
     if bot is None or getattr(bot, "api", None) is None:
         return None
     try:
-        items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=False)
+        try:
+            items = await bot.api.get_all_foundations(keyword="", use_cache=False)
+        except AttributeError:
+            items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=False)
     except Exception:
         return None
     if not isinstance(items, list):
@@ -962,7 +965,10 @@ async def foundation_autocomplete(
     docs = list(bot.realtime.docs["foundations"].values())
     if not docs:
         try:
-            docs = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=True)
+            try:
+                docs = await bot.api.get_all_foundations(keyword="", use_cache=True)
+            except AttributeError:
+                docs = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=True)
         except Exception:
             docs = []
     kw = current.strip()

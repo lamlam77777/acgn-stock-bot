@@ -1082,13 +1082,16 @@ class ACGNStockClient:
         params: list[Any],
         sub_id: str,
         collected: dict[str, dict[str, dict[str, Any]]],
+        *,
+        timeout: float | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         """在已取得並發名額與限流配額後，執行單次短連線 DDP 訂閱並回傳集合資料。"""
-        async with websockets.connect(DDP_URL, open_timeout=self.timeout) as ws:
+        effective_timeout = self.timeout if timeout is None else max(0.1, float(timeout))
+        async with websockets.connect(DDP_URL, open_timeout=effective_timeout) as ws:
             await ws.send(json.dumps({"msg": "connect", "version": "1", "support": ["1"]}))
 
             while True:
-                raw = await asyncio.wait_for(ws.recv(), timeout=self.timeout)
+                raw = await asyncio.wait_for(ws.recv(), timeout=effective_timeout)
                 msg = json.loads(raw)
                 mtype = msg.get("msg")
                 if mtype == "connected":
@@ -1108,7 +1111,7 @@ class ACGNStockClient:
             )
 
             while True:
-                raw = await asyncio.wait_for(ws.recv(), timeout=self.timeout)
+                raw = await asyncio.wait_for(ws.recv(), timeout=effective_timeout)
                 msg = json.loads(raw)
                 mtype = msg.get("msg")
 
@@ -1150,6 +1153,8 @@ class ACGNStockClient:
         pub_name: str,
         params: list[Any],
         target_collections: set[str],
+        *,
+        timeout: float | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         """建立短連線 DDP、執行單次訂閱並於 ready 後立即 unsub。
 
@@ -1173,14 +1178,14 @@ class ACGNStockClient:
                             wait_sec = await try_acquire()
                             if wait_sec <= 0.0:
                                 return await self._run_ddp_subscribe_once(
-                                    pub_name, params, sub_id, collected
+                                    pub_name, params, sub_id, collected, timeout=timeout
                                 )
                         await asyncio.sleep(wait_sec)
                 else:
                     await self._sub_rate_limiter.acquire()
                     async with self._ddp_sem:
                         return await self._run_ddp_subscribe_once(
-                            pub_name, params, sub_id, collected
+                            pub_name, params, sub_id, collected, timeout=timeout
                         )
             except ConnectionClosed as exc:
                 if attempt + 1 >= max_attempts:
@@ -1458,6 +1463,53 @@ class ACGNStockClient:
         self._set_cached(cache_key, items, ttl=30.0)
         return items
 
+    async def get_all_foundations(
+        self,
+        keyword: str = "",
+        *,
+        max_pages: int = 10,
+        use_cache: bool = True,
+    ) -> list[dict[str, Any]]:
+        """分頁抓取全部進行中的新創計畫（每頁 12 筆，依 _id 去重）。"""
+        page_limit = max(1, int(max_pages))
+        cache_key = f"foundationListAll:{keyword}:{page_limit}"
+        if use_cache and hasattr(self, "_cache"):
+            cached = self._get_cached(cache_key)
+            if cached is not None:
+                return cached
+
+        merged: dict[str, dict[str, Any]] = {}
+        extra: list[dict[str, Any]] = []
+        for page in range(page_limit):
+            offset = page * 12
+            rows = await self.get_foundation_list(
+                keyword=keyword,
+                offset=offset,
+                use_cache=use_cache,
+            )
+            if not rows:
+                break
+            added_new = 0
+            for doc in rows:
+                if not isinstance(doc, dict):
+                    continue
+                fid = str(doc.get("_id") or "")
+                if fid:
+                    if fid not in merged:
+                        added_new += 1
+                    merged[fid] = doc
+                else:
+                    added_new += 1
+                    extra.append(doc)
+            if len(rows) < 12 or (page > 0 and added_new == 0):
+                break
+
+        items = list(merged.values()) + extra
+        items.sort(key=lambda f: _ejson_date_ms(f.get("createdAt")), reverse=True)
+        if hasattr(self, "_cache"):
+            self._set_cached(cache_key, items, ttl=30.0)
+        return items
+
     async def get_company_detail(self, company_id: str, use_cache: bool = True) -> dict[str, Any] | None:
         cache_key = f"companyDetail:{company_id}"
         company: dict[str, Any] | None = None
@@ -1679,7 +1731,7 @@ class ACGNStockClient:
         offset: int = 0,
         use_cache: bool = True,
     ) -> list[dict[str, Any]]:
-        cache_key = f"accountVipTitle:{user_id}:{offset}"
+        cache_key = f"accountVipTitle:page:{user_id}:{offset}"
         if use_cache:
             cached = self._get_cached(cache_key)
             if cached is not None:
@@ -2102,7 +2154,7 @@ class ACGNStockClient:
 
         # 1. 新創計畫（開季初期最活躍來源：創立人、經理人與依金額排序之出資者）
         try:
-            foundations = await self.get_foundation_list("", offset=0, use_cache=use_cache)
+            foundations = await self.get_all_foundations("", use_cache=use_cache)
             for f in foundations:
                 if not isinstance(f, dict):
                     continue
@@ -2315,7 +2367,7 @@ class ACGNStockClient:
         透過公開 DDP 訂閱 accountVipTitle 取得玩家在所有公司的 VIP 等級與分數。
         每頁 10 筆，依 (level, score) 由高到低排序。
         """
-        cache_key = f"accountVipTitle:{user_id}:{max_pages}"
+        cache_key = f"accountVipTitle:merged:{user_id}:{max_pages}"
         if use_cache:
             cached = self._get_cached(cache_key)
             if cached is not None:

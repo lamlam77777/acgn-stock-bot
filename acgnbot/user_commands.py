@@ -1198,7 +1198,10 @@ async def cmd_foundations(
     bot = _get_bot()
     await interaction.response.defer()
     try:
-        items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=False)
+        try:
+            items = await bot.api.get_all_foundations(keyword="", use_cache=False)
+        except AttributeError:
+            items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=False)
     except Exception as exc:
         await interaction.followup.send(_format_safe_error("查詢新創計畫", exc), ephemeral=True)
         return
@@ -1260,7 +1263,10 @@ async def cmd_sub_foundation(interaction: discord.Interaction) -> None:
     bot = _get_bot()
     await interaction.response.defer()
     try:
-        items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=False)
+        try:
+            items = await bot.api.get_all_foundations(keyword="", use_cache=False)
+        except AttributeError:
+            items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=False)
         seen_ids = [str(f["_id"]) for f in items if f.get("_id")]
         for f in items:
             await bot.schedule_foundation_end_check_async(f)
@@ -1307,7 +1313,10 @@ async def cmd_sub_foundation_invest(
     bot = _get_bot()
     await interaction.response.defer(ephemeral=True)
     try:
-        items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=False)
+        try:
+            items = await bot.api.get_all_foundations(keyword="", use_cache=False)
+        except AttributeError:
+            items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=False)
     except Exception as exc:
         await interaction.followup.send(_format_safe_error("查詢新創計畫", exc), ephemeral=True)
         return
@@ -2079,7 +2088,10 @@ async def ctx_quick_subscribe_message_target(
     if kind == "foundation":
         fdoc = None
         try:
-            items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=True)
+            try:
+                items = await bot.api.get_all_foundations(keyword="", use_cache=True)
+            except AttributeError:
+                items = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=True)
             for item in items:
                 if str(item.get("_id") or "") == ident:
                     fdoc = item

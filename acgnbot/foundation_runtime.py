@@ -220,7 +220,10 @@ class FoundationRuntimeMixin:
                 await self.schedule_foundation_end_check_async(info)
 
             # 2) 主動抓取一次盤面目前進行中的新創並排入到期檢查，同時補發斷線期間剛發起且未通知的新創
-            items = await self.api.get_foundation_list(keyword="", offset=0, use_cache=False)
+            try:
+                items = await self.api.get_all_foundations(keyword="", use_cache=False)
+            except AttributeError:
+                items = await self.api.get_foundation_list(keyword="", offset=0, use_cache=False)
             foundation_subs = await self._run_db(self.store.list_all_foundation_alerts)
             for f in items:
                 await self.schedule_foundation_end_check_async(f)
@@ -293,7 +296,10 @@ class FoundationRuntimeMixin:
                 foundation_list_ok = False
                 still_in_foundation = False
                 try:
-                    active_foundations = await self.api.get_foundation_list(keyword="", offset=0, use_cache=False)
+                    try:
+                        active_foundations = await self.api.get_all_foundations(keyword="", use_cache=False)
+                    except AttributeError:
+                        active_foundations = await self.api.get_foundation_list(keyword="", offset=0, use_cache=False)
                     if isinstance(active_foundations, list):
                         foundation_list_ok = True
                         still_in_foundation = any(str(f.get("_id") or "") == fid for f in active_foundations)

@@ -393,25 +393,38 @@ class ACGNStockBot(
     _ddp_disconnect_grace_config_version: int = 0
     _ddp_disconnect_grace_latest_sec: int | None = None
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        db_path: str | None = None,
+        store: SubscriptionStore | None = None,
+    ) -> None:
         super().__init__(intents=discord.Intents.default())
         self.tree = ACGNCommandTree(self)
-        db_path = os.getenv("DB_PATH", "acgn_bot.db")
+        if store is not None:
+            self.store = store
+            try:
+                store_db_path = str(store.db_path) if store.db_path else ""
+            except AttributeError:
+                store_db_path = ""
+            resolved_db_path = db_path or store_db_path or os.getenv("DB_PATH", "acgn_bot.db")
+        else:
+            resolved_db_path = db_path or os.getenv("DB_PATH", "acgn_bot.db")
+            self.store = SubscriptionStore(
+                resolved_db_path,
+                backup_dir=DB_BACKUP_DIR or None,
+                auto_restore_on_startup=DB_AUTO_RESTORE_ON_STARTUP,
+                require_existing_db=DB_REQUIRE_EXISTING_ON_STARTUP,
+            )
         museum_cache_dir = os.getenv(
             "MUSEUM_CACHE_DIR",
-            os.path.join(os.path.dirname(os.path.abspath(db_path)), "museum_cache"),
+            os.path.join(os.path.dirname(os.path.abspath(resolved_db_path)), "museum_cache"),
         )
         self.api = ACGNStockClient(
             cache_ttl=45.0,
             timeout=12.0,
             museum_cache_dir=museum_cache_dir,
             on_rate_limited=self._on_rate_limited,
-        )
-        self.store = SubscriptionStore(
-            db_path,
-            backup_dir=DB_BACKUP_DIR or None,
-            auto_restore_on_startup=DB_AUTO_RESTORE_ON_STARTUP,
-            require_existing_db=DB_REQUIRE_EXISTING_ON_STARTUP,
         )
         self.storyteller = MuseumAIStoryteller(
             store=self.store,
