@@ -12477,7 +12477,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.store.upsert_foundation_alert(8103, 104)
         self.store.upsert_market_event_alert(8103, 104, "high_price")
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.blacklisted_user_ids = {999}
         bot_inst.api = SimpleNamespace(
@@ -12576,7 +12576,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.store.upsert_scheduled_sub(8201, 201, "c1", "測試公司A", 60)
         self.store.upsert_price_alert(8202, 202, "c2", "測試公司B", 100, 100)
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.blacklisted_user_ids = set()
         bot_inst.api = SimpleNamespace(
@@ -12644,7 +12644,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         for uid in user_ids:
             self.store.upsert_scheduled_sub(8301, uid, "c1", "熱門公司", 60)
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.blacklisted_user_ids = set()
         bot_inst.api = SimpleNamespace(
@@ -12708,7 +12708,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.store.set_meta("current_round_id", "round_0")
         self.store.upsert_scheduled_sub(8401, 401, "c1", "第一季公司", 60)
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.blacklisted_user_ids = set()
         bot_inst._check_and_run_museum_refresh = AsyncMock()
@@ -12793,7 +12793,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.store.set_meta("current_round_id", "round_old")
         self.store.upsert_scheduled_sub(8501, 501, "c1", "長斷線測試公司", 60)
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.blacklisted_user_ids = set()
         bot_inst.api = SimpleNamespace(
@@ -12876,7 +12876,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
         self.store.upsert_price_alert(8602, 0, "c2", "混合公司B", 100, 100)
         self.store.upsert_price_alert(8602, 602, "c2", "混合公司B", 100, 100)
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.blacklisted_user_ids = set()
         bot_inst.api = SimpleNamespace(
@@ -13019,7 +13019,7 @@ export const siteList = {
         r36 = {"round": "round36", "num": 36, "year": 2026, "title": "第 36 賽季"}
         r37 = {"round": "round37", "num": 37, "year": 2026, "title": "第 37 賽季"}
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.museum_rounds = []
         bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
@@ -13130,7 +13130,7 @@ export const siteList = {
         r37 = {"round": "round37", "num": 37, "year": 2026, "title": "第 37 賽季"}
 
         # 模擬第一輪：原本已知 round36，偵測到 round37 但公司資料尚未部署
-        bot1 = bot_mod.ACGNStockBot()
+        bot1 = bot_mod.ACGNStockBot(store=self.store)
         bot1.store = self.store
         bot1.museum_rounds = [r36]
         bot1.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
@@ -13156,7 +13156,7 @@ export const siteList = {
                 sent_payloads.append(content or "")
                 return SimpleNamespace(id=5566)
 
-        bot2 = bot_mod.ACGNStockBot()
+        bot2 = bot_mod.ACGNStockBot(store=self.store)
         bot2.store = self.store
         bot2.museum_rounds = [r37, r36]
         bot2._save_json_meta("cache_museum_rounds", [r37, r36])
@@ -13223,7 +13223,7 @@ export const siteList = {
                 sent_payloads.append(content or "")
                 return SimpleNamespace(id=5577)
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.museum_rounds = [r36]
         bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
@@ -13299,7 +13299,7 @@ export const siteList = {
                 raise RuntimeError("round37 still deploying")
             return [{"_id": f"c_{round_key}", "companyName": f"{round_key}冠軍", "totalValue": 300000, "lastPrice": 300}]
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.museum_rounds = [r36]
         bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
@@ -13369,7 +13369,7 @@ export const siteList = {
                 raise RuntimeError("round37 not deployed yet")
             return [{"_id": "c37", "companyName": "新賽季冠軍", "totalValue": 777777, "lastPrice": 700}]
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.museum_rounds = []
         bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
@@ -13436,7 +13436,7 @@ export const siteList = {
                 raise RuntimeError("HTTP 404")
             return [{"_id": "c37", "companyName": "新賽季首冠", "totalValue": 654321, "lastPrice": 600}]
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.museum_rounds = []
         bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
@@ -13502,7 +13502,7 @@ export const siteList = {
                 raise RuntimeError("HTTP 404")
             return [{"_id": "c37", "companyName": "升級補驗冠軍", "totalValue": 555555, "lastPrice": 500}]
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.museum_rounds = []
         bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
@@ -13572,7 +13572,7 @@ export const siteList = {
                 raise RuntimeError("HTTP 404")
             return [{"_id": "c37", "companyName": "未來排程補驗冠軍", "totalValue": 666666, "lastPrice": 600}]
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.museum_rounds = []
         bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
@@ -13645,7 +13645,7 @@ export const siteList = {
                 raise RuntimeError("HTTP 404")
             return [{"_id": f"c_{round_key}", "companyName": f"{round_key}冠軍", "totalValue": 500000, "lastPrice": 500}]
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.museum_rounds = []
         bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
@@ -13717,7 +13717,7 @@ export const siteList = {
                 raise RuntimeError("HTTP 503 upstream outage")
             return [{"_id": f"c_{round_key}", "companyName": f"{round_key}冠軍", "totalValue": 500000, "lastPrice": 500}]
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.museum_rounds = []
         bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
@@ -13797,7 +13797,7 @@ export const siteList = {
                 raise RuntimeError("HTTP 404")
             return [{"_id": f"c_{round_key}", "companyName": f"{round_key}冠軍", "totalValue": 450000, "lastPrice": 450}]
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.museum_rounds = []
         bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
@@ -13878,7 +13878,7 @@ export const siteList = {
             ]
         )
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.museum_rounds = []
         bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
@@ -13950,7 +13950,7 @@ export const siteList = {
             real_api.get_museum_round_companies = AsyncMock(side_effect=fake_companies)  # type: ignore[method-assign]
             real_api.get_museum_round_users = AsyncMock(return_value={})  # type: ignore[method-assign]
 
-            bot_inst = bot_mod.ACGNStockBot()
+            bot_inst = bot_mod.ACGNStockBot(store=self.store)
             bot_inst.store = self.store
             bot_inst.museum_rounds = []
             bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
@@ -14005,7 +14005,7 @@ export const siteList = {
                 sent_payloads.append(content or "")
                 return SimpleNamespace(id=5630 + len(sent_payloads))
 
-        bot1 = bot_mod.ACGNStockBot()
+        bot1 = bot_mod.ACGNStockBot(store=self.store)
         bot1.store = self.store
         bot1.museum_rounds = [r38]
         bot1.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
@@ -14030,7 +14030,7 @@ export const siteList = {
 
         # 2) 模擬既有殘留狀態（outbox 已含 round39，但基準僅有 round38、ETag 仍為 etag-38）並重啟
         self.store.set_meta("museum_pending_announce_json", bot_mod.json.dumps([r39], ensure_ascii=False))
-        bot2 = bot_mod.ACGNStockBot()
+        bot2 = bot_mod.ACGNStockBot(store=self.store)
         bot2.store = self.store
         bot2.museum_rounds = [r38]
         bot2.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
@@ -14088,7 +14088,7 @@ export const siteList = {
                 return SimpleNamespace(id=5700 + len(sent_payloads))
 
         def _make_bot(companies_fn):
-            b = bot_mod.ACGNStockBot()
+            b = bot_mod.ACGNStockBot(store=self.store)
             b.store = self.store
             b.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
             b.get_channel = lambda cid: _FakeChannel() if cid == 9115 else None  # type: ignore[method-assign]
@@ -14169,7 +14169,7 @@ export const siteList = {
                 return SimpleNamespace(id=5750 + len(sent_payloads))
 
         def _make_bot(companies_fn):
-            b = bot_mod.ACGNStockBot()
+            b = bot_mod.ACGNStockBot(store=self.store)
             b.store = self.store
             b.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
             b.get_channel = lambda cid: _FakeChannel() if cid == 9116 else None  # type: ignore[method-assign]
@@ -14254,7 +14254,7 @@ export const siteList = {
             real_api.get_museum_round_companies = AsyncMock(side_effect=RuntimeError("HTTP 503"))  # type: ignore[method-assign]
             real_api.get_museum_round_users = AsyncMock(return_value={})  # type: ignore[method-assign]
 
-            bot_inst = bot_mod.ACGNStockBot()
+            bot_inst = bot_mod.ACGNStockBot(store=self.store)
             bot_inst.store = self.store
             bot_inst.museum_rounds = []
             bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
@@ -14333,7 +14333,7 @@ export const siteList = {
         r37 = {"round": "round37", "num": 37, "year": 2026, "title": "第 37 賽季"}
         self.store.set_meta("cache_museum_rounds", bot_mod.json.dumps([r37, r36], ensure_ascii=False))
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.museum_rounds = [r37, r36]
         bot_inst._museum_rounds_from_preload = False
@@ -14387,7 +14387,7 @@ export const siteList = {
             )
             real_api.get_museum_round_users = AsyncMock(return_value={})  # type: ignore[method-assign]
 
-            bot_inst = bot_mod.ACGNStockBot()
+            bot_inst = bot_mod.ACGNStockBot(store=self.store)
             bot_inst.store = self.store
             bot_inst.museum_rounds = []
             bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
@@ -14442,7 +14442,7 @@ export const siteList = {
                 return_value=[{"_id": "c37", "companyName": "Alpha37", "lastPrice": 100}]
             )
 
-            bot_inst = bot_mod.ACGNStockBot()
+            bot_inst = bot_mod.ACGNStockBot(store=self.store)
             bot_inst.store = self.store
             bot_inst.museum_rounds = [r37, r36]
             bot_inst._museum_rounds_from_preload = False
@@ -14487,7 +14487,7 @@ export const siteList = {
 
             real_api.get_museum_round_companies = AsyncMock(side_effect=_get_cos)  # type: ignore[method-assign]
 
-            bot_inst = bot_mod.ACGNStockBot()
+            bot_inst = bot_mod.ACGNStockBot(store=self.store)
             bot_inst.store = self.store
             bot_inst.museum_rounds = [r37, r36]
             bot_inst._museum_rounds_from_preload = False
@@ -14530,7 +14530,7 @@ export const siteList = {
         self.store.set_meta("museum_verified_rounds_json", "[]")
         self.store.set_meta("cache_museum_rounds", "[]")
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.museum_rounds = []
         bot_inst._museum_rounds_from_preload = False
@@ -14589,7 +14589,7 @@ export const siteList = {
                 raise RuntimeError("HTTP 404")
             return [{"_id": f"c_{round_key}", "companyName": f"{round_key}公司", "totalValue": 400000, "lastPrice": 400}]
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.museum_rounds = []
         bot_inst.start_museum_prefetch = lambda initial_delay=5.0: None  # type: ignore[method-assign]
@@ -15967,7 +15967,7 @@ class TestMainAuditP3Fixes(unittest.IsolatedAsyncioTestCase):
         import asyncio
         import time
 
-        bot_inst = bot_mod.ACGNStockBot()
+        bot_inst = bot_mod.ACGNStockBot(store=self.store)
         bot_inst.store = self.store
         bot_inst.is_closed = lambda: False  # type: ignore[method-assign]
 
@@ -16040,7 +16040,7 @@ class TestMainAuditP3Fixes(unittest.IsolatedAsyncioTestCase):
             user=SimpleNamespace(id=999),
             response=SimpleNamespace(edit_message=_fake_edit, send_message=AsyncMock()),
         )
-        fake_bot = bot_mod.ACGNStockBot()
+        fake_bot = bot_mod.ACGNStockBot(store=self.store)
         fake_bot.store = self.store
         fake_bot.is_bot_owner = AsyncMock(return_value=True)  # type: ignore[method-assign]
         fake_bot.refresh_bound_display_names_sync = lambda: None  # type: ignore[method-assign]
@@ -16142,6 +16142,242 @@ class TestMentionHelpEmbed(unittest.TestCase):
             "跨頻道",
         ):
             self.assertIn(expected, full_text)
+
+
+class TestP0ReliabilityBatch(unittest.IsolatedAsyncioTestCase):
+    """P0 批次修復回歸測試（H-01 ~ H-05）。"""
+
+    async def test_h01_get_company_logs_page_forwards_timeout(self) -> None:
+        from unittest import mock
+        import json as _json
+        import ddp_client as _ddp
+
+        client = _ddp.ACGNStockClient(timeout=12.0)
+        captured_open_timeouts: list[float] = []
+
+        class _FakeWS:
+            def __init__(self) -> None:
+                self._queue: list[str] = [_json.dumps({"msg": "connected", "session": "s1"})]
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def send(self, raw: str) -> None:
+                payload = _json.loads(raw)
+                if payload.get("msg") == "sub":
+                    sub_id = payload["id"]
+                    self._queue.append(
+                        _json.dumps(
+                            {
+                                "msg": "added",
+                                "collection": "log",
+                                "id": "log-1",
+                                "fields": {
+                                    "companyId": "comp-1",
+                                    "logType": "交易紀錄",
+                                    "createdAt": {"$date": 1700000000000},
+                                },
+                            }
+                        )
+                    )
+                    self._queue.append(_json.dumps({"msg": "ready", "subs": [sub_id]}))
+
+            async def recv(self) -> str:
+                return self._queue.pop(0)
+
+        def _fake_connect(url: str, *, open_timeout: float = 0.0, **kwargs):
+            captured_open_timeouts.append(open_timeout)
+            return _FakeWS()
+
+        with mock.patch.object(_ddp.websockets, "connect", side_effect=_fake_connect):
+            logs = await client.get_company_logs_page("comp-1", offset=30)
+
+        self.assertEqual(captured_open_timeouts, [10.0])
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(logs[0]["_id"], "log-1")
+
+    def test_h02_persistent_target_alert_stays_counted_and_visible_after_triggered(self) -> None:
+        from storage import SubQuotaExceededError, SubscriptionStore
+
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(os.path.join(td, "h02.db"))
+            uid = 1001
+            cid = 2001
+
+            persistent_id = store.add_target_price_alert(
+                channel_id=cid,
+                user_id=uid,
+                company_id="comp-A",
+                company_name="Company A",
+                price_field="lastPrice",
+                direction="gte",
+                target_price=100,
+                one_shot=False,
+                quota_limit=1,
+            )
+            store.set_target_price_triggered(persistent_id, True)
+
+            counts = store.count_user_subscriptions_by_type(uid)
+            self.assertEqual(counts["target"], 1)
+
+            all_subs = store.get_user_all_subscriptions(uid)
+            self.assertEqual([a.id for a in all_subs["target"]], [persistent_id])
+
+            with self.assertRaises(SubQuotaExceededError):
+                store.add_target_price_alert(
+                    channel_id=cid,
+                    user_id=uid,
+                    company_id="comp-B",
+                    company_name="Company B",
+                    price_field="lastPrice",
+                    direction="lte",
+                    target_price=50,
+                    one_shot=False,
+                    quota_limit=1,
+                )
+
+            # 單次觸發（one_shot=True）且已 triggered=1 仍不計入有效額度與清單
+            oneshot_id = store.add_target_price_alert(
+                channel_id=cid,
+                user_id=uid,
+                company_id="comp-C",
+                company_name="Company C",
+                price_field="lastPrice",
+                direction="gte",
+                target_price=200,
+                one_shot=True,
+                quota_limit=2,
+            )
+            store.set_target_price_triggered(oneshot_id, True)
+            self.assertEqual(store.count_user_subscriptions_by_type(uid)["target"], 1)
+            self.assertEqual([a.id for a in store.get_user_all_subscriptions(uid)["target"]], [persistent_id])
+
+    async def test_h03_get_all_foundations_paginates_and_end_check_finds_page2(self) -> None:
+        import time
+        from unittest import mock
+        import ddp_client as _ddp
+        from storage import SubscriptionStore
+
+        client = _ddp.ACGNStockClient(timeout=5.0)
+        called_offsets: list[int] = []
+
+        async def _fake_page(keyword: str = "", offset: int = 0, use_cache: bool = True):
+            called_offsets.append(offset)
+            if offset == 0:
+                return [{"_id": f"f{i}", "createdAt": {"$date": 1000 + i}} for i in range(12)]
+            if offset == 12:
+                return [
+                    {"_id": "f11", "createdAt": {"$date": 1011}},  # 重複項應自動去重
+                    {"_id": "f12", "createdAt": {"$date": 1012}},
+                    {"_id": "f13", "createdAt": {"$date": 1013}},
+                ]
+            return []
+
+        with mock.patch.object(client, "get_foundation_list", side_effect=_fake_page):
+            all_items = await client.get_all_foundations("", use_cache=False)
+
+        self.assertEqual(called_offsets, [0, 12])
+        self.assertEqual(len(all_items), 14)
+        self.assertEqual({d["_id"] for d in all_items}, {f"f{i}" for i in range(14)})
+
+        # 驗證 _wait_and_check_foundation_result 能透過 get_all_foundations 辨識第 2 頁新創，不誤判失敗
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(os.path.join(td, "h03.db"))
+            bot_inst = bot_mod.ACGNStockBot(store=store)
+            sent_messages: list[str] = []
+
+            async def _fake_get_company_detail(fid: str, use_cache: bool = False):
+                return None
+
+            all_foundations_calls = 0
+
+            async def _fake_get_all_foundations(keyword: str = "", use_cache: bool = False):
+                nonlocal all_foundations_calls
+                all_foundations_calls += 1
+                return [{"_id": "f-page2", "companyName": "Page2 Inc"}]
+
+            async def _fake_get_foundation_list(keyword: str = "", offset: int = 0, use_cache: bool = False):
+                return []
+
+            bot_inst.api = types.SimpleNamespace(
+                get_company_detail=_fake_get_company_detail,
+                get_all_foundations=_fake_get_all_foundations,
+                get_foundation_list=_fake_get_foundation_list,
+            )
+
+            async def _fake_send(channel_id: int, *args, **kwargs):
+                sent_messages.append(str(args or kwargs))
+
+            rescheduled: list[dict] = []
+
+            def _fake_reschedule(fid_arg: str, doc: dict) -> None:
+                rescheduled.append(dict(doc))
+
+            bot_inst._safe_send_channel = _fake_send  # type: ignore[assignment]
+            bot_inst.is_closed = lambda: False  # type: ignore[assignment]
+            bot_inst._reschedule_foundation_end_check = _fake_reschedule  # type: ignore[assignment]
+            now_sec = int(time.time())
+            info = {
+                "_id": "f-page2",
+                "companyName": "Page2 Inc",
+                "end_ts": now_sec - 60,
+            }
+
+            async def _no_sleep(_sec: float) -> None:
+                return None
+
+            with mock.patch("acgnbot.foundation_runtime.asyncio.sleep", side_effect=_no_sleep):
+                await bot_inst._wait_and_check_foundation_result("f-page2", info)
+
+            # 仍滯留在第 2 頁新創清單時，outcome 應保持 unknown（重試滿 4 次並排程覆查），不可誤發「創立失敗」通知
+            self.assertEqual(all_foundations_calls, 4)
+            self.assertEqual(len(rescheduled), 1)
+            self.assertEqual(rescheduled[0].get("retry_round"), 1)
+            self.assertEqual(sent_messages, [])
+
+    async def test_h04_vip_title_cache_keys_do_not_collide(self) -> None:
+        from unittest import mock
+        import ddp_client as _ddp
+
+        client = _ddp.ACGNStockClient(timeout=5.0)
+        ddp_calls: list[tuple[str, list]] = []
+
+        async def _fake_subscribe(pub_name: str, params: list, cols: set[str], *, timeout=None):
+            ddp_calls.append((pub_name, list(params)))
+            offset = params[1]
+            if offset == 10:
+                return {"vips": [{"companyId": "comp-offset10", "level": 2, "score": 200}]}
+            if offset == 0:
+                return {"vips": [{"companyId": "comp-offset0", "level": 5, "score": 900}]}
+            return {"vips": []}
+
+        with mock.patch.object(client, "_ddp_subscribe", side_effect=_fake_subscribe):
+            page_at_10 = await client.get_account_vip_titles("u1", offset=10, use_cache=True)
+            merged_10 = await client.get_user_vip_titles("u1", max_pages=10, use_cache=True)
+
+        self.assertEqual([r["companyId"] for r in page_at_10], ["comp-offset10"])
+        self.assertEqual([r["companyId"] for r in merged_10], ["comp-offset0"])
+        self.assertEqual(len(ddp_calls), 2)
+
+    def test_h05_bot_init_with_injected_store_ignores_default_db_path(self) -> None:
+        from unittest import mock
+        from storage import SubscriptionStore
+
+        with tempfile.TemporaryDirectory() as td:
+            default_db = os.path.join(td, "default.db")
+            isolated_db = os.path.join(td, "isolated.db")
+            default_store = SubscriptionStore(default_db)
+            default_store.add_blacklisted_user(999999, reason="prod-only", added_by=1)
+
+            isolated_store = SubscriptionStore(isolated_db)
+            with mock.patch.dict(os.environ, {"DB_PATH": default_db}):
+                bot_inst = bot_mod.ACGNStockBot(store=isolated_store)
+
+            self.assertIs(bot_inst.store, isolated_store)
+            self.assertNotIn(999999, bot_inst.blacklisted_user_ids)
 
 if __name__ == "__main__":
     unittest.main()

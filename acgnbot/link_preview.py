@@ -97,7 +97,10 @@ async def build_acgn_link_previews(
             elif kind == "foundation":
                 foundation = bot.realtime.docs["foundations"].get(item_id)
                 if not foundation:
-                    flist = await bot.api.get_foundation_list(use_cache=True)
+                    try:
+                        flist = await bot.api.get_all_foundations(use_cache=True)
+                    except AttributeError:
+                        flist = await bot.api.get_foundation_list(use_cache=True)
                     foundation = next((f for f in flist if str(f.get("_id")) == item_id), None)
 
                 if foundation:
