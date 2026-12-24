@@ -516,11 +516,12 @@ class TestSubscriptionStore(unittest.TestCase):
         self.assertEqual(self.store.remove_all_user_subscriptions(503), 1)
         self.assertEqual(self.store.list_channel_vip_alerts(1003), [])
 
-        # 5. 新賽季清理應清空全部 vip_alerts 與三張快照表
+        # 5. 新賽季清理應僅清除單一公司 vip_alerts，保留 all_vip／all_holdings，並清空三張快照表
         self.store.upsert_vip_alert(1001, 501, "company", "comp_a", "公司A")
         cleanup = self.store.cleanup_for_new_round()
-        self.assertEqual(cleanup["deleted_vip_alerts"], 3)
-        self.assertEqual(self.store.list_all_vip_alerts(), [])
+        self.assertEqual(cleanup["deleted_vip_alerts"], 1)
+        remaining_scopes = sorted(s.scope for s in self.store.list_all_vip_alerts())
+        self.assertEqual(remaining_scopes, ["all_holdings", "all_vip"])
         self.assertEqual(self.store.get_vip_user_snapshot("acgn_u1"), (False, {}))
         self.assertIsNone(self.store.get_vip_company_snapshot("comp_a"))
 

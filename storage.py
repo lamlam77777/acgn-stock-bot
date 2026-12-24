@@ -2515,8 +2515,9 @@ class SubscriptionStore:
         - 刪除前於同一交易內彙整各頻道受影響的非黑名單使用者與各類型清除筆數（affected_channels），
           若提供 new_round_id 則於同一交易將待發通知快照寫入 bot_meta（outbox），確保崩潰或中途例外後仍可補發
         - 清空 scheduled_subs、price_alerts、target_price_alerts、order_alerts、trade_alerts、
-          vip_alerts、foundation_invest_alerts 與舊賽季快照／送達紀錄
-        - 保留 user_bindings（帳號綁定）與 foundation_alerts／market_event_alerts
+          單一公司 vip_alerts（scope='company'）、foundation_invest_alerts 與舊賽季快照／送達紀錄
+        - 保留 user_bindings（帳號綁定）、全帳號 VIP 監察（vip_alerts 中 scope IN ('all_vip', 'all_holdings')）
+          與 foundation_alerts／market_event_alerts
         - 保留 saved_users 中已被任何使用者於 user_roster_prefs 釘選／設定別稱，或已綁定帳號的紀錄，
           僅清除其過期排行榜名次/財富，其餘一般名冊紀錄全數刪除。
         """
@@ -2537,11 +2538,12 @@ class SubscriptionStore:
         new_reset_token = uuid.uuid4().hex if has_backup_dir else ""
         with self._connect() as conn:
             for kind, table_name in cleared_tables:
+                where_extra = " AND scope = 'company'" if table_name == "vip_alerts" else ""
                 rows = conn.execute(
                     f"""
                     SELECT channel_id, user_id, COUNT(*) AS c
                     FROM {table_name}
-                    WHERE user_id NOT IN (SELECT user_id FROM blacklisted_users)
+                    WHERE user_id NOT IN (SELECT user_id FROM blacklisted_users){where_extra}
                     GROUP BY channel_id, user_id
                     """
                 ).fetchall()
@@ -2560,7 +2562,7 @@ class SubscriptionStore:
             del_target = conn.execute("DELETE FROM target_price_alerts").rowcount
             del_orders = conn.execute("DELETE FROM order_alerts").rowcount
             del_trades = conn.execute("DELETE FROM trade_alerts").rowcount
-            del_vip = conn.execute("DELETE FROM vip_alerts").rowcount
+            del_vip = conn.execute("DELETE FROM vip_alerts WHERE scope = 'company'").rowcount
             del_found_invest = conn.execute("DELETE FROM foundation_invest_alerts").rowcount
             conn.execute("DELETE FROM vip_user_monitors")
             conn.execute("DELETE FROM vip_user_snapshots")

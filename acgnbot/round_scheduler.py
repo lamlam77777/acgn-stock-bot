@@ -20,6 +20,7 @@ from acgnbot.config import (
 )
 from acgnbot.formatting import (
     _build_push_content,
+    build_allowed_mentions,
     _ejson_unix_sec,
     _format_utc8_ts,
     _set_timed_footer,
@@ -380,7 +381,7 @@ class RoundSchedulerMixin:
                 ("target", "指定價位通知"),
                 ("order", "新買賣單追蹤"),
                 ("trade", "即時成交追蹤"),
-                ("vip", "VIP 監察通知"),
+                ("vip", "單一公司 VIP 監察通知"),
                 ("foundation_invest", "新創投資追蹤"),
             )
             base_title = "🔔 新賽季開始 — 舊賽季訂閱已自動解除"
@@ -480,7 +481,8 @@ class RoundSchedulerMixin:
                             name="已自動保留項目（無需重新設定）",
                             value=(
                                 "• 帳號綁定（`/bind`）與已釘選／自訂別稱玩家名冊\n"
-                                "• 新創開辦通知（`/sub_foundation`）與市場事件通知（`/sub_market_events`）"
+                                "• 新創開辦通知（`/sub_foundation`）與市場事件通知（`/sub_market_events`）\n"
+                                "• 全部 VIP／全部持股監察（`/sub_vip`）"
                             ),
                             inline=False,
                         )
@@ -496,7 +498,7 @@ class RoundSchedulerMixin:
                                 ch_id,
                                 content=_build_push_content(embed, mentions),
                                 embed=embed,
-                                allowed_mentions=discord.AllowedMentions(users=bool(batch_uids)),
+                                allowed_mentions=build_allowed_mentions(batch_uids),
                                 recipient_user_ids=batch_uids if batch_uids else None,
                                 skip_subscription_recheck=True,
                             )

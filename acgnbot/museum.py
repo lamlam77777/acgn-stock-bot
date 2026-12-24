@@ -275,6 +275,7 @@ class MuseumTop3View(discord.ui.View):
         active_tab: str = "totalValue",
         user_map: dict[str, str] | None = None,
         wealth_data: dict | None = None,
+        api: Any = None,
     ) -> None:
         super().__init__(timeout=300)
         self.round_info = round_info
@@ -282,6 +283,7 @@ class MuseumTop3View(discord.ui.View):
         self.active_tab = active_tab
         self.user_map = user_map or {}
         self.wealth_data = wealth_data
+        self.api = api
 
         btn_specs = [
             ("totalValue", "總市值前 3"),
@@ -301,21 +303,40 @@ class MuseumTop3View(discord.ui.View):
 
     def _make_callback(self, target_tab: str):
         async def _callback(interaction: discord.Interaction) -> None:
+            wealth_data = self.wealth_data
+            deferred = False
+            if target_tab == "wealth" and wealth_data is None:
+                api_client = self.api or getattr(getattr(interaction, "client", None), "api", None)
+                rkey = str((self.round_info or {}).get("round") or "").strip()
+                if api_client is not None and rkey and hasattr(api_client, "get_museum_round_wealth_rank"):
+                    if hasattr(interaction.response, "defer"):
+                        await interaction.response.defer()
+                        deferred = True
+                    try:
+                        wealth_data = await api_client.get_museum_round_wealth_rank(rkey, use_cache=True)
+                        self.wealth_data = wealth_data
+                    except Exception as exc:
+                        log.warning("博物館前 3 名切換財富榜補抓失敗 (%s): %s", rkey, exc)
+
             embeds = build_museum_top3_embeds(
                 self.round_info,
                 self.companies,
                 sort_key=target_tab,
                 user_map=self.user_map,
-                wealth_data=self.wealth_data,
+                wealth_data=wealth_data,
             )
             view = MuseumTop3View(
                 self.round_info,
                 self.companies,
                 active_tab=target_tab,
                 user_map=self.user_map,
-                wealth_data=self.wealth_data,
+                wealth_data=wealth_data,
+                api=self.api,
             )
-            await interaction.response.edit_message(embeds=embeds, view=view)
+            if deferred:
+                await interaction.edit_original_response(embeds=embeds, view=view)
+            else:
+                await interaction.response.edit_message(embeds=embeds, view=view)
 
         return _callback
 

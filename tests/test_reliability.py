@@ -81,6 +81,10 @@ def _install_minimal_stubs() -> None:
             return _wrap
 
         class _DummyColor:
+            @staticmethod
+            def from_rgb(r, g, b):
+                return (r, g, b)
+
             @classmethod
             def brand_green(cls):
                 return cls(0x57F287)
@@ -7789,6 +7793,9 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
                 async def send(self, content=None, **kw):
                     sent.append({"kind": "followup", "content": content, **kw})
 
+            async def _edit_orig(**kw):
+                sent.append({"kind": "edit_original", **kw})
+
             inter = types.SimpleNamespace(
                 channel_id=ch_id,
                 user=types.SimpleNamespace(id=uid, mention=f"<@{uid}>", display_name=f"User{uid}"),
@@ -7796,6 +7803,7 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
                 data={},
                 response=_Resp(),
                 followup=_Followup(),
+                edit_original_response=_edit_orig,
             )
             return inter, sent
 
@@ -10401,7 +10409,8 @@ class TestNotificationReliability(unittest.IsolatedAsyncioTestCase):
                 user=types.SimpleNamespace(id=751, mention="<@751>"),
                 guild=None,
                 data={"values": ["finvest:fid_29"]},
-                response=types.SimpleNamespace(edit_message=AsyncMock(), send_message=AsyncMock()),
+                response=types.SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock(), send_message=AsyncMock()),
+                edit_original_response=AsyncMock(),
             )
             await sel1.callback(inter_sel)
         finally:
@@ -14774,7 +14783,8 @@ class TestCrossChannelMySubscriptions(unittest.IsolatedAsyncioTestCase):
             inter = types.SimpleNamespace(
                 user=types.SimpleNamespace(id=uid),
                 data={"values": ["price:1001:c1", "vip:1002:all_vip:"]},
-                response=types.SimpleNamespace(edit_message=fake_edit),
+                response=types.SimpleNamespace(defer=fake_edit, edit_message=fake_edit),
+                edit_original_response=fake_edit,
             )
             await view._on_select(inter)
             self.assertEqual(synced, 1)
@@ -14977,7 +14987,8 @@ class TestContextMenuExtensions(unittest.IsolatedAsyncioTestCase):
 
             inter = types.SimpleNamespace(
                 user=types.SimpleNamespace(id=301),
-                response=types.SimpleNamespace(send_message=fake_send),
+                response=types.SimpleNamespace(defer=fake_send, send_message=fake_send),
+                followup=types.SimpleNamespace(send=fake_send),
             )
             btn = view.btn_sub_price
             if hasattr(btn, "callback") and callable(btn.callback):
@@ -16378,6 +16389,215 @@ class TestP0ReliabilityBatch(unittest.IsolatedAsyncioTestCase):
 
             self.assertIs(bot_inst.store, isolated_store)
             self.assertNotIn(999999, bot_inst.blacklisted_user_ids)
+
+
+
+class TestP1ReliabilityBatch(unittest.IsolatedAsyncioTestCase):
+    """Phase 2 (P1: M-01 ~ M-05) 安全性、互動逾時、換季一致性與錯誤傳播回歸測試。"""
+
+    async def test_m01_allowed_mentions_whitelist_and_overflow_batching(self) -> None:
+        from acgnbot.formatting import _build_push_content, build_allowed_mentions, format_mentions
+
+        # 1. _build_push_content 超過 2000 字元時不得把 <@id> 切成半截
+        long_mentions = format_mentions([100000000000000000 + i for i in range(120)])
+        embed = bot_mod.discord.Embed(title="🔔 惡意公司 <@999999999999999999>")
+        built = _build_push_content(embed, long_mentions)
+        self.assertIsNotNone(built)
+        assert built is not None
+        self.assertLessEqual(len(built), 2000)
+        self.assertTrue(built.endswith(">"))
+
+        # 2. _send_channel_notification 強制白名單且超過 80 人分批補發 @通知
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(os.path.join(td, "m01.db"))
+            bot_inst = bot_mod.ACGNStockBot(store=store)
+            sent_calls: list[dict[str, object]] = []
+
+            class _FakeChannel(bot_mod.discord.abc.Messageable):
+                async def send(self, content=None, **kwargs):
+                    sent_calls.append({"content": content, **kwargs})
+                    return types.SimpleNamespace(id=len(sent_calls))
+
+            fake_ch = _FakeChannel()
+            bot_inst.get_channel = lambda _cid: fake_ch  # type: ignore[method-assign]
+
+            recips = [200000000000000000 + i for i in range(95)]
+            msg, status = await bot_inst._send_channel_notification(
+                12345,
+                content=_build_push_content(embed, format_mentions(recips)),
+                embed=embed,
+                allowed_mentions=bot_mod.discord.AllowedMentions(users=True),
+                recipient_user_ids=recips,
+            )
+            self.assertEqual(status, "ok")
+            self.assertIsNotNone(msg)
+            self.assertEqual(len(sent_calls), 2)
+
+            mentioned_ids: set[int] = set()
+            for call in sent_calls:
+                self.assertLessEqual(len(str(call["content"])), 2000)
+                am = call["allowed_mentions"]
+                am_users = getattr(am, "users", None)
+                if am_users is None:
+                    am_users = getattr(am, "kwargs", {}).get("users")
+                self.assertIsInstance(am_users, list)
+                ids_in_batch = {int(getattr(o, "id", 0)) for o in am_users}
+                self.assertNotIn(999999999999999999, ids_in_batch)
+                mentioned_ids.update(ids_in_batch)
+            self.assertEqual(mentioned_ids, set(recips))
+
+            # build_allowed_mentions 過濾無效與重複 ID
+            am_empty = build_allowed_mentions([])
+            users_empty = getattr(am_empty, "users", None)
+            if users_empty is None:
+                users_empty = getattr(am_empty, "kwargs", {}).get("users")
+            self.assertEqual(users_empty, [])
+
+    async def test_m02_interactions_defer_before_sync_realtime_watchers(self) -> None:
+        from unittest.mock import AsyncMock
+        import acgnbot.user_commands as uc_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(os.path.join(td, "m02.db"))
+            bot_inst = bot_mod.ACGNStockBot(store=store)
+            events: list[str] = []
+
+            async def _fake_sync():
+                events.append("sync")
+
+            bot_inst.sync_realtime_watchers = _fake_sync  # type: ignore[method-assign]
+            bot_inst.is_bot_owner = AsyncMock(return_value=False)  # type: ignore[method-assign]
+
+            orig_bot = bot_mod.bot
+            bot_mod.bot = bot_inst
+            try:
+                # 1. QuickSubscribeCompanyView
+                view = uc_mod.QuickSubscribeCompanyView(
+                    owner_id=501,
+                    channel_id=8001,
+                    company_id="comp_m02",
+                    company_name="測試公司 <@999>",
+                )
+
+                async def _defer(**_kw):
+                    events.append("defer")
+
+                sent_followup: list[dict] = []
+
+                async def _followup(content=None, **kw):
+                    events.append("followup")
+                    sent_followup.append({"content": content, **kw})
+
+                inter_q = types.SimpleNamespace(
+                    user=types.SimpleNamespace(id=501, mention="<@501>"),
+                    channel_id=8001,
+                    response=types.SimpleNamespace(defer=_defer, send_message=AsyncMock()),
+                    followup=types.SimpleNamespace(send=_followup),
+                )
+                btn = view.btn_sub_price
+                if hasattr(btn, "callback") and callable(btn.callback):
+                    await btn.callback(inter_q)
+                else:
+                    await btn(inter_q, None)
+                self.assertEqual(events, ["defer", "sync", "followup"])
+                self.assertIn("allowed_mentions", sent_followup[-1])
+
+                # 2. cmd_unsub_foundation
+                store.upsert_foundation_alert(8001, 501)
+                events.clear()
+                await uc_mod.cmd_unsub_foundation(inter_q)
+                self.assertEqual(events, ["defer", "sync", "followup"])
+
+                # 3. cmd_unsub_target
+                alert_id = store.add_target_price_alert(8001, 501, "comp_m02", "測試公司", "lastPrice", "gte", 100)
+                events.clear()
+                await uc_mod.cmd_unsub_target(inter_q, alert_id=alert_id)
+                self.assertEqual(events, ["defer", "sync", "followup"])
+            finally:
+                bot_mod.bot = orig_bot
+
+    def test_m03_cleanup_for_new_round_retains_global_vip_and_clears_company_vip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(os.path.join(td, "m03.db"))
+            store.upsert_vip_alert(9001, 601, "all_vip")
+            store.upsert_vip_alert(9001, 601, "all_holdings")
+            store.upsert_vip_alert(9001, 601, "company", "comp_1", "單一公司")
+            store.upsert_vip_alert(9002, 602, "all_vip")
+            store.upsert_vip_company_snapshot("comp_1", [{"userId": "u1", "score": 100}], None)
+
+            stats = store.cleanup_for_new_round("r1", "r2", "新賽季")
+            self.assertEqual(stats["deleted_vip_alerts"], 1)
+            remaining = [(s.channel_id, s.user_id, s.scope) for s in store.list_all_vip_alerts()]
+            self.assertEqual(
+                sorted(remaining),
+                [(9001, 601, "all_holdings"), (9001, 601, "all_vip"), (9002, 602, "all_vip")],
+            )
+            # 頻道 9002 只有跨季保留的 all_vip，不應列入受影響清單
+            self.assertIn(9001, stats["affected_channels"])
+            self.assertNotIn(9002, stats["affected_channels"])
+            self.assertIsNone(store.get_vip_company_snapshot("comp_1"))
+
+    async def test_m04_museum_auto_announcement_and_top3_view_lazy_fetch_wealth(self) -> None:
+        from unittest.mock import AsyncMock
+        from acgnbot.museum import MuseumTop3View
+
+        rinfo = {"round": "2026Q1", "title": "2026 Q1 賽季"}
+        companies = [{"_id": "c1", "companyName": "測試公司", "totalValue": 1000, "lastPrice": 10, "profit": 50, "capital": 500}]
+        wealth_payload = {
+            "rows": [{"rank": 1, "userId": "u1", "name": "首富玩家", "totalWealth": 999999}],
+            "url": "https://example.invalid/2026Q1/seasonalReport/",
+        }
+        fake_api = types.SimpleNamespace(
+            get_museum_round_wealth_rank=AsyncMock(return_value=wealth_payload),
+        )
+
+        # MuseumTop3View 以 wealth_data=None 建立時，點擊「玩家財富前 3」應動態補抓一次
+        view = MuseumTop3View(rinfo, companies, active_tab="totalValue", user_map={"u1": "首富玩家"}, wealth_data=None, api=fake_api)
+        edited: dict[str, object] = {}
+
+        async def _edit_orig(**kw):
+            edited.update(kw)
+
+        inter = types.SimpleNamespace(
+            client=types.SimpleNamespace(api=fake_api),
+            response=types.SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock()),
+            edit_original_response=_edit_orig,
+        )
+        cb = view._make_callback("wealth")
+        await cb(inter)
+        fake_api.get_museum_round_wealth_rank.assert_awaited_once_with("2026Q1", use_cache=True)
+        self.assertEqual(view.wealth_data, wealth_payload)
+        self.assertIn("embeds", edited)
+        embeds_out = edited["embeds"]
+        self.assertTrue(any("首富玩家" in (e.title or "") for e in embeds_out))
+
+    async def test_m05_storyteller_leader_cancel_raises_storyteller_error_for_follower(self) -> None:
+        from acgnbot.ai_storyteller import AIStorytellerError, MuseumAIStoryteller
+
+        started = asyncio.Event()
+        gate = asyncio.Event()
+
+        async def _slow_post(url, headers, body, timeout):
+            started.set()
+            await gate.wait()
+            return 200, {}, b"{}"
+
+        st = MuseumAIStoryteller(api_key="test-key", http_post=_slow_post)
+        payload = {"company_name": "測試角色"}
+
+        leader = asyncio.create_task(st.generate_story(kind="history", subject="測試角色", payload=payload, user_id=1))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        follower = asyncio.create_task(st.generate_story(kind="history", subject="測試角色", payload=payload, user_id=2))
+        await asyncio.sleep(0)
+
+        leader.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await leader
+
+        with self.assertRaises(AIStorytellerError) as ctx:
+            await follower
+        self.assertIn("已中斷", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -589,6 +589,7 @@ async def cmd_force_unbind(
         )
         return
 
+    await interaction.response.defer(ephemeral=True)
     removed_records = []
     discord_id = _parse_discord_user_id(raw)
     if discord_id is not None:
@@ -633,7 +634,7 @@ async def cmd_force_unbind(
                     _invalidate_pending_bind(bot, uid)
 
     if not removed_records:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"ℹ️ 找不到與 `{raw}` 相符的帳號綁定紀錄。",
             ephemeral=True,
         )
@@ -651,7 +652,7 @@ async def cmd_force_unbind(
         color=discord.Color.green(),
     )
     _set_timed_footer(embed)
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 class BlacklistReasonModal(discord.ui.Modal):
