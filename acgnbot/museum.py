@@ -594,9 +594,9 @@ def build_museum_company_directors_embed(
         description="\n".join(lines)[:4000],
         color=discord.Color.red() if company.get("isSeal") else discord.Color.teal(),
     )
-    pic = str(company.get("pictureSmall") or company.get("pictureBig") or "").strip()
-    if pic.startswith(("http://", "https://")):
-        embed.set_thumbnail(url=pic)
+    pic_url = _extract_museum_picture_url(company)
+    if pic_url:
+        embed.set_thumbnail(url=pic_url)
     page_hint = f"｜第 {cur_page + 1}/{total_pages} 頁" if total_pages > 1 else ""
     _set_timed_footer(embed, f"Museum {rkey} | Company ID: {cid}{page_hint}")
     return embed, total_pages

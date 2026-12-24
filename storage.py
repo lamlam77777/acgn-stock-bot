@@ -3368,7 +3368,7 @@ class SubscriptionStore:
         """
         限 Bot 擁有者／管理員使用的強制綁定（免簡介驗證）。
         - overwrite=False：維持 1 對 1 唯一檢查，衝突時不覆蓋並回傳衝突紀錄；相同綁定回傳 already_bound_same 並於同交易補寫名冊。
-        - overwrite=True ：於單一交易內自動解除雙方衝突的既有綁定、建立新的 1 對 1 綁定並同步玩家名冊，回傳被覆蓋的舊紀錄清單。
+        - overwrite=True ：若現有綁定即為同一對 (uid, aid)，保留既有 display_name 並回傳 already_bound_same；否則於單一交易內解除衝突綁定、建立新綁定並同步玩家名冊。
         """
         uid = int(discord_user_id)
         aid = acgn_user_id.strip()
@@ -3385,13 +3385,35 @@ class SubscriptionStore:
         with self._connect_immediate() as conn:
             rows = conn.execute(
                 """
-                SELECT discord_user_id, acgn_user_id, acgn_user_name, updated_at
+                SELECT discord_user_id, acgn_user_id, acgn_user_name,
+                       COALESCE(display_name, '') AS display_name, updated_at
                 FROM user_bindings
                 WHERE discord_user_id = ? OR acgn_user_id = ?
                 """,
                 (uid, aid),
             ).fetchall()
             replaced = [BoundAccount(**dict(r)) for r in rows]
+            if (
+                len(replaced) == 1
+                and replaced[0].discord_user_id == uid
+                and replaced[0].acgn_user_id == aid
+            ):
+                conn.execute(
+                    """
+                    UPDATE user_bindings
+                    SET acgn_user_name = ?, updated_at = ?
+                    WHERE discord_user_id = ?
+                    """,
+                    (acgn_user_name, now, uid),
+                )
+                if sync_roster:
+                    self._upsert_user_conn(
+                        conn,
+                        user_id=aid,
+                        name=acgn_user_name,
+                        now=now,
+                    )
+                return ("already_bound_same", replaced)
             if rows:
                 conn.execute(
                     "DELETE FROM user_bindings WHERE discord_user_id = ? OR acgn_user_id = ?",

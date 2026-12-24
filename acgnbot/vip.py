@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import math
+import time
 
 import discord
 
 from acgnbot.charts import build_season_quota_message
 from acgnbot.formatting import _ejson_unix_sec, _format_safe_error, fmt_num
+from acgnbot.logsetup import log
 from ddp_client import (
     ACGNStockClient,
     BASE_URL,
@@ -795,6 +797,23 @@ class VipPlanView(discord.ui.View):
                 child.disabled = True
 
 
+async def _ensure_fresh_seasons(
+    api: ACGNStockClient,
+    seasons: list[dict] | None,
+) -> list[dict]:
+    """若快取中的最新商業季度 endDate <= now_ms（已跨季結算），強制以 use_cache=False 重抓一次。"""
+    if seasons:
+        end_sec = _ejson_unix_sec(seasons[0].get("endDate"))
+        if end_sec is not None and (end_sec * 1000) <= int(time.time() * 1000):
+            try:
+                fresh = await api.get_recent_seasons(use_cache=False)
+                if fresh:
+                    return list(fresh)
+            except Exception as exc:
+                log.warning("商業季度過期重抓失敗，暫沿用快取季度: %s", exc)
+    return list(seasons or [])
+
+
 async def fetch_vip_plan_context(
     api: ACGNStockClient,
     store: SubscriptionStore,
@@ -816,6 +835,7 @@ async def fetch_vip_plan_context(
     if profile.get("name") or (user_http or {}).get("name"):
         await asyncio.to_thread(store.upsert_user, user_id=user_id, name=player_name)
 
+    seasons = await _ensure_fresh_seasons(api, seasons)
     cur_season = seasons[0] if seasons else {}
     season_id = str(cur_season.get("_id") or "")
     begin_sec = _ejson_unix_sec(cur_season.get("beginDate"))
@@ -1057,6 +1077,7 @@ async def build_single_company_vip_embed(
                 cur_score = float(v.get("score") or 0.0)
                 break
 
+        seasons = await _ensure_fresh_seasons(api, seasons)
         cur_season = seasons[0] if seasons else {}
         season_id = str(cur_season.get("_id") or "")
         begin_sec = _ejson_unix_sec(cur_season.get("beginDate"))

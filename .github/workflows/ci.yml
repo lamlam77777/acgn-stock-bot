@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - name: Checkout repository
@@ -56,4 +56,4 @@ jobs:
             echo "Test matrix did not succeed: $MATRIX_RESULT"
             exit 1
           fi
-          echo "All Python 3.11, 3.12, and 3.13 test suites passed."
+          echo "All Python 3.11, 3.12, 3.13, and 3.14 test suites passed."

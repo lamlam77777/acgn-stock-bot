@@ -155,6 +155,7 @@ def _install_minimal_stubs() -> None:
                 return self
 
             def set_thumbnail(self, *, url=""):
+                self.thumbnail = types.SimpleNamespace(url=url)
                 return self
 
             def set_image(self, *, url=""):
@@ -324,6 +325,10 @@ def _install_minimal_stubs() -> None:
         discord_mod.Embed = _DummyEmbed
         discord_mod.Color = _DummyColor
         discord_mod.Colour = _DummyColor
+        class _DummyDMChannel:
+            pass
+
+        discord_mod.DMChannel = _DummyDMChannel
         discord_mod.AllowedMentions = _DummyAllowedMentions
         discord_mod.Intents = _DummyIntents
         discord_mod.ButtonStyle = _DummyButtonStyle
@@ -16597,6 +16602,138 @@ class TestP1ReliabilityBatch(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(AIStorytellerError) as ctx:
             await follower
         self.assertIn("已中斷", str(ctx.exception))
+
+
+
+
+class TestP2PolishBatch(unittest.IsolatedAsyncioTestCase):
+    """Phase 3 (P2: L-01 ~ L-06) 體驗與維運優化回歸測試。"""
+
+    def test_l01_force_bind_overwrite_same_pair_preserves_display_name(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(os.path.join(td, "l01.db"))
+            self.assertEqual(store.bind_account(1001, "acgn_same", "原名")[0], "ok")
+            store.set_bound_display_name(1001, "我的帥氣別名")
+
+            status, replaced = store.force_bind_account(1001, "acgn_same", "更新後名稱", overwrite=True)
+            self.assertEqual(status, "already_bound_same")
+            self.assertEqual(len(replaced), 1)
+            bound = store.get_bound_account(1001)
+            self.assertIsNotNone(bound)
+            assert bound is not None
+            self.assertEqual(bound.display_name, "我的帥氣別名")
+            self.assertEqual(bound.acgn_user_name, "更新後名稱")
+
+    def test_l02_upsert_company_in_catalog_preserves_picture_small(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(os.path.join(td, "l02.db"))
+            bot_inst = bot_mod.ACGNStockBot(store=store)
+            bot_inst._upsert_company_in_catalog(
+                {
+                    "_id": "comp_l02",
+                    "companyName": "縮圖公司",
+                    "lastPrice": 100,
+                    "listPrice": 100,
+                    "totalValue": 5000,
+                    "tags": ["原創"],
+                    "pictureSmall": "https://cdn.example.invalid/small.png",
+                }
+            )
+            matched = [c for c in bot_inst.company_catalog if c.get("_id") == "comp_l02"]
+            self.assertEqual(len(matched), 1)
+            self.assertEqual(matched[0].get("pictureSmall"), "https://cdn.example.invalid/small.png")
+
+    def test_l03_museum_directors_embed_extracts_relative_picture_url(self) -> None:
+        from acgnbot.museum import build_museum_company_directors_embed
+
+        rinfo = {"round": "2026Q1", "title": "2026 Q1"}
+        company = {
+            "_id": "c_rel",
+            "companyName": "相對路徑縮圖公司",
+            "pictureSmall": "//img.example.invalid/thumb.png",
+            "totalRelease": 100,
+        }
+        embed, total_pages = build_museum_company_directors_embed(rinfo, company, [{"userId": "u1", "stocks": 100}])
+        self.assertEqual(total_pages, 1)
+        thumb_val = getattr(embed, "thumbnail_url", None) or getattr(getattr(embed, "thumbnail", None), "url", None)
+        self.assertEqual(thumb_val, "https://img.example.invalid/thumb.png")
+
+    async def test_l04_on_message_ignores_reply_mention_without_explicit_bot_tag(self) -> None:
+        from unittest.mock import AsyncMock
+
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(os.path.join(td, "l04.db"))
+            bot_inst = bot_mod.ACGNStockBot(store=store)
+            bot_user = types.SimpleNamespace(id=987654321, name="ACGNBot", display_name="ACGNBot", display_avatar=None)
+            if hasattr(type(bot_inst), "user") and isinstance(getattr(type(bot_inst), "user"), property):
+                bot_inst._connection = types.SimpleNamespace(user=bot_user)
+            else:
+                bot_inst.user = bot_user
+            bot_inst.is_bot_owner = AsyncMock(return_value=False)  # type: ignore[method-assign]
+
+            # 1. Reply Bot 推播但內容不含 <@bot_id> -> 不應觸發 /help 說明卡
+            reply_msg = types.SimpleNamespace(
+                author=types.SimpleNamespace(id=111, bot=False),
+                channel=types.SimpleNamespace(),
+                mentions=[bot_user],
+                reference=types.SimpleNamespace(message_id=555),
+                content="哇這檔漲好多",
+                reply=AsyncMock(),
+            )
+            await bot_inst.on_message(reply_msg)
+            reply_msg.reply.assert_not_awaited()
+
+            # 2. Reply 且內容明確標記 <@bot_id> -> 正常觸發說明卡
+            explicit_reply_msg = types.SimpleNamespace(
+                author=types.SimpleNamespace(id=222, bot=False),
+                channel=types.SimpleNamespace(),
+                mentions=[bot_user],
+                reference=types.SimpleNamespace(message_id=555),
+                content=f"<@{bot_user.id}> 怎麼用",
+                reply=AsyncMock(),
+            )
+            await bot_inst.on_message(explicit_reply_msg)
+            explicit_reply_msg.reply.assert_awaited_once()
+
+    async def test_l05_vip_plan_refetches_seasons_when_cached_season_expired(self) -> None:
+        import time
+        from unittest.mock import AsyncMock
+        from acgnbot.vip import _ensure_fresh_seasons
+
+        expired_ms = int((time.time() - 60) * 1000)
+        future_ms = int((time.time() + 86400) * 1000)
+        old_seasons = [{"_id": "season_old", "endDate": {"$date": expired_ms}}]
+        new_seasons = [{"_id": "season_new", "endDate": {"$date": future_ms}}]
+
+        fake_api = types.SimpleNamespace(
+            get_recent_seasons=AsyncMock(return_value=new_seasons),
+        )
+        res = await _ensure_fresh_seasons(fake_api, old_seasons)
+        fake_api.get_recent_seasons.assert_awaited_once_with(use_cache=False)
+        self.assertEqual(res[0]["_id"], "season_new")
+
+        # 尚未過期時不應重抓
+        fake_api.get_recent_seasons.reset_mock()
+        res2 = await _ensure_fresh_seasons(fake_api, new_seasons)
+        fake_api.get_recent_seasons.assert_not_awaited()
+        self.assertEqual(res2[0]["_id"], "season_new")
+
+    def test_l06_gitignore_ci_and_charts_font_manager_log_level(self) -> None:
+        import logging
+        from pathlib import Path
+        from acgnbot import charts as charts_mod
+
+        repo_root = Path(__file__).resolve().parent.parent
+        gitignore = (repo_root / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("!.env_example", gitignore)
+        self.assertNotIn("!.env.example", gitignore)
+
+        ci_yml = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn('"3.14"', ci_yml)
+
+        charts_mod._FONT_CONFIGURED = False
+        charts_mod._configure_cjk_font()
+        self.assertEqual(logging.getLogger("matplotlib.font_manager").level, logging.ERROR)
 
 
 if __name__ == "__main__":
