@@ -13,12 +13,17 @@ import asyncio
 import io
 import time
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
 
-from acgnbot.bind_view import _resolve_acgn_account_name
+from acgnbot.bind_view import (
+    _bump_acgn_bind_state_generation,
+    _invalidate_pending_bind,
+    _resolve_acgn_account_name,
+)
 from acgnbot.formatting import (
     _format_safe_error,
     _normalize_user_id_input,
@@ -525,7 +530,18 @@ async def cmd_force_bind(
             )
             return
 
-        bot._pending_binds.pop(target_discord_id, None)
+        _invalidate_pending_bind(bot, target_discord_id)
+        _bump_acgn_bind_state_generation(bot, uid)
+        for old_acc in conflicts:
+            if old_acc.acgn_user_id and old_acc.acgn_user_id != uid:
+                _bump_acgn_bind_state_generation(bot, old_acc.acgn_user_id)
+
+    displaced_uids = sorted(
+        {int(b.discord_user_id) for b in conflicts if int(b.discord_user_id) != target_discord_id}
+    )
+    for displaced_uid in displaced_uids:
+        async with bot.get_bind_user_lock(displaced_uid):
+            _invalidate_pending_bind(bot, displaced_uid)
 
     await bot._run_db(bot.refresh_bound_display_names_sync)
 
@@ -576,14 +592,45 @@ async def cmd_force_unbind(
     removed_records = []
     discord_id = _parse_discord_user_id(raw)
     if discord_id is not None:
-        existing = await bot._run_db(bot.store.get_bound_account, discord_id)
-        if existing is not None and (await bot._run_db(bot.store.unbind_account, discord_id)):
-            removed_records.append(existing)
+        async with bot.get_bind_user_lock(discord_id):
+            removed_one = await bot._run_db(bot.store.unbind_account_returning, discord_id)
+            _invalidate_pending_bind(bot, discord_id)
+            if removed_one is not None and removed_one.acgn_user_id:
+                _bump_acgn_bind_state_generation(bot, removed_one.acgn_user_id)
+        if removed_one is not None:
+            removed_records.append(removed_one)
 
     if not removed_records:
         acgn_id = _normalize_user_id_input(raw)
         if acgn_id:
-            removed_records = await bot._run_db(bot.store.unbind_by_acgn_user_id, acgn_id)
+            db_uids = await bot._run_db(bot.store.list_bound_discord_ids_by_acgn_id, acgn_id)
+            pending_binds = bot._pending_binds
+            pending_uids = [
+                int(k)
+                for k, v in list(pending_binds.items())
+                if isinstance(v, dict) and str(v.get("acgn_user_id") or "").strip() == acgn_id
+            ]
+            target_uids = sorted(set(db_uids) | set(pending_uids))
+            async with AsyncExitStack() as stack:
+                for uid in target_uids:
+                    await stack.enter_async_context(bot.get_bind_user_lock(uid))
+                removed_records = await bot._run_db(bot.store.unbind_by_acgn_user_id, acgn_id)
+                _bump_acgn_bind_state_generation(bot, acgn_id)
+                removed_uid_set = {int(rec.discord_user_id) for rec in removed_records}
+                for uid in target_uids:
+                    if uid in removed_uid_set:
+                        _invalidate_pending_bind(bot, uid)
+                    else:
+                        pending_entry = pending_binds.get(uid)
+                        if (
+                            isinstance(pending_entry, dict)
+                            and str(pending_entry.get("acgn_user_id") or "").strip() == acgn_id
+                        ):
+                            _invalidate_pending_bind(bot, uid)
+            extra_uids = sorted({int(rec.discord_user_id) for rec in removed_records} - set(target_uids))
+            for uid in extra_uids:
+                async with bot.get_bind_user_lock(uid):
+                    _invalidate_pending_bind(bot, uid)
 
     if not removed_records:
         await interaction.response.send_message(
@@ -866,12 +913,16 @@ class ForceUnbindConfirmView(discord.ui.View):
             )
             return
         target_id = int(self.target.id)
-        status, current_binding = await bot._run_db(
-            bot.store.unbind_account_if_matches,
-            target_id,
-            self.acgn_user_id,
-            self.expected_updated_at,
-        )
+        async with bot.get_bind_user_lock(target_id):
+            status, current_binding = await bot._run_db(
+                bot.store.unbind_account_if_matches,
+                target_id,
+                self.acgn_user_id,
+                self.expected_updated_at,
+            )
+            if status == "deleted":
+                _invalidate_pending_bind(bot, target_id)
+                _bump_acgn_bind_state_generation(bot, self.acgn_user_id)
         if status == "deleted":
             await bot._run_db(bot.refresh_bound_display_names_sync)
         self._disable_all()

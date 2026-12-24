@@ -471,6 +471,8 @@ class ACGNStockBot(
         self._mention_link_cooldowns: dict[int, float] = {}
         self._pending_binds: dict[int, dict[str, object]] = {}
         self._bind_user_locks: dict[int, asyncio.Lock] = {}
+        self._bind_state_generations: dict[int, int] = {}
+        self._acgn_bind_state_generations: dict[str, int] = {}
         self._last_ddp_disconnect_notice_ts: float = 0.0
         self._last_ddp_disconnect_retry_ts: float = 0.0
         self._ddp_disconnect_generation: int = 0
@@ -1585,6 +1587,34 @@ class ACGNStockBot(
             lock = asyncio.Lock()
             self._bind_user_locks[uid] = lock
         return lock
+
+    def get_bind_state_generation(self, discord_user_id: int) -> int:
+        """取得指定 Discord 使用者目前的綁定狀態代次（供 /bind 跨 API 等待後偵測並行變更）。"""
+        return int(self._bind_state_generations.get(int(discord_user_id), 0))
+
+    def invalidate_pending_bind(self, discord_user_id: int) -> int:
+        """清除指定使用者的待驗證綁定並推進狀態代次（須於 get_bind_user_lock 內呼叫）。"""
+        uid = int(discord_user_id)
+        self._pending_binds.pop(uid, None)
+        new_gen = int(self._bind_state_generations.get(uid, 0)) + 1
+        self._bind_state_generations[uid] = new_gen
+        return new_gen
+
+    def get_acgn_bind_state_generation(self, acgn_user_id: str) -> int:
+        """取得指定 ACGN 帳號目前的綁定狀態代次（供 /bind 跨 API 等待後偵測目標帳號並行變更）。"""
+        aid = (acgn_user_id or "").strip()
+        if not aid:
+            return 0
+        return int(self._acgn_bind_state_generations.get(aid, 0))
+
+    def bump_acgn_bind_state_generation(self, acgn_user_id: str) -> int:
+        """推進指定 ACGN 帳號的綁定狀態代次，使查詢等待中的舊 /bind 請求失效。"""
+        aid = (acgn_user_id or "").strip()
+        if not aid:
+            return 0
+        new_gen = int(self._acgn_bind_state_generations.get(aid, 0)) + 1
+        self._acgn_bind_state_generations[aid] = new_gen
+        return new_gen
 
     async def _run_db(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """將同步 SQLite 操作移至背景執行緒執行，避免資料庫鎖等待阻塞 asyncio 事件迴圈。"""

@@ -32,6 +32,86 @@ def _generate_bind_verify_code() -> str:
     return f"ACGN-{token}"
 
 
+def _get_bind_state_generation(target_bot: ACGNStockBot, discord_user_id: int) -> int:
+    """讀取指定 Discord 使用者的綁定狀態代次（相容測試用輕量 mock）。"""
+    uid = int(discord_user_id)
+    try:
+        return int(target_bot.get_bind_state_generation(uid))
+    except AttributeError:
+        pass
+    try:
+        gens = target_bot._bind_state_generations
+    except AttributeError:
+        return 0
+    if isinstance(gens, dict):
+        return int(gens.get(uid, 0))
+    return 0
+
+
+def _invalidate_pending_bind(target_bot: ACGNStockBot, discord_user_id: int) -> int:
+    """清除待驗證綁定並推進綁定狀態代次（須於每使用者鎖內呼叫，相容測試用輕量 mock）。"""
+    uid = int(discord_user_id)
+    try:
+        return int(target_bot.invalidate_pending_bind(uid))
+    except AttributeError:
+        pass
+    try:
+        pending = target_bot._pending_binds
+    except AttributeError:
+        pending = None
+    if isinstance(pending, dict):
+        pending.pop(uid, None)
+    try:
+        gens = target_bot._bind_state_generations
+    except AttributeError:
+        gens = None
+    if not isinstance(gens, dict):
+        gens = {}
+        target_bot._bind_state_generations = gens
+    new_gen = int(gens.get(uid, 0)) + 1
+    gens[uid] = new_gen
+    return new_gen
+
+
+def _get_acgn_bind_state_generation(target_bot: ACGNStockBot, acgn_user_id: str) -> int:
+    """讀取指定 ACGN 帳號的綁定狀態代次（相容測試用輕量 mock）。"""
+    aid = (acgn_user_id or "").strip()
+    if not aid:
+        return 0
+    try:
+        return int(target_bot.get_acgn_bind_state_generation(aid))
+    except AttributeError:
+        pass
+    try:
+        gens = target_bot._acgn_bind_state_generations
+    except AttributeError:
+        return 0
+    if isinstance(gens, dict):
+        return int(gens.get(aid, 0))
+    return 0
+
+
+def _bump_acgn_bind_state_generation(target_bot: ACGNStockBot, acgn_user_id: str) -> int:
+    """推進指定 ACGN 帳號的綁定狀態代次（相容測試用輕量 mock）。"""
+    aid = (acgn_user_id or "").strip()
+    if not aid:
+        return 0
+    try:
+        return int(target_bot.bump_acgn_bind_state_generation(aid))
+    except AttributeError:
+        pass
+    try:
+        gens = target_bot._acgn_bind_state_generations
+    except AttributeError:
+        gens = None
+    if not isinstance(gens, dict):
+        gens = {}
+        target_bot._acgn_bind_state_generations = gens
+    new_gen = int(gens.get(aid, 0)) + 1
+    gens[aid] = new_gen
+    return new_gen
+
+
 async def _resolve_acgn_account_name(candidate_id: str) -> str | None:
     """透過 HTTP /userInfo 與 DDP accountInfo 雙軌驗證 ACGN User ID 並取得玩家名稱。"""
     try:
@@ -78,13 +158,17 @@ class BindVerifyView(discord.ui.View):
                 child.disabled = True
 
     def _is_pending_valid(self, pending: dict[str, object] | None, now: float) -> bool:
-        return (
+        if not (
             isinstance(pending, dict)
             and pending.get("code") == self.code
             and str(pending.get("acgn_user_id") or "") == self.acgn_user_id
             and now <= float(pending.get("expires_at") or 0.0)
             and now <= self.expires_at
-        )
+        ):
+            return False
+        recorded_acgn_gen = int(pending.get("acgn_generation", 0))
+        current_acgn_gen = _get_acgn_bind_state_generation(bot, self.acgn_user_id)
+        return recorded_acgn_gen == current_acgn_gen
 
     @discord.ui.button(label="📋 單獨顯示驗證碼", style=discord.ButtonStyle.primary, row=0)
     async def copy_code_btn(
@@ -172,7 +256,9 @@ class BindVerifyView(discord.ui.View):
                 )
                 return
 
-            # 驗證通過 → 單一交易內原子寫入帳號綁定與公開玩家名冊（維持嚴格 1 對 1 唯一檢查防搶綁）
+            # 驗證通過 → 單一 BEGIN IMMEDIATE 交易內核對 DB 層級 ACGN 代次並原子寫入帳號綁定與名冊
+            raw_db_acgn_gen = pending_after.get("db_acgn_generation") if isinstance(pending_after, dict) else None
+            expected_db_acgn_gen = int(raw_db_acgn_gen) if raw_db_acgn_gen is not None else None
             try:
                 status, conflict = await bot._run_db(
                     bot.store.bind_account,
@@ -180,6 +266,7 @@ class BindVerifyView(discord.ui.View):
                     acgn_user_id=self.acgn_user_id,
                     acgn_user_name=self.acgn_name,
                     sync_roster=True,
+                    expected_acgn_generation=expected_db_acgn_gen,
                 )
             except Exception as exc:
                 log.warning("寫入 ACGN 帳號綁定失敗 (discord_uid=%s): %s", self.discord_user_id, exc)
@@ -188,8 +275,17 @@ class BindVerifyView(discord.ui.View):
                     view=self,
                 )
                 return
-            bot._pending_binds.pop(self.discord_user_id, None)
+            _invalidate_pending_bind(bot, self.discord_user_id)
+            if status in ("ok", "already_bound_same"):
+                _bump_acgn_bind_state_generation(bot, self.acgn_user_id)
             self._disable_all()
+        if status == "stale_generation":
+            await interaction.edit_original_response(
+                content="⌛ 此驗證碼已過期或目標 ACGN 帳號綁定狀態已變更，請重新執行 `/bind` 取得最新驗證碼。",
+                embed=None,
+                view=self,
+            )
+            return
         if status == "already_bound_same" and conflict is not None:
             await interaction.edit_original_response(
                 content=f"ℹ️ 你目前已經綁定 ACGN 帳號 **{conflict.acgn_user_name}**（`{conflict.acgn_user_id}`）。",
