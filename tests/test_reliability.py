@@ -16899,6 +16899,8 @@ class TestPostDeployAuditFollowup(unittest.IsolatedAsyncioTestCase):
                 bot_mod.bot = orig_bot
 
     async def test_bind_state_generations_prune_idle_and_protect_active_inflight_and_pending(self) -> None:
+        import time
+
         with tempfile.TemporaryDirectory() as td:
             store = SubscriptionStore(os.path.join(td, "gen_prune.db"))
             bot_inst = bot_mod.ACGNStockBot(store=store)
@@ -16953,6 +16955,7 @@ class TestPostDeployAuditFollowup(unittest.IsolatedAsyncioTestCase):
                 bot_inst.invalidate_pending_bind(2000 + idx)
                 bot_inst.bump_acgn_bind_state_generation(f"acgn_burst_{idx}")
             self.assertLessEqual(len(bot_inst._bind_state_generations), 20)
+
             self.assertLessEqual(len(bot_inst._acgn_bind_state_generations), 20)
             self.assertIn(1003, bot_inst._bind_state_generations)
             self.assertIn("acgn_pending", bot_inst._acgn_bind_state_generations)
@@ -16965,6 +16968,42 @@ class TestPostDeployAuditFollowup(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(1003, bot_inst._pending_binds)
             self.assertNotIn(1003, bot_inst._bind_state_generations)
             self.assertNotIn("acgn_pending", bot_inst._acgn_bind_state_generations)
+
+
+    async def test_get_bind_user_lock_does_not_evict_lock_with_queued_waiters(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(os.path.join(td, "lock_waiter.db"))
+            bot_inst = bot_mod.ACGNStockBot(store=store)
+
+            target_uid = 424242
+            target_lock = bot_inst.get_bind_user_lock(target_uid)
+            await target_lock.acquire()
+            for idx in range(1005):
+                bot_inst.get_bind_user_lock(900000 + idx)
+
+            waiter_entered = asyncio.Event()
+            waiter_release = asyncio.Event()
+
+            async def _waiter() -> None:
+                async with bot_inst.get_bind_user_lock(target_uid):
+                    waiter_entered.set()
+                    await waiter_release.wait()
+
+            waiter_task = asyncio.create_task(_waiter())
+            await asyncio.sleep(0)
+            try:
+                self.assertTrue(bot_inst._bind_lock_in_use(target_lock))
+                # 模擬鎖剛釋放但 waiter 尚未被喚醒的極端交錯視窗
+                target_lock.release()
+                self.assertTrue(bot_inst._bind_lock_in_use(target_lock))
+                same_lock = bot_inst.get_bind_user_lock(target_uid)
+                self.assertIs(same_lock, target_lock)
+                # 觸發超過 1000 把鎖的回收，仍不可移除尚有 waiter 排隊的 target_lock
+                bot_inst.get_bind_user_lock(9999999)
+                self.assertIs(bot_inst.get_bind_user_lock(target_uid), target_lock)
+            finally:
+                waiter_release.set()
+                await waiter_task
 
 
 if __name__ == "__main__":

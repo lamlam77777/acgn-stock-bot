@@ -120,10 +120,12 @@ def _acquire_bind_inflight(
 ) -> None:
     """登記進行中的綁定／驗證請求引用計數（相容測試用輕量 mock）。"""
     try:
-        fn = target_bot.acquire_bind_inflight_ref
+        target_bot.acquire_bind_inflight_ref(
+            discord_user_id=discord_user_id,
+            acgn_user_id=acgn_user_id,
+        )
     except AttributeError:
         return
-    fn(discord_user_id=discord_user_id, acgn_user_id=acgn_user_id)
 
 
 def _release_bind_inflight(
@@ -134,10 +136,12 @@ def _release_bind_inflight(
 ) -> None:
     """釋放已結束的綁定／驗證請求引用計數（相容測試用輕量 mock）。"""
     try:
-        fn = target_bot.release_bind_inflight_ref
+        target_bot.release_bind_inflight_ref(
+            discord_user_id=discord_user_id,
+            acgn_user_ids=acgn_user_ids,
+        )
     except AttributeError:
         return
-    fn(discord_user_id=discord_user_id, acgn_user_ids=acgn_user_ids)
 
 
 async def _resolve_acgn_account_name(candidate_id: str) -> str | None:
