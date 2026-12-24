@@ -963,14 +963,24 @@ async def foundation_autocomplete(
     if bot.is_blacklisted(interaction.user.id):
         return []
     docs = list(bot.realtime.docs["foundations"].values())
-    if not docs:
+    if not docs or len(docs) >= 12:
         try:
             try:
-                docs = await bot.api.get_all_foundations(keyword="", use_cache=True)
+                coro = bot.api.get_all_foundations(keyword="", use_cache=True)
             except AttributeError:
-                docs = await bot.api.get_foundation_list(keyword="", offset=0, use_cache=True)
+                coro = bot.api.get_foundation_list(keyword="", offset=0, use_cache=True)
+            fetched = await (asyncio.wait_for(coro, timeout=1.5) if docs else coro)
         except Exception:
-            docs = []
+            fetched = []
+        if not docs:
+            docs = list(fetched or [])
+        elif fetched:
+            seen_ids = {str(d.get("_id") or "") for d in docs if d.get("_id")}
+            for item in fetched:
+                fid = str(item.get("_id") or "")
+                if fid and fid not in seen_ids:
+                    seen_ids.add(fid)
+                    docs.append(item)
     kw = current.strip()
     if not kw:
         matched = sorted(
