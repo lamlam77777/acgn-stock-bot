@@ -21,6 +21,7 @@ from acgnbot import config as _config
 from acgnbot.config import DB_BACKUP_INTERVAL_HOURS
 from acgnbot.formatting import (
     _build_push_content,
+    build_allowed_mentions,
     _fmt_uptime,
     _set_timed_footer,
     format_mentions,
@@ -189,7 +190,7 @@ class OperationalLifecycleMixin:
                 channel.send(
                     content=_build_push_content(embed, mentions),
                     embed=embed,
-                    allowed_mentions=discord.AllowedMentions(users=True),
+                    allowed_mentions=build_allowed_mentions([uid] if uid else []),
                 ),
                 timeout=timeout,
             )

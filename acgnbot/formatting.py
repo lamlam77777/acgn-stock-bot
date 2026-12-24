@@ -207,6 +207,23 @@ def chunk_mention_user_ids(
     return batches
 
 
+def build_allowed_mentions(
+    user_ids: list[int] | set[int] | tuple[int, ...] | None = None,
+) -> discord.AllowedMentions:
+    """建立僅允許白名單使用者的 AllowedMentions，防止未受信任名稱注入 @mention。"""
+    allowed_users: list[discord.Object] = []
+    seen: set[int] = set()
+    for uid in user_ids or ():
+        try:
+            uid_int = int(uid)
+        except (TypeError, ValueError):
+            continue
+        if uid_int > 0 and uid_int not in seen:
+            seen.add(uid_int)
+            allowed_users.append(discord.Object(id=uid_int))
+    return discord.AllowedMentions(everyone=False, roles=False, users=allowed_users)
+
+
 def _build_push_content(embed: discord.Embed, mentions: str | None) -> str | None:
     """組合推播訊息本文（摘要標題置前＋@mention），讓手機端彈出通知時直接辨識通知類型與對象。"""
     title = str(embed.title or "").strip()
@@ -216,7 +233,16 @@ def _build_push_content(embed: discord.Embed, mentions: str | None) -> str | Non
         text = title
     else:
         text = mentions or ""
-    return text[:2000] if text else None
+    if not text:
+        return None
+    if len(text) <= 2000:
+        return text
+    cut = text[:2000]
+    if "<@" in cut:
+        last_space = cut.rfind(" ")
+        if last_space > 0 and "<@" in cut[last_space + 1 :]:
+            cut = cut[:last_space]
+    return cut.rstrip() or text[:2000]
 
 
 def _format_safe_error(action: str, exc: Exception, context: str = "") -> str:

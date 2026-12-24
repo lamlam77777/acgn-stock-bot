@@ -1350,7 +1350,9 @@ class MuseumAIStoryteller:
                         await self._persist_state(fail_closed=False)
             if not fut.done():
                 if isinstance(exc, asyncio.CancelledError):
-                    fut.cancel()
+                    fut.set_exception(
+                        AIStorytellerError("前次講評生成已中斷，請重新點擊再試一次。")
+                    )
                 else:
                     fut.set_exception(exc)
             raise

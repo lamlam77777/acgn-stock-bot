@@ -21,6 +21,7 @@ from acgnbot.config import (
 )
 from acgnbot.formatting import (
     _build_push_content,
+    build_allowed_mentions,
     _ejson_unix_ms,
     _set_timed_footer,
     format_mentions,
@@ -911,7 +912,7 @@ async def run_vip_watch_cycle() -> dict[str, int]:
                         ch_id,
                         content=_build_push_content(embed, mentions),
                         embed=embed,
-                        allowed_mentions=discord.AllowedMentions(users=True),
+                        allowed_mentions=build_allowed_mentions(recip_ids),
                         recipient_user_ids=recip_ids,
                     )
                     if send_status == "ok":
@@ -959,7 +960,7 @@ async def run_vip_watch_cycle() -> dict[str, int]:
                                 ch_id,
                                 content=_build_push_content(embed, mentions),
                                 embed=embed,
-                                allowed_mentions=discord.AllowedMentions(users=True),
+                                allowed_mentions=build_allowed_mentions(recip_ids),
                                 recipient_user_ids=recip_ids,
                             )
                             if send_status == "ok":
@@ -1073,7 +1074,7 @@ async def run_vip_watch_cycle() -> dict[str, int]:
                         ch_id,
                         content=_build_push_content(embed, mentions),
                         embed=embed,
-                        allowed_mentions=discord.AllowedMentions(users=True),
+                        allowed_mentions=build_allowed_mentions(recip_ids),
                         recipient_user_ids=recip_ids,
                     )
                     if send_status == "ok":

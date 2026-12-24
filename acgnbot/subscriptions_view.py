@@ -740,15 +740,8 @@ class UnsubscribeView(discord.ui.View):
         selected_values: list[str] = interaction.data["values"]  # type: ignore[index]
         removed_count = 0
         settled_finvest_count = 0
-        deferred = False
-        if hasattr(bot, "_get_foundation_invest_lock"):
-            for val in selected_values:
-                if val.startswith("finvest:"):
-                    _, fkey = val.split(":", 1)
-                    if bot._get_foundation_invest_lock(fkey).locked():
-                        await interaction.response.defer()
-                        deferred = True
-                        break
+        await interaction.response.defer()
+        deferred = True
 
         for val in selected_values:
             kind, key = val.split(":", 1)
@@ -1320,13 +1313,8 @@ class CrossChannelUnsubscribeView(discord.ui.View):
                 continue
             parsed_items.append((kind, ch_id, key))
 
-        deferred = False
-        if hasattr(bot, "_get_foundation_invest_lock"):
-            for kind, _ch_id, key in parsed_items:
-                if kind == "finv" and bot._get_foundation_invest_lock(key).locked():
-                    await interaction.response.defer()
-                    deferred = True
-                    break
+        await interaction.response.defer()
+        deferred = True
 
         non_finv_items = [(kind, ch_id, key) for kind, ch_id, key in parsed_items if kind != "finv"]
         finv_items = [(ch_id, key) for kind, ch_id, key in parsed_items if kind == "finv"]

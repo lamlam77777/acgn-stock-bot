@@ -33,6 +33,8 @@ from acgnbot.config import (
 from acgnbot.formatting import (
     _build_push_content,
     _ejson_unix_ms,
+    build_allowed_mentions,
+    chunk_mention_user_ids,
     _ejson_unix_sec,
     _set_timed_footer,
     _var_unix_sec,
@@ -185,7 +187,7 @@ class RealtimeDispatcherMixin:
                             ch_id,
                             content=content,
                             embed=embed,
-                            allowed_mentions=discord.AllowedMentions(users=True),
+                            allowed_mentions=build_allowed_mentions(active_recips_for_send),
                             recipient_user_ids=active_recips_for_send,
                             content_without_mentions=base_content_for_send,
                         )
@@ -259,7 +261,7 @@ class RealtimeDispatcherMixin:
                                 ch_id,
                                 content=_build_push_content(embed, mentions),
                                 embed=embed,
-                                allowed_mentions=discord.AllowedMentions(users=True),
+                                allowed_mentions=build_allowed_mentions(recip_ids),
                                 recipient_user_ids=recip_ids,
                                 content_without_mentions=_build_push_content(embed, ""),
                             )
@@ -397,13 +399,14 @@ class RealtimeDispatcherMixin:
                 price_event_key = f"price:{cid}:{ref.last_price}->{new_last}:{ref.list_price}->{new_list}:{int(time.time() * 1000)}"
                 for ch_id, ch_subs in by_channel.items():
                     mentions = format_mentions([s.user_id for s in ch_subs])
+                    recip_ids = [s.user_id for s in ch_subs]
                     _, send_status = await self._deliver_to_channel(
                         price_event_key,
                         ch_id,
                         content=_build_push_content(embed, mentions),
                         embed=embed,
-                        allowed_mentions=discord.AllowedMentions(users=True),
-                        recipient_user_ids=[s.user_id for s in ch_subs],
+                        allowed_mentions=build_allowed_mentions(recip_ids),
+                        recipient_user_ids=recip_ids,
                     )
                     if send_status == "permanent":
                         log.warning("即時股價通知頻道 %s 無法存取（已刪除或無權限）(%s)", ch_id, cid)
@@ -453,7 +456,7 @@ class RealtimeDispatcherMixin:
                         alert.channel_id,
                         content=_build_push_content(embed, mentions),
                         embed=embed,
-                        allowed_mentions=discord.AllowedMentions(users=True),
+                        allowed_mentions=build_allowed_mentions([alert.user_id]),
                         recipient_user_ids=[alert.user_id],
                         skip_subscription_recheck=bool(alert.one_shot),
                     )
@@ -854,13 +857,14 @@ class RealtimeDispatcherMixin:
         summary_key = f"catchup_overflow:{kind}:{cid}:{cutoff_ms}:{first_overflow_id}"
         for ch_id, ch_subs in by_channel.items():
             mentions = format_mentions([s.user_id for s in ch_subs])
+            recip_ids = [s.user_id for s in ch_subs]
             await self._deliver_to_channel(
                 summary_key,
                 ch_id,
                 content=_build_push_content(embed, mentions),
                 embed=embed,
-                allowed_mentions=discord.AllowedMentions(users=True),
-                recipient_user_ids=[s.user_id for s in ch_subs],
+                allowed_mentions=build_allowed_mentions(recip_ids),
+                recipient_user_ids=recip_ids,
             )
 
     def _get_user_delivery_locks(self: _RealtimeDispatcherHost, user_ids: list[int] | set[int] | tuple[int, ...]) -> list[asyncio.Lock]:
@@ -928,6 +932,12 @@ class RealtimeDispatcherMixin:
                 channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
                 if not isinstance(channel, discord.abc.Messageable):
                     return (None, "permanent")
+                extra_batches: list[list[int]] = []
+                prefix_str = str(
+                    content_without_mentions
+                    if content_without_mentions is not None
+                    else (embed.title or "")
+                ).strip()
                 async with contextlib.AsyncExitStack() as stack:
                     if norm_recips:
                         for lock in self._get_user_delivery_locks(norm_recips):
@@ -936,25 +946,57 @@ class RealtimeDispatcherMixin:
                         active_recips = [u for u in norm_recips if u not in mem_bl]
                         if not active_recips:
                             return (None, "cancelled")
-                        if active_recips != norm_recips:
-                            mention_str = format_mentions(active_recips)
+                        batches = chunk_mention_user_ids(
+                            active_recips,
+                            title=prefix_str,
+                            max_content_len=2000,
+                            max_users_per_batch=80,
+                        )
+                        first_batch = batches[0] if batches else active_recips
+                        extra_batches = batches[1:] if len(batches) > 1 else []
+                        if extra_batches or active_recips != norm_recips or (content is not None and len(content) > 2000):
+                            mention_str = format_mentions(first_batch)
                             if content_without_mentions is not None:
                                 attempt_content = (
-                                    f"{content_without_mentions} {mention_str}".strip()
+                                    f"{content_without_mentions} {mention_str}".strip()[:2000]
                                     if content_without_mentions
-                                    else mention_str
+                                    else (mention_str[:2000] if mention_str else None)
                                 )
                             else:
                                 attempt_content = _build_push_content(embed, mention_str)
                         else:
                             attempt_content = content
+                        effective_allowed_mentions = build_allowed_mentions(first_batch)
                     else:
                         attempt_content = content
+                        raw_users = getattr(allowed_mentions, "users", None)
+                        if raw_users is None and allowed_mentions is not None:
+                            raw_users = getattr(allowed_mentions, "kwargs", {}).get("users")
+                        if isinstance(raw_users, (list, tuple)):
+                            effective_allowed_mentions = allowed_mentions
+                        else:
+                            effective_allowed_mentions = build_allowed_mentions([])
                     msg_obj = await channel.send(
                         content=attempt_content,
                         embed=embed,
-                        allowed_mentions=allowed_mentions,
+                        allowed_mentions=effective_allowed_mentions,
                     )
+                    for extra_batch in extra_batches:
+                        extra_mentions = format_mentions(extra_batch)
+                        if not extra_mentions:
+                            continue
+                        extra_content = (
+                            f"{prefix_str} {extra_mentions}".strip()[:2000]
+                            if prefix_str
+                            else extra_mentions[:2000]
+                        )
+                        try:
+                            await channel.send(
+                                content=extra_content,
+                                allowed_mentions=build_allowed_mentions(extra_batch),
+                            )
+                        except Exception as extra_exc:
+                            log.warning("頻道 %s 分批補發 @通知失敗: %s", channel_id, extra_exc)
                 return (msg_obj, "ok")
             except discord.NotFound as exc:
                 err_code = getattr(exc, "code", None)
@@ -1352,13 +1394,14 @@ class RealtimeDispatcherMixin:
                         )
                         _set_timed_footer(ch_embed, f"Company ID: {cid}")
                 mentions = format_mentions([s.user_id for s in ch_subs])
+                recip_ids = [s.user_id for s in ch_subs]
                 msg_obj, send_status = await self._deliver_to_channel(
                     event_key,
                     ch_id,
                     content=_build_push_content(ch_embed, mentions),
                     embed=ch_embed,
-                    allowed_mentions=discord.AllowedMentions(users=True),
-                    recipient_user_ids=[s.user_id for s in ch_subs],
+                    allowed_mentions=build_allowed_mentions(recip_ids),
+                    recipient_user_ids=recip_ids,
                 )
                 if send_status == "ok" and msg_obj is not None:
                     sent_msgs.append(msg_obj)
@@ -1591,13 +1634,14 @@ class RealtimeDispatcherMixin:
                         ch_embed.add_field(name="成交時間", value=time_txt, inline=True)
                         _set_timed_footer(ch_embed, f"Company ID: {cid}")
                 mentions = format_mentions([s.user_id for s in ch_subs])
+                recip_ids = [s.user_id for s in ch_subs]
                 _, send_status = await self._deliver_to_channel(
                     event_key,
                     ch_id,
                     content=_build_push_content(ch_embed, mentions),
                     embed=ch_embed,
-                    allowed_mentions=discord.AllowedMentions(users=True),
-                    recipient_user_ids=[s.user_id for s in ch_subs],
+                    allowed_mentions=build_allowed_mentions(recip_ids),
+                    recipient_user_ids=recip_ids,
                 )
                 if send_status == "permanent":
                     log.warning("即時成交通知頻道 %s 無法存取（已刪除或無權限，略過重試）(%s)", ch_id, cid)
@@ -1712,13 +1756,14 @@ class RealtimeDispatcherMixin:
             if ch_id in already_done_chs:
                 continue
             mentions = format_mentions([s.user_id for s in ch_subs])
+            recip_ids = [s.user_id for s in ch_subs]
             _, send_status = await self._deliver_to_channel(
                 mkt_event_key,
                 ch_id,
                 content=_build_push_content(embed, mentions),
                 embed=embed,
-                allowed_mentions=discord.AllowedMentions(users=True),
-                recipient_user_ids=[s.user_id for s in ch_subs],
+                allowed_mentions=build_allowed_mentions(recip_ids),
+                recipient_user_ids=recip_ids,
             )
             if send_status == "permanent":
                 log.warning("系統市場事件通知頻道 %s 無法存取（已刪除或無權限）(%s)", ch_id, event_type)

@@ -53,6 +53,7 @@ from acgnbot.formatting import (
     _format_safe_error,
     _normalize_user_id_input,
     _set_timed_footer,
+    build_allowed_mentions,
     _var_unix_sec,
     escape_markdown_link_label,
     fmt_num,
@@ -207,6 +208,7 @@ class QuickSubscribeCompanyView(discord.ui.View):
         bot = _get_bot()
         if not await self._guard(interaction):
             return
+        await interaction.response.defer(ephemeral=True)
         eff_quota = await bot.get_effective_sub_quota(interaction.user.id)
         try:
             await bot._run_db(
@@ -220,15 +222,16 @@ class QuickSubscribeCompanyView(discord.ui.View):
                 quota_limit=eff_quota,
             )
         except SubQuotaExceededError as q_exc:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 bot.format_sub_quota_error(q_exc.sub_type, q_exc.current, q_exc.limit),
                 ephemeral=True,
             )
             return
         await bot.sync_realtime_watchers()
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"✅ 已於本頻道為您開啟 **{self.company_name}** 的**股價變動即時通知**。",
             ephemeral=True,
+            allowed_mentions=build_allowed_mentions([]),
         )
 
     @discord.ui.button(label="📋 訂閱新掛單", style=discord.ButtonStyle.secondary, row=0)
@@ -236,6 +239,7 @@ class QuickSubscribeCompanyView(discord.ui.View):
         bot = _get_bot()
         if not await self._guard(interaction):
             return
+        await interaction.response.defer(ephemeral=True)
         eff_quota = await bot.get_effective_sub_quota(interaction.user.id)
         try:
             await bot._run_db(
@@ -249,15 +253,16 @@ class QuickSubscribeCompanyView(discord.ui.View):
                 quota_limit=eff_quota,
             )
         except SubQuotaExceededError as q_exc:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 bot.format_sub_quota_error(q_exc.sub_type, q_exc.current, q_exc.limit),
                 ephemeral=True,
             )
             return
         await bot.sync_realtime_watchers()
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"✅ 已於本頻道為您開啟 **{self.company_name}** 的**新掛單追蹤（買／賣單）**。",
             ephemeral=True,
+            allowed_mentions=build_allowed_mentions([]),
         )
 
     @discord.ui.button(label="🤝 訂閱即時成交", style=discord.ButtonStyle.secondary, row=0)
@@ -265,6 +270,7 @@ class QuickSubscribeCompanyView(discord.ui.View):
         bot = _get_bot()
         if not await self._guard(interaction):
             return
+        await interaction.response.defer(ephemeral=True)
         eff_quota = await bot.get_effective_sub_quota(interaction.user.id)
         try:
             await bot._run_db(
@@ -277,16 +283,17 @@ class QuickSubscribeCompanyView(discord.ui.View):
                 quota_limit=eff_quota,
             )
         except SubQuotaExceededError as q_exc:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 bot.format_sub_quota_error(q_exc.sub_type, q_exc.current, q_exc.limit),
                 ephemeral=True,
             )
             return
         await bot._run_db(bot._record_log_watermark, self.company_id, "trade", created_ms=int(time.time() * 1000))
         await bot.sync_realtime_watchers()
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"✅ 已於本頻道為您開啟 **{self.company_name}** 的**即時成交追蹤**。",
             ephemeral=True,
+            allowed_mentions=build_allowed_mentions([]),
         )
 
 
@@ -966,7 +973,8 @@ async def cmd_sub_schedule(
         return
     await bot.sync_realtime_watchers()
     await interaction.followup.send(
-        f"已為 {interaction.user.mention} 訂閱 **{comp.get('companyName')}** 定時推播：每 `{interval_minutes}` 分鐘在本頻道 @通知。"
+        f"已為 {interaction.user.mention} 訂閱 **{comp.get('companyName')}** 定時推播：每 `{interval_minutes}` 分鐘在本頻道 @通知。",
+        allowed_mentions=build_allowed_mentions([interaction.user.id]),
     )
 
 
@@ -989,7 +997,10 @@ async def cmd_unsub_schedule(interaction: discord.Interaction, company: str | No
     removed = await bot._run_db(bot.store.remove_scheduled_sub, interaction.channel_id, interaction.user.id, cid)
     if removed:
         await bot.sync_realtime_watchers()
-        await interaction.followup.send(f"已取消你的 **{comp.get('companyName') if comp else cid}** 定時推播。")
+        await interaction.followup.send(
+            f"已取消你的 **{comp.get('companyName') if comp else cid}** 定時推播。",
+            allowed_mentions=build_allowed_mentions([]),
+        )
     else:
         await interaction.followup.send("你在本頻道未訂閱該公司的定時推播。")
 
@@ -1023,7 +1034,8 @@ async def cmd_sub_price(interaction: discord.Interaction, company: str) -> None:
     await bot.sync_realtime_watchers()
     await interaction.followup.send(
         f"已為 {interaction.user.mention} 開啟 **{comp.get('companyName')}** 股價更新通知"
-        f"（目前最後價 `${fmt_num(comp.get('lastPrice'))}` / 參考價 `${fmt_num(comp.get('listPrice'))}`），變動時將 @通知。"
+        f"（目前最後價 `${fmt_num(comp.get('lastPrice'))}` / 參考價 `${fmt_num(comp.get('listPrice'))}`），變動時將 @通知。",
+        allowed_mentions=build_allowed_mentions([interaction.user.id]),
     )
 
 
@@ -1046,7 +1058,10 @@ async def cmd_unsub_price(interaction: discord.Interaction, company: str | None 
     removed = await bot._run_db(bot.store.remove_price_alert, interaction.channel_id, interaction.user.id, cid)
     if removed:
         await bot.sync_realtime_watchers()
-        await interaction.followup.send(f"已取消你的 **{comp.get('companyName') if comp else cid}** 股價更新通知。")
+        await interaction.followup.send(
+            f"已取消你的 **{comp.get('companyName') if comp else cid}** 股價更新通知。",
+            allowed_mentions=build_allowed_mentions([]),
+        )
     else:
         await interaction.followup.send("你在本頻道未訂閱該公司的股價更新通知。")
 
@@ -1091,7 +1106,8 @@ async def cmd_sub_target(
     mode_text = "單次觸發" if one_shot else "持續監控"
     await interaction.followup.send(
         f"已為 {interaction.user.mention} 建立指定價位通知（編號 `#{alert_id}`）：**{comp.get('companyName')}** "
-        f"{PRICE_FIELD_LABEL[field_val]} **{DIRECTION_LABEL[direction.value]} `${fmt_num(target_price)}`**（{mode_text}），達標時將 @通知。"
+        f"{PRICE_FIELD_LABEL[field_val]} **{DIRECTION_LABEL[direction.value]} `${fmt_num(target_price)}`**（{mode_text}），達標時將 @通知。",
+        allowed_mentions=build_allowed_mentions([interaction.user.id]),
     )
 
 
@@ -1108,12 +1124,13 @@ async def cmd_unsub_target(interaction: discord.Interaction, alert_id: int | Non
         await interaction.response.send_message("請從下方選單勾選要取消的指定價位通知：", view=view, ephemeral=True)
         return
 
+    await interaction.response.defer()
     removed = await bot._run_db(bot.store.remove_target_price_alert, interaction.channel_id, interaction.user.id, alert_id)
     if removed:
         await bot.sync_realtime_watchers()
-        await interaction.response.send_message(f"已取消你的指定價位通知 `#{alert_id}`。")
+        await interaction.followup.send(f"已取消你的指定價位通知 `#{alert_id}`。")
     else:
-        await interaction.response.send_message(f"本頻道找不到屬於你的編號 `#{alert_id}` 通知。")
+        await interaction.followup.send(f"本頻道找不到屬於你的編號 `#{alert_id}` 通知。")
 
 
 async def cmd_sub_orders(
@@ -1163,7 +1180,8 @@ async def cmd_sub_orders(
     await bot.sync_realtime_watchers()
     await interaction.followup.send(
         f"已為 {interaction.user.mention} 開啟 **{comp.get('companyName')}** 新買賣單追蹤"
-        f"（追蹤類型：**{ORDER_WATCH_LABEL[wtype]}**），有新掛單時將在本頻道 @通知。"
+        f"（追蹤類型：**{ORDER_WATCH_LABEL[wtype]}**），有新掛單時將在本頻道 @通知。",
+        allowed_mentions=build_allowed_mentions([interaction.user.id]),
     )
 
 
@@ -1186,7 +1204,10 @@ async def cmd_unsub_orders(interaction: discord.Interaction, company: str | None
     removed = await bot._run_db(bot.store.remove_order_alert, interaction.channel_id, interaction.user.id, cid)
     if removed:
         await bot.sync_realtime_watchers()
-        await interaction.followup.send(f"已取消你的 **{comp.get('companyName') if comp else cid}** 新買賣單追蹤通知。")
+        await interaction.followup.send(
+            f"已取消你的 **{comp.get('companyName') if comp else cid}** 新買賣單追蹤通知。",
+            allowed_mentions=build_allowed_mentions([]),
+        )
     else:
         await interaction.followup.send("你在本頻道未訂閱該公司的新買賣單追蹤。")
 
@@ -1225,7 +1246,8 @@ async def cmd_foundations(
             if comp:
                 cname = comp.get("companyName") or q
                 await interaction.followup.send(
-                    f"新創計畫 **{cname}** 已成功上市！請改用 `/stock` 查詢該公司資料。"
+                    f"新創計畫 **{cname}** 已成功上市！請改用 `/stock` 查詢該公司資料。",
+                    allowed_mentions=build_allowed_mentions([]),
                 )
                 return
             await interaction.followup.send(f"目前進行中的新創計畫中找不到符合「{raw_q}」的項目。")
@@ -1298,12 +1320,13 @@ async def cmd_sub_foundation(interaction: discord.Interaction) -> None:
 
 async def cmd_unsub_foundation(interaction: discord.Interaction) -> None:
     bot = _get_bot()
+    await interaction.response.defer()
     removed = await bot._run_db(bot.store.remove_foundation_alert, interaction.channel_id, interaction.user.id)
     if removed:
         await bot.sync_realtime_watchers()
-        await interaction.response.send_message("已取消你在本頻道的新創計畫通知。")
+        await interaction.followup.send("已取消你在本頻道的新創計畫通知。")
     else:
-        await interaction.response.send_message("你在本頻道尚未訂閱新創計畫通知。", ephemeral=True)
+        await interaction.followup.send("你在本頻道尚未訂閱新創計畫通知。")
 
 
 async def cmd_sub_foundation_invest(
@@ -1343,6 +1366,7 @@ async def cmd_sub_foundation_invest(
             await interaction.followup.send(
                 f"新創計畫 **{cname}** 已成功上市！請改用 `/sub_price`、`/sub_orders`、`/sub_trades` 或 `/sub_vip` 訂閱該公司。",
                 ephemeral=True,
+                allowed_mentions=build_allowed_mentions([]),
             )
             return
         await interaction.followup.send(
@@ -1481,7 +1505,8 @@ async def cmd_sub_trades(
     cond_txt = f"成交總額 ≥ `${fmt_num(min_total)}`" if min_total > 0 else "全部成交"
     await interaction.followup.send(
         f"已為 {interaction.user.mention} 開啟 **{comp.get('companyName')}** 即時成交追蹤（條件：**{cond_txt}**），"
-        "有新成交時將透過長連線即時 @通知。"
+        "有新成交時將透過長連線即時 @通知。",
+        allowed_mentions=build_allowed_mentions([interaction.user.id]),
     )
 
 
@@ -1504,7 +1529,10 @@ async def cmd_unsub_trades(interaction: discord.Interaction, company: str | None
     removed = await bot._run_db(bot.store.remove_trade_alert, interaction.channel_id, interaction.user.id, cid)
     if removed:
         await bot.sync_realtime_watchers()
-        await interaction.followup.send(f"已取消你的 **{comp.get('companyName') if comp else cid}** 即時成交追蹤。")
+        await interaction.followup.send(
+            f"已取消你的 **{comp.get('companyName') if comp else cid}** 即時成交追蹤。",
+            allowed_mentions=build_allowed_mentions([]),
+        )
     else:
         await interaction.followup.send("你在本頻道未訂閱該公司的即時成交追蹤。")
 
@@ -1706,7 +1734,8 @@ async def cmd_sub_vip(
         )
     await interaction.followup.send(
         f"已為 {interaction.user.mention} 開啟 **{cname}** 的 **VIP 監察通知**（每 `{poll_min}` 分鐘檢查，首次靜默建立基線）。\n"
-        f"• {mode_note}"
+        f"• {mode_note}",
+        allowed_mentions=build_allowed_mentions([interaction.user.id]),
     )
 
 
@@ -1754,7 +1783,10 @@ async def cmd_unsub_vip(interaction: discord.Interaction, target: str | None = N
     removed = await bot._run_db(bot.store.remove_vip_alert, interaction.channel_id, interaction.user.id, "company", cid)
     if removed:
         cname = str(comp.get("companyName")) if (comp and comp.get("companyName")) else cid
-        await interaction.followup.send(f"已取消你的 **{cname}** VIP 監察通知。")
+        await interaction.followup.send(
+            f"已取消你的 **{cname}** VIP 監察通知。",
+            allowed_mentions=build_allowed_mentions([]),
+        )
     else:
         await interaction.followup.send("你在本頻道未訂閱該公司的 VIP 監察通知。")
 

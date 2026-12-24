@@ -20,6 +20,7 @@ import discord
 from acgnbot.config import FOUNDATION_EXPIRE_SECONDS
 from acgnbot.formatting import (
     _build_push_content,
+    build_allowed_mentions,
     _ejson_unix_sec,
     _moegirl_search_link,
     _set_timed_footer,
@@ -408,7 +409,7 @@ class FoundationRuntimeMixin:
                         ch_id,
                         content=_build_push_content(embed, mentions),
                         embed=embed,
-                        allowed_mentions=discord.AllowedMentions(users=True),
+                        allowed_mentions=build_allowed_mentions([s.user_id for s in ch_subs]),
                         recipient_user_ids=[s.user_id for s in ch_subs],
                     )
                     if send_status == "permanent":
@@ -507,7 +508,7 @@ class FoundationRuntimeMixin:
                         ch_id,
                         content=_build_push_content(embed, mentions),
                         embed=embed,
-                        allowed_mentions=discord.AllowedMentions(users=True),
+                        allowed_mentions=build_allowed_mentions([s.user_id for s in ch_subs]),
                         recipient_user_ids=[s.user_id for s in ch_subs],
                     )
                     if send_status == "permanent":
@@ -764,7 +765,7 @@ class FoundationRuntimeMixin:
                     ch_id,
                     content=_build_push_content(embed, mentions),
                     embed=embed,
-                    allowed_mentions=discord.AllowedMentions(users=True),
+                    allowed_mentions=build_allowed_mentions(uids),
                     recipient_user_ids=uids,
                 )
         else:
@@ -786,7 +787,7 @@ class FoundationRuntimeMixin:
                     ch_id,
                     content=_build_push_content(embed, mentions),
                     embed=embed,
-                    allowed_mentions=discord.AllowedMentions(users=True),
+                    allowed_mentions=build_allowed_mentions(uids),
                     recipient_user_ids=uids,
                 )
 
@@ -1255,7 +1256,7 @@ class FoundationRuntimeMixin:
                                     ch_id,
                                     content=_build_push_content(embed, mentions),
                                     embed=embed,
-                                    allowed_mentions=discord.AllowedMentions(users=True),
+                                    allowed_mentions=build_allowed_mentions([s.user_id for s in ch_subs]),
                                     recipient_user_ids=[s.user_id for s in ch_subs],
                                 )
                                 if send_status == "permanent":

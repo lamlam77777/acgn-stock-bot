@@ -2280,7 +2280,7 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
 
                 self.assertTrue(unbind_entered_db)
                 self.assertIsNone(store.get_bound_account(target_uid))
-                fu_embed = inter_fu.response.send_message.await_args.kwargs["embed"]
+                fu_embed = inter_fu.followup.send.await_args.kwargs["embed"]
                 self.assertIn("acgn_new", fu_embed.description)
                 self.assertIn("改綁新帳號", fu_embed.description)
 
@@ -2502,7 +2502,8 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
 
                 inter_fu = SimpleNamespace(
                     user=SimpleNamespace(id=999999999999999999),
-                    response=SimpleNamespace(send_message=AsyncMock()),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
                 )
                 await admin_mod.cmd_force_unbind(inter_fu, "acgn_batch")
                 self.assertIsNone(store.get_bound_account(uid_bound))
@@ -2547,7 +2548,8 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
 
                 inter_fu_2 = SimpleNamespace(
                     user=SimpleNamespace(id=999999999999999999),
-                    response=SimpleNamespace(send_message=AsyncMock()),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
                 )
                 t_fu_2 = asyncio.create_task(admin_mod.cmd_force_unbind(inter_fu_2, "acgn_batch"))
                 await asyncio.sleep(0.05)
@@ -2699,7 +2701,8 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
 
                     inter_fu_x = SimpleNamespace(
                         user=SimpleNamespace(id=999999999999999999),
-                        response=SimpleNamespace(send_message=AsyncMock()),
+                        response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                        followup=SimpleNamespace(send=AsyncMock()),
                     )
                     await admin_mod.cmd_force_unbind(inter_fu_x, "acgn_target_x")
                     self.assertIsNone(store.get_bound_account(user_b))
@@ -2726,7 +2729,8 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
 
                     inter_fu_y = SimpleNamespace(
                         user=SimpleNamespace(id=999999999999999999),
-                        response=SimpleNamespace(send_message=AsyncMock()),
+                        response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                        followup=SimpleNamespace(send=AsyncMock()),
                     )
                     await admin_mod.cmd_force_unbind(inter_fu_y, "acgn_target_y")
                     self.assertGreaterEqual(acgn_gens.get("acgn_target_y", 0), 1)
@@ -2833,7 +2837,8 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
                     await admin_mod.cmd_force_bind(inter_fb_1, str(user_b), "acgn_case_2", overwrite=True)
                 inter_fu_b = SimpleNamespace(
                     user=SimpleNamespace(id=999999999999999999),
-                    response=SimpleNamespace(send_message=AsyncMock()),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
                 )
                 await admin_mod.cmd_force_unbind(inter_fu_b, str(user_b))
                 self.assertIsNone(store.get_bound_account(user_b))
@@ -2989,7 +2994,8 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
 
                 inter_fu_b = SimpleNamespace(
                     user=SimpleNamespace(id=999999999999999999),
-                    response=SimpleNamespace(send_message=AsyncMock()),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
                 )
                 await admin_mod.cmd_force_unbind(inter_fu_b, str(user_b))
                 self.assertIsNone(store.get_bound_account(user_b))

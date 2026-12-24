@@ -21,7 +21,7 @@ from acgnbot.config import (
     MUSEUM_PREFETCH_ENABLED as _DEFAULT_MUSEUM_PREFETCH_ENABLED,
     MUSEUM_SITES_CHECK_HOURS as _DEFAULT_MUSEUM_SITES_CHECK_HOURS,
 )
-from acgnbot.formatting import format_mentions
+from acgnbot.formatting import build_allowed_mentions, format_mentions
 from acgnbot.logsetup import log
 from acgnbot.museum import (
     MuseumTop3View as _default_museum_top3_view_cls,
@@ -480,14 +480,29 @@ class MuseumSyncMixin:
             if not companies:
                 raise RuntimeError(f"博物館補發公告時公司清單為空 ({round_key})")
 
+            wealth_data: dict | None = None
+            if hasattr(self.api, "get_museum_round_wealth_rank"):
+                try:
+                    wealth_data = await self.api.get_museum_round_wealth_rank(round_key, use_cache=True)
+                except Exception as exc:
+                    log.warning("博物館自動更新公告讀取玩家財富排行失敗 (%s)，將降級顯示: %s", round_key, exc)
+
             embeds = _build_museum_top3_embeds(
                 latest,
                 companies,
                 sort_key="totalValue",
                 title_prefix="[自動更新] ",
                 user_map=user_map,
+                wealth_data=wealth_data,
             )
-            view = _museum_top3_view_cls(latest, companies, active_tab="totalValue", user_map=user_map)
+            view = _museum_top3_view_cls(
+                latest,
+                companies,
+                active_tab="totalValue",
+                user_map=user_map,
+                wealth_data=wealth_data,
+                api=self.api,
+            )
             await channel.send(
                 content=(
                     f"📢 [博物館自動更新] 偵測到歷史博物館已新增 **{latest.get('title') or round_key}**"
@@ -495,7 +510,7 @@ class MuseumSyncMixin:
                 ),
                 embeds=embeds,
                 view=view,
-                allowed_mentions=discord.AllowedMentions(users=True),
+                allowed_mentions=build_allowed_mentions([uid] if uid else []),
             )
             sent_any = True
             await self._run_db(self._complete_announced_museum_round, round_key, queue[idx + 1 :])
