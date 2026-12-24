@@ -112,6 +112,34 @@ def _bump_acgn_bind_state_generation(target_bot: ACGNStockBot, acgn_user_id: str
     return new_gen
 
 
+def _acquire_bind_inflight(
+    target_bot: ACGNStockBot,
+    *,
+    discord_user_id: int | None = None,
+    acgn_user_id: str | None = None,
+) -> None:
+    """登記進行中的綁定／驗證請求引用計數（相容測試用輕量 mock）。"""
+    try:
+        fn = target_bot.acquire_bind_inflight_ref
+    except AttributeError:
+        return
+    fn(discord_user_id=discord_user_id, acgn_user_id=acgn_user_id)
+
+
+def _release_bind_inflight(
+    target_bot: ACGNStockBot,
+    *,
+    discord_user_id: int | None = None,
+    acgn_user_ids: tuple[str, ...] | list[str] = (),
+) -> None:
+    """釋放已結束的綁定／驗證請求引用計數（相容測試用輕量 mock）。"""
+    try:
+        fn = target_bot.release_bind_inflight_ref
+    except AttributeError:
+        return
+    fn(discord_user_id=discord_user_id, acgn_user_ids=acgn_user_ids)
+
+
 async def _resolve_acgn_account_name(candidate_id: str) -> str | None:
     """透過 HTTP /userInfo 與 DDP accountInfo 雙軌驗證 ACGN User ID 並取得玩家名稱。"""
     try:
@@ -222,63 +250,74 @@ class BindVerifyView(discord.ui.View):
 
         self._last_check_ts = now
         await interaction.response.defer(ephemeral=True)
-
+        _acquire_bind_inflight(
+            bot,
+            discord_user_id=self.discord_user_id,
+            acgn_user_id=self.acgn_user_id,
+        )
         try:
-            acct = await bot.api.get_account_info(self.acgn_user_id, use_cache=False)
-        except Exception as exc:
-            await interaction.followup.send(
-                f"⚠️ {_format_safe_error('讀取 ACGN 個人資訊', exc, f'uid={self.acgn_user_id}')}",
-                ephemeral=True,
-            )
-            return
-
-        about_desc = str(((acct or {}).get("about") or {}).get("description") or "")
-        if self.code not in about_desc:
-            await interaction.followup.send(
-                f"❌ 尚未在 **{self.acgn_name}** 的「個人簡介」中偵測到驗證碼 `{self.code}`。\n"
-                f"請確認已在 [ACGN 個人資訊頁]({BASE_URL}/accountInfo/{self.acgn_user_id}) 貼上驗證碼並按下儲存，約 2～3 秒後再點擊上方按鈕（驗證碼於 <t:{int(self.expires_at)}:R> 到期）。",
-                ephemeral=True,
-            )
-            return
-
-        # API 回應後、寫入資料庫前於每使用者鎖內二次核對，防止已被新 /bind 取代或逾時的舊請求提交
-        async with bot.get_bind_user_lock(self.discord_user_id):
-            now_after = time.time()
-            pending_after = bot._pending_binds.get(self.discord_user_id)
-            if not self._is_pending_valid(pending_after, now_after):
-                if isinstance(pending_after, dict) and pending_after.get("code") == self.code:
-                    bot._pending_binds.pop(self.discord_user_id, None)
-                self._disable_all()
-                await interaction.edit_original_response(
-                    content="⌛ 此驗證碼已過期或已被新的 `/bind` 請求取代，請使用最新一次 `/bind` 取得的驗證碼。",
-                    embed=None,
-                    view=self,
-                )
-                return
-
-            # 驗證通過 → 單一 BEGIN IMMEDIATE 交易內核對 DB 層級 ACGN 代次並原子寫入帳號綁定與名冊
-            raw_db_acgn_gen = pending_after.get("db_acgn_generation") if isinstance(pending_after, dict) else None
-            expected_db_acgn_gen = int(raw_db_acgn_gen) if raw_db_acgn_gen is not None else None
             try:
-                status, conflict = await bot._run_db(
-                    bot.store.bind_account,
-                    discord_user_id=self.discord_user_id,
-                    acgn_user_id=self.acgn_user_id,
-                    acgn_user_name=self.acgn_name,
-                    sync_roster=True,
-                    expected_acgn_generation=expected_db_acgn_gen,
-                )
+                acct = await bot.api.get_account_info(self.acgn_user_id, use_cache=False)
             except Exception as exc:
-                log.warning("寫入 ACGN 帳號綁定失敗 (discord_uid=%s): %s", self.discord_user_id, exc)
-                await interaction.edit_original_response(
-                    content="⚠️ 寫入綁定紀錄時發生暫時性資料庫錯誤，請稍後再試一次「驗證並完成綁定」。",
-                    view=self,
+                await interaction.followup.send(
+                    f"⚠️ {_format_safe_error('讀取 ACGN 個人資訊', exc, f'uid={self.acgn_user_id}')}",
+                    ephemeral=True,
                 )
                 return
-            _invalidate_pending_bind(bot, self.discord_user_id)
-            if status in ("ok", "already_bound_same"):
-                _bump_acgn_bind_state_generation(bot, self.acgn_user_id)
-            self._disable_all()
+
+            about_desc = str(((acct or {}).get("about") or {}).get("description") or "")
+            if self.code not in about_desc:
+                await interaction.followup.send(
+                    f"❌ 尚未在 **{self.acgn_name}** 的「個人簡介」中偵測到驗證碼 `{self.code}`。\n"
+                    f"請確認已在 [ACGN 個人資訊頁]({BASE_URL}/accountInfo/{self.acgn_user_id}) 貼上驗證碼並按下儲存，約 2～3 秒後再點擊上方按鈕（驗證碼於 <t:{int(self.expires_at)}:R> 到期）。",
+                    ephemeral=True,
+                )
+                return
+
+            # API 回應後、寫入資料庫前於每使用者鎖內二次核對，防止已被新 /bind 取代或逾時的舊請求提交
+            async with bot.get_bind_user_lock(self.discord_user_id):
+                now_after = time.time()
+                pending_after = bot._pending_binds.get(self.discord_user_id)
+                if not self._is_pending_valid(pending_after, now_after):
+                    if isinstance(pending_after, dict) and pending_after.get("code") == self.code:
+                        bot._pending_binds.pop(self.discord_user_id, None)
+                    self._disable_all()
+                    await interaction.edit_original_response(
+                        content="⌛ 此驗證碼已過期或已被新的 `/bind` 請求取代，請使用最新一次 `/bind` 取得的驗證碼。",
+                        embed=None,
+                        view=self,
+                    )
+                    return
+
+                # 驗證通過 → 單一 BEGIN IMMEDIATE 交易內核對 DB 層級 ACGN 代次並原子寫入帳號綁定與名冊
+                raw_db_acgn_gen = pending_after.get("db_acgn_generation") if isinstance(pending_after, dict) else None
+                expected_db_acgn_gen = int(raw_db_acgn_gen) if raw_db_acgn_gen is not None else None
+                try:
+                    status, conflict = await bot._run_db(
+                        bot.store.bind_account,
+                        discord_user_id=self.discord_user_id,
+                        acgn_user_id=self.acgn_user_id,
+                        acgn_user_name=self.acgn_name,
+                        sync_roster=True,
+                        expected_acgn_generation=expected_db_acgn_gen,
+                    )
+                except Exception as exc:
+                    log.warning("寫入 ACGN 帳號綁定失敗 (discord_uid=%s): %s", self.discord_user_id, exc)
+                    await interaction.edit_original_response(
+                        content="⚠️ 寫入綁定紀錄時發生暫時性資料庫錯誤，請稍後再試一次「驗證並完成綁定」。",
+                        view=self,
+                    )
+                    return
+                _invalidate_pending_bind(bot, self.discord_user_id)
+                if status in ("ok", "already_bound_same"):
+                    _bump_acgn_bind_state_generation(bot, self.acgn_user_id)
+                self._disable_all()
+        finally:
+            _release_bind_inflight(
+                bot,
+                discord_user_id=self.discord_user_id,
+                acgn_user_ids=(self.acgn_user_id,),
+            )
         if status == "stale_generation":
             await interaction.edit_original_response(
                 content="⌛ 此驗證碼已過期或目標 ACGN 帳號綁定狀態已變更，請重新執行 `/bind` 取得最新驗證碼。",

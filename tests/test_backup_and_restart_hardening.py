@@ -2288,18 +2288,20 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(store.bind_account(target_uid, "acgn_u2", "一般解綁測試", sync_roster=True)[0], "ok")
                 inter_ub = SimpleNamespace(
                     user=SimpleNamespace(id=target_uid),
-                    response=SimpleNamespace(send_message=AsyncMock()),
+                    response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
                 )
                 lock = fake_bot.get_bind_user_lock(target_uid)
                 unbind_entered_db = False
                 async with lock:
                     t_ub = asyncio.create_task(user_mod.cmd_unbind(inter_ub))
                     await asyncio.sleep(0.05)
+                    inter_ub.response.defer.assert_awaited_once_with(ephemeral=True)
                     self.assertFalse(unbind_entered_db)
                 await t_ub
                 self.assertTrue(unbind_entered_db)
                 self.assertIsNone(store.get_bound_account(target_uid))
-                self.assertIn("已解除你的 ACGN 帳號綁定", inter_ub.response.send_message.await_args.args[0])
+                self.assertIn("已解除你的 ACGN 帳號綁定", inter_ub.followup.send.await_args.args[0])
             finally:
                 admin_mod.install(get_bot=orig_admin_bot, get_sync_rank_global_cooldown_sec=orig_admin_cd)
                 user_mod.install(get_bot=orig_user_bot, resolve_foundation_user_names=orig_user_resolve)
@@ -2361,7 +2363,8 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
 
                     inter_ub = SimpleNamespace(
                         user=SimpleNamespace(id=target_uid),
-                        response=SimpleNamespace(send_message=AsyncMock()),
+                        response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                        followup=SimpleNamespace(send=AsyncMock()),
                     )
                     await user_mod.cmd_unbind(inter_ub)
                     self.assertIsNone(store.get_bound_account(target_uid))
@@ -2386,7 +2389,8 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
 
                     inter_ub_2 = SimpleNamespace(
                         user=SimpleNamespace(id=target_uid),
-                        response=SimpleNamespace(send_message=AsyncMock()),
+                        response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                        followup=SimpleNamespace(send=AsyncMock()),
                     )
                     await user_mod.cmd_unbind(inter_ub_2)
 
@@ -2610,7 +2614,8 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
                 )
                 inter_confirm = SimpleNamespace(
                     user=SimpleNamespace(id=999999999999999999),
-                    response=SimpleNamespace(edit_message=AsyncMock(), send_message=AsyncMock()),
+                    response=SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock(), send_message=AsyncMock()),
+                    edit_original_response=AsyncMock(),
                 )
                 await (getattr(confirm_view.confirm_btn, 'callback', None) or (lambda _i: confirm_view.confirm_btn(_i, None)))(inter_confirm)
 
@@ -2883,7 +2888,8 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
                 )
                 inter_confirm = SimpleNamespace(
                     user=SimpleNamespace(id=999999999999999999),
-                    response=SimpleNamespace(edit_message=AsyncMock(), send_message=AsyncMock()),
+                    response=SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock(), send_message=AsyncMock()),
+                    edit_original_response=AsyncMock(),
                 )
                 await (getattr(confirm_view.confirm_btn, "callback", None) or (lambda _i: confirm_view.confirm_btn(_i, None)))(inter_confirm)
                 self.assertIsNone(store.get_bound_account(user_b))
@@ -3033,7 +3039,8 @@ class TestBackupAndRestartHardening(unittest.IsolatedAsyncioTestCase):
                 )
                 inter_confirm = SimpleNamespace(
                     user=SimpleNamespace(id=999999999999999999),
-                    response=SimpleNamespace(edit_message=AsyncMock(), send_message=AsyncMock()),
+                    response=SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock(), send_message=AsyncMock()),
+                    edit_original_response=AsyncMock(),
                 )
                 await (getattr(confirm_view.confirm_btn, "callback", None) or (lambda _i: confirm_view.confirm_btn(_i, None)))(inter_confirm)
                 self.assertIsNone(store.get_bound_account(user_b))

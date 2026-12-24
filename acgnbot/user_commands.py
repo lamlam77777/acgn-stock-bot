@@ -21,11 +21,13 @@ from discord import app_commands
 from acgnbot.bind_view import (
     BIND_VERIFY_TTL_SEC,
     BindVerifyView,
+    _acquire_bind_inflight,
     _bump_acgn_bind_state_generation,
     _generate_bind_verify_code,
     _get_acgn_bind_state_generation,
     _get_bind_state_generation,
     _invalidate_pending_bind,
+    _release_bind_inflight,
     _resolve_acgn_account_name,
 )
 from acgnbot.charts import build_company_chart_message
@@ -470,124 +472,134 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
     await interaction.response.defer(ephemeral=True)
     uid = _normalize_user_id_input(user)
     discord_uid = int(interaction.user.id)
-
-    # 1) 於每使用者鎖內記錄起始代次（含目標 ACGN ID 代次）並先檢查自己是否已有綁定（免多打外部 API）
-    async with bot.get_bind_user_lock(discord_uid):
-        start_gen = _get_bind_state_generation(bot, discord_uid)
-        start_acgn_gen = _get_acgn_bind_state_generation(bot, uid)
-        start_db_acgn_gen = await bot._run_db(bot.store.get_acgn_bind_generation, uid)
-        existing_self = await bot._run_db(bot.store.get_bound_account, discord_uid)
-    if existing_self is not None:
-        if existing_self.acgn_user_id == uid:
-            await interaction.followup.send(
-                f"ℹ️ 你目前已經綁定 ACGN 帳號 **{existing_self.acgn_user_name}**（`{existing_self.acgn_user_id}`），無需重複綁定。",
-                ephemeral=True,
-            )
-            return
-        await interaction.followup.send(
-            f"⛔ 你目前已綁定 ACGN 帳號 **{existing_self.acgn_user_name}**（`{existing_self.acgn_user_id}`），禁止重複綁定。\n"
-            "若要更換綁定帳號，請先執行 `/unbind` 解除現有綁定後再重新 `/bind`。",
-            ephemeral=True,
-        )
-        return
-
-    # 2) 解析並確認 ACGN 帳號存在
-    acgn_name = await _resolve_acgn_account_name(uid)
-    if not acgn_name:
-        all_saved = await bot._run_db(bot.store.search_users, "", limit=5000, discord_user_id=interaction.user.id)
-        q_low = uid.lower()
-        exact_saved = [
-            u for u in all_saved
-            if (u.name or "").strip().lower() == q_low
-            or ((u.alias or "").strip().lower() == q_low and u.alias.strip())
-        ]
-        if len(exact_saved) == 1:
-            uid = exact_saved[0].user_id
+    tracked_acgn_ids: list[str] = []
+    _acquire_bind_inflight(bot, discord_user_id=discord_uid, acgn_user_id=uid)
+    if uid:
+        tracked_acgn_ids.append(uid)
+    try:
+        # 1) 於每使用者鎖內記錄起始代次（含目標 ACGN ID 代次）並先檢查自己是否已有綁定（免多打外部 API）
+        async with bot.get_bind_user_lock(discord_uid):
+            start_gen = _get_bind_state_generation(bot, discord_uid)
             start_acgn_gen = _get_acgn_bind_state_generation(bot, uid)
             start_db_acgn_gen = await bot._run_db(bot.store.get_acgn_bind_generation, uid)
-            acgn_name = await _resolve_acgn_account_name(uid) or exact_saved[0].name
-
-    if not acgn_name:
-        await interaction.followup.send(
-            f"找不到 ACGN 帳號 `{uid}`，請確認 ACGN User ID（個人頁網址 `/accountInfo/` 後方的字串）是否正確，或從下拉選單選取。",
-            ephemeral=True,
-        )
-        return
-
-    # 3) 檢查目標 ACGN 帳號是否已被其他 Discord 帳號綁定
-    existing_acgn = await bot._run_db(bot.store.get_bound_account_by_acgn_id, uid)
-    if existing_acgn is not None and existing_acgn.discord_user_id != interaction.user.id:
-        await interaction.followup.send(
-            f"⛔ ACGN 帳號 **{acgn_name}**（`{uid}`）已被其他 Discord 帳號綁定，禁止重複綁定。",
-            ephemeral=True,
-        )
-        return
-
-    # 4) 檢查是否遭金管會禁止編輯個人簡介
-    try:
-        acct = await bot.api.get_account_info(uid, use_cache=True)
-        ban_list = (acct.get("profile") or {}).get("ban") or [] if acct else []
-        if "editUserAbout" in ban_list:
+            existing_self = await bot._run_db(bot.store.get_bound_account, discord_uid)
+        if existing_self is not None:
+            if existing_self.acgn_user_id == uid:
+                await interaction.followup.send(
+                    f"ℹ️ 你目前已經綁定 ACGN 帳號 **{existing_self.acgn_user_name}**（`{existing_self.acgn_user_id}`），無需重複綁定。",
+                    ephemeral=True,
+                )
+                return
             await interaction.followup.send(
-                f"⛔ ACGN 帳號 **{acgn_name}**（`{uid}`）目前被金融管理會禁止編輯個人簡介，無法透過簡介驗證碼自動綁定。\n"
-                "請聯繫 Bot 開發者協助人工驗證與綁定。",
+                f"⛔ 你目前已綁定 ACGN 帳號 **{existing_self.acgn_user_name}**（`{existing_self.acgn_user_id}`），禁止重複綁定。\n"
+                "若要更換綁定帳號，請先執行 `/unbind` 解除現有綁定後再重新 `/bind`。",
                 ephemeral=True,
             )
             return
-    except Exception as exc:
-        log.debug("檢查 profile.ban 失敗（略過不阻擋驗證流程）: %s", exc)
 
-    # 5) 產生 10 分鐘有效的個人簡介驗證碼（僅存記憶體，透過每使用者鎖、代次與二次狀態檢查協調）
-    abort_msg: str | None = None
-    async with bot.get_bind_user_lock(discord_uid):
-        current_gen = _get_bind_state_generation(bot, discord_uid)
-        current_acgn_gen = _get_acgn_bind_state_generation(bot, uid)
-        current_db_acgn_gen = await bot._run_db(bot.store.get_acgn_bind_generation, uid)
-        existing_self_after = await bot._run_db(bot.store.get_bound_account, discord_uid)
-        if existing_self_after is not None:
-            if existing_self_after.acgn_user_id == uid:
-                abort_msg = (
-                    f"ℹ️ 你目前已經綁定 ACGN 帳號 **{existing_self_after.acgn_user_name}**"
-                    f"（`{existing_self_after.acgn_user_id}`），無需重複綁定。"
-                )
-            else:
-                abort_msg = (
-                    f"⛔ 你目前已綁定 ACGN 帳號 **{existing_self_after.acgn_user_name}**"
-                    f"（`{existing_self_after.acgn_user_id}`），禁止重複綁定。\n"
-                    "若要更換綁定帳號，請先執行 `/unbind` 解除現有綁定後再重新 `/bind`。"
-                )
-        elif (
-            current_gen != start_gen
-            or current_acgn_gen != start_acgn_gen
-            or current_db_acgn_gen != start_db_acgn_gen
-        ):
-            abort_msg = (
-                "⚠️ 帳號綁定狀態在本次 `/bind` 查詢期間已有變更，"
-                "已自動取消這次驗證碼建立；如需綁定請重新執行 `/bind`。"
+        # 2) 解析並確認 ACGN 帳號存在
+        acgn_name = await _resolve_acgn_account_name(uid)
+        if not acgn_name:
+            all_saved = await bot._run_db(bot.store.search_users, "", limit=5000, discord_user_id=interaction.user.id)
+            q_low = uid.lower()
+            exact_saved = [
+                u for u in all_saved
+                if (u.name or "").strip().lower() == q_low
+                or ((u.alias or "").strip().lower() == q_low and u.alias.strip())
+            ]
+            if len(exact_saved) == 1:
+                uid = exact_saved[0].user_id
+                if uid and uid not in tracked_acgn_ids:
+                    _acquire_bind_inflight(bot, acgn_user_id=uid)
+                    tracked_acgn_ids.append(uid)
+                start_acgn_gen = _get_acgn_bind_state_generation(bot, uid)
+                start_db_acgn_gen = await bot._run_db(bot.store.get_acgn_bind_generation, uid)
+                acgn_name = await _resolve_acgn_account_name(uid) or exact_saved[0].name
+
+        if not acgn_name:
+            await interaction.followup.send(
+                f"找不到 ACGN 帳號 `{uid}`，請確認 ACGN User ID（個人頁網址 `/accountInfo/` 後方的字串）是否正確，或從下拉選單選取。",
+                ephemeral=True,
             )
-        else:
-            existing_acgn_after = await bot._run_db(bot.store.get_bound_account_by_acgn_id, uid)
-            if existing_acgn_after is not None and existing_acgn_after.discord_user_id != discord_uid:
+            return
+
+        # 3) 檢查目標 ACGN 帳號是否已被其他 Discord 帳號綁定
+        existing_acgn = await bot._run_db(bot.store.get_bound_account_by_acgn_id, uid)
+        if existing_acgn is not None and existing_acgn.discord_user_id != interaction.user.id:
+            await interaction.followup.send(
+                f"⛔ ACGN 帳號 **{acgn_name}**（`{uid}`）已被其他 Discord 帳號綁定，禁止重複綁定。",
+                ephemeral=True,
+            )
+            return
+
+        # 4) 檢查是否遭金管會禁止編輯個人簡介
+        try:
+            acct = await bot.api.get_account_info(uid, use_cache=True)
+            ban_list = (acct.get("profile") or {}).get("ban") or [] if acct else []
+            if "editUserAbout" in ban_list:
+                await interaction.followup.send(
+                    f"⛔ ACGN 帳號 **{acgn_name}**（`{uid}`）目前被金融管理會禁止編輯個人簡介，無法透過簡介驗證碼自動綁定。\n"
+                    "請聯繫 Bot 開發者協助人工驗證與綁定。",
+                    ephemeral=True,
+                )
+                return
+        except Exception as exc:
+            log.debug("檢查 profile.ban 失敗（略過不阻擋驗證流程）: %s", exc)
+
+        # 5) 產生 10 分鐘有效的個人簡介驗證碼（僅存記憶體，透過每使用者鎖、代次與二次狀態檢查協調）
+        abort_msg: str | None = None
+        async with bot.get_bind_user_lock(discord_uid):
+            current_gen = _get_bind_state_generation(bot, discord_uid)
+            current_acgn_gen = _get_acgn_bind_state_generation(bot, uid)
+            current_db_acgn_gen = await bot._run_db(bot.store.get_acgn_bind_generation, uid)
+            existing_self_after = await bot._run_db(bot.store.get_bound_account, discord_uid)
+            if existing_self_after is not None:
+                if existing_self_after.acgn_user_id == uid:
+                    abort_msg = (
+                        f"ℹ️ 你目前已經綁定 ACGN 帳號 **{existing_self_after.acgn_user_name}**"
+                        f"（`{existing_self_after.acgn_user_id}`），無需重複綁定。"
+                    )
+                else:
+                    abort_msg = (
+                        f"⛔ 你目前已綁定 ACGN 帳號 **{existing_self_after.acgn_user_name}**"
+                        f"（`{existing_self_after.acgn_user_id}`），禁止重複綁定。\n"
+                        "若要更換綁定帳號，請先執行 `/unbind` 解除現有綁定後再重新 `/bind`。"
+                    )
+            elif (
+                current_gen != start_gen
+                or current_acgn_gen != start_acgn_gen
+                or current_db_acgn_gen != start_db_acgn_gen
+            ):
                 abort_msg = (
-                    f"⛔ ACGN 帳號 **{acgn_name}**（`{uid}`）已被其他 Discord 帳號綁定，禁止重複綁定。"
+                    "⚠️ 帳號綁定狀態在本次 `/bind` 查詢期間已有變更，"
+                    "已自動取消這次驗證碼建立；如需綁定請重新執行 `/bind`。"
                 )
             else:
-                now = time.time()
-                if len(bot._pending_binds) > 500:
-                    bot._pending_binds = {
-                        k: v for k, v in bot._pending_binds.items()
-                        if float(v.get("expires_at", 0.0)) > now
+                existing_acgn_after = await bot._run_db(bot.store.get_bound_account_by_acgn_id, uid)
+                if existing_acgn_after is not None and existing_acgn_after.discord_user_id != discord_uid:
+                    abort_msg = (
+                        f"⛔ ACGN 帳號 **{acgn_name}**（`{uid}`）已被其他 Discord 帳號綁定，禁止重複綁定。"
+                    )
+                else:
+                    now = time.time()
+                    if len(bot._pending_binds) > 500:
+                        bot._pending_binds = {
+                            k: v for k, v in bot._pending_binds.items()
+                            if float(v.get("expires_at", 0.0)) > now
+                        }
+                    code = _generate_bind_verify_code()
+                    expires_at = now + BIND_VERIFY_TTL_SEC
+                    bot._pending_binds[discord_uid] = {
+                        "acgn_user_id": uid,
+                        "acgn_name": acgn_name,
+                        "code": code,
+                        "expires_at": expires_at,
+                        "acgn_generation": current_acgn_gen,
+                        "db_acgn_generation": current_db_acgn_gen,
                     }
-                code = _generate_bind_verify_code()
-                expires_at = now + BIND_VERIFY_TTL_SEC
-                bot._pending_binds[discord_uid] = {
-                    "acgn_user_id": uid,
-                    "acgn_name": acgn_name,
-                    "code": code,
-                    "expires_at": expires_at,
-                    "acgn_generation": current_acgn_gen,
-                    "db_acgn_generation": current_db_acgn_gen,
-                }
+    finally:
+        _release_bind_inflight(bot, discord_user_id=discord_uid, acgn_user_ids=tracked_acgn_ids)
+
     if abort_msg is not None:
         await interaction.followup.send(abort_msg, ephemeral=True)
         return
@@ -619,6 +631,7 @@ async def cmd_bind(interaction: discord.Interaction, user: str) -> None:
 
 async def cmd_unbind(interaction: discord.Interaction) -> None:
     bot = _get_bot()
+    await interaction.response.defer(ephemeral=True)
     discord_uid = int(interaction.user.id)
     async with bot.get_bind_user_lock(discord_uid):
         removed = await bot._run_db(bot.store.unbind_account_returning, discord_uid)
@@ -627,9 +640,9 @@ async def cmd_unbind(interaction: discord.Interaction) -> None:
             _bump_acgn_bind_state_generation(bot, removed.acgn_user_id)
     if removed is not None:
         await bot._run_db(bot.refresh_bound_display_names_sync)
-        await interaction.response.send_message("已解除你的 ACGN 帳號綁定。", ephemeral=True)
+        await interaction.followup.send("已解除你的 ACGN 帳號綁定。", ephemeral=True)
     else:
-        await interaction.response.send_message("你目前尚未綁定任何 ACGN 帳號。", ephemeral=True)
+        await interaction.followup.send("你目前尚未綁定任何 ACGN 帳號。", ephemeral=True)
 
 
 async def cmd_set_display_name(

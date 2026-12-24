@@ -486,6 +486,10 @@ class ACGNStockBot(
         self._bind_user_locks: dict[int, asyncio.Lock] = {}
         self._bind_state_generations: dict[int, int] = {}
         self._acgn_bind_state_generations: dict[str, int] = {}
+        self._bind_state_gen_ts: dict[int, float] = {}
+        self._acgn_bind_state_gen_ts: dict[str, float] = {}
+        self._active_bind_discord_refs: dict[int, int] = {}
+        self._active_bind_acgn_refs: dict[str, int] = {}
         self._last_ddp_disconnect_notice_ts: float = 0.0
         self._last_ddp_disconnect_retry_ts: float = 0.0
         self._ddp_disconnect_generation: int = 0
@@ -1516,6 +1520,7 @@ class ACGNStockBot(
 
     @tasks.loop(minutes=15)
     async def refresh_company_catalog_loop(self) -> None:
+        self.prune_bind_state_generations()
         try:
             await self._refresh_company_catalog_once()
         except Exception as exc:
@@ -1593,14 +1598,142 @@ class ACGNStockBot(
             self._meta_json_lock = lock
         return lock
 
+    BIND_GENERATION_MAX_ENTRIES: int = 1000
+    BIND_GENERATION_TTL_SEC: float = 900.0  # 高於 BIND_VERIFY_TTL_SEC (600s) + 300s 安全緩衝
+
+    def acquire_bind_inflight_ref(
+        self,
+        *,
+        discord_user_id: int | None = None,
+        acgn_user_id: str | None = None,
+    ) -> None:
+        """登記進行中的綁定／驗證請求引用計數，防止跨外部 API 等待期間代次鍵被提前回收。"""
+        if discord_user_id is not None:
+            uid = int(discord_user_id)
+            self._active_bind_discord_refs[uid] = self._active_bind_discord_refs.get(uid, 0) + 1
+        if acgn_user_id is not None:
+            aid = acgn_user_id.strip()
+            if aid:
+                self._active_bind_acgn_refs[aid] = self._active_bind_acgn_refs.get(aid, 0) + 1
+
+    def release_bind_inflight_ref(
+        self,
+        *,
+        discord_user_id: int | None = None,
+        acgn_user_ids: tuple[str, ...] | list[str] = (),
+    ) -> None:
+        """釋放已結束的綁定／驗證請求引用計數（歸零即刪除計數鍵），並回收閒置過期代次。"""
+        if discord_user_id is not None:
+            uid = int(discord_user_id)
+            rem = self._active_bind_discord_refs.get(uid, 0) - 1
+            if rem > 0:
+                self._active_bind_discord_refs[uid] = rem
+            else:
+                self._active_bind_discord_refs.pop(uid, None)
+        for raw_aid in acgn_user_ids:
+            aid = (raw_aid or "").strip()
+            if not aid:
+                continue
+            rem_a = self._active_bind_acgn_refs.get(aid, 0) - 1
+            if rem_a > 0:
+                self._active_bind_acgn_refs[aid] = rem_a
+            else:
+                self._active_bind_acgn_refs.pop(aid, None)
+        self.prune_bind_state_generations()
+
+    def prune_bind_state_generations(
+        self,
+        *,
+        now_mono: float | None = None,
+        now_wall: float | None = None,
+    ) -> tuple[int, int]:
+        """安全回收已無在途請求、無待驗證碼且超過保留期的綁定世代紀錄（防 ABA 代次碰撞）。"""
+        mono = time.monotonic() if now_mono is None else float(now_mono)
+        wall = time.time() if now_wall is None else float(now_wall)
+        ttl = max(60.0, float(self.BIND_GENERATION_TTL_SEC))
+        max_entries = max(16, int(self.BIND_GENERATION_MAX_ENTRIES))
+
+        # 順帶清理已過期超過保留期且未鎖定的 _pending_binds，避免陳舊項目長期阻礙世代與鎖回收
+        for p_uid, p_info in list(self._pending_binds.items()):
+            if isinstance(p_info, dict) and "expires_at" in p_info:
+                exp_ts = float(p_info.get("expires_at") or 0.0)
+                lk = self._bind_user_locks.get(p_uid)
+                if (wall - exp_ts) >= ttl and (lk is None or not lk.locked()):
+                    self._pending_binds.pop(p_uid, None)
+
+        protected_discord: set[int] = {
+            uid for uid, cnt in self._active_bind_discord_refs.items() if cnt > 0
+        }
+        protected_acgn: set[str] = {
+            aid for aid, cnt in self._active_bind_acgn_refs.items() if cnt > 0
+        }
+        for p_uid, p_info in self._pending_binds.items():
+            protected_discord.add(int(p_uid))
+            if isinstance(p_info, dict):
+                p_aid = str(p_info.get("acgn_user_id") or "").strip()
+                if p_aid:
+                    protected_acgn.add(p_aid)
+        for l_uid, lk in self._bind_user_locks.items():
+            if lk.locked():
+                protected_discord.add(int(l_uid))
+
+        pruned_discord = 0
+        unprotected_discord: list[tuple[float, int]] = []
+        for uid in list(self._bind_state_generations.keys()):
+            ts = self._bind_state_gen_ts.setdefault(uid, mono)
+            if uid in protected_discord:
+                continue
+            if (mono - ts) >= ttl:
+                self._bind_state_generations.pop(uid, None)
+                self._bind_state_gen_ts.pop(uid, None)
+                pruned_discord += 1
+            else:
+                unprotected_discord.append((ts, uid))
+        if len(self._bind_state_generations) > max_entries and unprotected_discord:
+            unprotected_discord.sort(key=lambda item: item[0])
+            excess = len(self._bind_state_generations) - max_entries
+            for _, uid in unprotected_discord[:excess]:
+                self._bind_state_generations.pop(uid, None)
+                self._bind_state_gen_ts.pop(uid, None)
+                pruned_discord += 1
+        for orphan_uid in list(self._bind_state_gen_ts.keys()):
+            if orphan_uid not in self._bind_state_generations:
+                self._bind_state_gen_ts.pop(orphan_uid, None)
+
+        pruned_acgn = 0
+        unprotected_acgn: list[tuple[float, str]] = []
+        for aid in list(self._acgn_bind_state_generations.keys()):
+            ts = self._acgn_bind_state_gen_ts.setdefault(aid, mono)
+            if aid in protected_acgn:
+                continue
+            if (mono - ts) >= ttl:
+                self._acgn_bind_state_generations.pop(aid, None)
+                self._acgn_bind_state_gen_ts.pop(aid, None)
+                pruned_acgn += 1
+            else:
+                unprotected_acgn.append((ts, aid))
+        if len(self._acgn_bind_state_generations) > max_entries and unprotected_acgn:
+            unprotected_acgn.sort(key=lambda item: item[0])
+            excess_a = len(self._acgn_bind_state_generations) - max_entries
+            for _, aid in unprotected_acgn[:excess_a]:
+                self._acgn_bind_state_generations.pop(aid, None)
+                self._acgn_bind_state_gen_ts.pop(aid, None)
+                pruned_acgn += 1
+        for orphan_aid in list(self._acgn_bind_state_gen_ts.keys()):
+            if orphan_aid not in self._acgn_bind_state_generations:
+                self._acgn_bind_state_gen_ts.pop(orphan_aid, None)
+
+        return (pruned_discord, pruned_acgn)
+
     def get_bind_user_lock(self, discord_user_id: int) -> asyncio.Lock:
         """取得指定 Discord 使用者專屬的綁定流程鎖，協調新 /bind 建立與舊驗證提交。"""
         uid = int(discord_user_id)
         lock = self._bind_user_locks.get(uid)
         if lock is None:
             if len(self._bind_user_locks) > 1000:
+                self.prune_bind_state_generations()
                 for k, lk in list(self._bind_user_locks.items()):
-                    if not lk.locked() and k not in self._pending_binds:
+                    if not lk.locked() and k not in self._pending_binds and self._active_bind_discord_refs.get(k, 0) <= 0:
                         self._bind_user_locks.pop(k, None)
             lock = asyncio.Lock()
             self._bind_user_locks[uid] = lock
@@ -1608,7 +1741,11 @@ class ACGNStockBot(
 
     def get_bind_state_generation(self, discord_user_id: int) -> int:
         """取得指定 Discord 使用者目前的綁定狀態代次（供 /bind 跨 API 等待後偵測並行變更）。"""
-        return int(self._bind_state_generations.get(int(discord_user_id), 0))
+        uid = int(discord_user_id)
+        if uid in self._bind_state_generations:
+            self._bind_state_gen_ts[uid] = time.monotonic()
+            return int(self._bind_state_generations[uid])
+        return 0
 
     def invalidate_pending_bind(self, discord_user_id: int) -> int:
         """清除指定使用者的待驗證綁定並推進狀態代次（須於 get_bind_user_lock 內呼叫）。"""
@@ -1616,6 +1753,9 @@ class ACGNStockBot(
         self._pending_binds.pop(uid, None)
         new_gen = int(self._bind_state_generations.get(uid, 0)) + 1
         self._bind_state_generations[uid] = new_gen
+        self._bind_state_gen_ts[uid] = time.monotonic()
+        if len(self._bind_state_generations) > self.BIND_GENERATION_MAX_ENTRIES:
+            self.prune_bind_state_generations()
         return new_gen
 
     def get_acgn_bind_state_generation(self, acgn_user_id: str) -> int:
@@ -1623,7 +1763,10 @@ class ACGNStockBot(
         aid = (acgn_user_id or "").strip()
         if not aid:
             return 0
-        return int(self._acgn_bind_state_generations.get(aid, 0))
+        if aid in self._acgn_bind_state_generations:
+            self._acgn_bind_state_gen_ts[aid] = time.monotonic()
+            return int(self._acgn_bind_state_generations[aid])
+        return 0
 
     def bump_acgn_bind_state_generation(self, acgn_user_id: str) -> int:
         """推進指定 ACGN 帳號的綁定狀態代次，使查詢等待中的舊 /bind 請求失效。"""
@@ -1632,6 +1775,9 @@ class ACGNStockBot(
             return 0
         new_gen = int(self._acgn_bind_state_generations.get(aid, 0)) + 1
         self._acgn_bind_state_generations[aid] = new_gen
+        self._acgn_bind_state_gen_ts[aid] = time.monotonic()
+        if len(self._acgn_bind_state_generations) > self.BIND_GENERATION_MAX_ENTRIES:
+            self.prune_bind_state_generations()
         return new_gen
 
     async def _run_db(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:

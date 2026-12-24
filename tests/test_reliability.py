@@ -16054,7 +16054,8 @@ class TestMainAuditP3Fixes(unittest.IsolatedAsyncioTestCase):
 
         inter = SimpleNamespace(
             user=SimpleNamespace(id=999),
-            response=SimpleNamespace(edit_message=_fake_edit, send_message=AsyncMock()),
+            response=SimpleNamespace(defer=AsyncMock(), edit_message=_fake_edit, send_message=AsyncMock()),
+            edit_original_response=_fake_edit,
         )
         fake_bot = bot_mod.ACGNStockBot(store=self.store)
         fake_bot.store = self.store
@@ -16760,6 +16761,210 @@ class TestP2PolishBatch(unittest.IsolatedAsyncioTestCase):
             fake_bot.api.get_all_foundations.assert_awaited_once_with(keyword="", use_cache=True)
         finally:
             f_mod.bot = orig_bot
+
+
+class TestPostDeployAuditFollowup(unittest.IsolatedAsyncioTestCase):
+    """部署後複審（P2 autocomplete 空快取逾時 + P3 雙解綁 defer + P3 防 ABA 綁定世代安全回收）回歸測試。"""
+
+    async def test_foundation_autocomplete_times_out_when_realtime_empty_and_api_hangs(self) -> None:
+        import time
+        import acgnbot.foundations as f_mod
+
+        gate = asyncio.Event()
+
+        async def _hanging_get_all_foundations(keyword: str = "", use_cache: bool = True):
+            await gate.wait()
+            return [{"_id": "f_never", "companyName": "永不回傳新創", "invest": []}]
+
+        fake_bot = types.SimpleNamespace(
+            is_blacklisted=lambda _uid: False,
+            realtime=types.SimpleNamespace(docs={"foundations": {}}),
+            api=types.SimpleNamespace(get_all_foundations=_hanging_get_all_foundations),
+        )
+        orig_bot = f_mod.bot
+        f_mod.bot = fake_bot  # type: ignore[assignment]
+        try:
+            inter = types.SimpleNamespace(user=types.SimpleNamespace(id=101))
+            t0 = time.monotonic()
+            choices = await f_mod.foundation_autocomplete(inter, "")
+            elapsed = time.monotonic() - t0
+            self.assertEqual(choices, [])
+            self.assertLess(elapsed, 2.5, "空即時快取且 API 卡住時須於 1.5s 逾時內快速返回，不得超過 Discord 3s 上限")
+        finally:
+            gate.set()
+            f_mod.bot = orig_bot
+
+    async def test_cmd_unbind_defers_ephemeral_before_lock_and_db_work(self) -> None:
+        import acgnbot.user_commands as uc_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(os.path.join(td, "unbind_defer.db"))
+            bot_inst = bot_mod.ACGNStockBot(store=store)
+            self.assertEqual(store.bind_account(701, "acgn_701", "玩家701")[0], "ok")
+
+            order: list[str] = []
+            orig_get_lock = bot_inst.get_bind_user_lock
+
+            def _tracked_get_lock(uid: int):
+                order.append("lock")
+                return orig_get_lock(uid)
+
+            bot_inst.get_bind_user_lock = _tracked_get_lock  # type: ignore[method-assign]
+
+            async def _defer(*, ephemeral: bool = False, **_kw):
+                order.append(f"defer:{ephemeral}")
+
+            replies: list[tuple[tuple, dict]] = []
+
+            async def _followup_send(*args, **kwargs):
+                order.append("followup")
+                replies.append((args, kwargs))
+
+            inter = types.SimpleNamespace(
+                user=types.SimpleNamespace(id=701),
+                response=types.SimpleNamespace(defer=_defer),
+                followup=types.SimpleNamespace(send=_followup_send),
+            )
+            orig_bot = bot_mod.bot
+            bot_mod.bot = bot_inst
+            try:
+                await uc_mod.cmd_unbind(inter)
+                self.assertEqual(order, ["defer:True", "lock", "followup"])
+                self.assertIn("已解除", replies[0][0][0])
+                self.assertTrue(replies[0][1].get("ephemeral"))
+
+                # 未綁定狀態亦走 defer -> followup
+                order.clear()
+                replies.clear()
+                await uc_mod.cmd_unbind(inter)
+                self.assertEqual(order, ["defer:True", "lock", "followup"])
+                self.assertIn("尚未綁定", replies[0][0][0])
+            finally:
+                bot_mod.bot = orig_bot
+
+    async def test_force_unbind_confirm_btn_defers_before_lock_and_edits_original(self) -> None:
+        from unittest.mock import AsyncMock
+        import acgnbot.admin_commands as admin_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(os.path.join(td, "fu_confirm_defer.db"))
+            bot_inst = bot_mod.ACGNStockBot(store=store)
+            bot_inst.is_bot_owner = AsyncMock(return_value=True)  # type: ignore[method-assign]
+            self.assertEqual(store.bind_account(801, "acgn_801", "玩家801")[0], "ok")
+            bound = store.get_bound_account(801)
+            assert bound is not None
+
+            order: list[str] = []
+            orig_get_lock = bot_inst.get_bind_user_lock
+
+            def _tracked_get_lock(uid: int):
+                order.append("lock")
+                return orig_get_lock(uid)
+
+            bot_inst.get_bind_user_lock = _tracked_get_lock  # type: ignore[method-assign]
+
+            view = admin_mod.ForceUnbindConfirmView(
+                target=types.SimpleNamespace(id=801, display_name="Target801"),
+                acgn_user_id=bound.acgn_user_id,
+                acgn_user_name=bound.acgn_user_name,
+                expected_updated_at=bound.updated_at,
+            )
+
+            async def _defer(**_kw):
+                order.append("defer")
+
+            edited: list[dict] = []
+
+            async def _edit_orig(**kwargs):
+                order.append("edit_original")
+                edited.append(kwargs)
+
+            inter = types.SimpleNamespace(
+                user=types.SimpleNamespace(id=999999),
+                response=types.SimpleNamespace(defer=_defer, send_message=AsyncMock()),
+                edit_original_response=_edit_orig,
+            )
+            orig_bot = bot_mod.bot
+            bot_mod.bot = bot_inst
+            try:
+                cb = getattr(view.confirm_btn, "callback", None)
+                if cb is not None:
+                    await cb(inter)
+                else:
+                    await view.confirm_btn(inter, None)
+                self.assertEqual(order, ["defer", "lock", "edit_original"])
+                self.assertIsNone(store.get_bound_account(801))
+                self.assertIn("已強制解除", edited[0]["embed"].title)
+            finally:
+                bot_mod.bot = orig_bot
+
+    async def test_bind_state_generations_prune_idle_and_protect_active_inflight_and_pending(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(os.path.join(td, "gen_prune.db"))
+            bot_inst = bot_mod.ACGNStockBot(store=store)
+            bot_inst.BIND_GENERATION_MAX_ENTRIES = 20
+            bot_inst.BIND_GENERATION_TTL_SEC = 120.0
+
+            # 1. 建立三個具不同狀態的項目：閒置（idle）、進行中 /bind 引用（inflight）、有效待驗證碼（pending）
+            bot_inst.invalidate_pending_bind(1001)  # idle
+            bot_inst.bump_acgn_bind_state_generation("acgn_idle")
+
+            bot_inst.invalidate_pending_bind(1002)  # inflight ref
+            bot_inst.bump_acgn_bind_state_generation("acgn_inflight")
+            bot_inst.acquire_bind_inflight_ref(discord_user_id=1002, acgn_user_id="acgn_inflight")
+
+            bot_inst.invalidate_pending_bind(1003)  # pending_binds ref
+            bot_inst.bump_acgn_bind_state_generation("acgn_pending")
+            wall_base = time.time()
+            bot_inst._pending_binds[1003] = {
+                "acgn_user_id": "acgn_pending",
+                "code": "ACGN-TEST99",
+                "expires_at": wall_base + 600.0,
+                "acgn_generation": 1,
+                "db_acgn_generation": 0,
+            }
+
+            bot_inst.invalidate_pending_bind(1004)  # locked _bind_user_locks
+            lock_1004 = bot_inst.get_bind_user_lock(1004)
+
+            base_mono = bot_inst._bind_state_gen_ts[1001]
+            async with lock_1004:
+                # 超過 TTL 後執行清理：僅閒置項目被淘汰，三種受保護項目必須完整保留原代次（零 ABA 風險）
+                pruned_d, pruned_a = bot_inst.prune_bind_state_generations(
+                    now_mono=base_mono + 300.0,
+                    now_wall=wall_base + 100.0,
+                )
+                self.assertEqual((pruned_d, pruned_a), (1, 1))
+                self.assertNotIn(1001, bot_inst._bind_state_generations)
+                self.assertNotIn("acgn_idle", bot_inst._acgn_bind_state_generations)
+                self.assertEqual(bot_inst.get_bind_state_generation(1002), 1)
+                self.assertEqual(bot_inst.get_acgn_bind_state_generation("acgn_inflight"), 1)
+                self.assertEqual(bot_inst.get_bind_state_generation(1003), 1)
+                self.assertEqual(bot_inst.get_acgn_bind_state_generation("acgn_pending"), 1)
+                self.assertEqual(bot_inst.get_bind_state_generation(1004), 1)
+
+            # 釋放 inflight 引用後再過 TTL，該組即可安全回收且引用計數字典不殘留空鍵
+            bot_inst.release_bind_inflight_ref(discord_user_id=1002, acgn_user_ids=("acgn_inflight",))
+            self.assertNotIn(1002, bot_inst._active_bind_discord_refs)
+            self.assertNotIn("acgn_inflight", bot_inst._active_bind_acgn_refs)
+
+            # 2. 容量上限保護：湧入超過 MAX_ENTRIES 筆閒置紀錄時，立即按時間淘汰最舊未受保護項目，且仍不誤刪受保護項目
+            for idx in range(30):
+                bot_inst.invalidate_pending_bind(2000 + idx)
+                bot_inst.bump_acgn_bind_state_generation(f"acgn_burst_{idx}")
+            self.assertLessEqual(len(bot_inst._bind_state_generations), 20)
+            self.assertLessEqual(len(bot_inst._acgn_bind_state_generations), 20)
+            self.assertIn(1003, bot_inst._bind_state_generations)
+            self.assertIn("acgn_pending", bot_inst._acgn_bind_state_generations)
+
+            # 3. 待驗證碼過期且超過保留期後，連同陳舊 _pending_binds 與對應世代一併回收
+            bot_inst.prune_bind_state_generations(
+                now_mono=time.monotonic() + 500.0,
+                now_wall=wall_base + 600.0 + 300.0,
+            )
+            self.assertNotIn(1003, bot_inst._pending_binds)
+            self.assertNotIn(1003, bot_inst._bind_state_generations)
+            self.assertNotIn("acgn_pending", bot_inst._acgn_bind_state_generations)
 
 
 if __name__ == "__main__":

@@ -969,7 +969,7 @@ async def foundation_autocomplete(
                 coro = bot.api.get_all_foundations(keyword="", use_cache=True)
             except AttributeError:
                 coro = bot.api.get_foundation_list(keyword="", offset=0, use_cache=True)
-            fetched = await (asyncio.wait_for(coro, timeout=1.5) if docs else coro)
+            fetched = await asyncio.wait_for(coro, timeout=1.5)
         except Exception:
             fetched = []
         if not docs:

@@ -913,6 +913,7 @@ class ForceUnbindConfirmView(discord.ui.View):
                 ephemeral=True,
             )
             return
+        await interaction.response.defer()
         target_id = int(self.target.id)
         async with bot.get_bind_user_lock(target_id):
             status, current_binding = await bot._run_db(
@@ -954,7 +955,7 @@ class ForceUnbindConfirmView(discord.ui.View):
                 color=discord.Color.blurple(),
             )
         _set_timed_footer(embed)
-        await interaction.response.edit_message(embed=embed, view=self)
+        await interaction.edit_original_response(embed=embed, view=self)
 
 
 async def ctx_force_unbind(
