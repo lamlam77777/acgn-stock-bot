@@ -336,7 +336,7 @@ class RoundSchedulerMixin:
                 f"• 指定價位通知：`{stats['deleted_target_alerts']}` 筆\n"
                 f"• 新買賣單追蹤：`{stats.get('deleted_order_alerts', 0)}` 筆\n"
                 f"• 即時成交追蹤：`{stats.get('deleted_trade_alerts', 0)}` 筆\n"
-                f"• VIP 監察通知：`{stats.get('deleted_vip_alerts', 0)}` 筆（並清空舊賽季 VIP 快照）\n"
+                f"• 單一公司 VIP 監察通知：`{stats.get('deleted_vip_alerts', 0)}` 筆（並清空舊賽季 VIP 快照）\n"
                 f"• 新創投資追蹤：`{stats.get('deleted_foundation_invest_alerts', 0)}` 筆\n"
                 f"• 一般玩家名冊：`{stats['deleted_users']}` 筆（並重置舊排行榜名次）"
             ),
@@ -346,7 +346,8 @@ class RoundSchedulerMixin:
             name="已完整保留項目",
             value=(
                 f"• 帳號綁定（`/bind`）：`{stats['kept_bindings']}` 筆\n"
-                f"• 已釘選／具自訂別稱／已綁定玩家名冊：`{stats['kept_users']}` 筆"
+                f"• 已釘選／具自訂別稱／已綁定玩家名冊：`{stats['kept_users']}` 筆\n"
+                "• 全部 VIP／全部持股監察（`/sub_vip`）、新創開辦通知（`/sub_foundation`）與市場事件通知（`/sub_market_events`）"
             ),
             inline=False,
         )

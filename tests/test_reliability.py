@@ -16735,6 +16735,32 @@ class TestP2PolishBatch(unittest.IsolatedAsyncioTestCase):
         charts_mod._configure_cjk_font()
         self.assertEqual(logging.getLogger("matplotlib.font_manager").level, logging.ERROR)
 
+    async def test_followup_foundation_autocomplete_merges_page2_when_12_realtime(self) -> None:
+        from unittest.mock import AsyncMock
+        import acgnbot.foundations as f_mod
+
+        rt_docs = {
+            f"f_{i:02d}": {"_id": f"f_{i:02d}", "companyName": f"新創{i:02d}", "invest": []}
+            for i in range(12)
+        }
+        all_docs = list(rt_docs.values()) + [
+            {"_id": "f_13", "companyName": "第十三家隱藏新創", "invest": [{"userId": "u1", "amount": 5000}]}
+        ]
+        fake_bot = types.SimpleNamespace(
+            is_blacklisted=lambda _uid: False,
+            realtime=types.SimpleNamespace(docs={"foundations": rt_docs}),
+            api=types.SimpleNamespace(get_all_foundations=AsyncMock(return_value=all_docs)),
+        )
+        orig_bot = f_mod.bot
+        f_mod.bot = fake_bot  # type: ignore[assignment]
+        try:
+            inter = types.SimpleNamespace(user=types.SimpleNamespace(id=101))
+            choices = await f_mod.foundation_autocomplete(inter, "第十三家")
+            self.assertEqual([c.value for c in choices], ["f_13"])
+            fake_bot.api.get_all_foundations.assert_awaited_once_with(keyword="", use_cache=True)
+        finally:
+            f_mod.bot = orig_bot
+
 
 if __name__ == "__main__":
     unittest.main()
