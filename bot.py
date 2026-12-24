@@ -371,6 +371,44 @@ class ACGNCommandTree(app_commands.CommandTree):
         return True
 
 
+class _ManagedBindUserLock:
+    """具顯式持有者／等待者引用計數的綁定鎖，避免依賴 asyncio.Lock 私有 _waiters。"""
+
+    def __init__(self, uid: int, refs: dict[int, int]) -> None:
+        self._uid = int(uid)
+        self._refs = refs
+        self._lock = asyncio.Lock()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    async def acquire(self) -> bool:
+        self._refs[self._uid] = self._refs.get(self._uid, 0) + 1
+        try:
+            return await self._lock.acquire()
+        except BaseException:
+            self._dec_ref()
+            raise
+
+    def release(self) -> None:
+        self._lock.release()
+        self._dec_ref()
+
+    def _dec_ref(self) -> None:
+        rem = self._refs.get(self._uid, 0) - 1
+        if rem > 0:
+            self._refs[self._uid] = rem
+        else:
+            self._refs.pop(self._uid, None)
+
+    async def __aenter__(self) -> bool:
+        await self.acquire()
+        return True
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+
 class ACGNStockBot(
     discord.Client,
     OperationalLifecycleMixin,
@@ -483,7 +521,8 @@ class ACGNStockBot(
         self._last_notified_market_begin: dict[str, int] = {}
         self._mention_link_cooldowns: dict[int, float] = {}
         self._pending_binds: dict[int, dict[str, object]] = {}
-        self._bind_user_locks: dict[int, asyncio.Lock] = {}
+        self._bind_user_locks: dict[int, _ManagedBindUserLock] = {}
+        self._bind_user_lock_refs: dict[int, int] = {}
         self._bind_state_generations: dict[int, int] = {}
         self._acgn_bind_state_generations: dict[str, int] = {}
         self._bind_state_gen_ts: dict[int, float] = {}
@@ -1653,12 +1692,12 @@ class ACGNStockBot(
         ttl = max(60.0, float(self.BIND_GENERATION_TTL_SEC))
         max_entries = max(16, int(self.BIND_GENERATION_MAX_ENTRIES))
 
-        # 順帶清理已過期超過保留期且未鎖定的 _pending_binds，避免陳舊項目長期阻礙世代與鎖回收
+        # 順帶清理已過期超過保留期且無持有者／等待者的 _pending_binds，避免陳舊項目長期阻礙世代與鎖回收
         for p_uid, p_info in list(self._pending_binds.items()):
             if isinstance(p_info, dict) and "expires_at" in p_info:
                 exp_ts = float(p_info.get("expires_at") or 0.0)
                 lk = self._bind_user_locks.get(p_uid)
-                if (wall - exp_ts) >= ttl and (lk is None or not lk.locked()):
+                if (wall - exp_ts) >= ttl and (lk is None or not self._bind_lock_in_use(p_uid, lk)):
                     self._pending_binds.pop(p_uid, None)
 
         protected_discord: set[int] = {
@@ -1674,7 +1713,7 @@ class ACGNStockBot(
                 if p_aid:
                     protected_acgn.add(p_aid)
         for l_uid, lk in self._bind_user_locks.items():
-            if lk.locked():
+            if self._bind_lock_in_use(l_uid, lk):
                 protected_discord.add(int(l_uid))
 
         pruned_discord = 0
@@ -1725,7 +1764,12 @@ class ACGNStockBot(
 
         return (pruned_discord, pruned_acgn)
 
-    def get_bind_user_lock(self, discord_user_id: int) -> asyncio.Lock:
+    def _bind_lock_in_use(self, discord_user_id: int, lock: _ManagedBindUserLock | asyncio.Lock) -> bool:
+        """以顯式引用計數判斷綁定鎖是否仍被持有或仍有協程在佇列中等待。"""
+        uid = int(discord_user_id)
+        return bool(lock.locked() or self._bind_user_lock_refs.get(uid, 0) > 0)
+
+    def get_bind_user_lock(self, discord_user_id: int) -> _ManagedBindUserLock:
         """取得指定 Discord 使用者專屬的綁定流程鎖，協調新 /bind 建立與舊驗證提交。"""
         uid = int(discord_user_id)
         lock = self._bind_user_locks.get(uid)
@@ -1733,9 +1777,13 @@ class ACGNStockBot(
             if len(self._bind_user_locks) > 1000:
                 self.prune_bind_state_generations()
                 for k, lk in list(self._bind_user_locks.items()):
-                    if not lk.locked() and k not in self._pending_binds and self._active_bind_discord_refs.get(k, 0) <= 0:
+                    if (
+                        not self._bind_lock_in_use(k, lk)
+                        and k not in self._pending_binds
+                        and self._active_bind_discord_refs.get(k, 0) <= 0
+                    ):
                         self._bind_user_locks.pop(k, None)
-            lock = asyncio.Lock()
+            lock = _ManagedBindUserLock(uid, self._bind_user_lock_refs)
             self._bind_user_locks[uid] = lock
         return lock
 

@@ -119,11 +119,12 @@ def _acquire_bind_inflight(
     acgn_user_id: str | None = None,
 ) -> None:
     """登記進行中的綁定／驗證請求引用計數（相容測試用輕量 mock）。"""
-    try:
-        fn = target_bot.acquire_bind_inflight_ref
-    except AttributeError:
+    if not hasattr(target_bot, "acquire_bind_inflight_ref"):
         return
-    fn(discord_user_id=discord_user_id, acgn_user_id=acgn_user_id)
+    target_bot.acquire_bind_inflight_ref(
+        discord_user_id=discord_user_id,
+        acgn_user_id=acgn_user_id,
+    )
 
 
 def _release_bind_inflight(
@@ -133,11 +134,12 @@ def _release_bind_inflight(
     acgn_user_ids: tuple[str, ...] | list[str] = (),
 ) -> None:
     """釋放已結束的綁定／驗證請求引用計數（相容測試用輕量 mock）。"""
-    try:
-        fn = target_bot.release_bind_inflight_ref
-    except AttributeError:
+    if not hasattr(target_bot, "release_bind_inflight_ref"):
         return
-    fn(discord_user_id=discord_user_id, acgn_user_ids=acgn_user_ids)
+    target_bot.release_bind_inflight_ref(
+        discord_user_id=discord_user_id,
+        acgn_user_ids=acgn_user_ids,
+    )
 
 
 async def _resolve_acgn_account_name(candidate_id: str) -> str | None:

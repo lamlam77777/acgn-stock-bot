@@ -16899,6 +16899,8 @@ class TestPostDeployAuditFollowup(unittest.IsolatedAsyncioTestCase):
                 bot_mod.bot = orig_bot
 
     async def test_bind_state_generations_prune_idle_and_protect_active_inflight_and_pending(self) -> None:
+        import time
+
         with tempfile.TemporaryDirectory() as td:
             store = SubscriptionStore(os.path.join(td, "gen_prune.db"))
             bot_inst = bot_mod.ACGNStockBot(store=store)
@@ -16953,6 +16955,7 @@ class TestPostDeployAuditFollowup(unittest.IsolatedAsyncioTestCase):
                 bot_inst.invalidate_pending_bind(2000 + idx)
                 bot_inst.bump_acgn_bind_state_generation(f"acgn_burst_{idx}")
             self.assertLessEqual(len(bot_inst._bind_state_generations), 20)
+
             self.assertLessEqual(len(bot_inst._acgn_bind_state_generations), 20)
             self.assertIn(1003, bot_inst._bind_state_generations)
             self.assertIn("acgn_pending", bot_inst._acgn_bind_state_generations)
@@ -16965,6 +16968,72 @@ class TestPostDeployAuditFollowup(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(1003, bot_inst._pending_binds)
             self.assertNotIn(1003, bot_inst._bind_state_generations)
             self.assertNotIn("acgn_pending", bot_inst._acgn_bind_state_generations)
+
+
+    async def test_get_bind_user_lock_does_not_evict_lock_with_queued_waiters(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = SubscriptionStore(os.path.join(td, "lock_waiter.db"))
+            bot_inst = bot_mod.ACGNStockBot(store=store)
+
+            target_uid = 424242
+            target_lock = bot_inst.get_bind_user_lock(target_uid)
+            await target_lock.acquire()
+
+            # 直接填入 1,005 把閒置鎖，確保觸發回收前鎖字典明確超過 1,000 門檻
+            for idx in range(1005):
+                idle_uid = 900000 + idx
+                bot_inst._bind_user_locks[idle_uid] = bot_mod._ManagedBindUserLock(
+                    idle_uid, bot_inst._bind_user_lock_refs
+                )
+            self.assertGreater(len(bot_inst._bind_user_locks), 1000)
+
+            waiter_entered = asyncio.Event()
+            waiter_release = asyncio.Event()
+
+            async def _waiter() -> None:
+                async with bot_inst.get_bind_user_lock(target_uid):
+                    waiter_entered.set()
+                    await waiter_release.wait()
+
+            waiter_task = asyncio.create_task(_waiter())
+            await asyncio.sleep(0)
+            try:
+                self.assertTrue(bot_inst._bind_lock_in_use(target_uid, target_lock))
+                # 模擬鎖剛釋放但 waiter 尚未被喚醒的極端交錯視窗（locked() 為 False，但顯式引用計數 > 0）
+                target_lock.release()
+                self.assertFalse(target_lock.locked())
+                self.assertTrue(bot_inst._bind_lock_in_use(target_uid, target_lock))
+                self.assertGreater(len(bot_inst._bind_user_locks), 1000)
+
+                # 確實進入回收分支：閒置鎖必須被清理，但尚有 waiter 的 target_lock 必須保留
+                bot_inst.get_bind_user_lock(9999999)
+                self.assertLess(len(bot_inst._bind_user_locks), 1000)
+                self.assertIs(bot_inst.get_bind_user_lock(target_uid), target_lock)
+            finally:
+                waiter_release.set()
+                await waiter_task
+            self.assertNotIn(target_uid, bot_inst._bind_user_lock_refs)
+
+    def test_bind_inflight_helpers_do_not_swallow_internal_attribute_error(self) -> None:
+        from acgnbot.bind_view import _acquire_bind_inflight, _release_bind_inflight
+
+        # 輕量 mock 無該方法時應安全略過
+        minimal_mock = types.SimpleNamespace()
+        _acquire_bind_inflight(minimal_mock, discord_user_id=1)  # type: ignore[arg-type]
+        _release_bind_inflight(minimal_mock, discord_user_id=1)  # type: ignore[arg-type]
+
+        # 方法存在但執行內部拋出 AttributeError 時，不得靜默吞掉
+        def _boom(**_kw):
+            raise AttributeError("internal bug")
+
+        broken_mock = types.SimpleNamespace(
+            acquire_bind_inflight_ref=_boom,
+            release_bind_inflight_ref=_boom,
+        )
+        with self.assertRaises(AttributeError):
+            _acquire_bind_inflight(broken_mock, discord_user_id=1)  # type: ignore[arg-type]
+        with self.assertRaises(AttributeError):
+            _release_bind_inflight(broken_mock, discord_user_id=1)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":
