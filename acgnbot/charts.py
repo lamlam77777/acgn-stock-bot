@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import os
 import threading
 from datetime import datetime, timedelta, timezone
@@ -81,6 +82,8 @@ def _configure_cjk_font() -> None:
     with _MPL_LOCK:
         if _FONT_CONFIGURED:
             return
+        # 收斂 Matplotlib findfont 字重回退（如僅裝 Noto Serif CJK TC Bold）之重複 WARNING
+        logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
         chosen: list[str] = []
         custom_path = os.getenv("CHART_FONT_PATH", "").strip()
         if custom_path:

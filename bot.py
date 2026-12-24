@@ -993,6 +993,10 @@ class ACGNStockBot(
             return
         is_dm = isinstance(message.channel, discord.DMChannel)
         is_mentioned = self.user in message.mentions
+        if is_mentioned and getattr(message, "reference", None) is not None:
+            raw_content = message.content or ""
+            if f"<@{self.user.id}>" not in raw_content and f"<@!{self.user.id}>" not in raw_content:
+                is_mentioned = False
         if not (is_mentioned or is_dm):
             return
         if self.is_blacklisted(message.author.id) and not await self.is_bot_owner(message.author.id):
@@ -1487,7 +1491,7 @@ class ACGNStockBot(
         return len(self.company_catalog)
 
     def _upsert_company_in_catalog(self, company: dict) -> None:
-        """將單一新上市公司立即寫入記憶體與 SQLite 選單快取，讓 /stock 下拉選單秒現。"""
+        """同步方法（須經 ``await self._run_db(...)`` 執行）：將單一新上市公司寫入記憶體與 SQLite 選單快取，讓 /stock 下拉選單秒現。"""
         cid = str(company.get("_id") or "").strip()
         if not cid:
             return
@@ -1498,6 +1502,7 @@ class ACGNStockBot(
             "listPrice": company.get("listPrice"),
             "totalValue": company.get("totalValue") or 0,
             "tags": (company.get("tags") or [])[:10],
+            "pictureSmall": company.get("pictureSmall"),
         }
         updated = [c for c in self.company_catalog if str(c.get("_id") or "") != cid]
         updated.append(entry)
