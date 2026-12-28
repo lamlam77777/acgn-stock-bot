@@ -73,10 +73,29 @@ if TYPE_CHECKING:
         def _save_market_begins(self, begins: dict[str, int]) -> None: ...
         def _schedule_market_window_reminder(self, event_type: str, begin_sec: int | None, end_sec: int | None) -> None: ...
         async def _schedule_market_window_reminder_async(self, event_type: str, begin_sec: int | None, end_sec: int | None) -> None: ...
-        async def _send_catchup_overflow_summary(self, *, cid: str, kind: str, overflow_count: int, may_have_more: bool, cutoff_ms: int, first_overflow_id: str) -> None: ...
+        async def _send_catchup_overflow_summary(self, *, cid: str, kind: str, overflow_count: int, may_have_more: bool, cutoff_ms: int, first_overflow_id: str, cancel_side: str = "", latest_overflow_ms: int = 0) -> None: ...
         async def _send_channel_notification(self, channel_id: int, *, content: str | None = None, embed: discord.Embed, allowed_mentions: discord.AllowedMentions | None = None, max_attempts: int = 3, recipient_user_ids: list[int] | None = None, content_without_mentions: str | None = None) -> tuple[discord.Message | None, str]: ...
         @staticmethod
         def _trade_passes_sub_start_watermark(trade_sub_starts: dict[str, Any], channel_id: int, user_id: int, total_money: int, trade_created_ms: int) -> bool: ...
+
+
+def _parse_cancel_log_payload(cancel_log: dict) -> tuple[str, Any, int]:
+    """解析 companyLog『取消下單』紀錄中的買賣方向（'buy' | 'sell' | ''）、單價與股數。"""
+    raw_data = cancel_log.get("data")
+    data = raw_data if isinstance(raw_data, dict) else {}
+    raw_type = str(data.get("orderType") or data.get("type") or "").strip()
+    if raw_type in ("購入", "買入", "買單", "buy", "BUY"):
+        t_key = "buy"
+    elif raw_type in ("賣出", "販賣", "賣單", "sell", "SELL"):
+        t_key = "sell"
+    else:
+        t_key = ""
+    price = data.get("price") if data.get("price") is not None else data.get("unitPrice")
+    try:
+        amount = max(0, int(data.get("amount") or 0))
+    except (TypeError, ValueError):
+        amount = 0
+    return t_key, price, amount
 
 
 class RealtimeDispatcherMixin:
@@ -701,7 +720,6 @@ class RealtimeDispatcherMixin:
 
             order_subs_for_cid = [s for s in await self._run_db(self.store.list_all_order_alerts) if s.company_id == cid]
             has_order_sub = bool(order_subs_for_cid)
-            has_cancel_sub = any(s.watch_cancel for s in order_subs_for_cid)
             has_trade_sub = any(s.company_id == cid for s in await self._run_db(self.store.list_all_trade_alerts))
 
             # 若離線期間熱門股超過預設 30 筆 companyLog 視窗，最多向後補查 1 頁（offset=30，共約 60 筆）
@@ -785,10 +803,17 @@ class RealtimeDispatcherMixin:
                             cutoff_ms=cutoff_o,
                             first_overflow_id=str(overflow_orders[0].get("_id") or ""),
                         )
-                # 1b) 補回玩家主動撤單（僅限開啟 watch_cancel 的訂閱者）
-                if has_cancel_sub and last_order_ms > 0:
+                # 1b) 補回玩家主動撤單（僅限開啟 watch_cancel 的訂閱者，依買／賣方向獨立計數與補發）
+                cancel_subs_for_cid = [s for s in order_subs_for_cid if s.watch_cancel]
+                if cancel_subs_for_cid and last_order_ms > 0:
                     cutoff_c = max(last_order_ms, min_allowed_ms)
-                    missed_cancels: list[dict] = []
+                    raw_o_starts_c = entry.get("order_sub_starts") if isinstance(entry, dict) else None
+                    order_sub_starts_c: dict[str, Any] = raw_o_starts_c if isinstance(raw_o_starts_c, dict) else {}
+                    missed_cancels_by_side: dict[str, list[dict]] = {
+                        "buy": [],
+                        "sell": [],
+                        "unknown": [],
+                    }
                     for doc in logs:
                         if doc.get("logType") != "取消下單":
                             continue
@@ -796,28 +821,70 @@ class RealtimeDispatcherMixin:
                         cancel_seen_id = f"cancel:{doc_id}"
                         doc_ms = _ejson_unix_ms(doc.get("createdAt"))
                         order_catchup_max_ms = max(order_catchup_max_ms, doc_ms)
-                        has_pending = doc_id and doc_ms >= min_allowed_ms and (await self._run_db(self.store.has_pending_delivery, f"cancel:{cid}:{doc_id}"))
+                        t_key_c, price_c, amount_c = _parse_cancel_log_payload(doc)
+                        if price_c is None and amount_c <= 0:
+                            continue
+                        side_key = t_key_c or "unknown"
+                        has_eligible_sub = any(
+                            (s.watch_type == "both" or (t_key_c and s.watch_type == t_key_c))
+                            and self._order_passes_sub_start_watermark(
+                                order_sub_starts_c, s.channel_id, s.user_id, t_key_c, doc_ms
+                            )
+                            for s in cancel_subs_for_cid
+                        )
+                        if not has_eligible_sub:
+                            continue
+                        has_pending = (
+                            doc_id
+                            and doc_ms >= min_allowed_ms
+                            and (
+                                await self._run_db(
+                                    self.store.has_pending_delivery,
+                                    f"cancel:{cid}:{side_key}:{doc_id}",
+                                )
+                                or await self._run_db(
+                                    self.store.has_pending_delivery,
+                                    f"cancel:{cid}:{doc_id}",
+                                )
+                            )
+                        )
                         if not doc_id or (not has_pending and (doc_ms <= cutoff_c or cancel_seen_id in seen_ids)):
                             continue
                         item = dict(doc)
                         item["_catchup"] = True
                         item["_preserve_watermark"] = True
-                        missed_cancels.append(item)
-                    for item in missed_cancels[-CATCHUP_MAX_ITEMS_PER_COMPANY:]:
+                        missed_cancels_by_side[side_key].append(item)
+
+                    to_replay_cancels: list[dict] = []
+                    for side_key in ("buy", "sell", "unknown"):
+                        side_items = missed_cancels_by_side[side_key]
+                        if side_items:
+                            to_replay_cancels.extend(side_items[-CATCHUP_MAX_ITEMS_PER_COMPANY:])
+                    to_replay_cancels.sort(key=lambda d: _ejson_unix_ms(d.get("createdAt")))
+                    for item in to_replay_cancels:
                         if not await self._on_realtime_order_cancelled(item):
                             order_catchup_ok = False
-                    if len(missed_cancels) > CATCHUP_MAX_ITEMS_PER_COMPANY:
-                        overflow_cancels = missed_cancels[:-CATCHUP_MAX_ITEMS_PER_COMPANY]
-                        oldest_log_ms = min((_ejson_unix_ms(d.get("createdAt")) for d in logs), default=0)
-                        may_have_more = extra_page_failed or (len(logs) >= 58 and oldest_log_ms > cutoff_c)
-                        await self._send_catchup_overflow_summary(
-                            cid=cid,
-                            kind="cancel",
-                            overflow_count=len(overflow_cancels),
-                            may_have_more=may_have_more,
-                            cutoff_ms=cutoff_c,
-                            first_overflow_id=str(overflow_cancels[0].get("_id") or ""),
-                        )
+
+                    oldest_log_ms = min((_ejson_unix_ms(d.get("createdAt")) for d in logs), default=0)
+                    may_have_more_c = extra_page_failed or (len(logs) >= 58 and oldest_log_ms > cutoff_c)
+                    for side_key in ("buy", "sell", "unknown"):
+                        side_items = missed_cancels_by_side[side_key]
+                        if len(side_items) > CATCHUP_MAX_ITEMS_PER_COMPANY:
+                            overflow_cancels = side_items[:-CATCHUP_MAX_ITEMS_PER_COMPANY]
+                            latest_ovf_ms = max(
+                                (_ejson_unix_ms(d.get("createdAt")) for d in overflow_cancels),
+                                default=0,
+                            )
+                            await self._send_catchup_overflow_summary(
+                                cid=cid,
+                                kind="cancel",
+                                overflow_count=len(overflow_cancels),
+                                may_have_more=may_have_more_c,
+                                cutoff_ms=cutoff_c,
+                                first_overflow_id=str(overflow_cancels[0].get("_id") or ""),
+                                cancel_side=side_key,
+                                latest_overflow_ms=latest_ovf_ms,
+                            )
                 if order_catchup_ok and not extra_page_failed:
                     await self._run_db(self._record_log_watermark, cid, "order", created_ms=order_catchup_max_ms)
 
@@ -868,6 +935,8 @@ class RealtimeDispatcherMixin:
         may_have_more: bool,
         cutoff_ms: int,
         first_overflow_id: str,
+        cancel_side: str = "",
+        latest_overflow_ms: int = 0,
     ) -> None:
         """當斷線補發事件超過單公司防洗版上限（8 筆）時，補發一張精簡摘要卡提示訂閱者尚有較舊紀錄未逐筆展開。"""
         if overflow_count <= 0:
@@ -876,8 +945,33 @@ class RealtimeDispatcherMixin:
             subs = [s for s in await self._run_db(self.store.list_all_order_alerts) if s.company_id == cid]
             kind_label = "新買賣單"
         elif kind == "cancel":
-            subs = [s for s in await self._run_db(self.store.list_all_order_alerts) if s.company_id == cid and s.watch_cancel]
-            kind_label = "撤單紀錄"
+            all_cancel_subs = [
+                s for s in await self._run_db(self.store.list_all_order_alerts) if s.company_id == cid and s.watch_cancel
+            ]
+            if cancel_side == "buy":
+                subs = [s for s in all_cancel_subs if s.watch_type in ("both", "buy")]
+                kind_label = "買單撤單紀錄"
+            elif cancel_side == "sell":
+                subs = [s for s in all_cancel_subs if s.watch_type in ("both", "sell")]
+                kind_label = "賣單撤單紀錄"
+            elif cancel_side == "unknown":
+                subs = [s for s in all_cancel_subs if s.watch_type == "both"]
+                kind_label = "撤單紀錄"
+            else:
+                subs = all_cancel_subs
+                kind_label = "撤單紀錄"
+            if subs and latest_overflow_ms > 0:
+                wm_entry_ovf = (await self._run_db(self._load_log_watermarks)).get(cid) or {}
+                raw_o_starts_ovf = wm_entry_ovf.get("order_sub_starts") if isinstance(wm_entry_ovf, dict) else None
+                if isinstance(raw_o_starts_ovf, dict) and raw_o_starts_ovf:
+                    side_for_wm = cancel_side if cancel_side in ("buy", "sell") else ""
+                    subs = [
+                        s
+                        for s in subs
+                        if self._order_passes_sub_start_watermark(
+                            raw_o_starts_ovf, s.channel_id, s.user_id, side_for_wm, latest_overflow_ms
+                        )
+                    ]
         else:
             subs = [s for s in await self._run_db(self.store.list_all_trade_alerts) if s.company_id == cid]
             kind_label = "即時成交紀錄"
@@ -902,7 +996,10 @@ class RealtimeDispatcherMixin:
         for s in subs:
             by_channel[s.channel_id].append(s)
 
-        summary_key = f"catchup_overflow:{kind}:{cid}:{cutoff_ms}:{first_overflow_id}"
+        if kind == "cancel" and cancel_side in ("buy", "sell", "unknown"):
+            summary_key = f"catchup_overflow:cancel:{cid}:{cancel_side}:{cutoff_ms}:{first_overflow_id}"
+        else:
+            summary_key = f"catchup_overflow:{kind}:{cid}:{cutoff_ms}:{first_overflow_id}"
         for ch_id, ch_subs in by_channel.items():
             mentions = format_mentions([s.user_id for s in ch_subs])
             recip_ids = [s.user_id for s in ch_subs]
@@ -1543,14 +1640,22 @@ class RealtimeDispatcherMixin:
         cid = str(cancel_log.get("companyId") or "")
         if not cid:
             return True
+        t_key, price, amount = _parse_cancel_log_payload(cancel_log)
+        if price is None and amount <= 0:
+            return True
+        side_token = t_key or "unknown"
         doc_id = str(cancel_log.get("_id") or "")
         cancel_seen_id = f"cancel:{doc_id}" if doc_id else ""
-        event_key = f"cancel:{cid}:{doc_id}" if doc_id else ""
+        event_key = f"cancel:{cid}:{side_token}:{doc_id}" if doc_id else ""
+        legacy_event_key = f"cancel:{cid}:{doc_id}" if doc_id else ""
         if doc_id:
             wm_entry = (await self._run_db(self._load_log_watermarks)).get(cid) or {}
             if (
                 cancel_seen_id in set(str(x) for x in (wm_entry.get("seen_ids") or []))
-                and not (await self._run_db(self.store.has_pending_delivery, event_key))
+                and not (
+                    await self._run_db(self.store.has_pending_delivery, event_key)
+                    or await self._run_db(self.store.has_pending_delivery, legacy_event_key)
+                )
             ):
                 return True
         if event_key and event_key in self._in_flight_events:
@@ -1558,24 +1663,6 @@ class RealtimeDispatcherMixin:
         if event_key:
             self._in_flight_events.add(event_key)
         try:
-            raw_data = cancel_log.get("data")
-            data = raw_data if isinstance(raw_data, dict) else {}
-            raw_type = str(data.get("orderType") or data.get("type") or "").strip()
-            if raw_type in ("購入", "買入", "買單", "buy", "BUY"):
-                t_key = "buy"
-            elif raw_type in ("賣出", "販賣", "賣單", "sell", "SELL"):
-                t_key = "sell"
-            else:
-                t_key = ""
-
-            price = data.get("price") if data.get("price") is not None else data.get("unitPrice")
-            try:
-                amount = max(0, int(data.get("amount") or 0))
-            except (TypeError, ValueError):
-                amount = 0
-            if price is None and amount <= 0:
-                return True
-
             cancel_created_ms = _ejson_unix_ms(cancel_log.get("createdAt"))
             order_sub_starts: dict[str, Any] = {}
             if cancel_created_ms > 0:
@@ -1651,7 +1738,12 @@ class RealtimeDispatcherMixin:
             for s in subs:
                 by_channel[s.channel_id].append(s)
 
-            already_done_chs = (await self._run_db(self.store.get_delivered_channel_ids, event_key)) if event_key else set()
+            already_done_chs = (
+                (await self._run_db(self.store.get_delivered_channel_ids, event_key))
+                | (await self._run_db(self.store.get_delivered_channel_ids, legacy_event_key))
+                if doc_id
+                else set()
+            )
             had_transient_failure = False
             for ch_id, ch_subs in by_channel.items():
                 if ch_id in already_done_chs:

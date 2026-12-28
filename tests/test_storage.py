@@ -2222,11 +2222,64 @@ class TestSubscriptionStore(unittest.TestCase):
             u101_subs = store.get_user_all_subscriptions(101)
             self.assertTrue(u101_subs["order"][0].watch_cancel)
 
-            # filter_active_recipients_for_event 對 cancel: 事件只放行 watch_cancel=1 的訂閱者
-            active = store.filter_active_recipients_for_event("cancel:compA:log1", 9001, [101, 202])
-            self.assertEqual(active, [101])
-            active_ovf = store.filter_active_recipients_for_event("catchup_overflow:cancel:compA:1:log1", 9001, [101, 202])
-            self.assertEqual(active_ovf, [101])
+            # filter_active_recipients_for_event 對 cancel: 與 catchup_overflow:cancel: 須同時檢查 watch_cancel=1 與 watch_type 方向
+            store.upsert_order_alert(9001, 303, "compA", "公司A", watch_type="buy", watch_cancel=True)
+            store.upsert_order_alert(9001, 404, "compA", "公司A", watch_type="sell", watch_cancel=True)
+            self.assertEqual(
+                store.filter_active_recipients_for_event("cancel:compA:buy:log1", 9001, [101, 202, 303, 404]),
+                [101, 303],
+            )
+            self.assertEqual(
+                store.filter_active_recipients_for_event("cancel:compA:sell:log2", 9001, [101, 202, 303, 404]),
+                [101, 404],
+            )
+            self.assertEqual(
+                store.filter_active_recipients_for_event("cancel:compA:unknown:log3", 9001, [101, 202, 303, 404]),
+                [101],
+            )
+            self.assertEqual(
+                store.filter_active_recipients_for_event("catchup_overflow:cancel:compA:buy:1:log1", 9001, [101, 202, 303, 404]),
+                [101, 303],
+            )
+            self.assertEqual(
+                store.filter_active_recipients_for_event("catchup_overflow:cancel:compA:sell:1:log2", 9001, [101, 202, 303, 404]),
+                [101, 404],
+            )
+            # 向下相容舊版 3 段／5 段式無方向鍵
+            self.assertEqual(
+                store.filter_active_recipients_for_event("cancel:compA:log1", 9001, [101, 202]),
+                [101],
+            )
+            self.assertEqual(
+                store.filter_active_recipients_for_event("catchup_overflow:cancel:compA:1:log1", 9001, [101, 202]),
+                [101],
+            )
+
+            # 變更追蹤方向（例如 buy -> sell，仍維持 watch_cancel=True）時，應即時修剪不再追蹤方向的 pending 撤單與超額摘要，保留相符方向
+            store.mark_notification_delivery(
+                "cancel:compA:buy:log_dir_buy",
+                9001,
+                "pending",
+                payload_json=json.dumps({"recipient_user_ids": [303]}),
+            )
+            store.mark_notification_delivery(
+                "catchup_overflow:cancel:compA:buy:1:log_dir_buy",
+                9001,
+                "pending",
+                payload_json=json.dumps({"recipient_user_ids": [303]}),
+            )
+            store.mark_notification_delivery(
+                "cancel:compA:sell:log_dir_sell",
+                9001,
+                "pending",
+                payload_json=json.dumps({"recipient_user_ids": [303]}),
+            )
+            store.upsert_order_alert(9001, 303, "compA", "公司A", watch_type="sell", watch_cancel=True)
+            self.assertFalse(store.has_pending_delivery("cancel:compA:buy:log_dir_buy"))
+            self.assertFalse(store.has_pending_delivery("catchup_overflow:cancel:compA:buy:1:log_dir_buy"))
+            self.assertTrue(store.has_pending_delivery("cancel:compA:sell:log_dir_sell"))
+            self.assertTrue(store.remove_order_alert(9001, 303, "compA"))
+            self.assertTrue(store.remove_order_alert(9001, 404, "compA"))
 
             # 明確關閉 watch_cancel=False 時，應立即清理 cancel: / catchup_overflow:cancel: pending，但保留 order: pending
             store.mark_notification_delivery(

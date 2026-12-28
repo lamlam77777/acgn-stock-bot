@@ -17112,7 +17112,7 @@ class TestPostDeployAuditFollowup(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(ok)
             self.assertEqual(len(delivered), 1)
-            self.assertEqual(delivered[0]["event_key"], "cancel:compC:log_cancel_1")
+            self.assertEqual(delivered[0]["event_key"], "cancel:compC:buy:log_cancel_1")
             self.assertEqual(delivered[0]["recipient_user_ids"], [11])
             emb = delivered[0]["embed"]
             self.assertIn("即時撤單通知", emb.title)
@@ -17140,7 +17140,7 @@ class TestPostDeployAuditFollowup(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(bot_inst.api.get_user_info_http.await_count, 1)
             self.assertEqual(len(delivered), 1)
-            self.assertEqual(delivered[0]["event_key"], "cancel:compC:log_cancel_catchup")
+            self.assertEqual(delivered[0]["event_key"], "cancel:compC:sell:log_cancel_catchup")
             self.assertEqual(delivered[0]["recipient_user_ids"], [22])
             emb_c = delivered[0]["embed"]
             fc0 = emb_c.fields[0]
@@ -17164,7 +17164,7 @@ class TestPostDeployAuditFollowup(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(ok_fallback)
             self.assertEqual(len(delivered), 1)
-            self.assertEqual(delivered[0]["event_key"], "cancel:compC:log_cancel_http_fail")
+            self.assertEqual(delivered[0]["event_key"], "cancel:compC:buy:log_cancel_http_fail")
             self.assertEqual(sorted(delivered[0]["recipient_user_ids"]), [11, 44])
 
             # 5. 驗證未知方向撤單（orderType=""）不會繞過 order_sub_starts 的 buy/sell 起始水位
@@ -17233,9 +17233,131 @@ class TestPostDeployAuditFollowup(unittest.IsolatedAsyncioTestCase):
             # 第二次重連：應補回 T+10s 撤單，且不重複送出 T+20s 新單，完成後推進 last_order_ms
             delivered.clear()
             await bot_inst._on_realtime_log_ready("compAtomic", catchup_batch)
-            self.assertEqual([d["event_key"] for d in delivered], ["cancel:compAtomic:log_atomic_cancel_t10"])
+            self.assertEqual([d["event_key"] for d in delivered], ["cancel:compAtomic:buy:log_atomic_cancel_t10"])
             wm_done = bot_inst._load_log_watermarks().get("compAtomic") or {}
             self.assertGreaterEqual(int(wm_done.get("last_order_ms") or 0), t_base + 20_000)
+
+            # 7. 回歸驗證：買單撤銷暫時發送失敗進入 pending 後，使用者改為僅追蹤賣單（watch_cancel 仍為 True），
+            #    不論透過 upsert_order_alert 即時修剪或背景 _retry_pending_deliveries 複查，皆不得誤發舊買單撤銷通知
+            bot_inst._on_realtime_order_cancelled = orig_cancel_handler  # type: ignore[method-assign]
+            bot_inst._deliver_to_channel = bot_mod.ACGNStockBot._deliver_to_channel.__get__(bot_inst, bot_mod.ACGNStockBot)  # type: ignore[assignment]
+            sent_notifications: list[tuple[int, str, str]] = []
+            fail_send = True
+
+            async def _fake_send_ch(channel_id: int, *, content=None, embed=None, **kwargs):
+                if fail_send:
+                    return (None, "transient")
+                sent_notifications.append((channel_id, str(content or ""), str(getattr(embed, "title", ""))))
+                return (types.SimpleNamespace(id=99), "ok")
+
+            bot_inst._send_channel_notification = _fake_send_ch  # type: ignore[method-assign]
+            store.upsert_order_alert(7300, 66, "compDir", "方向切換股", watch_type="buy", watch_cancel=True)
+            ok_transient = await bot_inst._on_realtime_order_cancelled(
+                {
+                    "_id": "log_dir_pending_buy",
+                    "companyId": "compDir",
+                    "logType": "取消下單",
+                    "userId": ["u_player"],
+                    "data": {"orderType": "購入", "price": 400, "amount": 10},
+                    "createdAt": {"$date": t_base + 30_000},
+                }
+            )
+            self.assertFalse(ok_transient)
+            self.assertTrue(store.has_pending_delivery("cancel:compDir:buy:log_dir_pending_buy"))
+
+            # 7a. 直接修改 SQLite 模擬競態下尚有殘留 pending，驗證 _retry_pending_deliveries 發送前依方向複查會攔截並刪除舊買單 pending
+            with store._connect() as conn:
+                conn.execute(
+                    "UPDATE order_alerts SET watch_type = 'sell' WHERE channel_id = ? AND user_id = ? AND company_id = ?",
+                    (7300, 66, "compDir"),
+                )
+                conn.execute(
+                    "UPDATE notification_deliveries SET next_retry_at = 0 WHERE event_key = ?",
+                    ("cancel:compDir:buy:log_dir_pending_buy",),
+                )
+            fail_send = False
+            await bot_inst._retry_pending_deliveries()
+            self.assertEqual(sent_notifications, [])
+            self.assertFalse(store.has_pending_delivery("cancel:compDir:buy:log_dir_pending_buy"))
+
+            # 7b. 驗證正常透過 upsert_order_alert 由 sell 切回 buy 時，也會在寫入當下直接修剪舊 sell pending
+            fail_send = True
+            await bot_inst._on_realtime_order_cancelled(
+                {
+                    "_id": "log_dir_pending_sell",
+                    "companyId": "compDir",
+                    "logType": "取消下單",
+                    "userId": ["u_player"],
+                    "data": {"orderType": "賣出", "price": 420, "amount": 7},
+                    "createdAt": {"$date": t_base + 31_000},
+                }
+            )
+            self.assertTrue(store.has_pending_delivery("cancel:compDir:sell:log_dir_pending_sell"))
+            store.upsert_order_alert(7300, 66, "compDir", "方向切換股", watch_type="buy", watch_cancel=True)
+            self.assertFalse(store.has_pending_delivery("cancel:compDir:sell:log_dir_pending_sell"))
+
+            # 8. 回歸驗證：離線期間累積大量相反方向撤單（超過 8 筆上限）時，僅追蹤買單者不得收到賣單超額摘要，且不會遺漏少量買單撤單
+            bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[assignment]
+            t_ovf_base = t_base + 40_000
+            bot_inst._record_log_watermark("compOnlyBuy", "order", created_ms=t_ovf_base)
+            store.upsert_order_alert(7401, 77, "compOnlyBuy", "純買單撤單股", watch_type="buy", watch_cancel=True)
+            only_sell_cancels = [
+                {
+                    "_id": f"log_opp_sell_{idx}",
+                    "companyId": "compOnlyBuy",
+                    "logType": "取消下單",
+                    "userId": ["u_player"],
+                    "data": {"orderType": "賣出", "price": 500 + idx, "amount": 1},
+                    "createdAt": {"$date": t_ovf_base + (idx + 1) * 1_000},
+                }
+                for idx in range(12)
+            ]
+            delivered.clear()
+            await bot_inst._on_realtime_log_ready("compOnlyBuy", only_sell_cancels)
+            self.assertEqual(delivered, [])
+
+            # 同公司同時有僅追買單（ch 7402）與僅追賣單（ch 7403）訂閱者，且發生 2 筆較舊買單撤單 + 12 筆賣單撤單：
+            # ch 7402 只應收到 2 筆買單撤單（無超額摘要）；ch 7403 應收到最新 8 筆賣單撤單 + 1 張賣單撤單超額摘要
+            bot_inst._record_log_watermark("compMixedSide", "order", created_ms=t_ovf_base)
+            store.upsert_order_alert(7402, 88, "compMixedSide", "雙向分流股", watch_type="buy", watch_cancel=True)
+            store.upsert_order_alert(7403, 99, "compMixedSide", "雙向分流股", watch_type="sell", watch_cancel=True)
+            mixed_cancels = [
+                {
+                    "_id": f"log_mix_buy_{idx}",
+                    "companyId": "compMixedSide",
+                    "logType": "取消下單",
+                    "userId": ["u_player"],
+                    "data": {"orderType": "購入", "price": 450 + idx, "amount": 2},
+                    "createdAt": {"$date": t_ovf_base + (idx + 1) * 500},
+                }
+                for idx in range(2)
+            ] + [
+                {
+                    "_id": f"log_mix_sell_{idx}",
+                    "companyId": "compMixedSide",
+                    "logType": "取消下單",
+                    "userId": ["u_player"],
+                    "data": {"orderType": "賣出", "price": 550 + idx, "amount": 3},
+                    "createdAt": {"$date": t_ovf_base + 5_000 + idx * 500},
+                }
+                for idx in range(12)
+            ]
+            delivered.clear()
+            await bot_inst._on_realtime_log_ready("compMixedSide", mixed_cancels)
+            ch7402_keys = [d["event_key"] for d in delivered if d["ch_id"] == 7402]
+            ch7403_keys = [d["event_key"] for d in delivered if d["ch_id"] == 7403]
+            self.assertEqual(
+                ch7402_keys,
+                [
+                    "cancel:compMixedSide:buy:log_mix_buy_0",
+                    "cancel:compMixedSide:buy:log_mix_buy_1",
+                ],
+            )
+            self.assertEqual(len([k for k in ch7403_keys if k.startswith("cancel:compMixedSide:sell:")]), 8)
+            ovf_7403 = [d for d in delivered if d["ch_id"] == 7403 and d["event_key"].startswith("catchup_overflow:cancel:compMixedSide:sell:")]
+            self.assertEqual(len(ovf_7403), 1)
+            self.assertIn("賣單撤單紀錄", str(ovf_7403[0]["embed"].description))
+            self.assertIn("`4` 筆", str(ovf_7403[0]["embed"].description))
 
 if __name__ == "__main__":
     unittest.main()
