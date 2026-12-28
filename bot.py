@@ -567,6 +567,7 @@ class ACGNStockBot(
         self.realtime = DDPRealtimeWatcher(
             on_company_changed=self._on_realtime_company_changed,
             on_order_added=self._on_realtime_order_added,
+            on_order_cancelled=self._on_realtime_order_cancelled,
             on_foundation_added=self._on_realtime_foundation_added,
             on_foundation_changed=self._on_realtime_foundation_changed,
             on_trade_added=self._on_realtime_trade_added,
@@ -2342,6 +2343,7 @@ async def cmd_unsub_target(interaction: discord.Interaction, alert_id: int | Non
 @app_commands.describe(
     company="從下拉選單選取公司（可輸入關鍵字篩選）",
     order_type="要追蹤的掛單類型（預設同時追蹤買單與賣單）",
+    include_cancel="是否同時追蹤玩家主動撤單通知（預設為否）",
 )
 @app_commands.autocomplete(company=company_autocomplete)
 @app_commands.choices(
@@ -2355,8 +2357,14 @@ async def cmd_sub_orders(
     interaction: discord.Interaction,
     company: str,
     order_type: app_commands.Choice[str] | None = None,
+    include_cancel: bool = False,
 ) -> None:
-    await _user_commands_mod.cmd_sub_orders(interaction, company=company, order_type=order_type)
+    await _user_commands_mod.cmd_sub_orders(
+        interaction,
+        company=company,
+        order_type=order_type,
+        include_cancel=include_cancel,
+    )
 
 
 @bot.tree.command(name="unsub_orders", description="取消你的新買賣單追蹤通知（留空將彈出互動多選選單）")

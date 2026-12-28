@@ -78,6 +78,7 @@ class OrderAlertSub:
     company_name: str
     watch_type: str          # 'both' | 'buy' | 'sell'
     seen_order_ids: list[str]
+    watch_cancel: bool = False
 
 
 @dataclass
@@ -1743,6 +1744,7 @@ class SubscriptionStore:
                     company_name TEXT NOT NULL,
                     watch_type TEXT NOT NULL DEFAULT 'both',
                     seen_order_ids TEXT NOT NULL DEFAULT '[]',
+                    watch_cancel INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (channel_id, user_id, company_id)
                 )
                 """
@@ -1956,6 +1958,11 @@ class SubscriptionStore:
                 )
                 conn.execute(
                     "UPDATE company_daily_prices SET observed_ts_ms = last_ts_ms WHERE observed_ts_ms = 0"
+                )
+
+            if "watch_cancel" not in self._table_columns(conn, "order_alerts"):
+                conn.execute(
+                    "ALTER TABLE order_alerts ADD COLUMN watch_cancel INTEGER NOT NULL DEFAULT 0"
                 )
 
             if "lead_minutes" not in self._table_columns(conn, "market_event_alerts"):
@@ -4155,9 +4162,12 @@ class SubscriptionStore:
         watch_type: str = "both",
         seen_order_ids: list[str] | None = None,
         *,
+        watch_cancel: bool | None = None,
         quota_limit: int = 0,
     ) -> None:
         seen_json = json.dumps(list(seen_order_ids or []), ensure_ascii=False)
+        watch_cancel_int = 1 if watch_cancel else 0
+        watch_cancel_override = None if watch_cancel is None else watch_cancel_int
         conn_ctx = self._connect_immediate() if int(quota_limit) > 0 else self._connect()
         with conn_ctx as conn:
             if int(quota_limit) > 0:
@@ -4171,15 +4181,65 @@ class SubscriptionStore:
                 )
             conn.execute(
                 """
-                INSERT INTO order_alerts (channel_id, user_id, company_id, company_name, watch_type, seen_order_ids)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO order_alerts (channel_id, user_id, company_id, company_name, watch_type, seen_order_ids, watch_cancel)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(channel_id, user_id, company_id) DO UPDATE SET
                     company_name = excluded.company_name,
                     watch_type = excluded.watch_type,
-                    seen_order_ids = excluded.seen_order_ids
+                    seen_order_ids = excluded.seen_order_ids,
+                    watch_cancel = CASE WHEN ? IS NULL THEN order_alerts.watch_cancel ELSE excluded.watch_cancel END
                 """,
-                (int(channel_id), int(user_id), company_id, company_name, watch_type, seen_json),
+                (
+                    int(channel_id),
+                    int(user_id),
+                    company_id,
+                    company_name,
+                    watch_type,
+                    seen_json,
+                    watch_cancel_int,
+                    watch_cancel_override,
+                ),
             )
+            if watch_cancel is None:
+                wc_row = conn.execute(
+                    "SELECT watch_cancel FROM order_alerts WHERE channel_id = ? AND user_id = ? AND company_id = ?",
+                    (int(channel_id), int(user_id), company_id),
+                ).fetchone()
+                eff_watch_cancel = bool(wc_row["watch_cancel"]) if wc_row else False
+            else:
+                eff_watch_cancel = bool(watch_cancel)
+
+            if not eff_watch_cancel:
+                self._prune_user_from_pending_deliveries_conn(
+                    conn,
+                    int(user_id),
+                    channel_id=int(channel_id),
+                    event_prefixes=(
+                        f"cancel:{company_id}:",
+                        f"catchup_overflow:cancel:{company_id}:",
+                    ),
+                )
+            elif watch_type in ("buy", "sell"):
+                def _keep_matching_cancel_side(ev_key: str, _ch_id: int) -> bool:
+                    ep = ev_key.split(":")
+                    if ev_key.startswith("cancel:"):
+                        ev_side = ep[2] if len(ep) >= 4 and ep[2] in ("buy", "sell", "unknown") else ""
+                        return ev_side == watch_type
+                    if ev_key.startswith("catchup_overflow:cancel:"):
+                        ev_side = ep[3] if len(ep) >= 6 and ep[3] in ("buy", "sell", "unknown") else ""
+                        return ev_side == watch_type
+                    return True
+
+                self._prune_user_from_pending_deliveries_conn(
+                    conn,
+                    int(user_id),
+                    channel_id=int(channel_id),
+                    event_prefixes=(
+                        f"cancel:{company_id}:",
+                        f"catchup_overflow:cancel:{company_id}:",
+                    ),
+                    keep_event_fn=_keep_matching_cancel_side,
+                )
 
     def remove_order_alert(self, channel_id: int, user_id: int, company_id: str) -> bool:
         with self._connect() as conn:
@@ -4200,6 +4260,8 @@ class SubscriptionStore:
                     event_prefixes=(
                         f"order:{company_id}:",
                         f"catchup_overflow:order:{company_id}:",
+                        f"cancel:{company_id}:",
+                        f"catchup_overflow:cancel:{company_id}:",
                     ),
                 )
             return removed
@@ -4218,13 +4280,14 @@ class SubscriptionStore:
             company_name=r["company_name"],
             watch_type=r["watch_type"],
             seen_order_ids=[str(x) for x in seen],
+            watch_cancel=bool(r["watch_cancel"]),
         )
 
     def list_all_order_alerts(self) -> list[OrderAlertSub]:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT channel_id, user_id, company_id, company_name, watch_type, seen_order_ids
+                SELECT channel_id, user_id, company_id, company_name, watch_type, seen_order_ids, watch_cancel
                 FROM order_alerts
                 """
             ).fetchall()
@@ -4239,7 +4302,7 @@ class SubscriptionStore:
             if user_id is not None:
                 rows = conn.execute(
                     """
-                    SELECT channel_id, user_id, company_id, company_name, watch_type, seen_order_ids
+                    SELECT channel_id, user_id, company_id, company_name, watch_type, seen_order_ids, watch_cancel
                     FROM order_alerts
                     WHERE channel_id = ? AND (user_id = ? OR user_id = 0)
                     ORDER BY company_name
@@ -4249,7 +4312,7 @@ class SubscriptionStore:
             else:
                 rows = conn.execute(
                     """
-                    SELECT channel_id, user_id, company_id, company_name, watch_type, seen_order_ids
+                    SELECT channel_id, user_id, company_id, company_name, watch_type, seen_order_ids, watch_cancel
                     FROM order_alerts
                     WHERE channel_id = ?
                     ORDER BY company_name, user_id
@@ -5676,6 +5739,44 @@ class SubscriptionStore:
                     (ch_id, cid),
                 ).fetchall()
                 active_set = {int(r["user_id"]) for r in rows}
+            elif event_key.startswith("cancel:") and len(parts) >= 2:
+                cid = parts[1]
+                side = parts[2] if len(parts) >= 4 and parts[2] in ("buy", "sell", "unknown") else ""
+                if side in ("buy", "sell"):
+                    rows = conn.execute(
+                        "SELECT user_id FROM order_alerts WHERE channel_id = ? AND company_id = ? AND watch_cancel = 1 AND watch_type IN ('both', ?)",
+                        (ch_id, cid, side),
+                    ).fetchall()
+                elif side == "unknown":
+                    rows = conn.execute(
+                        "SELECT user_id FROM order_alerts WHERE channel_id = ? AND company_id = ? AND watch_cancel = 1 AND watch_type = 'both'",
+                        (ch_id, cid),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT user_id FROM order_alerts WHERE channel_id = ? AND company_id = ? AND watch_cancel = 1",
+                        (ch_id, cid),
+                    ).fetchall()
+                active_set = {int(r["user_id"]) for r in rows}
+            elif event_key.startswith("catchup_overflow:cancel:") and len(parts) >= 3:
+                cid = parts[2]
+                side = parts[3] if len(parts) >= 6 and parts[3] in ("buy", "sell", "unknown") else ""
+                if side in ("buy", "sell"):
+                    rows = conn.execute(
+                        "SELECT user_id FROM order_alerts WHERE channel_id = ? AND company_id = ? AND watch_cancel = 1 AND watch_type IN ('both', ?)",
+                        (ch_id, cid, side),
+                    ).fetchall()
+                elif side == "unknown":
+                    rows = conn.execute(
+                        "SELECT user_id FROM order_alerts WHERE channel_id = ? AND company_id = ? AND watch_cancel = 1 AND watch_type = 'both'",
+                        (ch_id, cid),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT user_id FROM order_alerts WHERE channel_id = ? AND company_id = ? AND watch_cancel = 1",
+                        (ch_id, cid),
+                    ).fetchall()
+                active_set = {int(r["user_id"]) for r in rows}
             elif event_key.startswith("trade:") and len(parts) >= 2:
                 cid = parts[1]
                 rows = conn.execute(
@@ -6595,7 +6696,7 @@ class SubscriptionStore:
             ).fetchall()
             order_rows = conn.execute(
                 """
-                SELECT channel_id, user_id, company_id, company_name, watch_type, seen_order_ids
+                SELECT channel_id, user_id, company_id, company_name, watch_type, seen_order_ids, watch_cancel
                 FROM order_alerts
                 WHERE user_id = ?
                 ORDER BY channel_id ASC, company_name ASC
@@ -6694,6 +6795,7 @@ class SubscriptionStore:
                     company_name=str(r["company_name"]),
                     watch_type=str(r["watch_type"]),
                     seen_order_ids=self._parse_seen_ids(r["seen_order_ids"]),
+                    watch_cancel=bool(r["watch_cancel"]),
                 )
                 for r in order_rows
             ],

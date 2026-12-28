@@ -3345,6 +3345,7 @@ class DDPRealtimeWatcher:
         self,
         on_company_changed: Callable[[dict[str, Any], int | None, int | None], Awaitable[None]] | None = None,
         on_order_added: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_order_cancelled: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_foundation_added: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_foundation_changed: Callable[[dict[str, Any], list[dict[str, Any]]], Awaitable[None]] | None = None,
         on_trade_added: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
@@ -3355,6 +3356,7 @@ class DDPRealtimeWatcher:
     ) -> None:
         self.on_company_changed = on_company_changed
         self.on_order_added = on_order_added
+        self.on_order_cancelled = on_order_cancelled
         self.on_foundation_added = on_foundation_added
         self.on_foundation_changed = on_foundation_changed
         self.on_trade_added = on_trade_added
@@ -4035,6 +4037,8 @@ class DDPRealtimeWatcher:
                             "_source": "log",
                         }
                         await self._enqueue_callback(self.on_order_added(synth_order))
+                    elif ltype == "取消下單" and self.on_order_cancelled:
+                        await self._enqueue_callback(self.on_order_cancelled(dict(fields)))
 
             elif col == "companies" and self.on_company_changed:
                 # 首次 added 也觸發一次比對（用來補通知斷線期間發生的股價變動或達標）
