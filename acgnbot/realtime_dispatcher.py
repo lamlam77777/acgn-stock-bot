@@ -63,6 +63,7 @@ if TYPE_CHECKING:
         def _merge_market_begins(self, updates: dict[str, int]) -> dict[str, int]: ...
         async def _on_realtime_company_changed_locked(self, cid: str, company: dict, old_last: int | None, old_list: int | None) -> None: ...
         async def _on_realtime_order_added(self, order: dict) -> bool: ...
+        async def _on_realtime_order_cancelled(self, cancel_log: dict) -> bool: ...
         async def _on_realtime_trade_added(self, trade_log: dict) -> bool: ...
         @staticmethod
         def _order_passes_sub_start_watermark(order_sub_starts: dict[str, Any], channel_id: int, user_id: int, order_side: str, order_created_ms: int) -> bool: ...
@@ -691,7 +692,9 @@ class RealtimeDispatcherMixin:
             last_order_ms = int(entry.get("last_order_ms") or 0)
             last_trade_ms = int(entry.get("last_trade_ms") or 0)
 
-            has_order_sub = any(s.company_id == cid for s in await self._run_db(self.store.list_all_order_alerts))
+            order_subs_for_cid = [s for s in await self._run_db(self.store.list_all_order_alerts) if s.company_id == cid]
+            has_order_sub = bool(order_subs_for_cid)
+            has_cancel_sub = any(s.watch_cancel for s in order_subs_for_cid)
             has_trade_sub = any(s.company_id == cid for s in await self._run_db(self.store.list_all_trade_alerts))
 
             # 若離線期間熱門股超過預設 30 筆 companyLog 視窗，最多向後補查 1 頁（offset=30，共約 60 筆）
@@ -773,6 +776,38 @@ class RealtimeDispatcherMixin:
                             cutoff_ms=cutoff_o,
                             first_overflow_id=str(overflow_orders[0].get("_id") or ""),
                         )
+                # 1b) 補回玩家主動撤單（僅限開啟 watch_cancel 的訂閱者）
+                if has_cancel_sub and last_order_ms > 0:
+                    cutoff_c = max(last_order_ms, min_allowed_ms)
+                    missed_cancels: list[dict] = []
+                    for doc in logs:
+                        if doc.get("logType") != "取消下單":
+                            continue
+                        doc_id = str(doc.get("_id") or "")
+                        cancel_seen_id = f"cancel:{doc_id}"
+                        doc_ms = _ejson_unix_ms(doc.get("createdAt"))
+                        has_pending = doc_id and doc_ms >= min_allowed_ms and (await self._run_db(self.store.has_pending_delivery, f"cancel:{cid}:{doc_id}"))
+                        if not doc_id or (not has_pending and (doc_ms <= cutoff_c or cancel_seen_id in seen_ids)):
+                            continue
+                        item = dict(doc)
+                        item["_catchup"] = True
+                        item["_preserve_watermark"] = extra_page_failed
+                        missed_cancels.append(item)
+                    for item in missed_cancels[-CATCHUP_MAX_ITEMS_PER_COMPANY:]:
+                        if not await self._on_realtime_order_cancelled(item):
+                            order_catchup_ok = False
+                    if len(missed_cancels) > CATCHUP_MAX_ITEMS_PER_COMPANY:
+                        overflow_cancels = missed_cancels[:-CATCHUP_MAX_ITEMS_PER_COMPANY]
+                        oldest_log_ms = min((_ejson_unix_ms(d.get("createdAt")) for d in logs), default=0)
+                        may_have_more = extra_page_failed or (len(logs) >= 58 and oldest_log_ms > cutoff_c)
+                        await self._send_catchup_overflow_summary(
+                            cid=cid,
+                            kind="cancel",
+                            overflow_count=len(overflow_cancels),
+                            may_have_more=may_have_more,
+                            cutoff_ms=cutoff_c,
+                            first_overflow_id=str(overflow_cancels[0].get("_id") or ""),
+                        )
                 if order_catchup_ok and not extra_page_failed:
                     await self._run_db(self._record_log_watermark, cid, "order", created_ms=now_ms)
 
@@ -830,6 +865,9 @@ class RealtimeDispatcherMixin:
         if kind == "order":
             subs = [s for s in await self._run_db(self.store.list_all_order_alerts) if s.company_id == cid]
             kind_label = "新買賣單"
+        elif kind == "cancel":
+            subs = [s for s in await self._run_db(self.store.list_all_order_alerts) if s.company_id == cid and s.watch_cancel]
+            kind_label = "撤單紀錄"
         else:
             subs = [s for s in await self._run_db(self.store.list_all_trade_alerts) if s.company_id == cid]
             kind_label = "即時成交紀錄"
@@ -1488,6 +1526,163 @@ class RealtimeDispatcherMixin:
             return False
         finally:
             self._in_flight_events.discard(event_key)
+
+
+    # ---------- 即時長連線回呼 4b：玩家主動撤單追蹤（取消下單） ----------
+    async def _on_realtime_order_cancelled(self: _RealtimeDispatcherHost, cancel_log: dict) -> bool:
+        cid = str(cancel_log.get("companyId") or "")
+        if not cid:
+            return True
+        doc_id = str(cancel_log.get("_id") or "")
+        cancel_seen_id = f"cancel:{doc_id}" if doc_id else ""
+        event_key = f"cancel:{cid}:{doc_id}" if doc_id else ""
+        if doc_id:
+            wm_entry = (await self._run_db(self._load_log_watermarks)).get(cid) or {}
+            if (
+                cancel_seen_id in set(str(x) for x in (wm_entry.get("seen_ids") or []))
+                and not (await self._run_db(self.store.has_pending_delivery, event_key))
+            ):
+                return True
+        if event_key and event_key in self._in_flight_events:
+            return True
+        if event_key:
+            self._in_flight_events.add(event_key)
+        try:
+            data = cancel_log.get("data") or {}
+            raw_type = str(data.get("orderType") or data.get("type") or "").strip()
+            if raw_type in ("購入", "買入", "買單", "buy", "BUY"):
+                t_key = "buy"
+            elif raw_type in ("賣出", "販賣", "賣單", "sell", "SELL"):
+                t_key = "sell"
+            else:
+                t_key = ""
+
+            price = data.get("price") if data.get("price") is not None else data.get("unitPrice")
+            amount = max(0, int(data.get("amount") or 0))
+            if price is None and amount <= 0:
+                return True
+
+            cancel_created_ms = _ejson_unix_ms(cancel_log.get("createdAt"))
+            order_sub_starts: dict[str, Any] = {}
+            if cancel_created_ms > 0:
+                wm_entry_c = (await self._run_db(self._load_log_watermarks)).get(cid) or {}
+                raw_o_starts = wm_entry_c.get("order_sub_starts") if isinstance(wm_entry_c, dict) else None
+                if isinstance(raw_o_starts, dict):
+                    order_sub_starts = raw_o_starts
+
+            subs = [
+                s
+                for s in await self._run_db(self.store.list_all_order_alerts)
+                if s.company_id == cid
+                and s.watch_cancel
+                and (s.watch_type == "both" or (t_key and s.watch_type == t_key))
+                and self._order_passes_sub_start_watermark(
+                    order_sub_starts, s.channel_id, s.user_id, t_key or "cancel", cancel_created_ms
+                )
+            ]
+            if not subs:
+                return True
+
+            raw_uids = cancel_log.get("userId")
+            uid = str(raw_uids[0]) if isinstance(raw_uids, list) and raw_uids and raw_uids[0] else str(raw_uids or "")
+            uname: str | None = None
+            if uid and not uid.startswith("!"):
+                info = await self.api.get_user_info_http(uid)
+                uname = (info or {}).get("name")
+                if uname:
+                    await self._run_db(self.store.upsert_user, user_id=uid, name=uname)
+
+            custom_names = getattr(self, "bound_display_names", None)
+            display_name = format_user_display(
+                uid,
+                uname,
+                fsc_member_ids=self.fsc_member_ids,
+                user_roles_map=self.user_roles_map,
+                custom_display_names=custom_names,
+            )
+            cname = subs[0].company_name
+            created_sec = _ejson_unix_sec(cancel_log.get("createdAt"))
+            cancel_prefix = "🚫 [補發撤單]" if cancel_log.get("_catchup") else "🚫 [即時撤單通知]"
+            side_label = "撤銷買單" if t_key == "buy" else ("撤銷賣單" if t_key == "sell" else "撤銷掛單")
+
+            def _build_cancel_embed(actor_display: str) -> discord.Embed:
+                emb = discord.Embed(
+                    title=f"{cancel_prefix} {cname}",
+                    url=f"{BASE_URL}/company/detail/{cid}",
+                    color=discord.Color.light_grey(),
+                )
+                price_txt = f"`${fmt_num(price)}`" if price is not None else "未知單價"
+                qty_txt = f"`{fmt_num(amount)}` 股" if amount > 0 else "未知股數"
+                emb.add_field(
+                    name=side_label,
+                    value=f"{price_txt} × {qty_txt}（{escape_markdown_link_label(actor_display)}）",
+                    inline=False,
+                )
+                if created_sec:
+                    emb.add_field(name="撤單時間", value=f"<t:{created_sec}:T>", inline=True)
+                _set_timed_footer(emb, f"Company ID: {cid}")
+                return emb
+
+            embed = _build_cancel_embed(display_name)
+            by_channel: dict[int, list] = defaultdict(list)
+            for s in subs:
+                by_channel[s.channel_id].append(s)
+
+            already_done_chs = (await self._run_db(self.store.get_delivered_channel_ids, event_key)) if event_key else set()
+            had_transient_failure = False
+            for ch_id, ch_subs in by_channel.items():
+                if ch_id in already_done_chs:
+                    continue
+                ch_recip_uids = sorted({int(s.user_id) for s in ch_subs if int(s.user_id) > 0})
+                ch_embed = embed
+                if len(ch_recip_uids) == 1 and uid and not uid.startswith("!"):
+                    try:
+                        p_aliases = await self._run_db(self.store.get_user_roster_aliases, ch_recip_uids[0])
+                    except Exception:
+                        p_aliases = {}
+                    if p_aliases and uid in p_aliases:
+                        ch_actor = format_user_display(
+                            uid,
+                            uname,
+                            fsc_member_ids=self.fsc_member_ids,
+                            user_roles_map=self.user_roles_map,
+                            custom_display_names=custom_names,
+                            personal_aliases=p_aliases,
+                        )
+                        ch_embed = _build_cancel_embed(ch_actor)
+                mentions = format_mentions([s.user_id for s in ch_subs])
+                recip_ids = [s.user_id for s in ch_subs]
+                _, send_status = await self._deliver_to_channel(
+                    event_key,
+                    ch_id,
+                    content=_build_push_content(ch_embed, mentions),
+                    embed=ch_embed,
+                    allowed_mentions=build_allowed_mentions(recip_ids),
+                    recipient_user_ids=recip_ids,
+                )
+                if send_status == "permanent":
+                    log.warning("即時撤單通知頻道 %s 無法存取（已刪除或無權限，略過重試）(%s)", ch_id, cid)
+                elif send_status == "transient":
+                    had_transient_failure = True
+
+            if not had_transient_failure:
+                await self._run_db(
+                    self._record_log_watermark,
+                    cid,
+                    "order",
+                    doc_id=cancel_seen_id or None,
+                    created_ms=cancel_created_ms or int(time.time() * 1000),
+                    advance_ms=not bool(cancel_log.get("_preserve_watermark")),
+                )
+                return True
+            log.warning("即時撤單 %s (%s) 仍有頻道暫時發送失敗，已持久化 pending 佇列待背景補發", doc_id or "-", cid)
+            return False
+        except Exception as exc:
+            log.warning("處理即時撤單事件失敗 (%s): %s", cid, exc)
+            return False
+        finally:
+            if event_key:
+                self._in_flight_events.discard(event_key)
 
     # ---------- 即時長連線回呼 4：即時成交交易追蹤 ----------
     async def _on_realtime_trade_added(self: _RealtimeDispatcherHost, trade_log: dict) -> bool:

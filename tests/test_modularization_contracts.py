@@ -45,7 +45,7 @@ EXPECTED_SLASH_COMMANDS: list[tuple[str, str, tuple[str, ...]]] = [
     ("unsub_price", "cmd_unsub_price", ("interaction", "company")),
     ("sub_target", "cmd_sub_target", ("interaction", "company", "direction", "target_price", "price_type", "one_shot")),
     ("unsub_target", "cmd_unsub_target", ("interaction", "alert_id")),
-    ("sub_orders", "cmd_sub_orders", ("interaction", "company", "order_type")),
+    ("sub_orders", "cmd_sub_orders", ("interaction", "company", "order_type", "include_cancel")),
     ("unsub_orders", "cmd_unsub_orders", ("interaction", "company")),
     ("foundations", "cmd_foundations", ("interaction", "foundation")),
     ("sub_foundation", "cmd_sub_foundation", ("interaction",)),

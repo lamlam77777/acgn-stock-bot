@@ -678,6 +678,10 @@
           {
             "name": "order_type",
             "annotation": "app_commands.Choice[str] | None"
+          },
+          {
+            "name": "include_cancel",
+            "annotation": "bool"
           }
         ],
         "vararg": null,
@@ -685,7 +689,8 @@
         "kw_defaults": [],
         "kwarg": null,
         "defaults": [
-          "None"
+          "None",
+          "False"
         ]
       },
       "returns": "None",
@@ -693,7 +698,7 @@
         "bot.tree.command(name='sub_orders', description='從選單選取公司，追蹤新掛出的買單／賣單通知（會 @通知你）')",
         "app_commands.allowed_installs(guilds=True, users=False)",
         "app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)",
-        "app_commands.describe(company='從下拉選單選取公司（可輸入關鍵字篩選）', order_type='要追蹤的掛單類型（預設同時追蹤買單與賣單）')",
+        "app_commands.describe(company='從下拉選單選取公司（可輸入關鍵字篩選）', order_type='要追蹤的掛單類型（預設同時追蹤買單與賣單）', include_cancel='是否同時追蹤玩家主動撤單通知（預設為否）')",
         "app_commands.autocomplete(company=company_autocomplete)",
         "app_commands.choices(order_type=[app_commands.Choice(name='買單與賣單', value='both'), app_commands.Choice(name='僅買單', value='buy'), app_commands.Choice(name='僅賣單', value='sell')])"
       ]

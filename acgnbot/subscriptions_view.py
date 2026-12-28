@@ -136,12 +136,13 @@ def build_subscriptions_embed(store: SubscriptionStore, channel_id: int) -> disc
         for grp in target_groups.values()
     ]
 
-    # 3) 新買賣單追蹤：同公司與同方向合併 @提及
+    # 3) 新買賣單追蹤：同公司與同方向（及撤單設定）合併 @提及
     order_groups: dict[tuple, list] = {}
     for o in order_subs:
-        order_groups.setdefault((o.company_id, o.company_name, o.watch_type), []).append(o)
+        order_groups.setdefault((o.company_id, o.company_name, o.watch_type, bool(o.watch_cancel)), []).append(o)
     order_lines = [
         f"• **{grp[0].company_name}**｜{short_order.get(grp[0].watch_type, grp[0].watch_type)}"
+        f"{'＋撤單' if grp[0].watch_cancel else ''}"
         f"{fmt_users([x.user_id for x in grp])}"
         for grp in order_groups.values()
     ]
@@ -297,10 +298,11 @@ def build_unsubscribe_options(
             key=lambda o: o.company_name,
         )
         for o in order_subs:
+            cancel_tag = "｜含撤單" if o.watch_cancel else ""
             options.append(
                 discord.SelectOption(
                     label=truncate_label(f"[新買賣單] {o.company_name}"),
-                    description=truncate_label(f"追蹤：{ORDER_WATCH_LABEL.get(o.watch_type, o.watch_type)}"),
+                    description=truncate_label(f"追蹤：{ORDER_WATCH_LABEL.get(o.watch_type, o.watch_type)}{cancel_tag}"),
                     value=f"order:{o.company_id}",
                 )
             )
@@ -940,8 +942,9 @@ async def channel_order_alert_autocomplete(
         choices = []
         for o in subs:
             if not q or q in o.company_name.lower() or q in o.company_id.lower():
+                cancel_tag = "｜含撤單" if o.watch_cancel else ""
                 label = truncate_label(
-                    f"{o.company_name}（{ORDER_WATCH_LABEL.get(o.watch_type, o.watch_type)}）"
+                    f"{o.company_name}（{ORDER_WATCH_LABEL.get(o.watch_type, o.watch_type)}{cancel_tag}）"
                 )
                 choices.append(app_commands.Choice(name=label, value=o.company_id[:100]))
         return choices[:25]
@@ -1049,7 +1052,8 @@ def build_user_cross_channel_embed(
         _add(t.channel_id, f"🎯 到價：{t.company_name} {sym} ${fmt_num(t.target_price)}")
     for o in all_subs["order"]:
         w = ORDER_WATCH_LABEL.get(o.watch_type, o.watch_type)
-        _add(o.channel_id, f"📋 掛單：{o.company_name}（{w}）")
+        cancel_tag = "｜含撤單" if o.watch_cancel else ""
+        _add(o.channel_id, f"📋 掛單：{o.company_name}（{w}{cancel_tag}）")
     for tr in all_subs["trade"]:
         min_s = f" ≥${fmt_num(tr.min_total)}" if tr.min_total > 0 else ""
         _add(tr.channel_id, f"🤝 成交：{tr.company_name}{min_s}")
@@ -1166,10 +1170,11 @@ def build_cross_channel_unsubscribe_options(
         ))
     for o in all_subs["order"]:
         w = ORDER_WATCH_LABEL.get(o.watch_type, o.watch_type)
+        cancel_tag = "｜含撤單" if o.watch_cancel else ""
         opts.append(discord.SelectOption(
             label=truncate_label(f"[掛單] {o.company_name}", 100),
             value=f"order:{o.channel_id}:{o.company_id}",
-            description=_desc(o.channel_id, w),
+            description=_desc(o.channel_id, f"{w}{cancel_tag}"),
         ))
     for tr in all_subs["trade"]:
         min_s = f"≥${fmt_num(tr.min_total)}" if tr.min_total > 0 else "全部"

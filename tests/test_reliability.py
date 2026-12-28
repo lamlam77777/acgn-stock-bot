@@ -17036,5 +17036,116 @@ class TestPostDeployAuditFollowup(unittest.IsolatedAsyncioTestCase):
             _release_bind_inflight(broken_mock, discord_user_id=1)  # type: ignore[arg-type]
 
 
+
+    async def test_realtime_order_cancelled_dispatch_filter_and_catchup(self) -> None:
+        import time
+        from unittest.mock import AsyncMock
+        from ddp_client import DDPRealtimeWatcher
+
+        # 1. 驗證 DDPRealtimeWatcher 只將「取消下單」派發至 on_order_cancelled，略過「系統撤單」
+        captured: list[dict] = []
+
+        async def _cb(doc: dict) -> None:
+            captured.append(doc)
+
+        watcher = DDPRealtimeWatcher(on_order_cancelled=_cb)
+        watcher._ready_keys.add("log:compC")
+        await watcher._handle_message(
+            {
+                "msg": "added",
+                "collection": "log",
+                "id": "log_sys_1",
+                "fields": {
+                    "companyId": "compC",
+                    "logType": "系統撤單",
+                    "userId": ["u_sys"],
+                    "data": {"orderType": "購入", "price": 100, "amount": 5},
+                },
+            }
+        )
+        await watcher._handle_message(
+            {
+                "msg": "added",
+                "collection": "log",
+                "id": "log_cancel_1",
+                "fields": {
+                    "companyId": "compC",
+                    "logType": "取消下單",
+                    "userId": ["u_player"],
+                    "data": {"orderType": "購入", "price": 500, "amount": 12},
+                },
+            }
+        )
+        await watcher._callback_queue.join()
+        await watcher.stop()
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["_id"], "log_cancel_1")
+
+        # 2. 驗證 _on_realtime_order_cancelled 僅通知 watch_cancel=True 且方向符合的訂閱者
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SubscriptionStore(Path(tmpdir) / "cancel_rt.db")
+            store.upsert_order_alert(7100, 11, "compC", "測試撤單股", watch_type="buy", watch_cancel=True)
+            store.upsert_order_alert(7100, 22, "compC", "測試撤單股", watch_type="sell", watch_cancel=True)
+            store.upsert_order_alert(7100, 33, "compC", "測試撤單股", watch_type="both", watch_cancel=False)
+
+            bot_inst = bot_mod.ACGNStockBot(store=store)
+            bot_inst.api = types.SimpleNamespace(
+                get_user_info_http=AsyncMock(return_value={"name": "撤單測試員"})
+            )
+            delivered: list[dict] = []
+
+            async def _fake_deliver(event_key, ch_id, **kwargs):
+                delivered.append({"event_key": event_key, "ch_id": ch_id, **kwargs})
+                return (types.SimpleNamespace(id=1), "ok")
+
+            bot_inst._deliver_to_channel = _fake_deliver  # type: ignore[assignment]
+            now_ms = int(time.time() * 1000)
+            ok = await bot_inst._on_realtime_order_cancelled(
+                {
+                    "_id": "log_cancel_1",
+                    "companyId": "compC",
+                    "logType": "取消下單",
+                    "userId": ["u_player"],
+                    "data": {"orderType": "購入", "price": 500, "amount": 12},
+                    "createdAt": {"$date": now_ms},
+                }
+            )
+            self.assertTrue(ok)
+            self.assertEqual(len(delivered), 1)
+            self.assertEqual(delivered[0]["event_key"], "cancel:compC:log_cancel_1")
+            self.assertEqual(delivered[0]["recipient_user_ids"], [11])
+            emb = delivered[0]["embed"]
+            self.assertIn("即時撤單通知", emb.title)
+            f0 = emb.fields[0]
+            f0_name = f0["name"] if isinstance(f0, dict) else f0.name
+            f0_val = f0["value"] if isinstance(f0, dict) else f0.value
+            self.assertEqual(f0_name, "撤銷買單")
+            self.assertIn("$500", f0_val)
+            self.assertIn("12", f0_val)
+
+            # 3. 驗證 _on_realtime_log_ready 補發斷線期間遺漏的取消下單紀錄
+            delivered.clear()
+            await bot_inst._on_realtime_log_ready(
+                "compC",
+                [
+                    {
+                        "_id": "log_cancel_catchup",
+                        "companyId": "compC",
+                        "logType": "取消下單",
+                        "userId": ["u_player"],
+                        "data": {"orderType": "賣出", "price": 620, "amount": 8},
+                        "createdAt": {"$date": now_ms + 1_000},
+                    }
+                ],
+            )
+            self.assertEqual(len(delivered), 1)
+            self.assertEqual(delivered[0]["event_key"], "cancel:compC:log_cancel_catchup")
+            self.assertEqual(delivered[0]["recipient_user_ids"], [22])
+            emb_c = delivered[0]["embed"]
+            fc0 = emb_c.fields[0]
+            fc0_name = fc0["name"] if isinstance(fc0, dict) else fc0.name
+            self.assertIn("補發撤單", emb_c.title)
+            self.assertEqual(fc0_name, "撤銷賣單")
+
 if __name__ == "__main__":
     unittest.main()

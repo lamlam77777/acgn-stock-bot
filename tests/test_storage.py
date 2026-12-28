@@ -2120,5 +2120,60 @@ class TestSubscriptionStore(unittest.TestCase):
             self.assertIsNotNone(bad_b["prune_skipped_reason"])
             self.assertIn("price_alerts", str(bad_b["prune_skipped_reason"]))
 
+
+    def test_order_alert_watch_cancel_persistence_migration_and_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "legacy_cancel.db"
+            # 建立舊版缺少 watch_cancel 欄位的 order_alerts 表，驗證自動遷移
+            with sqlite3.connect(str(db_path)) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE order_alerts (
+                        channel_id INTEGER NOT NULL,
+                        user_id INTEGER NOT NULL DEFAULT 0,
+                        company_id TEXT NOT NULL,
+                        company_name TEXT NOT NULL,
+                        watch_type TEXT NOT NULL DEFAULT 'both',
+                        seen_order_ids TEXT NOT NULL DEFAULT '[]',
+                        PRIMARY KEY (channel_id, user_id, company_id)
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO order_alerts (channel_id, user_id, company_id, company_name, watch_type, seen_order_ids) VALUES (?, ?, ?, ?, ?, ?)",
+                    (9001, 101, "compA", "公司A", "buy", "[]"),
+                )
+            store = SubscriptionStore(db_path)
+            subs = store.list_all_order_alerts()
+            self.assertEqual(len(subs), 1)
+            self.assertFalse(subs[0].watch_cancel)
+
+            # 開啟撤單追蹤並新增另一位未開啟撤單追蹤的使用者
+            store.upsert_order_alert(9001, 101, "compA", "公司A", watch_type="buy", watch_cancel=True)
+            store.upsert_order_alert(9001, 202, "compA", "公司A", watch_type="both", watch_cancel=False)
+            by_uid = {s.user_id: s for s in store.list_channel_order_alerts(9001)}
+            self.assertTrue(by_uid[101].watch_cancel)
+            self.assertFalse(by_uid[202].watch_cancel)
+
+            # list_user_subscriptions 也必須帶出 watch_cancel
+            u101_subs = store.get_user_all_subscriptions(101)
+            self.assertTrue(u101_subs["order"][0].watch_cancel)
+
+            # filter_active_recipients_for_event 對 cancel: 事件只放行 watch_cancel=1 的訂閱者
+            active = store.filter_active_recipients_for_event("cancel:compA:log1", 9001, [101, 202])
+            self.assertEqual(active, [101])
+            active_ovf = store.filter_active_recipients_for_event("catchup_overflow:cancel:compA:1:log1", 9001, [101, 202])
+            self.assertEqual(active_ovf, [101])
+
+            # 退訂應一併清理 cancel: pending 佇列
+            store.mark_notification_delivery(
+                "cancel:compA:log1",
+                9001,
+                "pending",
+                payload_json=json.dumps({"recipient_user_ids": [101]}),
+            )
+            self.assertTrue(store.remove_order_alert(9001, 101, "compA"))
+            self.assertFalse(store.has_pending_delivery("cancel:compA:log1"))
+
 if __name__ == "__main__":
     unittest.main()

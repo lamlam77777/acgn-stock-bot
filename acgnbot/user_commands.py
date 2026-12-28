@@ -1150,6 +1150,7 @@ async def cmd_sub_orders(
     interaction: discord.Interaction,
     company: str,
     order_type: app_commands.Choice[str] | None = None,
+    include_cancel: bool = False,
 ) -> None:
     bot = _get_bot()
     await interaction.response.defer()
@@ -1181,6 +1182,7 @@ async def cmd_sub_orders(
             company_name=comp.get("companyName", cid),
             watch_type=wtype,
             seen_order_ids=seen_ids,
+            watch_cancel=bool(include_cancel),
             quota_limit=eff_quota,
         )
     except SubQuotaExceededError as q_exc:
@@ -1191,9 +1193,11 @@ async def cmd_sub_orders(
         return
     await bot._run_db(bot._record_log_watermark, cid, "order", created_ms=int(time.time() * 1000))
     await bot.sync_realtime_watchers()
+    cancel_suffix = "｜含撤單" if include_cancel else ""
+    event_desc = "有新掛單或玩家撤單時" if include_cancel else "有新掛單時"
     await interaction.followup.send(
         f"已為 {interaction.user.mention} 開啟 **{comp.get('companyName')}** 新買賣單追蹤"
-        f"（追蹤類型：**{ORDER_WATCH_LABEL[wtype]}**），有新掛單時將在本頻道 @通知。",
+        f"（追蹤類型：**{ORDER_WATCH_LABEL[wtype]}{cancel_suffix}**），{event_desc}將在本頻道 @通知。",
         allowed_mentions=build_allowed_mentions([interaction.user.id]),
     )
 
