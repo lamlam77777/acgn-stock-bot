@@ -17359,5 +17359,62 @@ class TestPostDeployAuditFollowup(unittest.IsolatedAsyncioTestCase):
             self.assertIn("賣單撤單紀錄", str(ovf_7403[0]["embed"].description))
             self.assertIn("`4` 筆", str(ovf_7403[0]["embed"].description))
 
+            # 9. 回歸驗證（P3）：超額摘要筆數須扣除訂閱者起始水位之前的舊紀錄（含同頻道多位不同水位訂閱者精準分組）
+            #    共 13 筆賣單撤單（前 5 筆為超額紀錄 T+1s..T+5s，後 8 筆為逐筆補發 T+6s..T+13s）：
+            #    - user 101（ch 7501）：無起始水位限制 -> 超額摘要應顯示 `5` 筆
+            #    - user 102（ch 7501）：於第 2 筆與第 3 筆超額紀錄之間（T+2.5s）才開始訂閱 -> 超額摘要應精準顯示 `3` 筆（排除前 2 筆）
+            #    - user 103（ch 7502）：於第 5 筆超額紀錄之後（T+5.5s）才開始訂閱 -> 不應收到任何超額摘要
+            t_p3_base = t_ovf_base + 20_000
+            bot_inst._record_log_watermark("compOvfStart", "order", created_ms=t_p3_base)
+            store.upsert_order_alert(7501, 101, "compOvfStart", "水位超額筆數股", watch_type="sell", watch_cancel=True)
+            store.upsert_order_alert(7501, 102, "compOvfStart", "水位超額筆數股", watch_type="sell", watch_cancel=True)
+            store.upsert_order_alert(7502, 103, "compOvfStart", "水位超額筆數股", watch_type="sell", watch_cancel=True)
+            bot_inst._record_subscriber_start_watermarks(
+                "compOvfStart",
+                "order",
+                {
+                    (7501, 102): {"sell": t_p3_base + 2_500},
+                    (7502, 103): {"sell": t_p3_base + 5_500},
+                },
+                t_p3_base + 5_500,
+            )
+            p3_sell_cancels = [
+                {
+                    "_id": f"log_p3_sell_{idx}",
+                    "companyId": "compOvfStart",
+                    "logType": "取消下單",
+                    "userId": ["u_player"],
+                    "data": {"orderType": "賣出", "price": 600 + idx, "amount": 1},
+                    "createdAt": {"$date": t_p3_base + (idx + 1) * 1_000},
+                }
+                for idx in range(13)
+            ]
+            delivered.clear()
+            await bot_inst._on_realtime_log_ready("compOvfStart", p3_sell_cancels)
+            ovf_7501 = [
+                d
+                for d in delivered
+                if d["ch_id"] == 7501 and d["event_key"].startswith("catchup_overflow:cancel:compOvfStart:sell:")
+            ]
+            self.assertEqual(len(ovf_7501), 2)
+            ovf_by_recip = {tuple(d["recipient_user_ids"]): d for d in ovf_7501}
+            self.assertIn((101,), ovf_by_recip)
+            self.assertIn((102,), ovf_by_recip)
+            self.assertIn("`5` 筆", str(ovf_by_recip[(101,)]["embed"].description))
+            self.assertTrue(ovf_by_recip[(101,)]["event_key"].endswith(":log_p3_sell_0"))
+            self.assertIn("`3` 筆", str(ovf_by_recip[(102,)]["embed"].description))
+            self.assertTrue(ovf_by_recip[(102,)]["event_key"].endswith(":log_p3_sell_2"))
+
+            ovf_7502 = [
+                d
+                for d in delivered
+                if d["ch_id"] == 7502 and d["event_key"].startswith("catchup_overflow:cancel:compOvfStart:sell:")
+            ]
+            self.assertEqual(ovf_7502, [])
+            replayed_7502 = [
+                d for d in delivered if d["ch_id"] == 7502 and d["event_key"].startswith("cancel:compOvfStart:sell:")
+            ]
+            self.assertEqual(len(replayed_7502), 8)
+
 if __name__ == "__main__":
     unittest.main()

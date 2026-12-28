@@ -73,10 +73,33 @@ if TYPE_CHECKING:
         def _save_market_begins(self, begins: dict[str, int]) -> None: ...
         def _schedule_market_window_reminder(self, event_type: str, begin_sec: int | None, end_sec: int | None) -> None: ...
         async def _schedule_market_window_reminder_async(self, event_type: str, begin_sec: int | None, end_sec: int | None) -> None: ...
-        async def _send_catchup_overflow_summary(self, *, cid: str, kind: str, overflow_count: int, may_have_more: bool, cutoff_ms: int, first_overflow_id: str, cancel_side: str = "", latest_overflow_ms: int = 0) -> None: ...
+        async def _send_catchup_overflow_summary(self, *, cid: str, kind: str, overflow_count: int, may_have_more: bool, cutoff_ms: int, first_overflow_id: str, cancel_side: str = "", overflow_items: tuple[tuple[str, int], ...] = (), oldest_log_ms: int = 0) -> None: ...
         async def _send_channel_notification(self, channel_id: int, *, content: str | None = None, embed: discord.Embed, allowed_mentions: discord.AllowedMentions | None = None, max_attempts: int = 3, recipient_user_ids: list[int] | None = None, content_without_mentions: str | None = None) -> tuple[discord.Message | None, str]: ...
         @staticmethod
         def _trade_passes_sub_start_watermark(trade_sub_starts: dict[str, Any], channel_id: int, user_id: int, total_money: int, trade_created_ms: int) -> bool: ...
+
+
+def _resolve_order_sub_start_cutoff_ms(
+    order_sub_starts: dict[str, Any],
+    channel_id: int,
+    user_id: int,
+    order_side: str,
+) -> int:
+    """回傳指定 (channel_id, user_id) 在特定買賣方向上的個別訂閱起始水位（毫秒，無限制則回傳 0）。"""
+    if not order_sub_starts:
+        return 0
+    rule = order_sub_starts.get(f"{channel_id}:{user_id}")
+    if rule is None:
+        return 0
+    if isinstance(rule, dict):
+        if order_side in ("buy", "sell"):
+            return int(rule.get(order_side) or 0)
+        return max(
+            int(rule.get("buy") or 0),
+            int(rule.get("sell") or 0),
+            int(rule.get(order_side) or 0) if order_side else 0,
+        )
+    return int(rule or 0)
 
 
 def _parse_cancel_log_payload(cancel_log: dict) -> tuple[str, Any, int]:
@@ -630,20 +653,7 @@ class RealtimeDispatcherMixin:
     ) -> bool:
         if not order_sub_starts or order_created_ms <= 0:
             return True
-        rule = order_sub_starts.get(f"{channel_id}:{user_id}")
-        if rule is None:
-            return True
-        if isinstance(rule, dict):
-            if order_side in ("buy", "sell"):
-                cutoff = int(rule.get(order_side) or 0)
-            else:
-                cutoff = max(
-                    int(rule.get("buy") or 0),
-                    int(rule.get("sell") or 0),
-                    int(rule.get(order_side) or 0) if order_side else 0,
-                )
-        else:
-            cutoff = int(rule or 0)
+        cutoff = _resolve_order_sub_start_cutoff_ms(order_sub_starts, channel_id, user_id, order_side)
         return cutoff <= 0 or order_created_ms > cutoff
 
     @staticmethod
@@ -871,9 +881,9 @@ class RealtimeDispatcherMixin:
                         side_items = missed_cancels_by_side[side_key]
                         if len(side_items) > CATCHUP_MAX_ITEMS_PER_COMPANY:
                             overflow_cancels = side_items[:-CATCHUP_MAX_ITEMS_PER_COMPANY]
-                            latest_ovf_ms = max(
-                                (_ejson_unix_ms(d.get("createdAt")) for d in overflow_cancels),
-                                default=0,
+                            ovf_tuples = tuple(
+                                (str(d.get("_id") or ""), _ejson_unix_ms(d.get("createdAt")))
+                                for d in overflow_cancels
                             )
                             await self._send_catchup_overflow_summary(
                                 cid=cid,
@@ -883,7 +893,8 @@ class RealtimeDispatcherMixin:
                                 cutoff_ms=cutoff_c,
                                 first_overflow_id=str(overflow_cancels[0].get("_id") or ""),
                                 cancel_side=side_key,
-                                latest_overflow_ms=latest_ovf_ms,
+                                overflow_items=ovf_tuples,
+                                oldest_log_ms=oldest_log_ms,
                             )
                 if order_catchup_ok and not extra_page_failed:
                     await self._run_db(self._record_log_watermark, cid, "order", created_ms=order_catchup_max_ms)
@@ -936,7 +947,8 @@ class RealtimeDispatcherMixin:
         cutoff_ms: int,
         first_overflow_id: str,
         cancel_side: str = "",
-        latest_overflow_ms: int = 0,
+        overflow_items: tuple[tuple[str, int], ...] = (),
+        oldest_log_ms: int = 0,
     ) -> None:
         """當斷線補發事件超過單公司防洗版上限（8 筆）時，補發一張精簡摘要卡提示訂閱者尚有較舊紀錄未逐筆展開。"""
         if overflow_count <= 0:
@@ -960,18 +972,6 @@ class RealtimeDispatcherMixin:
             else:
                 subs = all_cancel_subs
                 kind_label = "撤單紀錄"
-            if subs and latest_overflow_ms > 0:
-                wm_entry_ovf = (await self._run_db(self._load_log_watermarks)).get(cid) or {}
-                raw_o_starts_ovf = wm_entry_ovf.get("order_sub_starts") if isinstance(wm_entry_ovf, dict) else None
-                if isinstance(raw_o_starts_ovf, dict) and raw_o_starts_ovf:
-                    side_for_wm = cancel_side if cancel_side in ("buy", "sell") else ""
-                    subs = [
-                        s
-                        for s in subs
-                        if self._order_passes_sub_start_watermark(
-                            raw_o_starts_ovf, s.channel_id, s.user_id, side_for_wm, latest_overflow_ms
-                        )
-                    ]
         else:
             subs = [s for s in await self._run_db(self.store.list_all_trade_alerts) if s.company_id == cid]
             kind_label = "即時成交紀錄"
@@ -979,18 +979,74 @@ class RealtimeDispatcherMixin:
             return
 
         cname = subs[0].company_name
-        count_text = f"至少 `{overflow_count}` 筆" if may_have_more else f"`{overflow_count}` 筆"
-        embed = discord.Embed(
-            title=f"[補發超額摘要] {cname}",
-            url=f"{BASE_URL}/company/detail/{cid}",
-            description=(
-                f"斷線／重啟期間此公司遺漏的{kind_label}超過防洗版上限；"
-                f"已逐筆補發最新 `{CATCHUP_MAX_ITEMS_PER_COMPANY}` 筆，另有 {count_text} 較舊紀錄未逐筆展開。\n"
-                f"請點擊上方標題前往公司頁面查看完整紀錄。"
-            ),
-            color=discord.Color.orange(),
-        )
-        _set_timed_footer(embed, f"Company ID: {cid}")
+
+        def _build_overflow_embed(cnt: int, has_more: bool) -> discord.Embed:
+            cnt_txt = f"至少 `{cnt}` 筆" if has_more else f"`{cnt}` 筆"
+            emb = discord.Embed(
+                title=f"[補發超額摘要] {cname}",
+                url=f"{BASE_URL}/company/detail/{cid}",
+                description=(
+                    f"斷線／重啟期間此公司遺漏的{kind_label}超過防洗版上限；"
+                    f"已逐筆補發最新 `{CATCHUP_MAX_ITEMS_PER_COMPANY}` 筆，另有 {cnt_txt} 較舊紀錄未逐筆展開。\n"
+                    f"請點擊上方標題前往公司頁面查看完整紀錄。"
+                ),
+                color=discord.Color.orange(),
+            )
+            _set_timed_footer(emb, f"Company ID: {cid}")
+            return emb
+
+        if kind == "cancel" and overflow_items:
+            wm_entry_ovf = (await self._run_db(self._load_log_watermarks)).get(cid) or {}
+            raw_o_starts_ovf = wm_entry_ovf.get("order_sub_starts") if isinstance(wm_entry_ovf, dict) else None
+            order_sub_starts_ovf: dict[str, Any] = raw_o_starts_ovf if isinstance(raw_o_starts_ovf, dict) else {}
+            side_for_wm = cancel_side if cancel_side in ("buy", "sell") else ""
+            total_ovf = len(overflow_items)
+            grouped_cancel: dict[tuple[int, int, str, bool], list] = defaultdict(list)
+            for s in subs:
+                sub_cutoff = _resolve_order_sub_start_cutoff_ms(
+                    order_sub_starts_ovf, s.channel_id, s.user_id, side_for_wm
+                )
+                sub_ovf = [
+                    (oid, oms)
+                    for oid, oms in overflow_items
+                    if oms <= 0 or sub_cutoff <= 0 or oms > sub_cutoff
+                ]
+                if not sub_ovf:
+                    continue
+                sub_count = len(sub_ovf)
+                sub_first_id = sub_ovf[0][0]
+                eff_cutoff = max(cutoff_ms, sub_cutoff)
+                sub_may_have_more = (
+                    bool(may_have_more)
+                    and sub_count == total_ovf
+                    and (oldest_log_ms <= 0 or oldest_log_ms > eff_cutoff)
+                )
+                grouped_cancel[(s.channel_id, sub_count, sub_first_id, sub_may_have_more)].append(s)
+
+            for (ch_id, sub_count, sub_first_id, sub_may_have_more), ch_subs in grouped_cancel.items():
+                grp_embed = _build_overflow_embed(sub_count, sub_may_have_more)
+                mode_suffix = (
+                    ":exact"
+                    if (bool(may_have_more) and not sub_may_have_more and sub_count == total_ovf)
+                    else ""
+                )
+                if cancel_side in ("buy", "sell", "unknown"):
+                    grp_key = f"catchup_overflow:cancel:{cid}:{cancel_side}:{cutoff_ms}:{sub_first_id}{mode_suffix}"
+                else:
+                    grp_key = f"catchup_overflow:cancel:{cid}:{cutoff_ms}:{sub_first_id}{mode_suffix}"
+                mentions = format_mentions([s.user_id for s in ch_subs])
+                recip_ids = [s.user_id for s in ch_subs]
+                await self._deliver_to_channel(
+                    grp_key,
+                    ch_id,
+                    content=_build_push_content(grp_embed, mentions),
+                    embed=grp_embed,
+                    allowed_mentions=build_allowed_mentions(recip_ids),
+                    recipient_user_ids=recip_ids,
+                )
+            return
+
+        embed = _build_overflow_embed(overflow_count, bool(may_have_more))
 
         by_channel: dict[int, list] = defaultdict(list)
         for s in subs:
