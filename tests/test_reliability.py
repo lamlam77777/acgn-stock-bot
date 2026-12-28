@@ -17123,7 +17123,7 @@ class TestPostDeployAuditFollowup(unittest.IsolatedAsyncioTestCase):
             self.assertIn("$500", f0_val)
             self.assertIn("12", f0_val)
 
-            # 3. 驗證 _on_realtime_log_ready 補發斷線期間遺漏的取消下單紀錄
+            # 3. 驗證 _on_realtime_log_ready 補發斷線期間遺漏的取消下單紀錄（且命中本地 SQLite 名冊快取不重複打 HTTP）
             delivered.clear()
             await bot_inst._on_realtime_log_ready(
                 "compC",
@@ -17138,6 +17138,7 @@ class TestPostDeployAuditFollowup(unittest.IsolatedAsyncioTestCase):
                     }
                 ],
             )
+            self.assertEqual(bot_inst.api.get_user_info_http.await_count, 1)
             self.assertEqual(len(delivered), 1)
             self.assertEqual(delivered[0]["event_key"], "cancel:compC:log_cancel_catchup")
             self.assertEqual(delivered[0]["recipient_user_ids"], [22])
@@ -17146,6 +17147,95 @@ class TestPostDeployAuditFollowup(unittest.IsolatedAsyncioTestCase):
             fc0_name = fc0["name"] if isinstance(fc0, dict) else fc0.name
             self.assertIn("補發撤單", emb_c.title)
             self.assertEqual(fc0_name, "撤銷賣單")
+
+            # 4. 驗證遠端 get_user_info_http 拋出例外時，即時撤單通知仍會降級以 UID 正常送達（不丟單）
+            store.upsert_order_alert(7100, 44, "compC", "測試撤單股", watch_type="both", watch_cancel=True)
+            bot_inst.api.get_user_info_http = AsyncMock(side_effect=RuntimeError("upstream 502"))
+            delivered.clear()
+            ok_fallback = await bot_inst._on_realtime_order_cancelled(
+                {
+                    "_id": "log_cancel_http_fail",
+                    "companyId": "compC",
+                    "logType": "取消下單",
+                    "userId": ["u_uncached_player"],
+                    "data": {"orderType": "購入", "price": 700, "amount": 3},
+                    "createdAt": {"$date": now_ms + 2_000},
+                }
+            )
+            self.assertTrue(ok_fallback)
+            self.assertEqual(len(delivered), 1)
+            self.assertEqual(delivered[0]["event_key"], "cancel:compC:log_cancel_http_fail")
+            self.assertEqual(sorted(delivered[0]["recipient_user_ids"]), [11, 44])
+
+            # 5. 驗證未知方向撤單（orderType=""）不會繞過 order_sub_starts 的 buy/sell 起始水位
+            start_cutoff_ms = now_ms + 10_000
+            bot_inst._record_subscriber_start_watermarks(
+                "compC",
+                "order",
+                {(7100, 44): {"buy": start_cutoff_ms, "sell": start_cutoff_ms}},
+                start_cutoff_ms,
+            )
+            delivered.clear()
+            await bot_inst._on_realtime_order_cancelled(
+                {
+                    "_id": "log_cancel_unknown_side_old",
+                    "companyId": "compC",
+                    "logType": "取消下單",
+                    "userId": ["u_player"],
+                    "data": {"orderType": "", "price": 510, "amount": 2},
+                    "createdAt": {"$date": start_cutoff_ms - 500},
+                }
+            )
+            self.assertEqual(delivered, [])
+
+            # 6. 驗證 _on_realtime_log_ready 補發期間若較晚的新單先成功、較早的撤單發送前異常失敗，
+            #    不得提前推進 last_order_ms，確保下次重連可補回該筆撤單且不重複發送已送達的新單
+            t_base = start_cutoff_ms + 5_000
+            bot_inst._record_log_watermark("compAtomic", "order", created_ms=t_base)
+            store.upsert_order_alert(7200, 55, "compAtomic", "原子水位股", watch_type="both", watch_cancel=True)
+
+            fail_cancel_once = True
+            orig_cancel_handler = bot_inst._on_realtime_order_cancelled
+
+            async def _flaky_cancel(cancel_doc: dict) -> bool:
+                nonlocal fail_cancel_once
+                if fail_cancel_once and cancel_doc.get("_id") == "log_atomic_cancel_t10":
+                    fail_cancel_once = False
+                    return False
+                return await orig_cancel_handler(cancel_doc)
+
+            bot_inst._on_realtime_order_cancelled = _flaky_cancel  # type: ignore[method-assign]
+            catchup_batch = [
+                {
+                    "_id": "log_atomic_cancel_t10",
+                    "companyId": "compAtomic",
+                    "logType": "取消下單",
+                    "userId": ["u_player"],
+                    "data": {"orderType": "購入", "price": 300, "amount": 5},
+                    "createdAt": {"$date": t_base + 10_000},
+                },
+                {
+                    "_id": "log_atomic_order_t20",
+                    "companyId": "compAtomic",
+                    "logType": "購買下單",
+                    "userId": ["u_player"],
+                    "data": {"price": 310, "amount": 6},
+                    "createdAt": {"$date": t_base + 20_000},
+                },
+            ]
+            delivered.clear()
+            await bot_inst._on_realtime_log_ready("compAtomic", catchup_batch)
+            # 第一次重連：T+20s 新單已送達，T+10s 撤單失敗，last_order_ms 必須保留在 t_base
+            self.assertEqual([d["event_key"] for d in delivered], ["order:compAtomic:log:log_atomic_order_t20"])
+            wm_mid = bot_inst._load_log_watermarks().get("compAtomic") or {}
+            self.assertEqual(int(wm_mid.get("last_order_ms") or 0), t_base)
+
+            # 第二次重連：應補回 T+10s 撤單，且不重複送出 T+20s 新單，完成後推進 last_order_ms
+            delivered.clear()
+            await bot_inst._on_realtime_log_ready("compAtomic", catchup_batch)
+            self.assertEqual([d["event_key"] for d in delivered], ["cancel:compAtomic:log_atomic_cancel_t10"])
+            wm_done = bot_inst._load_log_watermarks().get("compAtomic") or {}
+            self.assertGreaterEqual(int(wm_done.get("last_order_ms") or 0), t_base + 20_000)
 
 if __name__ == "__main__":
     unittest.main()

@@ -615,7 +615,14 @@ class RealtimeDispatcherMixin:
         if rule is None:
             return True
         if isinstance(rule, dict):
-            cutoff = int(rule.get(order_side) or 0)
+            if order_side in ("buy", "sell"):
+                cutoff = int(rule.get(order_side) or 0)
+            else:
+                cutoff = max(
+                    int(rule.get("buy") or 0),
+                    int(rule.get("sell") or 0),
+                    int(rule.get(order_side) or 0) if order_side else 0,
+                )
         else:
             cutoff = int(rule or 0)
         return cutoff <= 0 or order_created_ms > cutoff
@@ -727,6 +734,7 @@ class RealtimeDispatcherMixin:
             # 1) 補回新買賣單（含公司釋股）
             if has_order_sub:
                 order_catchup_ok = True
+                order_catchup_max_ms = now_ms
                 if last_order_ms > 0:
                     cutoff_o = max(last_order_ms, min_allowed_ms)
                     missed_orders: list[dict] = []
@@ -737,6 +745,7 @@ class RealtimeDispatcherMixin:
                         doc_id = str(doc.get("_id") or "")
                         synth_id = f"log:{doc_id}"
                         doc_ms = _ejson_unix_ms(doc.get("createdAt"))
+                        order_catchup_max_ms = max(order_catchup_max_ms, doc_ms)
                         has_pending = doc_id and doc_ms >= min_allowed_ms and (await self._run_db(self.store.has_pending_delivery, f"order:{cid}:{synth_id}"))
                         if not doc_id or (not has_pending and (doc_ms <= cutoff_o or synth_id in seen_ids)):
                             continue
@@ -758,7 +767,7 @@ class RealtimeDispatcherMixin:
                                 "createdAt": doc.get("createdAt"),
                                 "_source": "log",
                                 "_catchup": True,
-                                "_preserve_watermark": extra_page_failed,
+                                "_preserve_watermark": True,
                             }
                         )
                     for item in missed_orders[-CATCHUP_MAX_ITEMS_PER_COMPANY:]:
@@ -786,12 +795,13 @@ class RealtimeDispatcherMixin:
                         doc_id = str(doc.get("_id") or "")
                         cancel_seen_id = f"cancel:{doc_id}"
                         doc_ms = _ejson_unix_ms(doc.get("createdAt"))
+                        order_catchup_max_ms = max(order_catchup_max_ms, doc_ms)
                         has_pending = doc_id and doc_ms >= min_allowed_ms and (await self._run_db(self.store.has_pending_delivery, f"cancel:{cid}:{doc_id}"))
                         if not doc_id or (not has_pending and (doc_ms <= cutoff_c or cancel_seen_id in seen_ids)):
                             continue
                         item = dict(doc)
                         item["_catchup"] = True
-                        item["_preserve_watermark"] = extra_page_failed
+                        item["_preserve_watermark"] = True
                         missed_cancels.append(item)
                     for item in missed_cancels[-CATCHUP_MAX_ITEMS_PER_COMPANY:]:
                         if not await self._on_realtime_order_cancelled(item):
@@ -809,7 +819,7 @@ class RealtimeDispatcherMixin:
                             first_overflow_id=str(overflow_cancels[0].get("_id") or ""),
                         )
                 if order_catchup_ok and not extra_page_failed:
-                    await self._run_db(self._record_log_watermark, cid, "order", created_ms=now_ms)
+                    await self._run_db(self._record_log_watermark, cid, "order", created_ms=order_catchup_max_ms)
 
             # 2) 補回即時成交
             if has_trade_sub:
@@ -1548,7 +1558,8 @@ class RealtimeDispatcherMixin:
         if event_key:
             self._in_flight_events.add(event_key)
         try:
-            data = cancel_log.get("data") or {}
+            raw_data = cancel_log.get("data")
+            data = raw_data if isinstance(raw_data, dict) else {}
             raw_type = str(data.get("orderType") or data.get("type") or "").strip()
             if raw_type in ("購入", "買入", "買單", "buy", "BUY"):
                 t_key = "buy"
@@ -1558,7 +1569,10 @@ class RealtimeDispatcherMixin:
                 t_key = ""
 
             price = data.get("price") if data.get("price") is not None else data.get("unitPrice")
-            amount = max(0, int(data.get("amount") or 0))
+            try:
+                amount = max(0, int(data.get("amount") or 0))
+            except (TypeError, ValueError):
+                amount = 0
             if price is None and amount <= 0:
                 return True
 
@@ -1577,20 +1591,29 @@ class RealtimeDispatcherMixin:
                 and s.watch_cancel
                 and (s.watch_type == "both" or (t_key and s.watch_type == t_key))
                 and self._order_passes_sub_start_watermark(
-                    order_sub_starts, s.channel_id, s.user_id, t_key or "cancel", cancel_created_ms
+                    order_sub_starts, s.channel_id, s.user_id, t_key, cancel_created_ms
                 )
             ]
             if not subs:
                 return True
 
+            # 優先從本地 SQLite 名冊 0ms 取得玩家名稱，查不到才以 1.2 秒超時向遠端補查
             raw_uids = cancel_log.get("userId")
             uid = str(raw_uids[0]) if isinstance(raw_uids, list) and raw_uids and raw_uids[0] else str(raw_uids or "")
             uname: str | None = None
-            if uid and not uid.startswith("!"):
-                info = await self.api.get_user_info_http(uid)
-                uname = (info or {}).get("name")
-                if uname:
-                    await self._run_db(self.store.upsert_user, user_id=uid, name=uname)
+            if uid and not is_special_account_id(uid):
+                try:
+                    uname = await self._run_db(self.store.get_saved_user_name, uid)
+                except Exception:
+                    uname = None
+                if not uname:
+                    try:
+                        info = await asyncio.wait_for(self.api.get_user_info_http(uid), timeout=1.2)
+                        uname = (info or {}).get("name")
+                        if uname:
+                            await self._run_db(self.store.upsert_user, user_id=uid, name=uname)
+                    except Exception:
+                        uname = None
 
             custom_names = getattr(self, "bound_display_names", None)
             display_name = format_user_display(
@@ -1635,7 +1658,7 @@ class RealtimeDispatcherMixin:
                     continue
                 ch_recip_uids = sorted({int(s.user_id) for s in ch_subs if int(s.user_id) > 0})
                 ch_embed = embed
-                if len(ch_recip_uids) == 1 and uid and not uid.startswith("!"):
+                if len(ch_recip_uids) == 1 and uid and not is_special_account_id(uid):
                     try:
                         p_aliases = await self._run_db(self.store.get_user_roster_aliases, ch_recip_uids[0])
                     except Exception:

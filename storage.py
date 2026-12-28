@@ -1956,13 +1956,13 @@ class SubscriptionStore:
                 conn.execute(
                     "ALTER TABLE company_daily_prices ADD COLUMN observed_ts_ms INTEGER NOT NULL DEFAULT 0"
                 )
+                conn.execute(
+                    "UPDATE company_daily_prices SET observed_ts_ms = last_ts_ms WHERE observed_ts_ms = 0"
+                )
 
             if "watch_cancel" not in self._table_columns(conn, "order_alerts"):
                 conn.execute(
                     "ALTER TABLE order_alerts ADD COLUMN watch_cancel INTEGER NOT NULL DEFAULT 0"
-                )
-                conn.execute(
-                    "UPDATE company_daily_prices SET observed_ts_ms = last_ts_ms WHERE observed_ts_ms = 0"
                 )
 
             if "lead_minutes" not in self._table_columns(conn, "market_event_alerts"):
@@ -4162,11 +4162,12 @@ class SubscriptionStore:
         watch_type: str = "both",
         seen_order_ids: list[str] | None = None,
         *,
-        watch_cancel: bool = False,
+        watch_cancel: bool | None = None,
         quota_limit: int = 0,
     ) -> None:
         seen_json = json.dumps(list(seen_order_ids or []), ensure_ascii=False)
         watch_cancel_int = 1 if watch_cancel else 0
+        watch_cancel_override = None if watch_cancel is None else watch_cancel_int
         conn_ctx = self._connect_immediate() if int(quota_limit) > 0 else self._connect()
         with conn_ctx as conn:
             if int(quota_limit) > 0:
@@ -4186,10 +4187,29 @@ class SubscriptionStore:
                     company_name = excluded.company_name,
                     watch_type = excluded.watch_type,
                     seen_order_ids = excluded.seen_order_ids,
-                    watch_cancel = excluded.watch_cancel
+                    watch_cancel = CASE WHEN ? IS NULL THEN order_alerts.watch_cancel ELSE excluded.watch_cancel END
                 """,
-                (int(channel_id), int(user_id), company_id, company_name, watch_type, seen_json, watch_cancel_int),
+                (
+                    int(channel_id),
+                    int(user_id),
+                    company_id,
+                    company_name,
+                    watch_type,
+                    seen_json,
+                    watch_cancel_int,
+                    watch_cancel_override,
+                ),
             )
+            if watch_cancel is False:
+                self._prune_user_from_pending_deliveries_conn(
+                    conn,
+                    int(user_id),
+                    channel_id=int(channel_id),
+                    event_prefixes=(
+                        f"cancel:{company_id}:",
+                        f"catchup_overflow:cancel:{company_id}:",
+                    ),
+                )
 
     def remove_order_alert(self, channel_id: int, user_id: int, company_id: str) -> bool:
         with self._connect() as conn:

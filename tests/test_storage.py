@@ -2123,9 +2123,39 @@ class TestSubscriptionStore(unittest.TestCase):
 
     def test_order_alert_watch_cancel_persistence_migration_and_filter(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. 驗證 company_daily_prices 舊表缺少 observed_ts_ms 時（即使 order_alerts 由新表建立已含 watch_cancel）仍會回填 last_ts_ms
+            legacy_price_db = Path(tmpdir) / "legacy_daily_price.db"
+            with self._open_db(legacy_price_db) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE company_daily_prices (
+                        company_id TEXT NOT NULL,
+                        day_ms INTEGER NOT NULL,
+                        open_price REAL NOT NULL,
+                        high_price REAL NOT NULL,
+                        low_price REAL NOT NULL,
+                        close_price REAL NOT NULL,
+                        last_ts_ms INTEGER NOT NULL,
+                        source TEXT NOT NULL DEFAULT 'snapshot',
+                        PRIMARY KEY (company_id, day_ms)
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO company_daily_prices (company_id, day_ms, open_price, high_price, low_price, close_price, last_ts_ms, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("compP", 1700000000000, 100.0, 120.0, 95.0, 110.0, 1700012345000, "snapshot"),
+                )
+            p_store = SubscriptionStore(legacy_price_db)
+            with self._open_db(legacy_price_db) as conn:
+                raw_p_obs = conn.execute(
+                    "SELECT observed_ts_ms FROM company_daily_prices WHERE company_id = ?",
+                    ("compP",),
+                ).fetchone()[0]
+            self.assertEqual(raw_p_obs, 1700012345000)
+
+            # 2. 建立舊版缺少 watch_cancel 欄位的 order_alerts 表（且 company_daily_prices 已含 observed_ts_ms=0 紀錄），驗證遷移互不干擾
             db_path = Path(tmpdir) / "legacy_cancel.db"
-            # 建立舊版缺少 watch_cancel 欄位的 order_alerts 表，驗證自動遷移
-            with sqlite3.connect(str(db_path)) as conn:
+            with self._open_db(db_path) as conn:
                 conn.execute(
                     """
                     CREATE TABLE order_alerts (
@@ -2143,19 +2173,52 @@ class TestSubscriptionStore(unittest.TestCase):
                     "INSERT INTO order_alerts (channel_id, user_id, company_id, company_name, watch_type, seen_order_ids) VALUES (?, ?, ?, ?, ?, ?)",
                     (9001, 101, "compA", "公司A", "buy", "[]"),
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE company_daily_prices (
+                        company_id TEXT NOT NULL,
+                        day_ms INTEGER NOT NULL,
+                        open_price REAL NOT NULL,
+                        high_price REAL NOT NULL,
+                        low_price REAL NOT NULL,
+                        close_price REAL NOT NULL,
+                        last_ts_ms INTEGER NOT NULL,
+                        observed_ts_ms INTEGER NOT NULL DEFAULT 0,
+                        source TEXT NOT NULL DEFAULT 'official',
+                        PRIMARY KEY (company_id, day_ms)
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO company_daily_prices (company_id, day_ms, open_price, high_price, low_price, close_price, last_ts_ms, observed_ts_ms, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("compA", 1700000000000, 100.0, 110.0, 90.0, 105.0, 1700099999000, 0, "official"),
+                )
             store = SubscriptionStore(db_path)
             subs = store.list_all_order_alerts()
             self.assertEqual(len(subs), 1)
             self.assertFalse(subs[0].watch_cancel)
+            # order_alerts 遷移不應跨表改寫已具備 observed_ts_ms 欄位的 company_daily_prices 原始欄位值
+            with self._open_db(db_path) as conn:
+                raw_a_obs = conn.execute(
+                    "SELECT observed_ts_ms FROM company_daily_prices WHERE company_id = ?",
+                    ("compA",),
+                ).fetchone()[0]
+            self.assertEqual(raw_a_obs, 0)
 
-            # 開啟撤單追蹤並新增另一位未開啟撤單追蹤的使用者
+            # 開啟撤單追蹤並新增另一位未指定 watch_cancel（預設為 False）的使用者
             store.upsert_order_alert(9001, 101, "compA", "公司A", watch_type="buy", watch_cancel=True)
-            store.upsert_order_alert(9001, 202, "compA", "公司A", watch_type="both", watch_cancel=False)
+            store.upsert_order_alert(9001, 202, "compA", "公司A", watch_type="both")
             by_uid = {s.user_id: s for s in store.list_channel_order_alerts(9001)}
             self.assertTrue(by_uid[101].watch_cancel)
             self.assertFalse(by_uid[202].watch_cancel)
 
-            # list_user_subscriptions 也必須帶出 watch_cancel
+            # 未傳入 watch_cancel（如面板快速訂閱按鈕、新創自動轉追蹤擴大為 both）時，必須保留既有的 watch_cancel=True
+            store.upsert_order_alert(9001, 101, "compA", "公司A", watch_type="both")
+            by_uid_preserved = {s.user_id: s for s in store.list_channel_order_alerts(9001)}
+            self.assertEqual(by_uid_preserved[101].watch_type, "both")
+            self.assertTrue(by_uid_preserved[101].watch_cancel)
+
+            # get_user_all_subscriptions 也必須帶出 watch_cancel
             u101_subs = store.get_user_all_subscriptions(101)
             self.assertTrue(u101_subs["order"][0].watch_cancel)
 
@@ -2165,7 +2228,32 @@ class TestSubscriptionStore(unittest.TestCase):
             active_ovf = store.filter_active_recipients_for_event("catchup_overflow:cancel:compA:1:log1", 9001, [101, 202])
             self.assertEqual(active_ovf, [101])
 
-            # 退訂應一併清理 cancel: pending 佇列
+            # 明確關閉 watch_cancel=False 時，應立即清理 cancel: / catchup_overflow:cancel: pending，但保留 order: pending
+            store.mark_notification_delivery(
+                "cancel:compA:log_toggle",
+                9001,
+                "pending",
+                payload_json=json.dumps({"recipient_user_ids": [101]}),
+            )
+            store.mark_notification_delivery(
+                "catchup_overflow:cancel:compA:1:log_toggle",
+                9001,
+                "pending",
+                payload_json=json.dumps({"recipient_user_ids": [101]}),
+            )
+            store.mark_notification_delivery(
+                "order:compA:ord_keep",
+                9001,
+                "pending",
+                payload_json=json.dumps({"recipient_user_ids": [101]}),
+            )
+            store.upsert_order_alert(9001, 101, "compA", "公司A", watch_type="both", watch_cancel=False)
+            self.assertFalse(store.has_pending_delivery("cancel:compA:log_toggle"))
+            self.assertFalse(store.has_pending_delivery("catchup_overflow:cancel:compA:1:log_toggle"))
+            self.assertTrue(store.has_pending_delivery("order:compA:ord_keep"))
+
+            # 重新開啟後再完整退訂，應一併清理 order: 與 cancel: pending 佇列
+            store.upsert_order_alert(9001, 101, "compA", "公司A", watch_type="buy", watch_cancel=True)
             store.mark_notification_delivery(
                 "cancel:compA:log1",
                 9001,
@@ -2174,6 +2262,7 @@ class TestSubscriptionStore(unittest.TestCase):
             )
             self.assertTrue(store.remove_order_alert(9001, 101, "compA"))
             self.assertFalse(store.has_pending_delivery("cancel:compA:log1"))
+            self.assertFalse(store.has_pending_delivery("order:compA:ord_keep"))
 
 if __name__ == "__main__":
     unittest.main()

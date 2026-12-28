@@ -65,7 +65,7 @@
 | `/sub_schedule` / `/unsub_schedule` | 訂閱或取消公司定時推播通知（支援 1～1440 分鐘週期） |
 | `/sub_price` / `/unsub_price` | 訂閱或取消公司股價更新即時通知 |
 | `/sub_target` / `/unsub_target` | 訂閱或取消指定價位達標通知（可選高於／低於、一次性或重複觸發） |
-| `/sub_orders` / `/unsub_orders` | 訂閱或取消公司新掛出的買單／賣單即時通知 |
+| `/sub_orders` / `/unsub_orders` | 訂閱或取消公司新掛出的買單／賣單即時通知（可選是否同時追蹤玩家主動撤單通知） |
 | `/sub_trades` / `/unsub_trades` | 訂閱或取消公司即時成交紀錄追蹤（可設最低成交金額門檻） |
 | `/sub_market_events` / `/unsub_market_events` | 訂閱或取消股價更新、高價釋股與低量釋股通知（支援剛觸發＋進區間提早 0～60 分鐘預警） |
 | `/sub_foundation` / `/unsub_foundation` | 訂閱或取消新創計畫發起與結果通知 |
